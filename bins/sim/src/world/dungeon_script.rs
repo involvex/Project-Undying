@@ -130,7 +130,30 @@ const DEFAULT_VOLUME_RADIUS_M: f32 = 30.0;
 /// the tutorial stayed 5.1 to 7.1 s after their death, encounter note).
 pub(super) const CORPSE_MS: u64 = 7_000;
 /// The blackboard key of a boss's phase (behavior-tree study, engine key table).
-const BOSS_PHASE_KEY: &str = "Boss_Phase";
+pub(super) const BOSS_PHASE_KEY: &str = "Boss_Phase";
+/// A stage that ends when a living player comes into a trigger area of its level, in the
+/// area's detection volume ([`AREA_STAGE_ENDS`]).
+struct AreaStageEnd {
+    /// The encounter slice.
+    slice: &'static str,
+    /// The stage's name.
+    stage: &'static str,
+    /// The trigger area ([`nw_world::dungeon_scripts::LevelScript::trigger_area`]), whose place
+    /// the volume takes.
+    area: &'static str,
+    /// Half the volume's size along each axis of the area, metres.
+    half_extents: [f32; 3],
+}
+
+/// The stages whose end is a player's arrival in an area, though their one objective waits for
+/// their parent; the next child stage of the parent waits for them. In the Lost Legacy trial
+/// (`QuestGawain`) `Intro Phase 0 - Wait` ended when the player came near the boss.
+const AREA_STAGE_ENDS: [AreaStageEnd; 1] = [AreaStageEnd {
+    slice: "slices/encounters/msq/ai_mb_sirgawain_encounter_nointro.dynamicslice",
+    stage: "Intro Phase 0 - Wait",
+    area: "AreaBossIGC",
+    half_extents: [14.142, 14.142, 10.0],
+}];
 /// The potency of a hazard object's area effects (Inferred: the effect's own potency; the
 /// persistent area status effect names none).
 const HAZARD_EFFECT_POTENCY: f64 = 1.0;
@@ -235,6 +258,11 @@ pub(super) struct ScriptView {
     pub(super) present: bool,
     /// The encounter events the mobs' trees sent: (mob, event id).
     pub(super) events: Vec<(u64, String)>,
+    /// The client cutscenes the players ended since the last tick (6705), by id: the CRC-32 of
+    /// the lower-case name ([`ObjectiveSpec::CutsceneFinished`]).
+    pub(super) cutscenes_ended: Vec<u32>,
+    /// The client cutscenes the players play now, by id.
+    pub(super) cutscenes_playing: Vec<u32>,
 }
 
 /// Where a stage is.
@@ -273,6 +301,17 @@ pub(super) enum ObjectivePhase {
     Ended,
 }
 
+/// The boss phases of one encounter mob ([`DungeonRun::boss_phase_data`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BossPhaseData {
+    /// The mob.
+    pub(super) mob: u64,
+    /// Its creature's phases ([`TargetSlice::boss_phases`]).
+    pub(super) phases: Vec<nw_world::level_script::BossPhaseConfig>,
+    /// Whether each user wave of its encounter ended, by wave number.
+    pub(super) waves_ended: Vec<bool>,
+}
+
 /// The run of one stage.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StageRun {
@@ -286,6 +325,8 @@ struct StageRun {
     done: Vec<bool>,
     /// Undying (T158): its long-running line was written.
     slow_logged: bool,
+    /// A living player came into its area end's volume ([`reach_stage_areas`]).
+    area_reached: bool,
 }
 
 /// Undying (T158): a stage still running this long after its start writes one line of what
@@ -501,10 +542,17 @@ struct EncounterRun {
     entity_events: Vec<(u64, u32, u64)>,
     /// Tree events of its mobs: (event id, time).
     events: Vec<(String, u64)>,
+    /// The client cutscenes the players ended: (id, time).
+    cutscenes_ended: Vec<(u32, u64)>,
+    /// The client cutscenes the players play now, by id.
+    cutscenes_playing: Vec<u32>,
     /// A living player is within its volume.
     engaged: bool,
     /// The players who were in its volume while it ran ([`DungeonRun::note_event_players`]).
     took_part: std::collections::BTreeSet<u64>,
+    /// Its participants ([`DungeonRun::note_event_players`]): each player with when it was last
+    /// in its volume.
+    participants: std::collections::BTreeMap<u64, u64>,
     /// Since when every player is dead.
     wiped_since_ms: Option<u64>,
     /// Its end went out as an outcome.
@@ -1057,6 +1105,19 @@ impl DungeonRun {
         }
     }
 
+    /// Whether encounter `index` is a map point, and whether players fight at it.
+    pub(super) fn map_point(&self, index: usize) -> Option<bool> {
+        let run = self.encounters.get(index)?;
+        let grouped = self.group_of.get(index).copied().flatten().is_some();
+        let running = run.status == EncounterStatus::Running;
+        let shown = if grouped {
+            self.chosen(index) && run.status != EncounterStatus::Done
+        } else {
+            running
+        };
+        shown.then_some(running)
+    }
+
     /// Whether encounter `index` may run: it is of no spawn group, or its group's choice.
     pub(super) fn chosen(&self, index: usize) -> bool {
         self.group_of
@@ -1344,18 +1405,81 @@ impl DungeonRun {
     }
 
     /// The players `near` finds (a place and a radius in metres give their numbers) in the
-    /// volume of each encounter that runs and has a success event take part in it, until its
-    /// reset.
-    pub(super) fn note_event_players(&mut self, mut near: impl FnMut([f32; 3], f32) -> Vec<u64>) {
+    /// volume of each encounter that runs at `now_ms`: they take part in one with a success
+    /// event until its reset, and they become participants of one whose participant tracker
+    /// names an added event until they stay out of its volume past the tracker's grace period.
+    /// Each new participant, with that added event.
+    pub(super) fn note_event_players(
+        &mut self,
+        mut near: impl FnMut([f32; 3], f32) -> Vec<u64>,
+        now_ms: u64,
+    ) -> Vec<(u64, String)> {
+        let mut added = Vec::new();
         for index in 0..self.encounters.len() {
             if self.encounters[index].status != EncounterStatus::Running {
                 continue;
             }
-            let Some((at, radius_m, _)) = self.success_event_of(index) else {
+            if let Some((at, radius_m, _)) = self.success_event_of(index) {
+                self.encounters[index].took_part.extend(near(at, radius_m));
+            }
+            let encounter = &self.script.encounters[index];
+            let Some(tracker) = encounter
+                .participant_tracker
+                .as_ref()
+                .filter(|tracker| !tracker.added_event.is_empty())
+            else {
                 continue;
             };
-            self.encounters[index].took_part.extend(near(at, radius_m));
+            let middle = volume_middle(encounter);
+            let inside = near([middle.x, middle.y, middle.z], volume_radius_m(encounter));
+            let grace_ms = u64::from(tracker.grace_period_s) * MS_PER_S;
+            let participants = &mut self.encounters[index].participants;
+            participants.retain(|_, seen_ms| now_ms.saturating_sub(*seen_ms) <= grace_ms);
+            for player in inside {
+                if participants.insert(player, now_ms).is_none() {
+                    added.push((player, tracker.added_event.clone()));
+                }
+            }
         }
+        added
+    }
+
+    /// The boss phases of each mob of its encounters whose creature has some
+    /// ([`TargetSlice::boss_phases`]), until its body goes, with which of its encounter's user
+    /// waves ended ([`Encounter::user_waves`]), by wave number.
+    pub(super) fn boss_phase_data(&self) -> Vec<BossPhaseData> {
+        self.script
+            .encounters
+            .iter()
+            .zip(&self.encounters)
+            .flat_map(|(encounter, run)| {
+                let waves_ended: Vec<bool> = encounter
+                    .user_waves()
+                    .iter()
+                    .map(|&stage| {
+                        run.stages
+                            .get(stage)
+                            .is_some_and(|stage| stage.status == StageStatus::Done)
+                    })
+                    .collect();
+                run.mobs
+                    .iter()
+                    .filter(|mob| !mob.gone)
+                    .filter_map(move |mob| {
+                        let phases = &encounter
+                            .targets
+                            .get(mob.target)?
+                            .slices
+                            .get(mob.slice)?
+                            .boss_phases;
+                        (!phases.is_empty()).then(|| BossPhaseData {
+                            mob: mob.entity,
+                            phases: phases.clone(),
+                            waves_ended: waves_ended.clone(),
+                        })
+                    })
+            })
+            .collect()
     }
 
     /// The players who were in the volume of encounter `index` while it ran
@@ -1545,6 +1669,7 @@ impl DungeonRun {
                 let mobs_before = run.mobs.len();
                 run.open_world = self.open_world.is_some();
                 run.on_approach = on_approach;
+                reach_stage_areas(encounter, run, &self.script, view);
                 tick_encounter(encounter, run, host, view, now_ms);
                 let defended = aim_at_defended(run, host);
                 if let Some(rules) = self.open_world
@@ -1969,6 +2094,12 @@ fn tick_encounter(
             run.events.push((event.clone(), now_ms));
         }
     }
+    run.cutscenes_ended.extend(
+        view.cutscenes_ended
+            .iter()
+            .map(|cutscene| (*cutscene, now_ms)),
+    );
+    run.cutscenes_playing.clone_from(&view.cutscenes_playing);
     bury(run, host, now_ms);
     // A slice spawn's own timer runs on after its stage and its encounter ended.
     timed_due(run, host, now_ms);
@@ -2353,12 +2484,57 @@ fn start_stage(
         child: 0,
         done: vec![false; def.objectives.len()],
         slow_logged: false,
+        area_reached: false,
     };
     run_actions(encounter, run, host, &def.start_actions, stage, now_ms);
 }
 
-/// Whether every objective of `stage` waits for its parent.
+/// The area end of stage `stage` of `encounter` ([`AREA_STAGE_ENDS`]); `None` for a stage that
+/// its objectives end.
+fn area_stage_end(encounter: &Encounter, stage: usize) -> Option<&'static AreaStageEnd> {
+    let name = &encounter.stages.get(stage)?.name;
+    AREA_STAGE_ENDS
+        .iter()
+        .find(|end| encounter.slice == end.slice && *name == end.stage)
+}
+
+/// Marks each running stage of `run` with an area end ([`area_stage_end`]) whose volume holds a
+/// living player of `view`; the areas are those of `script`.
+fn reach_stage_areas(
+    encounter: &Encounter,
+    run: &mut EncounterRun,
+    script: &LevelScript,
+    view: &ScriptView,
+) {
+    for (stage, stage_run) in run.stages.iter_mut().enumerate() {
+        if stage_run.status != StageStatus::Running || stage_run.area_reached {
+            continue;
+        }
+        let Some(end) = area_stage_end(encounter, stage) else {
+            continue;
+        };
+        let Some(area) = script.trigger_area(end.area) else {
+            continue;
+        };
+        let volume = nw_world::dungeon_scripts::Detector {
+            shape: Geometry::Box {
+                half_extents: end.half_extents,
+            },
+            place: area.place,
+        };
+        stage_run.area_reached = view
+            .living
+            .iter()
+            .any(|at| volume.contains([at.x, at.y, at.z]));
+    }
+}
+
+/// Whether every objective of `stage` waits for its parent, and no area end holds it
+/// ([`area_stage_end`]).
 fn waits_for_parent(encounter: &Encounter, stage: usize) -> bool {
+    if area_stage_end(encounter, stage).is_some() {
+        return false;
+    }
     encounter.stages.get(stage).is_some_and(|def| {
         !def.objectives.is_empty()
             && def
@@ -2444,6 +2620,13 @@ fn step_stage(
         return run.stages[stage].status;
     }
     spawn_due(encounter, run, host, stage, now_ms);
+    if area_stage_end(encounter, stage).is_some() {
+        if !run.stages[stage].area_reached {
+            return StageStatus::Running;
+        }
+        end_stage(encounter, run, host, stage, now_ms);
+        return StageStatus::Done;
+    }
     // Its children, in order; a child that waits for its parent runs beside the next ones.
     while let Some(&child) = def.children.get(run.stages[stage].child) {
         if run.stages[child].status == StageStatus::Pending {
@@ -3602,6 +3785,13 @@ fn objective_met(
                 sent(EVENT_TRIGGER) || (run.engaged && run.stages[stage].due.is_empty())
             }
         }
+        ObjectiveSpec::CutsceneFinished { cutscene } => {
+            let id = nw_formats::objectstream::lowercase_crc32(cutscene);
+            run.cutscenes_ended
+                .iter()
+                .any(|(ended, at)| *ended == id && *at >= started_ms)
+                && !run.cutscenes_playing.contains(&id)
+        }
         ObjectiveSpec::WaitForParent => false,
         ObjectiveSpec::InvasionWave => {
             let own: Vec<&EncounterMob> =
@@ -3886,9 +4076,15 @@ impl ScriptHost for SimHost<'_> {
     }
 
     fn boss_phase(&self, entity: u64) -> Option<u32> {
-        // The higher of the card's phase and the tree's fact: either may run ahead.
-        let card = self.world.boss_phases.get(&entity).copied();
-        card.max(tree_boss_phase(self.world, entity))
+        if let Some(phase) = self
+            .world
+            .boss_fight_phases
+            .get(&entity)
+            .or_else(|| self.world.boss_phases.get(&entity))
+        {
+            return Some(*phase);
+        }
+        tree_boss_phase(self.world, entity)
     }
 
     fn being_gathered(&self, entity: u64) -> bool {
@@ -3936,11 +4132,8 @@ impl SimWorld {
             .instance_run
             .as_ref()
             .is_some_and(|run| run.mutation().is_some());
-        let current = self
-            .dungeon_run
-            .as_ref()
-            .map(|run| (run.instance, run.daily));
-        if current != running.as_ref().map(|(instance, _)| (*instance, daily)) {
+        let wanted = running.as_ref().map(|(instance, _)| (*instance, daily));
+        if self.dungeon_started != wanted {
             if let Some(old) = self.dungeon_run.take() {
                 let mobs: Vec<u64> = old.mobs().collect();
                 self.remove_gm(&mobs);
@@ -3964,10 +4157,13 @@ impl SimWorld {
                 // A catacombs run's script is made from its layout ([`super::catacombs`]).
                 let script = match self.catacomb_run() {
                     Some(catacomb) => catacomb.script().clone(),
-                    None => for_mutation(
-                        self.content.dungeon_scripts.game_mode(&game_mode)?.clone(),
-                        mutated,
-                    ),
+                    None => {
+                        let Some(script) = self.content.dungeon_scripts.game_mode(&game_mode) else {
+                            tracing::warn!(%instance, game_mode = %game_mode, "no dungeon script");
+                            return None;
+                        };
+                        for_mutation(script.clone(), mutated)
+                    }
                 };
                 tracing::info!(
                     %instance,
@@ -3982,6 +4178,7 @@ impl SimWorld {
                 }
                 Some(run)
             });
+            self.dungeon_started = wanted;
             self.encounter_roots = self.dungeon_run.as_ref().map_or_else(
                 super::encounter_roots::EncounterRoots::default,
                 |run| {
@@ -4024,6 +4221,7 @@ impl SimWorld {
         if let Some(gates) = &self.dungeon_gates {
             run.note_switches(gates.switches_pending());
         }
+        self.note_event_players(&mut run, now_ms);
         let host = &mut SimHost {
             world: self,
             mutated: true,
@@ -4097,6 +4295,19 @@ impl SimWorld {
         }
     }
 
+    /// The players in the volumes of `run`'s encounters at `now_ms`
+    /// ([`DungeonRun::note_event_players`]): each new participant counts its encounter's added
+    /// event for its quests (`TaskGameEvent`), as the success event does.
+    fn note_event_players(&mut self, run: &mut DungeonRun, now_ms: u64) {
+        let added = run.note_event_players(
+            |at, radius_m| self.player_numbers_within(position(at), radius_m),
+            now_ms,
+        );
+        for (number, event) in added {
+            self.quest_event(number, Event::GameEvent(&event), now_ms);
+        }
+    }
+
     /// The places of the players, for a script's view.
     /// Whether a player in this sim plays game mode `game_mode`'s daily trial: it holds the
     /// mode's daily trial flag and not its done flag ([`daily_trial_flags`]).
@@ -4110,8 +4321,10 @@ impl SimWorld {
     }
 
     fn see_players(&mut self, view: &mut ScriptView) {
+        view.cutscenes_ended = std::mem::take(&mut self.cutscenes_ended);
         let mut query = self.world.query::<(&Player, &Body, &Vitals)>();
-        for (_, body, vitals) in query.iter(&self.world) {
+        for (player, body, vitals) in query.iter(&self.world) {
+            view.cutscenes_playing.extend(player.flow.cutscene());
             let at = body.motion.position();
             view.present = true;
             view.everyone.push(at);
@@ -4167,7 +4380,7 @@ impl SimWorld {
         view.by_x.clone_from(&view.everyone);
         view.by_x.sort_by(|a, b| a.x.total_cmp(&b.x));
         let owned = self.runs_here(&run, self.unix_now_ms());
-        run.note_event_players(|at, radius_m| self.player_numbers_within(position(at), radius_m));
+        self.note_event_players(&mut run, now_ms);
         let host = &mut SimHost {
             world: self,
             mutated: false,
@@ -4199,8 +4412,11 @@ impl SimWorld {
             }
         }
         self.show_encounters(&mut run, &owned, now_ms);
-        let points = super::breach_map::breach_points(&run, &owned);
-        self.territories.set_map_points(points);
+        // Until the first server-wide read, the clients keep this sim's breach list.
+        if !self.world_map_synced() {
+            let points = super::breach_map::breach_points(&run, &owned);
+            self.territories.set_map_points(points);
+        }
         self.world_events = Some(run);
     }
 
@@ -4208,7 +4424,7 @@ impl SimWorld {
     /// own cells in their time of day ([`super::day_night::TimedPlaces`]) and in their schedule
     /// ([`super::schedule_gate`]). An encounter out of its time or its schedule resets as one of
     /// another sim's cell does; one that runs keeps running.
-    fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
+    pub(super) fn runs_here(&self, run: &DungeonRun, unix_ms: u64) -> Vec<bool> {
         let phase = self.day_phase();
         run.script
             .encounters
@@ -4775,6 +4991,8 @@ mod tests {
             },
             present: true,
             events: Vec::new(),
+            cutscenes_ended: Vec::new(),
+            cutscenes_playing: Vec::new(),
         }
     }
 
@@ -5029,7 +5247,7 @@ mod tests {
             ..boss_encounter()
         };
         let mut run = DungeonRun::new(Uuid::nil(), script(vec![encounter]));
-        run.note_event_players(|_, _| vec![PLAYER]);
+        run.note_event_players(|_, _| vec![PLAYER], T0);
         assert!(
             run.took_part(0).is_empty(),
             "an idle encounter has no players"
@@ -5037,14 +5255,17 @@ mod tests {
         let mut host = Host::default();
         run.tick(&mut host, &view(&[PLACE]), &[], T0);
         run.tick(&mut host, &view(&[PLACE]), &[], T0 + 1);
-        run.note_event_players(|at, _| {
-            if at == PLACE {
-                vec![PLAYER]
-            } else {
-                Vec::new()
-            }
-        });
-        run.note_event_players(|_, _| Vec::new());
+        run.note_event_players(
+            |at, _| {
+                if at == PLACE {
+                    vec![PLAYER]
+                } else {
+                    Vec::new()
+                }
+            },
+            T0 + 1,
+        );
+        run.note_event_players(|_, _| Vec::new(), T0 + 1);
         assert_eq!(run.took_part(0), [PLAYER], "it stays after the player left");
         reset(&mut run.encounters[0], &mut host, T0 + 2);
         assert!(run.took_part(0).is_empty());

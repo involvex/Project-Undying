@@ -22,9 +22,71 @@ use jiff::tz::TimeZone;
 
 use crate::gameplay_config::ScheduleOverride;
 use crate::generated::ScheduleData;
+use crate::resets::{ResetClock, ResetCycle};
 
 /// Nanoseconds in one millisecond.
 const NS_PER_MS: i128 = 1_000_000;
+/// Milliseconds in one second.
+const MS_PER_SECOND: u64 = 1_000;
+/// Milliseconds in one minute.
+const MS_PER_MINUTE: u64 = 60_000;
+/// Milliseconds in one hour.
+const MS_PER_HOUR: u64 = 3_600_000;
+/// The `StartDate` of `Minutely`.
+const EACH_MINUTE: &str = "*-*-*T*:*:00";
+/// The `StartDate` of `Hourly`.
+const EACH_HOUR: &str = "*-*-*T*:00:00";
+/// The `StartDate` of `Daily`.
+const DAILY_COOLDOWN: &str = "*-*-*TDailyCooldown";
+/// The `StartWeekday` of `Weekly`.
+const WEEKLY_COOLDOWN: &str = "WeeklyCooldown";
+
+/// When a reset point schedule resets ([`is_reset_point`]): the end of the cooldown of a
+/// repeatable objective that names it ([`Schedules::reset_point`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPoint {
+    /// `StartDate` `*-*-*T*:*:00`: at each minute.
+    EachMinute,
+    /// `StartDate` `*-*-*T*:00:00`: at each hour.
+    EachHour,
+    /// `StartDate` `*-*-*TDailyCooldown`: at the server's daily reset.
+    Daily,
+    /// `StartWeekday` `WeeklyCooldown`: at the server's weekly reset.
+    Weekly,
+}
+
+impl ResetPoint {
+    /// The reset point a schedule row names; `None` for a row that is no reset point.
+    fn of(row: &ScheduleData) -> Option<Self> {
+        if !is_reset_point(row) {
+            return None;
+        }
+        match (row.start_date.as_deref(), row.start_weekday.as_deref()) {
+            (Some(EACH_MINUTE), _) => Some(Self::EachMinute),
+            (Some(EACH_HOUR), _) => Some(Self::EachHour),
+            (Some(DAILY_COOLDOWN), _) => Some(Self::Daily),
+            (_, Some(WEEKLY_COOLDOWN)) => Some(Self::Weekly),
+            _ => None,
+        }
+    }
+
+    /// Its first reset after Unix millisecond `now_ms`, on the server's resets `clock`.
+    pub fn next_ms(self, clock: ResetClock, now_ms: u64) -> u64 {
+        let after_each = |period_ms: u64| (now_ms / period_ms + 1).saturating_mul(period_ms);
+        let after_reset = |cycle: ResetCycle| {
+            let now_s = i64::try_from(now_ms / MS_PER_SECOND).unwrap_or(i64::MAX);
+            u64::try_from(clock.next(cycle, now_s))
+                .unwrap_or_default()
+                .saturating_mul(MS_PER_SECOND)
+        };
+        match self {
+            Self::EachMinute => after_each(MS_PER_MINUTE),
+            Self::EachHour => after_each(MS_PER_HOUR),
+            Self::Daily => after_reset(ResetCycle::Daily),
+            Self::Weekly => after_reset(ResetCycle::Weekly),
+        }
+    }
+}
 
 /// One open time of a schedule: from `start_ms` to `end_ms` (Unix milliseconds, the end not in
 /// it).
@@ -50,6 +112,8 @@ pub struct Schedules {
     /// The lower case ids of the rows that have an end, or no time at all: such a schedule is
     /// closed outside its window ([`Self::is_limited`]).
     limited: HashSet<String>,
+    /// The reset point of each reset point row, by its lower case id.
+    reset_points: HashMap<String, ResetPoint>,
 }
 
 impl Schedules {
@@ -64,6 +128,10 @@ impl Schedules {
             .filter(|row| !is_reset_point(row))
             .map(|row| row.schedule_id.to_lowercase())
             .collect();
+        let reset_points = rows
+            .iter()
+            .filter_map(|row| Some((row.schedule_id.to_lowercase(), ResetPoint::of(row)?)))
+            .collect();
         let mut windows: HashMap<String, Window> = rows
             .into_iter()
             .filter_map(|row| {
@@ -76,7 +144,17 @@ impl Schedules {
                 windows.insert(entry.id.to_lowercase(), window);
             }
         }
-        Self { windows, limited }
+        Self {
+            windows,
+            limited,
+            reset_points,
+        }
+    }
+
+    /// The reset point of schedule `id` (any case); `None` for a schedule that is no reset
+    /// point.
+    pub fn reset_point(&self, id: &str) -> Option<ResetPoint> {
+        self.reset_points.get(&id.to_lowercase()).copied()
     }
 
     /// Whether schedule `id` (any case) limits what names it to its window: a row with an end

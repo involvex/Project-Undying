@@ -34,6 +34,7 @@ pub use character::{Character, CharacterInput, Intent, MountPace, MountPaces, Po
 pub use combat::{
     Damage, Dice, Health, Hit, MIN_HIT, MobAttack, PlayerAttack, Threat, armor_rating, armor_share,
     mob_base_hit, mob_hit, mob_max_health, player_hit, player_max_health, weapon_damage_scale,
+    weighted,
 };
 pub use equip_load::{EquipLoad, EquipLoadLimits};
 pub use footing::{Footing, WaterDepth};

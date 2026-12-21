@@ -136,6 +136,30 @@ pub fn write_tile(
     Ok(image.format)
 }
 
+/// Decodes one DDS image and writes it as a PNG at `path`.
+///
+/// # Errors
+///
+/// Returns [`MapTilesError`] when the image does not decode or cannot be written.
+pub fn write_dds_png(
+    path: PathBuf,
+    label: String,
+    bytes: &[u8],
+) -> Result<DdsFormat, MapTilesError> {
+    let (image, rgba) = decode_dds(bytes).map_err(|source| MapTilesError::Dds {
+        path: label,
+        source,
+    })?;
+    let bytes =
+        encode_rgba_png(image.width, image.height, &rgba).map_err(|source| MapTilesError::Png {
+            path: path.clone(),
+            source,
+        })?;
+    nw_content::layout::write_atomic(&path, &bytes)
+        .map_err(|source| MapTilesError::Io { path, source })?;
+    Ok(image.format)
+}
+
 /// What `map-tiles` did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MapTilesReport {

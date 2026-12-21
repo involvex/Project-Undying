@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use crate::arena::{SavedArena, character_arena, save_character_arena};
 use crate::batch::insert_rows;
+use crate::community_goals::{
+    SavedCommunityGoal, character_community_goals, save_character_community_goals,
+};
 use crate::consumable_cooldowns::{
     SavedConsumableCooldown, character_consumable_cooldowns, save_character_consumable_cooldowns,
 };
@@ -25,6 +28,7 @@ use crate::faction::{SavedFaction, character_faction, save_character_faction};
 use crate::log_out_state::{
     SavedLogOutState, character_log_out_state, save_character_log_out_state,
 };
+use crate::loot_tracker::{SavedTrackedLoot, character_loot_tracker, save_character_loot_tracker};
 use crate::meta_achievements::{SavedMeta, SavedSlot, character_meta, save_character_meta};
 use crate::mounts::{SavedMounts, character_mounts, save_character_mounts};
 use crate::music::{SavedMusic, character_music, save_character_music};
@@ -70,6 +74,8 @@ pub struct SavedProgression {
     pub achievements: Vec<u32>,
     /// The loot limit counts, by limit id.
     pub loot_limits: Vec<SavedLootLimit>,
+    /// The loot tracker entries, in their order (world migration 0060).
+    pub loot_tracker: Vec<SavedTrackedLoot>,
     /// The total experience of each weapon mastery, by its `CategoricalProgressionID`.
     pub masteries: BTreeMap<String, u32>,
     /// The attribute points spent on each attribute (`CharacterAttributeType` id, points), in
@@ -116,6 +122,8 @@ pub struct SavedProgression {
     pub log_out_state: SavedLogOutState,
     /// The rested experience pool and the time of its save (world migration 0048).
     pub rested: SavedRested,
+    /// The town board state of each territory, in the order they came (world migration 0090).
+    pub community_goals: Vec<SavedCommunityGoal>,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -136,7 +144,7 @@ pub(crate) fn to_column<T: TryInto<i64>>(value: T, field: &'static str) -> Resul
 }
 
 /// A program value as its `SMALLINT` column.
-fn small_column<T: TryInto<i16>>(value: T, field: &'static str) -> Result<i16, DbError> {
+pub(crate) fn small_column<T: TryInto<i16>>(value: T, field: &'static str) -> Result<i16, DbError> {
     value.try_into().map_err(|_| DbError::OutOfRange { field })
 }
 
@@ -207,6 +215,8 @@ pub async fn character_progression(
     let consumable_cooldowns = character_consumable_cooldowns(world, character_id).await?;
     let log_out_state = character_log_out_state(world, character_id).await?;
     let rested = character_rested(world, character_id).await?;
+    let loot_tracker = character_loot_tracker(world, character_id).await?;
+    let community_goals = character_community_goals(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -225,6 +235,7 @@ pub async fn character_progression(
                 })
             })
             .collect::<Result<_, DbError>>()?,
+        loot_tracker,
         masteries: masteries
             .into_iter()
             .map(|(category, experience)| Ok((category, from_column(experience, "mastery")?)))
@@ -268,6 +279,7 @@ pub async fn character_progression(
         consumable_cooldowns,
         log_out_state,
         rested,
+        community_goals,
     }))
 }
 
@@ -500,6 +512,8 @@ pub(crate) async fn save_progression_in(
     .await?;
     save_character_log_out_state(transaction, character_id, &progression.log_out_state).await?;
     save_character_rested(transaction, character_id, &progression.rested).await?;
+    save_character_loot_tracker(transaction, character_id, &progression.loot_tracker).await?;
+    save_character_community_goals(transaction, character_id, &progression.community_goals).await?;
     Ok(SaveOutcome::Saved)
 }
 
@@ -547,6 +561,8 @@ mod infra_tests {
             experience: 1_250,
             coins: 375,
             achievements: vec![14_809, 15_317],
+            loot_tracker: Vec::new(),
+            community_goals: Vec::new(),
             loot_limits: vec![
                 SavedLootLimit {
                     limit_id: "2hwarhammer_ftue_corruptedsailer_v2".to_owned(),
@@ -611,6 +627,7 @@ mod infra_tests {
                 group: 0x7a1d_2c34,
                 consumable: 0x0b6e_19f2,
                 end_us: 846_118_020_000_000,
+                started_by: 0x0b6e_19f2,
             }],
             status_effects: vec![crate::SavedStatusEffect {
                 status_id: "FoodRecoveryT2".to_owned(),
@@ -629,15 +646,25 @@ mod infra_tests {
                     mana_milli: 50_000,
                     stamina_milli: 72_500,
                 }),
-                ability_cooldowns: vec![crate::SavedAbilityCooldown {
-                    ability: 0x5e1c_77a0,
-                    key: 1,
-                    start_us: 846_118_000_000_000,
-                    end_us: 846_118_015_000_000,
-                }],
+                ability_cooldowns: vec![
+                    crate::SavedAbilityCooldown {
+                        ability: 0x5e1c_77a0,
+                        key: 1,
+                        start_us: 846_118_000_000_000,
+                        end_us: 846_118_015_000_000,
+                    },
+                    // A Power Shot load: a cooldown with no end.
+                    crate::SavedAbilityCooldown {
+                        ability: 0x7a3d_1c55,
+                        key: 2,
+                        start_us: 846_118_004_000_000,
+                        end_us: crate::ENDLESS_COOLDOWN_END_US,
+                    },
+                ],
                 pvp_wanted: true,
                 cyclic_turns: BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
             },
             // The retail `Playthrough_Part_04` login pool, saved at the state's time.
             rested: SavedRested {
@@ -904,6 +931,7 @@ mod infra_tests {
                 group: n + 1,
                 consumable: n * 7,
                 end_us: u64::from(n) * 1_000,
+                started_by: n * 7,
             })
             .collect();
         progression.log_out_state.ability_cooldowns = (0..9_u32)

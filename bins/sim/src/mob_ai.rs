@@ -1134,6 +1134,8 @@ pub enum RouteMode {
     BackAndForth,
     /// It stays at the last point.
     Once,
+    /// To a random point other than the one it is at.
+    Random,
 }
 
 /// The waypoints a patrolling mob walks (admin studio spec section 6.4): the `Waypoint_Pos` and
@@ -1211,12 +1213,23 @@ impl RouteWalk {
         self.task_s = self.task().map_or(0.0, |task| task.duration_s(unit));
     }
 
-    /// Goes on to the point after `next`, as the mode says.
-    fn advance(&mut self) {
+    /// Goes on to the point after `next`, as the mode says; a random mode draws from `picks`.
+    fn advance(&mut self, picks: &mut Rng48) {
         let last = self.route.points.len().saturating_sub(1);
         match self.route.mode {
             RouteMode::Loop => self.next = if self.next >= last { 0 } else { self.next + 1 },
             RouteMode::Once => self.next = (self.next + 1).min(last),
+            RouteMode::Random => {
+                // One of the `last` points other than `next`.
+                let Some(highest) = last
+                    .checked_sub(1)
+                    .and_then(|highest| i64::try_from(highest).ok())
+                else {
+                    return;
+                };
+                let pick = usize::try_from(picks.whole(0, highest)).unwrap_or(0);
+                self.next = if pick >= self.next { pick + 1 } else { pick };
+            }
             RouteMode::BackAndForth => {
                 if last == 0 {
                     return;
@@ -1395,6 +1408,7 @@ fn route_of(path: &PatrolPath, ai: &MobAi) -> Route {
             PathMode::Loop => RouteMode::Loop,
             PathMode::BackAndForth => RouteMode::BackAndForth,
             PathMode::Once => RouteMode::Once,
+            PathMode::Random => RouteMode::Random,
         },
         tasks: path
             .tasks
@@ -5331,7 +5345,7 @@ impl TreeMind {
                     }
                     NodeKind::SelectWaypoint => {
                         if let Some(route) = &mut self.state.route {
-                            route.advance();
+                            route.advance(&mut self.state.picks);
                             route.visit(self.state.picks.unit());
                         }
                     }
@@ -7705,7 +7719,8 @@ mod tests {
         let visits = |mut walk: RouteWalk| {
             (0..5)
                 .map(|_| {
-                    walk.advance();
+                    let mut picks = Rng48::new(0);
+                    walk.advance(&mut picks);
                     walk.next
                 })
                 .collect::<Vec<_>>()
@@ -7714,6 +7729,55 @@ mod tests {
         assert_eq!(visits(walk(RouteMode::BackAndForth)), [1, 2, 1, 0, 1]);
         assert_eq!(visits(walk(RouteMode::Once)), [1, 2, 2, 2, 2]);
         assert!((walk(RouteMode::Loop).wait_s() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_random_route_never_stays_at_its_point_and_reaches_every_point() {
+        // The retail lynx of a five point `RANDOM` spawner walked p1 p3 p2 p0 p1 p2 p1 p2 p3 p2
+        // p4 p3: never the point it was at, back to the point before at times.
+        const LYNX_POINTS: u8 = 5;
+        const VISITS: usize = 200;
+        /// Any seed.
+        const SEED: u64 = 0x5eed;
+        let walk = |points: u8| RouteWalk {
+            route: Arc::new(Route {
+                points: (0..points).map(|point| east(f32::from(point))).collect(),
+                waits_ms: Vec::new(),
+                mode: RouteMode::Random,
+                tasks: Vec::new(),
+            }),
+            next: 0,
+            backwards: false,
+            task_s: 0.0,
+        };
+        let mut picks = Rng48::new(SEED);
+        let mut lynx = walk(LYNX_POINTS);
+        let mut visited = vec![lynx.next];
+        for _ in 0..VISITS {
+            let from = lynx.next;
+            lynx.advance(&mut picks);
+            assert_ne!(lynx.next, from, "never the point it is at: {visited:?}");
+            visited.push(lynx.next);
+        }
+        assert!(
+            (0..usize::from(LYNX_POINTS)).all(|point| visited.contains(&point)),
+            "every point: {visited:?}"
+        );
+        assert!(
+            visited.windows(3).any(|three| three[0] == three[2]),
+            "back to the point before at times"
+        );
+        let mut alone = walk(1);
+        alone.advance(&mut picks);
+        assert_eq!(alone.next, 0, "one point: it stays");
+        let mut pair = walk(2);
+        let pair_visits: Vec<usize> = (0..4)
+            .map(|_| {
+                pair.advance(&mut picks);
+                pair.next
+            })
+            .collect();
+        assert_eq!(pair_visits, [1, 0, 1, 0], "two points: the other one");
     }
 
     #[test]
@@ -7743,7 +7807,7 @@ mod tests {
             "the task's time, not the wait"
         );
         assert_eq!(walk.task().map(|task| task.task), Some(GRAZE));
-        walk.advance();
+        walk.advance(&mut Rng48::new(0));
         walk.visit(0.5);
         assert!(walk.wait_s() < 0.0, "no duration: the single task");
     }

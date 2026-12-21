@@ -676,8 +676,6 @@ fn read_full(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usi
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use nw_content::layout::{
         AI_DATA, COLLISION, CREATURE_ANIMATIONS, FTUE_ENTITIES, MOB_PREFABS, OPEN_WORLD_LEVEL,
         TUTORIAL_LEVEL, write_atomic,
@@ -908,6 +906,9 @@ mod tests {
             .unwrap();
     }
 
+    /// Hard links can only be detected on Unix: there is no stable way to read an NTFS file
+    /// index, so the hard-link checks are Unix-only.
+    #[cfg(unix)]
     #[test]
     fn migrate_moves_the_flat_folder_and_links_equal_merged_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -922,6 +923,7 @@ mod tests {
             "the empty retail folder is removed"
         );
         let same = |left: &Path, right: &Path| {
+            use std::os::unix::fs::MetadataExt;
             let (left, right) = (
                 std::fs::metadata(left).unwrap(),
                 std::fs::metadata(right).unwrap(),
@@ -1045,6 +1047,7 @@ mod tests {
         assert!(plan_migration(&layout).unwrap().unrecorded.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_rerun_links_a_merged_file_to_a_retail_file_already_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -1062,7 +1065,10 @@ mod tests {
             MoveKind::LinkToRetail(layout.level_file(RETAIL_WORLD, LEVEL))
         );
         migrate(&layout, &plan).unwrap();
-        let inode = |path: PathBuf| std::fs::metadata(path).unwrap().ino();
+        let inode = |path: PathBuf| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path).unwrap().ino()
+        };
         assert_eq!(
             inode(layout.level_file(WORLD, LEVEL)),
             inode(layout.level_file(RETAIL_WORLD, LEVEL))

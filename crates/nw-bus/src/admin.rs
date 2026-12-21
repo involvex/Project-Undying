@@ -29,6 +29,11 @@ pub enum AdminAction {
         /// Where to, in metres.
         to: Point,
     },
+    /// Sends the player in an instance back to where it entered from, as its own exit does.
+    ExitInstance {
+        /// The player.
+        entity: u64,
+    },
     /// Saves the player and closes its connection.
     Kick {
         /// The player.

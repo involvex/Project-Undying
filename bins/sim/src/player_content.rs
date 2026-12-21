@@ -62,9 +62,9 @@ use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
-use nw_world::records::{Capital, GatherablePoint, WorldFile};
+use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
 use nw_world::stations::CraftingStation;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::Tables;
@@ -904,6 +904,24 @@ impl MobLooks {
         self
     }
 
+    /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
+    /// place of its first: a client shows such a mob as nothing.
+    pub fn without_look<'a>(
+        &self,
+        spawns: impl IntoIterator<Item = &'a VitalsSpawn>,
+    ) -> BTreeMap<u32, (usize, nw_world::records::Position)> {
+        let mut missing: BTreeMap<u32, (usize, nw_world::records::Position)> = BTreeMap::new();
+        for spawn in spawns {
+            if self.look(spawn.vitals_id, None).is_none() {
+                missing
+                    .entry(spawn.vitals_id)
+                    .or_insert((0, spawn.position))
+                    .0 += 1;
+            }
+        }
+        missing
+    }
+
     /// The vitals ids that show the prefab of their spawners' creature slice, with that asset.
     pub fn spawned_assets(&self) -> impl Iterator<Item = (u32, [u8; ASSET_ID_LEN])> + '_ {
         self.spawned
@@ -1131,6 +1149,9 @@ pub struct PlayerContent {
     /// The camp slices, for a placed camp's spawn group; empty until the sim loads the camp
     /// slice file.
     pub camp_slices: CampSlices,
+    /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
+    /// looks; none until the sim loads their file.
+    pub spawn_looks: Arc<nw_world::alias_spawners::SpawnLooks>,
     /// The catacombs tiles, for the tile entities of a run; empty until the sim loads the
     /// catacombs tile file.
     pub catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles,
@@ -1550,10 +1571,16 @@ pub struct QuestObject {
     /// the object by it (Observed: retail newchar 2026-09-18 carded Grace's four nodules, the
     /// capitals `IO_Custom_MSQ_CorruptedNodule_A` to `_D` on their points, by these ids).
     pub id: Option<u64>,
+    /// Its capital is the object's own entity with a damage receiver: the client gets its card
+    /// and damage receiver. Only a capital of a slice that weapon hits break is one.
+    pub takes_hits: bool,
     /// The radius of its gatherable's detection sphere ([`DetectionSpheres`]) times its
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
     /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
     pub detection_m: Option<f32>,
+    /// The quest tags of its damageable quest variants: a hit breaks it while an active task
+    /// names one of them.
+    pub quest_tags: Vec<String>,
 }
 
 /// The slices of the zone capital plots (`Darkness/Zone_CapitalPlot_SouthWindsward`), one per
@@ -1710,6 +1737,16 @@ fn on_point_cell(position: [f32; 3]) -> [i64; 3] {
 /// the 162 `Master_Quest_Damageable_Instanced` capitals of the open world and the other
 /// `*_Damageable_*` quest slices).
 const DAMAGEABLE_SLICE_MARK: &str = "damageable";
+/// The slices whose capitals weapon hits break.
+const HIT_OBJECT_SLICE_MARKS: [&str; 2] = [DAMAGEABLE_SLICE_MARK, "io_custom_msq_corruptednodule"];
+
+/// Whether slice `name` is an object that weapon hits break.
+fn is_hit_object_slice(name: &str) -> bool {
+    let name = name.to_lowercase();
+    HIT_OBJECT_SLICE_MARKS
+        .iter()
+        .any(|mark| name.contains(mark))
+}
 /// The folder of the generated spawn masters (`CoatGen\\<hash>\\WorldEvent_SpawnGroup_…_Master_…`,
 /// `Master_Plants_…`). Such a capital spawns the object on its point as an entity of its own; it
 /// is a spawner, not the object (Observed: the tutorial's spawn group at (484.5, 218.9); carding
@@ -1744,6 +1781,7 @@ impl QuestObjects {
             spheres,
             counted,
             &HashSet::new(),
+            &HashMap::new(),
             capitals,
         )
     }
@@ -1772,6 +1810,7 @@ impl QuestObjects {
                         .all(|(a, b)| (a - b).abs() <= CAPITAL_ON_POINT_M)
                 })
                 .map(|slice| slice.id);
+            object.takes_hits = object.id.is_some();
         }
         self
     }
@@ -1786,6 +1825,7 @@ impl QuestObjects {
         spheres: &DetectionSpheres,
         counted: &HashSet<String>,
         drop_sources: &HashSet<String>,
+        quest_tags: &HashMap<String, Vec<String>>,
         capitals: &[Capital],
     ) -> Self {
         let on_points = CapitalsOnPoints::of(capitals);
@@ -1806,7 +1846,11 @@ impl QuestObjects {
                 let capital = damageable.or_else(|| on_point.first().copied());
                 let drops =
                     damageable.is_some() && drop_sources.contains(&gatherable.id.to_lowercase());
-                (drops || counted.contains(&event.to_lowercase())).then(|| {
+                let tags = quest_tags
+                    .get(&gatherable.id.to_lowercase())
+                    .cloned()
+                    .unwrap_or_default();
+                (drops || !tags.is_empty() || counted.contains(&event.to_lowercase())).then(|| {
                     let [x, y, z] = point.position;
                     QuestObject {
                         gatherable: gatherable.id.clone(),
@@ -1815,12 +1859,15 @@ impl QuestObjects {
                         position: Position { x, y, z },
                         respawn_ms: gatherable.respawn_ms.0,
                         id: capital.and_then(|capital| capital_id(&capital.id)),
+                        takes_hits: capital
+                            .is_some_and(|capital| is_hit_object_slice(&capital.slice_name)),
                         detection_m: spheres.radius_of(point.gatherable_id).map(|radius_m| {
                             radius_m
                                 * capital
                                     .and_then(|capital| capital.scale)
                                     .unwrap_or(UNSCALED)
                         }),
+                        quest_tags: tags,
                     }
                 })
             })
@@ -1866,6 +1913,18 @@ impl QuestObjects {
                 })
             })
             .collect()
+    }
+
+    /// The objects within `radius_m` of `at` on the ground plane, with their indexes.
+    pub fn within(
+        &self,
+        at: Position,
+        radius_m: f32,
+    ) -> impl Iterator<Item = (usize, &QuestObject)> + '_ {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter(move |(_, object)| object.position.horizontal_distance(at) <= radius_m)
     }
 
     /// The nearest object within `reach_m` of `at` that `wanted` takes, with its index.
@@ -1947,6 +2006,7 @@ impl PlayerContent {
             &DetectionSpheres::from_tables(tables),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &nw_content::interact_tags::damageable_quest_tags(tables),
             &level.capitals,
         )
         .with_spawned_ids(&level.spawned);
@@ -2029,6 +2089,7 @@ impl PlayerContent {
             town_props: nw_content::town_props::TownProps::default(),
             town_stations: nw_content::town_stations::TownStations::default(),
             slice_solids: SliceSolids::default(),
+            spawn_looks: Arc::new(nw_world::alias_spawners::SpawnLooks::default()),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
             entrance_entities: Vec::new(),
@@ -2993,5 +3054,15 @@ mod tests {
         let mut want = vec![(lion_61, LION), (variant, WOLF)];
         want.sort_unstable();
         assert_eq!(borrowed, want);
+        let spawn = |vitals_id, x| VitalsSpawn {
+            vitals_id,
+            position: [x, 0.0, 0.0],
+            ..VitalsSpawn::default()
+        };
+        assert_eq!(
+            looks.without_look(&[spawn(lion_61, 1.0), spawn(stranger, 2.0), spawn(stranger, 3.0)]),
+            BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
+            "a kind without a look, counted once with its first place"
+        );
     }
 }

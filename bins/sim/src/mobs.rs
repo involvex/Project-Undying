@@ -35,12 +35,14 @@ use std::time::{Duration, Instant};
 use nw_ai::data::SliceTriggerRef;
 use nw_ai::value::NameId;
 use nw_bus::{MOB_ENTITY_BASE, MOB_STATES, MobGhost, SnapMob};
-use nw_content::combat::{CombatData, MobGuard};
+use nw_content::combat::{CombatData, LevelRow, MobGuard, MobType};
 use nw_content::mob_prefabs::ASSET_ID_LEN;
 use nw_sim_core::{
     BrainAction, ChaseBrain, ChaseSettings, Dice, Gait, Ground, Health, MobAttack, MobState,
     Position, Seen, SpatialGrid, TUTORIAL_FOLDER, mob_base_hit, mob_max_health, walk_within,
+    weighted,
 };
+use nw_world::alias_spawners::SpawnLooks;
 pub use nw_world::records::VitalsSpawn;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -92,6 +94,8 @@ const UNRUN_ENCOUNTER_CATEGORIES: [&str; 2] = ["Invasion_", "Darkness"];
 /// mob (`MOB_ENTITY_BASE` itself, the tutorial's sailor 1) stayed invisible while it fought,
 /// and the mobs after it, with the same card bytes, showed (2026-09-14).
 const FIRST_MOB_OFFSET: u64 = 1;
+/// The weight of an alias entry of no `Percent`: it may still be picked.
+const MIN_LOOK_WEIGHT: u32 = 1;
 /// The category CRC of a spawn whose spawner names none (the CRC-32 of the empty id).
 const NO_SPAWN_CATEGORY: u32 = 0;
 
@@ -289,6 +293,25 @@ enum Mind {
 /// `POI_Waypoint_CAGE_Task`): they play the waypoint's task as their fragment (Observed: retail
 /// boars sent fragment `POI_Graze_LOOP` with action `POI_Waypoint_Loop`, newchar 2026-09-18).
 const WAYPOINT_TASK_ACTIONS: [&str; 2] = ["POI_Waypoint_Loop", "POI_Waypoint"];
+
+/// Why a spawn gets no mob: the combat row it lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unmade {
+    /// Its vitals id has no mob type: no row of the vitals tables.
+    NoMobType,
+    /// Its level has no row of the level table (a war object of level 0).
+    NoLevelRow,
+}
+
+impl Unmade {
+    /// The reason as the log writes it.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoMobType => "no vitals row",
+            Self::NoLevelRow => "no level row",
+        }
+    }
+}
 
 /// One mob.
 #[derive(Debug, Clone)]
@@ -595,6 +618,10 @@ pub struct Mobs {
     /// The slice assets of the GM mobs shown with their own slice (an invasion's cow launcher
     /// grunt), by spawn index; the others show their vitals id's most seen look.
     gm_assets: BTreeMap<u32, [u8; ASSET_ID_LEN]>,
+    /// The looks of the world spawns of the alias spawners ([`Mobs::set_spawn_looks`]).
+    spawn_looks: Arc<SpawnLooks>,
+    /// The slice asset each world mob of an alias spawner was last made with, by spawn index.
+    rolled_looks: FxHashMap<u32, [u8; ASSET_ID_LEN]>,
     /// Mobs a tree spawned (`ExecuteSpawn`) by index; their indexes follow the spawn list too.
     summoned: FxHashMap<u32, Summoned>,
     /// The design overrides of each spawn of the spawn list (empty: none).
@@ -618,6 +645,8 @@ pub struct Mobs {
     /// while it is empty, [`Self::corpses`] does not scan every live mob.
     corpse_watch: FxHashSet<u32>,
     owned: FxHashSet<u32>,
+    /// The owned spawns that got no mob, each logged once with why ([`Mobs::set_cells`]).
+    rejected: FxHashSet<u32>,
     awake: AwakeSet,
     spawn_grid: Option<SpatialGrid<u32>>,
     /// The awake mobs by place for the group aggro, and when it was made.
@@ -651,6 +680,8 @@ pub struct Mobs {
     paths: Option<PathPool>,
     /// The mobs that take no hits now, by spawn index ([`Mobs::set_invulnerable`]).
     invulnerable: FxHashMap<u32, Invulnerable>,
+    /// The mobs whose mind waits now ([`Mobs::set_standing_by`]).
+    standing_by: BTreeSet<u64>,
 }
 
 /// How a mob that takes no hits shows it: its vitals send `invulnerability` 1, and
@@ -987,6 +1018,8 @@ impl Mobs {
             gm: BTreeMap::new(),
             gm_ai: BTreeMap::new(),
             gm_assets: BTreeMap::new(),
+            spawn_looks: Arc::default(),
+            rolled_looks: FxHashMap::default(),
             summoned: FxHashMap::default(),
             overrides: Arc::from([]),
             next_personal,
@@ -1001,6 +1034,7 @@ impl Mobs {
             respawn_check_ms: 0,
             corpse_watch: FxHashSet::default(),
             owned: FxHashSet::default(),
+            rejected: FxHashSet::default(),
             awake: AwakeSet::default(),
             spawn_grid: None,
             aggro_grid: None,
@@ -1019,6 +1053,7 @@ impl Mobs {
             casts: Vec::new(),
             paths: None,
             invulnerable: FxHashMap::default(),
+            standing_by: BTreeSet::new(),
         }
     }
 
@@ -1143,6 +1178,14 @@ impl Mobs {
         self.ai.archetype_for(spawn.vitals_id, asset)
     }
 
+    /// The combat rows of a thing of vitals id `vitals_id` at level `level`: its mob type and
+    /// its level row, or the one it lacks.
+    fn rows_of(&self, vitals_id: u32, level: u32) -> Result<(&MobType, &LevelRow), Unmade> {
+        let kind = self.data.mob_type(vitals_id).ok_or(Unmade::NoMobType)?;
+        let level = self.data.level(level).ok_or(Unmade::NoLevelRow)?;
+        Ok((kind, level))
+    }
+
     /// The mob of spawn `index` (`spawn`, shown with `asset`), or `None` without its rows.
     fn make(
         &self,
@@ -1150,8 +1193,7 @@ impl Mobs {
         spawn: &VitalsSpawn,
         asset: Option<[u8; ASSET_ID_LEN]>,
     ) -> Option<Mob> {
-        let kind = self.data.mob_type(spawn.vitals_id)?;
-        let level = self.data.level(spawn.level)?;
+        let (kind, level) = self.rows_of(spawn.vitals_id, spawn.level).ok()?;
         let at = position_of(spawn);
         let overrides = self
             .overrides
@@ -1257,6 +1299,34 @@ impl Mobs {
         self.overrides = overrides;
         // Undying (T389): the respawn times may change: the next tick looks again.
         self.respawn_check_ms = 0;
+    }
+
+    /// Gives the world spawns of the alias spawners their looks: each mob of such a spawn shows
+    /// one entry of its alias, picked anew (by `Percent`) each time it spawns.
+    pub fn set_spawn_looks(&mut self, looks: Arc<SpawnLooks>) {
+        self.spawn_looks = looks;
+    }
+
+    /// The look of a new mob of world spawn `index`: one entry of its alias spawner, picked
+    /// anew; `None` for a spawn without one.
+    fn new_look(&mut self, index: u32) -> Option<[u8; ASSET_ID_LEN]> {
+        let spawn = self.spawns.get(index as usize)?;
+        let looks = self.spawn_looks.looks(spawn)?;
+        let dice = &mut self.dice;
+        let look = weighted(
+            |total| dice.below(total),
+            looks,
+            |look| look.percent.max(MIN_LOOK_WEIGHT),
+        )?;
+        self.rolled_looks.insert(index, look.asset);
+        Some(look.asset)
+    }
+
+    /// A new mob of spawn `index` (`spawn`), with a new look when it is a world spawn of an
+    /// alias spawner ([`Mobs::new_look`]).
+    fn make_world(&mut self, index: u32, spawn: &VitalsSpawn) -> Option<Mob> {
+        let look = self.new_look(index);
+        self.make(index, spawn, look)
     }
 
     /// Spawns a GM mob of `spawn` with the design overrides `ai` (a script mob's waypoints),
@@ -1699,7 +1769,7 @@ impl Mobs {
                 if !self.owned.insert(index) {
                     continue;
                 }
-                match self.make(index, spawn, None) {
+                match self.make_world(index, spawn) {
                     Some(mob) => {
                         // A patrolling mob walks away from its spawn, where the wake scan looks:
                         // it stays awake.
@@ -1709,7 +1779,10 @@ impl Mobs {
                         }
                         changes.spawned += 1;
                     }
-                    None => changes.unspawned += 1,
+                    None => {
+                        changes.unspawned += 1;
+                        self.log_rejected(index, spawn);
+                    }
                 }
             } else if self.owned.remove(&index) {
                 self.awake.remove(&index);
@@ -1740,6 +1813,25 @@ impl Mobs {
         changes
     }
 
+    /// Logs once why the owned spawn `index` (`spawn`) got no mob.
+    fn log_rejected(&mut self, index: u32, spawn: &VitalsSpawn) {
+        if !self.rejected.insert(index) {
+            return;
+        }
+        if let Err(why) = self.rows_of(spawn.vitals_id, spawn.level) {
+            tracing::info!(
+                index,
+                vitals_id = spawn.vitals_id,
+                level = spawn.level,
+                x = spawn.position[0],
+                y = spawn.position[1],
+                z = spawn.position[2],
+                why = why.as_str(),
+                "spawn gets no mob"
+            );
+        }
+    }
+
     /// Takes each owned spawn's mob out while `holds` (the spawn, whether its mob is in the
     /// world) says no, and brings it back as a new spawn when it says yes: the spawns that exist
     /// only at some times of day ([`crate::world::day_night::TimedPlaces`]). Observed (ledger
@@ -1759,7 +1851,7 @@ impl Mobs {
                 self.left.push(mob_entity(index));
             } else if !live
                 && holds(spawn, false)
-                && let Some(mob) = self.make(index, spawn, None)
+                && let Some(mob) = self.make_world(index, spawn)
             {
                 let at = position_of(spawn);
                 if let Some(grid) = &mut self.spawn_grid
@@ -1844,6 +1936,7 @@ impl Mobs {
                         .get(&mob_entity(*index))
                         .is_some_and(|held| !held.control.may_fight());
                 if stunned
+                    || self.standing_by.contains(&mob_entity(*index))
                     || self
                         .personal
                         .get(index)
@@ -2095,6 +2188,12 @@ impl Mobs {
         self.held = held;
     }
 
+    /// The mobs whose mind waits from the next tick on, in place of the last set: each stands
+    /// where it is and neither moves nor attacks (a boss in its intro phases).
+    pub fn set_standing_by(&mut self, mobs: BTreeSet<u64>) {
+        self.standing_by = mobs;
+    }
+
     /// The status effects the mobs' trees put on them (`true`) or took off since the last call:
     /// (mob, effect id, put on).
     pub fn take_status_changes(&mut self) -> Vec<(u64, String, bool)> {
@@ -2146,7 +2245,7 @@ impl Mobs {
                 next_ms = 0;
                 continue;
             };
-            if let Some(mut mob) = self.make(index, &spawn, None) {
+            if let Some(mut mob) = self.make_world(index, &spawn) {
                 mob.awake = self.awake.contains(&index);
                 self.live.insert(index, Box::new(mob));
                 self.respawned.push(mob_entity(index));
@@ -2293,7 +2392,7 @@ impl Mobs {
         let Some(spawn) = self.spawn_of(index).cloned() else {
             return;
         };
-        if let Some(mob) = self.make(index, &spawn, None) {
+        if let Some(mob) = self.make_world(index, &spawn) {
             tracing::debug!(
                 mob = mob_entity(index),
                 "stranded mob made anew at its spawn"
@@ -4156,6 +4255,21 @@ mod tests {
         assert_eq!((first.spawned, first.unspawned), (1, 2));
         let again = mobs.set_cells(every);
         assert_eq!((again.spawned, again.unspawned), (0, 0), "counted once");
+        let why = |index: usize| {
+            let spawn = &mobs.spawns[index];
+            mobs.rows_of(spawn.vitals_id, spawn.level).err()
+        };
+        assert_eq!(why(0), Some(Unmade::NoMobType));
+        assert_eq!(why(1), Some(Unmade::NoLevelRow));
+        assert_eq!(why(2), None);
+        mobs.set_cells(|_| false);
+        let back = mobs.set_cells(every);
+        assert_eq!(back.unspawned, 2, "a spawn owned again is made again");
+        assert_eq!(
+            mobs.rejected,
+            FxHashSet::from_iter([0, 1]),
+            "each rejected spawn is logged once"
+        );
     }
 
     #[test]

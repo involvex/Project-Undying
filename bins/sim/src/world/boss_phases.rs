@@ -31,9 +31,85 @@
 //! Cost: one pass over the encounter mobs per tick (as before), a CRC of each rule's id per
 //! lookup and one map entry per engaged boss.
 
+use std::collections::BTreeSet;
+
+use nw_ai::value::Value;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_world::level_script::{BossPhaseConfig, BossPhaseEnd};
 
 use super::SimWorld;
+use super::dungeon_script::{BOSS_PHASE_KEY, BossPhaseData, DungeonRun};
+use crate::mob_ai::RemoteFact;
+use crate::mobs::Invulnerable;
+
+/// The phase key of a boss's intro phases (`m_blackboardPhaseKey`).
+const INTRO_PHASE_KEY: &str = "Intro_Phase";
+/// The phase keys a boss's tree reads.
+const PHASE_KEYS: [&str; 2] = [INTRO_PHASE_KEY, BOSS_PHASE_KEY];
+/// A health share in percent.
+const PERCENT: f64 = 100.0;
+/// How a boss of [`INTRO_RULES`] shows that it takes no hits: no "Immune".
+const UNTOUCHABLE: Invulnerable = Invulnerable {
+    display_immune: false,
+};
+/// The bosses whose intro no tree of ours plays, by vitals row, with the phases in which each
+/// takes no hits.
+const INTRO_RULES: [(&str, &[u32]); 1] = [("Lost_Monarch", &[0, 2])];
+
+/// The phase of a boss of phase entries `phases` at `share` of its max health (0: dead), whose
+/// encounter's user waves ended as `waves_ended` says (by wave number).
+fn phase_of(phases: &[BossPhaseConfig], share: f64, waves_ended: &[bool]) -> u32 {
+    let ended = if share <= 0.0 {
+        phases.len()
+    } else {
+        phases
+            .iter()
+            .take_while(|phase| match phase.end {
+                BossPhaseEnd::WaveEnded(wave) => usize::try_from(wave)
+                    .ok()
+                    .and_then(|wave| waves_ended.get(wave))
+                    .is_some_and(|ended| *ended),
+                BossPhaseEnd::HealthBelow(percent) => share * PERCENT < f64::from(percent),
+            })
+            .count()
+    };
+    u32::try_from(ended).unwrap_or(u32::MAX)
+}
+
+/// How many phases of key `key` ended before phase `phase` of entries `phases`.
+fn ended_of_key(phases: &[BossPhaseConfig], phase: u32, key: &str) -> u32 {
+    let ended = phases
+        .iter()
+        .take(usize::try_from(phase).unwrap_or(usize::MAX))
+        .filter(|entry| entry.key == key)
+        .count();
+    u32::try_from(ended).unwrap_or(u32::MAX)
+}
+
+/// The phases in which the boss of vitals row `vitals` takes no hits, when it has an intro rule.
+pub(super) fn intro_rule(vitals: u32) -> Option<&'static [u32]> {
+    INTRO_RULES
+        .iter()
+        .find(|(row, _)| lowercase_crc32(row) == vitals)
+        .map(|(_, phases)| *phases)
+}
+
+/// What the intro rule of invulnerable phases `invulnerable` gives a living boss of entries
+/// `phases` in phase `phase`: how it takes no hits, and whether it stands by.
+fn intro_orders(
+    invulnerable: &[u32],
+    phases: &[BossPhaseConfig],
+    phase: u32,
+) -> (Option<Invulnerable>, bool) {
+    let in_intro = usize::try_from(phase)
+        .ok()
+        .and_then(|phase| phases.get(phase))
+        .is_some_and(|entry| entry.key == INTRO_PHASE_KEY);
+    (
+        invulnerable.contains(&phase).then_some(UNTOUCHABLE),
+        in_intro,
+    )
+}
 
 /// The phase rule of one boss.
 struct BossPhaseRule {
@@ -293,6 +369,44 @@ impl SimWorld {
     /// rule: each takes the phase of its engage and health now, and never goes back to a lower
     /// one.
     pub(super) fn tick_boss_phases(&mut self, now_ms: u64) {
+        let bosses: Vec<BossPhaseData> = self
+            .world_events
+            .iter()
+            .chain(self.dungeon_run.iter())
+            .flat_map(DungeonRun::boss_phase_data)
+            .collect();
+        let sliced: Vec<u64> = bosses.iter().map(|boss| boss.mob).collect();
+        let mut standing_by = BTreeSet::new();
+        for boss in bosses {
+            let Some(health) = self.mobs.health(boss.mob) else {
+                continue;
+            };
+            let known = self.boss_phases.get(&boss.mob).copied().unwrap_or_default();
+            let phase =
+                phase_of(&boss.phases, self.health_share(boss.mob), &boss.waves_ended).max(known);
+            if phase > known {
+                tracing::info!(mob = boss.mob, phase, "boss phase");
+                self.boss_phases.insert(boss.mob, phase);
+            }
+            self.boss_fight_phases
+                .insert(boss.mob, ended_of_key(&boss.phases, phase, BOSS_PHASE_KEY));
+            self.set_phase_facts(boss.mob, &boss.phases, phase);
+            let Some(invulnerable) = self.mobs.vitals_of(boss.mob).and_then(intro_rule) else {
+                continue;
+            };
+            let (wanted, stands_by) = if health > 0 {
+                intro_orders(invulnerable, &boss.phases, phase)
+            } else {
+                (None, false)
+            };
+            if self.mobs.invulnerable(boss.mob) != wanted {
+                self.mobs.set_invulnerable(boss.mob, wanted);
+            }
+            if stands_by {
+                standing_by.insert(boss.mob);
+            }
+        }
+        self.mobs.set_standing_by(standing_by);
         let mobs: Vec<u64> = self
             .world_events
             .iter()
@@ -300,6 +414,9 @@ impl SimWorld {
             .flat_map(super::dungeon_script::DungeonRun::mobs)
             .collect();
         for mob in mobs {
+            if sliced.contains(&mob) {
+                continue;
+            }
             let Some(rule) = self.mobs.vitals_of(mob).and_then(rule_of) else {
                 continue;
             };
@@ -326,6 +443,28 @@ impl SimWorld {
             {
                 tracing::info!(mob, phase, vitals = rule.vitals_id, "boss phase");
                 self.boss_phases.insert(mob, phase);
+            }
+        }
+    }
+
+    /// Sets the phase keys of boss `mob`'s tree ([`PHASE_KEYS`]) for phase `phase` of entries
+    /// `phases`, each when it changed: a changed fact runs the tree at once.
+    fn set_phase_facts(&mut self, mob: u64, phases: &[BossPhaseConfig], phase: u32) {
+        for name in PHASE_KEYS {
+            let Some(key) = self.mobs.ai().data().key(name) else {
+                continue;
+            };
+            let value = Value::Int(i64::from(ended_of_key(phases, phase, name)));
+            let Some(mind) = self.mobs.tree_mut(mob) else {
+                return;
+            };
+            if mind.brain().fact(key) != Some(value) {
+                mind.set_remote_fact(&RemoteFact {
+                    mob,
+                    key,
+                    value,
+                    overwrite: true,
+                });
             }
         }
     }

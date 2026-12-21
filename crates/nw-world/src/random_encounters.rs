@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The random encounter spawners of the open world (`open-world/random-encounters.json`, written
+//! by `content-tool random-encounters`, read by the open world sims): each capital of a
+//! `WorldEvent_RandomEncounter_Spawner_Master_*` slice, with every choice it may spawn: a scene
+//! slice at one of its locations, the scene's weight, and the world place and vitals row of each
+//! mob of the scene there.
+//!
+//! The level metadata lists the mobs of many choices of such a spawner at once, so without this
+//! file the sim stands all of them.
+//!
+//! Observed (data, build 25810808, open world): 242 master capitals. A master slice holds one
+//! area spawner with live count 1, a respawn of 120 s (some 60 s), five locations (`sp01` to
+//! `sp05`) and an alias of category slices with a `Percent` each
+//! (`alias_randomencounter_16bs06`); a category slice holds one point spawner whose alias lists
+//! scene slices (`randomencounter_category_16bs_sandelemental`: `randomencounter_dryad01_16bs_generic`
+//! and others); a scene slice holds point spawners of one vitals row each
+//! (`Sand_Elemental_Soldier`, level 60) at offsets of up to 12 m. The level lists 20 to 69 vitals
+//! spawns within 15 m of each master: the mobs of all its scenes.
+//!
+//! Observed (retail captures, 1,221 ledgers): at the 12 masters with a retail player within
+//! 40 m, retail showed 0 to 6 mobs at a time within 40 m, ambient mobs included.
+//!
+//! Observed (data, build 25810808, open world): the level lists the mobs of 6,529 of the 16,670
+//! choices (scene and location) of the 212 masters with a readable alias, and none of the mobs of
+//! the others (for example every `randomencounter_dunephantom01_16bs_generic` choice): the sims
+//! add those ([`RandomEncounters::add_unlisted_spawns`]), so that every choice can come up.
+//!
+//! Not in the file: the 30 `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` masters. Their
+//! alias (`alias_randomencounter_darknesshunt_09fl`, stored by file name only) lists
+//! staged encounter slices (`enc_worldevent_09fl_darkness_hunt_*`), not scenes, and their
+//! locations lie 50 to 370 m from the capital; nor its `..._Master_Hunt_The_Hunter` masters.
+//! The level lists mobs on the places of 17 of those 30 too; the sims hold back every spawn on
+//! a master's place ([`master_place_spawns`]).
+//!
+//! Observed (data, build 25810808, live 2026-12-12): the level also lists the mobs of every scene
+//! of a master at the master spawner's own place ([`RandomEncounter::listed`]): 44 mobs of two
+//! masters stood piled there. The sims hold those spawns back with the choices' own.
+//!
+//! Inferred: one choice stands per master (its live count of 1), and its mobs come back by their
+//! own spawners' times. Unknown: what ends a scene so that the master spawns another.
+//!
+//! The file also holds the spawners of the other capitals that hold their spawns back as the
+//! level loads ([`HeldSpawner`]): the level lists their mobs too, and the sims leave those spawns
+//! out ([`RandomEncounters::held_spawns`]).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use nw_content::layout::{ContentLayout, RANDOM_ENCOUNTERS, write_atomic};
+use nw_formats::objectstream::lowercase_crc32;
+use serde::{Deserialize, Serialize};
+
+use crate::alias_spawners::{NEXT_CELLS, cell_of, on_place};
+use crate::records::{Capital, Position, SpawnAi, VitalsSpawn, WorldFile};
+
+/// One mob of a choice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SceneMob {
+    /// Its vitals row.
+    pub vitals_id: String,
+    /// Its vitals category row; empty for none.
+    pub category_id: String,
+    /// Its level; 0 takes the level of the level's spawns of its row.
+    pub level: u32,
+    /// Its world place.
+    pub position: Position,
+}
+
+/// One choice of a master: a scene slice at one of the master's locations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EncounterChoice {
+    /// The pak path of the scene slice.
+    pub scene: String,
+    /// The index of the master's location it stands at.
+    pub location: usize,
+    /// Its weight in the pick: the category's `Percent` times the scene's.
+    pub percent: u32,
+    /// Its mobs.
+    pub mobs: Vec<SceneMob>,
+}
+
+/// One random encounter master of the open world.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RandomEncounter {
+    /// The world place of its capital.
+    pub capital: Position,
+    /// Its choices.
+    pub choices: Vec<EncounterChoice>,
+    /// The mobs of all its scenes at its spawner's own place: where the level lists them
+    /// ([`EncounterSpawns::of`] holds those spawns back).
+    #[serde(default)]
+    pub listed: Vec<SceneMob>,
+}
+
+/// A spawner of the level that holds its spawns back as the level loads, with the mobs it may
+/// spawn: it or an entity above it in its slice does not activate then
+/// ([`crate::level_script::ScriptEntity::inactive_at_load`]) or spawns only while a schedule is
+/// open, or it spawns a random encounter scene outside a master.
+///
+/// Observed (data, build 25810808, open world): each world boss master
+/// (`WorldBoss_SpawnGroup_<zone>_LotusScarab`, schedule `LotusScarab`) spawns its
+/// encounter slice, whose spawners place the arena's palm and plant props
+/// (`lotusscarab_terrainsnap_palma`, creature row `WB_TreeSoftwoodMedium`); the level lists
+/// those props as 6,121 vitals spawns in five squares of 73 m. Observed (retail captures, 1,221
+/// ledgers): 1,281 of them had a retail player within 40 m, and the row's cards came only in one
+/// ledger, six cards within 0.15 s.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HeldSpawner {
+    /// The world place of its capital.
+    pub capital: Position,
+    /// Its entity name.
+    pub name: String,
+    /// The mobs of every slice it may spawn, at each of its locations.
+    pub mobs: Vec<SceneMob>,
+}
+
+/// The random encounter masters of one level.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RandomEncounters {
+    /// The level folder they stand in.
+    pub level: String,
+    /// The masters, in capital order.
+    pub encounters: Vec<RandomEncounter>,
+    /// The spawners that hold their spawns back as the level loads, in capital order.
+    #[serde(default)]
+    pub held: Vec<HeldSpawner>,
+}
+
+/// Why the file cannot be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum RandomEncountersError {
+    /// The file cannot be read or written.
+    #[error("{path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
+    /// The file is not random encounters.
+    #[error("{path}: {source}")]
+    Json {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        source: serde_json::Error,
+    },
+}
+
+impl RandomEncounters {
+    /// Reads the file of `layout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RandomEncountersError`] when the file is missing, cannot be read or is not
+    /// random encounters.
+    pub fn load(layout: &ContentLayout) -> Result<Self, RandomEncountersError> {
+        let path = layout.file(RANDOM_ENCOUNTERS);
+        let bytes = std::fs::read(&path).map_err(|source| RandomEncountersError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        serde_json::from_slice(&bytes)
+            .map_err(|source| RandomEncountersError::Json { path, source })
+    }
+
+    /// Writes the file to `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RandomEncountersError`] when a value cannot be written or the file cannot be.
+    pub fn write(&self, path: &Path) -> Result<(), RandomEncountersError> {
+        let text =
+            serde_json::to_string_pretty(self).map_err(|source| RandomEncountersError::Json {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        write_atomic(path, text.as_bytes()).map_err(|source| RandomEncountersError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
+impl RandomEncounters {
+    /// Adds to `world` a vitals spawn (with no AI profile or path) for each mob of a master of
+    /// its level that no spawn of its row stands for, in the territories of the master's first
+    /// listed spawn. A mob of level 0 takes the level of the first spawn of its row; one whose
+    /// row has no spawn is left out. Gives the number of spawns added.
+    pub fn add_unlisted_spawns(&self, world: &mut WorldFile) -> usize {
+        if self.level != world.level.name {
+            return 0;
+        }
+        let mut row_levels: HashMap<u32, u32> = HashMap::new();
+        for spawn in &world.vitals {
+            row_levels.entry(spawn.vitals_id).or_insert(spawn.level);
+        }
+        let mut index = SpawnIndex::of(&world.vitals);
+        let added_from = world.vitals.len();
+        for encounter in &self.encounters {
+            let mobs = encounter.choices.iter().flat_map(|choice| &choice.mobs);
+            let territory_ids = mobs
+                .clone()
+                .find_map(|mob| index.on_place(&world.vitals, mob).first().copied())
+                .map(|first| world.vitals[first].territory_ids.clone())
+                .unwrap_or_default();
+            for mob in mobs {
+                if !index.on_place(&world.vitals, mob).is_empty() {
+                    continue;
+                }
+                let vitals_id = lowercase_crc32(&mob.vitals_id);
+                let level = match mob.level {
+                    0 => row_levels.get(&vitals_id).copied(),
+                    level => Some(level),
+                };
+                let Some(level) = level else {
+                    continue;
+                };
+                index.add(world.vitals.len(), vitals_id, &mob.position);
+                world.vitals.push(VitalsSpawn {
+                    vitals_id,
+                    category_id: if mob.category_id.is_empty() {
+                        VitalsSpawn::default().category_id
+                    } else {
+                        lowercase_crc32(&mob.category_id)
+                    },
+                    level,
+                    position: mob.position,
+                    is_encounter: false,
+                    territory_ids: territory_ids.clone(),
+                });
+                world.vitals_ai.push(SpawnAi::default());
+            }
+        }
+        world.vitals.len() - added_from
+    }
+
+    /// The indexes of the vitals spawns of `vitals` (of level `level`) that stand for a mob of a
+    /// spawner that holds its spawns back as the level loads ([`Self::held`]); none for another
+    /// level.
+    pub fn held_spawns(&self, level: &str, vitals: &[VitalsSpawn]) -> HashSet<usize> {
+        if self.level != level {
+            return HashSet::new();
+        }
+        let index = SpawnIndex::of(vitals);
+        self.held
+            .iter()
+            .flat_map(|spawner| &spawner.mobs)
+            .flat_map(|mob| index.on_place(vitals, mob))
+            .collect()
+    }
+}
+
+/// The vitals spawns of a level by row and by metre square of their place.
+struct SpawnIndex {
+    by_cell: HashMap<(u32, [i32; 2]), Vec<usize>>,
+}
+
+impl SpawnIndex {
+    fn of(vitals: &[VitalsSpawn]) -> Self {
+        let mut index = Self {
+            by_cell: HashMap::new(),
+        };
+        for (at, spawn) in vitals.iter().enumerate() {
+            index.add(at, spawn.vitals_id, &spawn.position);
+        }
+        index
+    }
+
+    fn add(&mut self, at: usize, row: u32, position: &Position) {
+        self.by_cell
+            .entry((row, cell_of(position)))
+            .or_default()
+            .push(at);
+    }
+
+    /// The indexes of the spawns of `vitals` of `mob`'s row on its place, in spawn order.
+    fn on_place(&self, vitals: &[VitalsSpawn], mob: &SceneMob) -> Vec<usize> {
+        let row = lowercase_crc32(&mob.vitals_id);
+        let [x, y] = cell_of(&mob.position);
+        let mut found: Vec<usize> = NEXT_CELLS
+            .iter()
+            .flat_map(|dx| NEXT_CELLS.iter().map(move |dy| [x + dx, y + dy]))
+            .filter_map(|cell| self.by_cell.get(&(row, cell)))
+            .flatten()
+            .copied()
+            .filter(|at| on_place(&vitals[*at].position, &mob.position))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+}
+
+/// One choice laid over the level's vitals spawns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChoiceSpawns {
+    /// Its weight ([`EncounterChoice::percent`]).
+    pub percent: u32,
+    /// The index of the vitals spawn that stands for each of its mobs.
+    pub spawns: Vec<usize>,
+}
+
+/// One master laid over the level's vitals spawns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncounterSpawns {
+    /// Its choices whose every mob has a vitals spawn.
+    pub choices: Vec<ChoiceSpawns>,
+    /// The indexes of all the vitals spawns of its mobs (a place may hold the same row more than
+    /// once).
+    pub held: HashSet<usize>,
+}
+
+impl EncounterSpawns {
+    /// The masters of `encounters` laid over `vitals`, the vitals spawns of level `level`; none
+    /// for another level. Gives the masters with a whole choice and the number of choices with a
+    /// mob that no spawn stands for.
+    pub fn of(
+        encounters: &RandomEncounters,
+        level: &str,
+        vitals: &[VitalsSpawn],
+    ) -> (Vec<Self>, usize) {
+        let mut unmatched = 0;
+        if encounters.level != level {
+            return (Vec::new(), unmatched);
+        }
+        let index = SpawnIndex::of(vitals);
+        let mut masters = Vec::new();
+        for encounter in &encounters.encounters {
+            let mut master = Self::default();
+            for choice in &encounter.choices {
+                let mut spawns = Vec::with_capacity(choice.mobs.len());
+                for mob in &choice.mobs {
+                    let on_place = index.on_place(vitals, mob);
+                    master.held.extend(&on_place);
+                    if let Some(first) = on_place.first() {
+                        spawns.push(*first);
+                    }
+                }
+                if spawns.len() == choice.mobs.len() {
+                    master.choices.push(ChoiceSpawns {
+                        percent: choice.percent,
+                        spawns,
+                    });
+                } else {
+                    unmatched += 1;
+                }
+            }
+            for mob in &encounter.listed {
+                master.held.extend(index.on_place(vitals, mob));
+            }
+            if !master.choices.is_empty() {
+                masters.push(master);
+            }
+        }
+        (masters, unmatched)
+    }
+
+    /// The indexes of the vitals spawns that go when choice `picked` stands: all held ones but
+    /// its own.
+    pub fn dropped_with(&self, picked: &ChoiceSpawns) -> impl Iterator<Item = usize> + '_ {
+        let kept: HashSet<usize> = picked.spawns.iter().copied().collect();
+        self.held
+            .iter()
+            .copied()
+            .filter(move |index| !kept.contains(index))
+    }
+}
+
+/// The start of the slice file name (lower case) of a random encounter master's capital.
+pub const MASTER_PREFIX: &str = "worldevent_randomencounter_spawner_master_";
+
+/// The separators of the folders of a capital's slice path (the level writes `\`).
+const SLICE_PATH_SEPARATORS: [char; 2] = ['\\', '/'];
+
+/// Whether `capital` is a random encounter master's ([`MASTER_PREFIX`]).
+pub fn is_master_capital(capital: &Capital) -> bool {
+    capital
+        .slice_name
+        .rsplit(SLICE_PATH_SEPARATORS)
+        .next()
+        .is_some_and(|file| file.to_lowercase().starts_with(MASTER_PREFIX))
+}
+
+/// The indexes of the vitals spawns of `world` on the own place of a random encounter master's
+/// capital, the masters this file holds or not, but for the spawns of the choices of `masters`.
+///
+/// Observed (data, build 25810808, open world): the level lists 946 vitals spawns on the
+/// places of the 212 masters of the file, which their scenes' mobs already hold back, and 133
+/// on the places of 17 of the 30 masters the file does not hold: 9 `FL_DH_*` named mobs on a
+/// `WorldEvent_RandomEncounter_Spawner_Darkness_Hunt` master, or 4 `FL_Armored_Dragon`, 4
+/// `FL_Beetle_Baby`, a rat and a rabbit on a `..._Master_Hunt_The_Hunter` one; live
+/// 2026-12-19, 9 beetles stood piled at 9736.0 1278.0. Observed (retail captures, 1,256
+/// ledgers): no card within 15 m of the Darkness hunt master at 9040.0 1147.0 (37 player
+/// samples within 40 m) or at 9646.0 1028.0 (17); 14 cards of the hunt's named mobs stood 38 m
+/// to 348 m from the nearest master, with their own minions (`MegaFlora_RazorLotus` round
+/// `FL_DH_MegaFlora_RazorLotus` at 9070 1034). At the Hunt the Hunter master at 9245.0 1723.0
+/// (70 samples), one `FL_Beetle_Baby` at a time stood on the place (two cards in turn, 0.1 m and
+/// 0.2 m off): which listed mob stands there is Unknown, so none stands.
+pub fn master_place_spawns(world: &WorldFile, masters: &[EncounterSpawns]) -> HashSet<usize> {
+    let chosen: HashSet<usize> = masters
+        .iter()
+        .flat_map(|master| &master.choices)
+        .flat_map(|choice| choice.spawns.iter().copied())
+        .collect();
+    let places: Vec<&Position> = world
+        .capitals
+        .iter()
+        .filter(|capital| is_master_capital(capital))
+        .map(|capital| &capital.position)
+        .collect();
+    world
+        .vitals
+        .iter()
+        .enumerate()
+        .filter(|(index, spawn)| {
+            !chosen.contains(index) && places.iter().any(|place| on_place(&spawn.position, place))
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEVEL: &str = "newworld_vitaeeterna";
+    const SOLDIER: &str = "Sand_Elemental_Soldier";
+    const SHAMAN: &str = "Sand_Elemental_Shaman";
+    const FIRST: Position = [100.25, 200.5, 30.75];
+    const SECOND: Position = [101.5, 199.25, 30.75];
+    const ROUNDING_M: f32 = 0.004;
+    const CATEGORY: &str = "Sand_Elemental_Soldier_16BS01";
+    const TERRITORY: u16 = 16;
+
+    fn spawn(row: &str, position: Position) -> VitalsSpawn {
+        VitalsSpawn {
+            vitals_id: lowercase_crc32(row),
+            level: 60,
+            position,
+            ..VitalsSpawn::default()
+        }
+    }
+
+    fn mob(row: &str, position: Position) -> SceneMob {
+        SceneMob {
+            vitals_id: row.to_owned(),
+            category_id: CATEGORY.to_owned(),
+            level: 60,
+            position,
+        }
+    }
+
+    fn table() -> RandomEncounters {
+        RandomEncounters {
+            level: LEVEL.to_owned(),
+            encounters: vec![RandomEncounter {
+                capital: FIRST,
+                choices: vec![
+                    EncounterChoice {
+                        scene: "randomencounter_dryad01".to_owned(),
+                        location: 0,
+                        percent: 100,
+                        mobs: vec![mob(SOLDIER, FIRST), mob(SOLDIER, SECOND)],
+                    },
+                    EncounterChoice {
+                        scene: "randomencounter_dryad04".to_owned(),
+                        location: 0,
+                        percent: 50,
+                        mobs: vec![mob(SHAMAN, FIRST)],
+                    },
+                ],
+                listed: Vec::new(),
+            }],
+            held: vec![HeldSpawner {
+                capital: SECOND,
+                name: "WorldEvent_RandomEncounter_LuckyRabbit_Spawner".to_owned(),
+                mobs: vec![mob(SHAMAN, SECOND)],
+            }],
+        }
+    }
+
+    #[test]
+    fn the_spawns_of_a_held_spawner_are_the_ones_of_its_rows_on_its_mobs_places() {
+        let moved = [SECOND[0] + ROUNDING_M, SECOND[1], SECOND[2]];
+        let vitals = vec![
+            spawn(SHAMAN, FIRST),
+            spawn(SHAMAN, moved),
+            spawn(SOLDIER, SECOND),
+        ];
+
+        assert_eq!(table().held_spawns(LEVEL, &vitals), HashSet::from([1]));
+        assert!(table().held_spawns("newworld_other", &vitals).is_empty());
+    }
+
+    #[test]
+    fn every_spawn_of_a_master_is_held_and_each_choice_names_one_spawn_per_mob() {
+        let moved = [SECOND[0] + ROUNDING_M, SECOND[1], SECOND[2]];
+        let vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, moved),
+            spawn(SHAMAN, FIRST),
+            spawn(SHAMAN, [0.0, 0.0, 0.0]),
+        ];
+
+        let (masters, unmatched) = EncounterSpawns::of(&table(), LEVEL, &vitals);
+
+        assert_eq!(unmatched, 0);
+        let [master] = masters.as_slice() else {
+            panic!("one master: {masters:?}");
+        };
+        assert_eq!(master.held, HashSet::from([0, 1, 2, 3]));
+        assert_eq!(
+            master.choices,
+            vec![
+                ChoiceSpawns {
+                    percent: 100,
+                    spawns: vec![0, 2],
+                },
+                ChoiceSpawns {
+                    percent: 50,
+                    spawns: vec![3],
+                },
+            ]
+        );
+        let mut dropped: Vec<usize> = master.dropped_with(&master.choices[0]).collect();
+        dropped.sort_unstable();
+        assert_eq!(
+            dropped,
+            vec![1, 3],
+            "the picked choice keeps one spawn per mob"
+        );
+    }
+
+    /// The level's spawns of a master's scenes at the spawner's own place are held back with
+    /// the choices' own: they go whichever choice is picked (live 2026-12-12: 44 mobs piled on
+    /// two masters' place).
+    #[test]
+    fn the_spawns_the_level_lists_at_the_masters_own_place_go_whichever_choice_stands() {
+        const OWN_PLACE: Position = [50.0, 60.0, 30.75];
+        let mut table = table();
+        table.encounters[0].listed = vec![mob(SOLDIER, OWN_PLACE), mob(SHAMAN, OWN_PLACE)];
+        let vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, SECOND),
+            spawn(SHAMAN, FIRST),
+            spawn(SOLDIER, OWN_PLACE),
+            spawn(SHAMAN, OWN_PLACE),
+        ];
+
+        let (masters, _) = EncounterSpawns::of(&table, LEVEL, &vitals);
+
+        let [master] = masters.as_slice() else {
+            panic!("one master: {masters:?}");
+        };
+        for picked in &master.choices {
+            let dropped: HashSet<usize> = master.dropped_with(picked).collect();
+            assert!(
+                dropped.contains(&3) && dropped.contains(&4),
+                "the listed spawns go: {dropped:?}"
+            );
+        }
+    }
+
+    /// A Darkness hunt master the file does not hold, and a master it holds: the spawns on their
+    /// capitals' place go, but for a choice's own; a spawn on another capital stays (live
+    /// 2026-12-19: 9 beetles piled on the master at 9736.0 1278.0).
+    #[test]
+    fn the_spawns_on_a_masters_own_place_go_but_a_choices_own() {
+        const DARKNESS: Position = [9736.0, 1278.0, 60.91];
+        const BEETLE: &str = "FL_Beetle_Baby";
+        const GHOST: &str = "Ghost_Charred_Named_01";
+        let capital = |slice_name: &str, position| Capital {
+            slice_name: slice_name.to_owned(),
+            position,
+            ..Capital::default()
+        };
+        let mut world = WorldFile::default();
+        world.level.name = LEVEL.to_owned();
+        world.capitals = vec![
+            capital(
+                "CoatGen\\2e031f4a\\WorldEvent_RandomEncounter_Spawner_Master_422624471.dynamicslice",
+                DARKNESS,
+            ),
+            capital(
+                "CoatGen\\37f5fcb\\WorldEvent_RandomEncounter_Spawner_Master_551533534.dynamicslice",
+                FIRST,
+            ),
+            capital(
+                "CoatGen\\bfe3fdb9\\PointSpawner_1wp_Stand_1840994968.dynamicslice",
+                SECOND,
+            ),
+        ];
+        world.vitals = vec![
+            spawn(SOLDIER, FIRST),
+            spawn(SOLDIER, SECOND),
+            spawn(SHAMAN, FIRST),
+            spawn(BEETLE, DARKNESS),
+            spawn(BEETLE, [DARKNESS[0] + ROUNDING_M, DARKNESS[1], DARKNESS[2]]),
+            spawn(GHOST, FIRST),
+        ];
+        let (masters, _) = EncounterSpawns::of(&table(), LEVEL, &world.vitals);
+
+        let held = master_place_spawns(&world, &masters);
+
+        assert_eq!(held, HashSet::from([3, 4, 5]));
+    }
+
+    #[test]
+    fn a_choice_with_a_mob_no_spawn_stands_for_is_left_out() {
+        let vitals = vec![spawn(SOLDIER, FIRST), spawn(SHAMAN, FIRST)];
+
+        let (masters, unmatched) = EncounterSpawns::of(&table(), LEVEL, &vitals);
+
+        assert_eq!(unmatched, 1);
+        assert_eq!(masters[0].choices.len(), 1);
+        assert_eq!(masters[0].held, HashSet::from([0, 1]));
+    }
+
+    #[test]
+    fn a_mob_the_level_does_not_list_gets_a_spawn_once_in_the_masters_territory() {
+        let mut world = WorldFile::default();
+        world.level.name = LEVEL.to_owned();
+        world.vitals = vec![VitalsSpawn {
+            territory_ids: vec![TERRITORY],
+            ..spawn(SOLDIER, FIRST)
+        }];
+        world.vitals_ai = vec![SpawnAi::default()];
+        let mut encounters = table();
+        let mut twice = encounters.encounters[0].choices[1].clone();
+        twice.location = 1;
+        encounters.encounters[0].choices.push(twice);
+
+        let added = encounters.add_unlisted_spawns(&mut world);
+
+        assert_eq!(added, 2, "the second soldier and the shaman, once each");
+        assert_eq!(world.vitals.len(), world.vitals_ai.len());
+        assert_eq!(
+            world.vitals[2],
+            VitalsSpawn {
+                vitals_id: lowercase_crc32(SHAMAN),
+                category_id: lowercase_crc32(CATEGORY),
+                level: 60,
+                position: FIRST,
+                is_encounter: false,
+                territory_ids: vec![TERRITORY],
+            }
+        );
+        let (masters, unmatched) = EncounterSpawns::of(&encounters, LEVEL, &world.vitals);
+        assert_eq!(unmatched, 0);
+        assert_eq!(masters[0].choices.len(), 3);
+        assert_eq!(
+            encounters.add_unlisted_spawns(&mut world),
+            0,
+            "nothing twice"
+        );
+    }
+
+    #[test]
+    fn a_mob_of_level_zero_takes_the_level_of_its_rows_spawns() {
+        let mut world = WorldFile::default();
+        world.level.name = LEVEL.to_owned();
+        world.vitals = vec![spawn(SOLDIER, SECOND)];
+        world.vitals_ai = vec![SpawnAi::default()];
+        let mut encounters = table();
+        encounters.encounters[0].choices.truncate(1);
+        for mob in &mut encounters.encounters[0].choices[0].mobs {
+            mob.level = 0;
+        }
+
+        assert_eq!(encounters.add_unlisted_spawns(&mut world), 1);
+        assert_eq!(world.vitals[1].level, 60);
+        assert_eq!(world.vitals[1].position, FIRST);
+    }
+
+    #[test]
+    fn another_level_has_no_masters() {
+        let vitals = vec![spawn(SOLDIER, FIRST)];
+
+        let (masters, unmatched) = EncounterSpawns::of(&table(), "newworld_other", &vitals);
+
+        assert!(masters.is_empty());
+        assert_eq!(unmatched, 0);
+    }
+
+    #[test]
+    fn the_file_reads_back_as_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("random-encounters.json");
+        table().write(&path).expect("write");
+
+        let read: RandomEncounters =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+
+        assert_eq!(read, table());
+    }
+}

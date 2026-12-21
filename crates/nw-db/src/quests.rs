@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::position::SaveOutcome;
+use crate::progression::{from_column, to_column};
 
 /// Milliseconds per second, for the stored time.
 const MILLIS_PER_SECOND: f64 = 1000.0;
@@ -24,6 +25,9 @@ pub struct SavedQuests {
     pub active: Vec<(String, serde_json::Value)>,
     /// The finished objectives, sorted.
     pub done: Vec<String>,
+    /// The end of the cooldown of finished objectives, Unix ms, sorted; one of an objective
+    /// not in `done` is not saved.
+    pub cooldowns: Vec<(String, u64)>,
 }
 
 /// The saved quests of a character: `Ok(None)` when it exists and never saved quests.
@@ -45,15 +49,21 @@ pub async fn character_quests(
     if !ever_saved {
         return Ok(None);
     }
-    let rows: Vec<(String, String, Option<serde_json::Value>)> = sqlx::query_as(
-        "SELECT objective_id, state, run FROM character_quest WHERE character_id = $1 \
-         ORDER BY objective_id",
+    let rows: Vec<(String, String, Option<serde_json::Value>, Option<i64>)> = sqlx::query_as(
+        "SELECT objective_id, state, run, cooldown_ends_ms FROM character_quest \
+         WHERE character_id = $1 ORDER BY objective_id",
     )
     .bind(character_id)
     .fetch_all(world)
     .await?;
     let mut quests = SavedQuests::default();
-    for (objective, state, run) in rows {
+    for (objective, state, run, cooldown_ends_ms) in rows {
+        if let Some(ends_ms) = cooldown_ends_ms {
+            quests.cooldowns.push((
+                objective.clone(),
+                from_column(ends_ms, "quest cooldown end")?,
+            ));
+        }
         match (state.as_str(), run) {
             (ACTIVE, Some(run)) => quests.active.push((objective, run)),
             _ => quests.done.push(objective),
@@ -101,21 +111,32 @@ pub async fn save_character_quests(
         .bind(character_id)
         .execute(&mut *transaction)
         .await?;
-    let rows: Vec<(&String, &str, Option<&serde_json::Value>)> = quests
-        .active
-        .iter()
-        .map(|(objective, run)| (objective, ACTIVE, Some(run)))
-        .chain(quests.done.iter().map(|objective| (objective, DONE, None)))
-        .collect();
+    let cooldown_of = |objective: &String| {
+        quests
+            .cooldowns
+            .iter()
+            .find(|(id, _)| id == objective)
+            .map(|(_, ends_ms)| to_column(*ends_ms, "quest cooldown end"))
+            .transpose()
+    };
+    let mut rows = Vec::new();
+    for (objective, run) in &quests.active {
+        rows.push((objective, ACTIVE, Some(run), None));
+    }
+    for objective in &quests.done {
+        let cooldown = cooldown_of(objective)?;
+        rows.push((objective, DONE, None, cooldown));
+    }
     insert_rows(
         &mut transaction,
-        "INSERT INTO character_quest (character_id, objective_id, state, run) ",
+        "INSERT INTO character_quest (character_id, objective_id, state, run, cooldown_ends_ms) ",
         &rows,
-        |row, (objective, state, run)| {
+        |row, (objective, state, run, cooldown)| {
             row.push_bind(character_id)
                 .push_bind(*objective)
                 .push_bind(*state)
-                .push_bind(*run);
+                .push_bind(*run)
+                .push_bind(*cooldown);
         },
     )
     .await?;
@@ -148,6 +169,7 @@ mod tests {
                 ),
             ],
             done: vec!["01_Tutorial".to_owned(), "12_GetOffBeach".to_owned()],
+            cooldowns: Vec::new(),
         }
     }
 
@@ -178,6 +200,7 @@ mod tests {
                 serde_json::json!({"tasks": ["Idle", null], "listed": [1.5], "note": "a'b\"c"}),
             )],
             done: (0..40).map(|n| format!("{n:02}_Objective")).collect(),
+            cooldowns: Vec::new(),
         };
         let (rows, loaded) = with_test_schema(async |pool| {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");

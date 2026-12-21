@@ -664,7 +664,7 @@ fn add_spawner_paths(world: &mut WorldFile, spawners: &HashMap<AssetKey, Spawner
 }
 
 /// The asset catalog of `source`; `None` when the paks hold none.
-fn asset_catalog(source: &GameSource) -> Result<Option<Vec<u8>>, ToolError> {
+pub(crate) fn asset_catalog(source: &GameSource) -> Result<Option<Vec<u8>>, ToolError> {
     let mut catalog = None;
     source.for_each_entry(
         |path| path == ASSET_CATALOG_ENTRY,

@@ -36,7 +36,7 @@ use nw_content::player_attacks::{
     AttackHit, AttackKind, AttackMotion, BasicAttack, GritWindow, Homing, MeleeShape, Stance,
 };
 use nw_content::player_sequences::StanceSequences;
-use nw_content::respawn_points::{nearest_respawn_point, respawn_point};
+use nw_content::respawn_points::respawn_point;
 use nw_content::status_effects::{Control, RowKey};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::paperdoll::slot;
@@ -1689,6 +1689,7 @@ impl SimWorld {
         places.extend(looked_back);
         places.extend(self.structure_places(entity));
         places.extend(self.camp_places(entity));
+        places.extend(self.quest_object_places(entity));
         places
     }
 
@@ -1990,6 +1991,9 @@ impl SimWorld {
         if let Some(outcome) = self.camp_hit(entity, number, target, damage_id) {
             return outcome;
         }
+        if let Some(outcome) = self.quest_object_hit(entity, number, target, now_ms) {
+            return outcome;
+        }
         if self
             .mobs
             .tree(target)
@@ -2281,7 +2285,7 @@ impl SimWorld {
         let outcome = match &view.owner {
             None => self
                 .apply_hit(target, number, hit.amount, threat, now_ms)
-                .ok_or(AttackRefusal::TargetDead)?,
+                .ok_or_else(|| self.refused_hit(target))?,
             Some(owner) => {
                 let at = self.world.get::<Body>(entity);
                 let at = at.map(|body| Hit::cm_of(body.motion.position().into()));
@@ -2530,7 +2534,18 @@ impl SimWorld {
         for viewer in viewers {
             self.send_reliable(viewer, &processed);
         }
-        request
+        let mut results = Vec::new();
+        for object in self.quest_objects_of_pellets(entity, request, range_m) {
+            results.push(self.hit_paced(
+                shooter,
+                object,
+                &row.damage_id,
+                None,
+                Pace::of(false),
+                now_ms,
+            ));
+        }
+        results.extend(request
             .pellet_targets()
             .into_iter()
             .map(|target| {
@@ -2571,7 +2586,8 @@ impl SimWorld {
                     },
                 )
             })
-            .collect()
+            .collect::<Vec<_>>());
+        results
     }
 
     /// The hit and death messages since the last call.
@@ -2663,7 +2679,13 @@ impl SimWorld {
         };
         let now_us = server_ms.saturating_mul(US_PER_MS);
         let cooldown = Some((heal.cooldown_id.as_str(), heal.cooldown_s));
-        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, now_us) {
+        let held = super::item_calls::held_of_cooldown(
+            &self.content.item_rules,
+            Some(&*gear),
+            &heal.cooldown_id,
+        );
+        if !super::item_calls::start_cooldown(&mut player.cooldowns, &item, cooldown, &held, now_us)
+        {
             tracing::debug!(player = number, item, "drink: the cooldown runs");
             return;
         }
@@ -2799,7 +2821,7 @@ impl SimWorld {
                         .filter(|_| public.is_none())
                         .and_then(|point| self.own_spawn_point(entity, point, died_at))
                 })
-                .unwrap_or_else(|| nearest_respawn_point([died_at.x, died_at.y, died_at.z]));
+                .unwrap_or_else(|| self.nearest_known_respawn(entity, died_at));
             let at = Position {
                 x: at[0],
                 y: at[1],
@@ -3922,6 +3944,15 @@ impl SimWorld {
             places,
             now_ms,
         ))
+    }
+
+    /// Why a hit on `target` did not land: it takes no hits now, or it is dead.
+    fn refused_hit(&self, target: u64) -> AttackRefusal {
+        if self.mobs.invulnerable(target).is_some() {
+            AttackRefusal::Invulnerable
+        } else {
+            AttackRefusal::TargetDead
+        }
     }
 
     /// What an attack sees of the mob `target`: here, or a ghost of its owner.
@@ -5285,6 +5316,7 @@ mod tests {
     }
 
     use nw_sim_core::MobState;
+    use nw_sim_core::StartBeach;
 
     use super::*;
     use crate::combat::RespawnRefusal;
@@ -5302,6 +5334,7 @@ mod tests {
     use nw_bus::{Ghost, MobGhost, Point};
     use nw_content::combat::{CombatData, CombatRows};
     use nw_content::player_attacks::stance_key;
+    use nw_content::respawn_points::nearest_respawn_point;
     use nw_messages::{
         BodyCodec, DamageDealtMsg, DeathRecapMsg, FacetHeader, RAW_ID_LEN,
         ServerMessage, SlotBits, SpreadHit,
@@ -12035,6 +12068,56 @@ mod tests {
         assert!(
             world.take_audit_rows(NOW + MIN_RESPAWN_MS).is_empty(),
             "one try is no flag"
+        );
+    }
+
+    /// [`dead_fight`] with player 1 dead at `died_at` on the Windsward beach, its first quest
+    /// `06_GetOffBeach` taken.
+    fn dead_on_windsward(died_at: Position) -> SimWorld {
+        let mut world = dead_fight();
+        let entity = world.player_by_number(1).expect("player");
+        world.place_player(entity, died_at, None, Placement::Stand, NOW);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::Windsward.objective().to_owned());
+        world
+    }
+
+    /// A discord report: a new character died by the Windsward wreck, near the beach start
+    /// (9625.99, 2310.47), and came back at the open-world point at (10030.7, 3194.7), 970 m
+    /// away. Its own respawn list holds its beach's watchtower (home point kind 8, the client's
+    /// `StartingBeach` respawn type), which is nearer.
+    #[test]
+    fn a_new_character_dead_on_its_beach_respawns_at_the_beach_watchtower() {
+        /// The Observed open-world point that the report's player came back at.
+        const ENCLAVE: [f32; 3] = [10030.7, 3194.7, 173.9];
+        let died_at = StartBeach::Windsward.start();
+        let mut world = dead_on_windsward(died_at);
+        assert_eq!(
+            nearest_respawn_point([died_at.x, died_at.y, died_at.z]),
+            ENCLAVE,
+            "the open world alone gives the report's place"
+        );
+        let at = world
+            .request_respawn(&connection(1), None, NOW + MIN_RESPAWN_MS)
+            .expect("respawn");
+        assert_eq!([at.x, at.y, at.z], StartBeach::Windsward.home_position());
+
+        let mut world = dead_on_windsward(died_at);
+        let at = world
+            .request_respawn(
+                &connection(1),
+                Some(StartBeach::Windsward.home_entity()),
+                NOW + MIN_RESPAWN_MS,
+            )
+            .expect("respawn");
+        assert_eq!(
+            [at.x, at.y, at.z],
+            StartBeach::Windsward.home_position(),
+            "the watchtower the client chose"
         );
     }
 

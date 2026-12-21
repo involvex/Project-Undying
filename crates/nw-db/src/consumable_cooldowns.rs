@@ -19,6 +19,8 @@ pub struct SavedConsumableCooldown {
     pub consumable: u32,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
+    /// The CRC-32 of the lowercase `ConsumableID` whose use started it.
+    pub started_by: u32,
 }
 
 /// The running consumable cooldowns of a character, by group.
@@ -26,19 +28,20 @@ pub(crate) async fn character_consumable_cooldowns(
     world: &PgPool,
     character_id: Uuid,
 ) -> Result<Vec<SavedConsumableCooldown>, DbError> {
-    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT cooldown_group, consumable, end_us FROM character_consumable_cooldown \
-         WHERE character_id = $1 ORDER BY cooldown_group",
+    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT cooldown_group, consumable, end_us, started_by FROM character_consumable_cooldown \
+         WHERE character_id = $1 ORDER BY cooldown_group, consumable",
     )
     .bind(character_id)
     .fetch_all(world)
     .await?;
     rows.into_iter()
-        .map(|(group, consumable, end_us)| {
+        .map(|(group, consumable, end_us, started_by)| {
             Ok(SavedConsumableCooldown {
                 group: from_column(group, "consumable cooldown group")?,
                 consumable: from_column(consumable, "consumable cooldown item")?,
                 end_us: from_column(end_us, "consumable cooldown end")?,
+                started_by: from_column(started_by, "consumable cooldown starter")?,
             })
         })
         .collect()
@@ -62,19 +65,21 @@ pub(crate) async fn save_character_consumable_cooldowns(
                 i64::from(cooldown.group),
                 i64::from(cooldown.consumable),
                 to_column(cooldown.end_us, "consumable cooldown end")?,
+                i64::from(cooldown.started_by),
             ))
         })
         .collect::<Result<Vec<_>, DbError>>()?;
     insert_rows(
         transaction,
         "INSERT INTO character_consumable_cooldown \
-         (character_id, cooldown_group, consumable, end_us) ",
+         (character_id, cooldown_group, consumable, end_us, started_by) ",
         &rows,
-        |row, (group, consumable, end_us)| {
+        |row, (group, consumable, end_us, started_by)| {
             row.push_bind(character_id)
                 .push_bind(*group)
                 .push_bind(*consumable)
-                .push_bind(*end_us);
+                .push_bind(*end_us)
+                .push_bind(*started_by);
         },
     )
     .await?;

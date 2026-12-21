@@ -38,7 +38,8 @@ pub use layer::{
 pub use matchmaking::{MatchPlace, QueueCall, QueueJoin, QueueNews, QueueNewsKind};
 pub use message::{
     AccountBalances, Admit, AdmitReply, CarriedAfflictions, CarriedCombat, CarriedEffect,
-    CarriedEffects, CarriedItem, CarriedKeys, CarriedMana, CarriedMeter, CarriedMount,
+    CarriedCommunityGoal, CarriedEffects, CarriedItem, CarriedKeys, CarriedLoot, CarriedLootRange,
+    CarriedMana, CarriedMeter, CarriedMount,
     CarriedRemote, CarriedRide, CarriedSlayer, CarriedStamina, CellTable, ConnectionRef,
     CrossingState, DYE_CHANNELS, EffectRepeat, EventCredit, EventCreditKind, GHOST_EFFECTS,
     GHOST_VISIBLE_ITEMS, GatewayOutput, GatewayStatus, GatherClaim, GatherClaimReply, Ghost,
@@ -65,6 +66,7 @@ pub use social::{
     OwnStateDelivery, PlayerPosition, PlayerVitals, RaidEntityDelivery, RaidEntityView,
     RaidInviteAnswer, RaidSpec, ReportPlace, ReportProofAnswer, ReportProofQuery, ReportRefusal,
     SocialBatch, SocialDeliveries, SocialDelivery, SocialFacetKind, SocialHeader, SocialInput,
-    SocialPlayer, SocialStateKind, TownProjectAnswer, TownProjectCancel, TownProjectStart,
+    SocialPlayer, SocialStateKind, TownProjectAnswer, TownProjectBuff, TownProjectCancel,
+    TownProjectStart,
     UpkeepAnswer, UpkeepPayment,
 };

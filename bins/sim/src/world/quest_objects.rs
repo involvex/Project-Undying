@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The start beach's quest steps besides talks, kills and crafts (retail 2026-09-18, quests 4 to 7
-//! of a new character): the points of interest the client says the player enters and leaves
-//! (2297, 6416), the game events a task fires (a whisper, 5070), the lore notes the player reads
+//! of a new character): the points of interest the player's body enters and leaves
+//! ([`crate::territory_map`]), the game events a task fires (a whisper, 5070), the lore notes the player reads
 //! (interaction kind 47), and the level's quest objects that the player breaks with its weapons
 //! (Grace's corruption nodules). The quest objects the player gathers (a treasure, a flag) go
 //! through [`super::gathering`].
@@ -18,24 +18,27 @@ use nw_content::poi_tags::PoiTags;
 use nw_content::rewards::Reward;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::facet::component;
+use nw_messages::spreadshot::SpreadshotRequestMsg;
 use nw_messages::{
     BundleGroup, BundleMember, DamageDealtMsg, DamageReceiverState, FacetHeader,
-    GatheringInterruptedMsg, GdeMetadataReplicatedState, InputRecord, InteractionRequest,
-    MemberState, ServerMessage, StartWhisperMsg,
+    GatheringInterruptedMsg, GdeMetadataReplicatedState, InteractionRequest, MemberState,
+    ServerMessage, StartWhisperMsg,
 };
 use nw_sim_core::Position;
 
-use super::attack::counter_is_newer;
-use super::crafting::{CARD_COMPONENT, gde_ref_of};
+use super::crafting::CARD_COMPONENT;
 use super::gear::ItemReason;
 use super::slots::Slot;
 use super::statics::object_gathered_whole;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
+use crate::combat::{AttackOutcome, AttackRefusal};
+use crate::login::OPEN_WORLD_PHASE_ID;
+use crate::mobs::Capsule;
 use crate::objectives::Event;
-use crate::player_content::QuestObjects;
+use crate::player_content::{QuestObject, QuestObjects};
 use crate::stats::{GAME_EVENT_STAT, ONE_COMPLETION, StatEvent};
-use nw_bus::ConnectionRef;
+use nw_messages::entity_ids::phased_gde_ref;
 
 /// The status of an accepted lore read (retail: 1, with the note's title as its name and no
 /// 3746 after it).
@@ -45,19 +48,20 @@ const LORE_REFUSED: u8 = 2;
 /// How far from the player a lore note it reads may be, metres, across the ground (Inferred:
 /// the client's interaction reach is Unknown; generous for a position a moment old).
 const LORE_REACH_M: f32 = 15.0;
-/// Swing hits that break a quest object (Observed: each of Grace's nodules broke on the
-/// greatsword's second 2071, 0.8 s after the first).
-const HITS_TO_BREAK: u32 = 2;
-/// Hits that break a damageable quest object (`DamageableGatherable` slices such as
-/// `Master_Quest_Damageable_Instanced`). Observed: `12a_msq_08_destroyrune`, the tablet broke on
-/// its only 2071 (133.92 s, flags `0x68`, a crit). Inferred: every damageable drop object breaks
-/// on one hit, as this one did.
-const DAMAGEABLE_HITS_TO_BREAK: u32 = 1;
 /// The game events one way into a detection sphere sets off.
 const ONE_DETECTION: u32 = 1;
-/// How far from the player a swing breaks a quest object (Inferred: about a greatsword's reach
-/// plus the object's size; the client's hit shapes are Unknown here).
-const SWING_REACH_M: f32 = 4.0;
+/// The body a hit meets on a quest object that takes hits ([`SimWorld::quest_object_places`]).
+/// Our choice from the level data: the level solids of each corruption growth of
+/// `12_survivors` that stand on its point (bodies of its capital's entity in the level
+/// collision) are 2.4 to 2.8 m wide around it and 4 to 6 m tall from its foot; the retail
+/// swings that broke growths came from 3.97 to 6.24 m from their points (own capture of
+/// 2026-09-18 and `12-5_survivors`, table in `local-data/scratch-work/wreckage-growths/`).
+/// The level solids of the object count as its body for a shot
+/// ([`SimWorld::quest_object_of_solid`]).
+const QUEST_OBJECT_BODY: Capsule = Capsule {
+    radius_m: 2.5,
+    height_m: 5.0,
+};
 
 /// First slot key of a quest object: its index in the level's objects is added. Keys are never
 /// sent; they stay above every other entity range.
@@ -66,22 +70,53 @@ pub(super) const QUEST_OBJECT_ENTITY_BASE: u64 = 1 << 42;
 /// groups, not blocking, block weapon slot alias 0x20, the values of a player's).
 const OBJECT_DAMAGE_RECEIVER_COMPONENT: u64 = 1;
 
+/// The slot key of the quest object of index `index`.
+fn quest_object_number(index: usize) -> u64 {
+    QUEST_OBJECT_ENTITY_BASE + index as u64
+}
+
+/// The index of the quest object of slot key `number`; `None` for a number below the quest
+/// objects' keys.
+fn quest_object_index(number: u64) -> Option<usize> {
+    usize::try_from(number.checked_sub(QUEST_OBJECT_ENTITY_BASE)?).ok()
+}
+
 /// The slot keys of the quest objects with a GDE id within `radius_m` of `at`.
 pub(super) fn numbers_near(
     objects: &QuestObjects,
     at: Position,
     radius_m: f32,
 ) -> impl Iterator<Item = u64> + '_ {
-    objects
-        .known_near(at, radius_m)
-        .map(|index| QUEST_OBJECT_ENTITY_BASE + index as u64)
+    objects.known_near(at, radius_m).map(quest_object_number)
 }
 
-/// The spawn group of the quest object of slot key `number` in `slot` when the slot is new (it
-/// came into view): its card and its damage receiver (retail nodule groups).
-pub(super) fn group(objects: &QuestObjects, number: u64, slot: Slot) -> Option<BundleGroup> {
-    let index = usize::try_from(number.checked_sub(QUEST_OBJECT_ENTITY_BASE)?).ok()?;
-    let id = objects.get(index)?.id?;
+/// The phase of the level sector that `player` is in: its private instance's
+/// ([`super::level_flow`]), else the shared open world's ([`OPEN_WORLD_PHASE_ID`], every
+/// sector of its phasing updates). A level entity's `GdeRef` carries it ([`phased_gde_ref`]).
+pub(super) fn level_phase(player: &Player) -> u64 {
+    player.flow.phase_id().unwrap_or(OPEN_WORLD_PHASE_ID)
+}
+
+/// The gatherable of `object` when a running strike puzzle names it (`puzzles`,
+/// [`SimWorld::open_strike_objects`]).
+fn puzzle_of(puzzles: &[&'static str], object: &QuestObject) -> Option<&'static str> {
+    puzzles
+        .iter()
+        .find(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable))
+        .copied()
+}
+
+/// The spawn group of the quest object of slot key `number` in `slot`, for a player in phase
+/// `phase` ([`level_phase`]), when the slot is new (it came into view): its card and its damage
+/// receiver (retail nodule groups).
+pub(super) fn group(
+    objects: &QuestObjects,
+    number: u64,
+    slot: Slot,
+    phase: u64,
+) -> Option<BundleGroup> {
+    let object = objects.get(quest_object_index(number)?)?;
+    let id = object.id.filter(|_| object.takes_hits)?;
     slot.new.then(|| BundleGroup {
         interest: u64::from(slot.interest),
         members: vec![
@@ -89,7 +124,7 @@ pub(super) fn group(objects: &QuestObjects, number: u64, slot: Slot) -> Option<B
                 component: CARD_COMPONENT,
                 state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
                     asset: None,
-                    gde_ref: Some(gde_ref_of(id)),
+                    gde_ref: Some(phased_gde_ref(id, phase)),
                 }),
             },
             BundleMember {
@@ -100,41 +135,38 @@ pub(super) fn group(objects: &QuestObjects, number: u64, slot: Slot) -> Option<B
     })
 }
 
-/// A weapon attack that can break quest objects.
+/// How a weapon hit names a quest object in its 2071: one hit breaks the object. Observed: the
+/// loot tracker entry of a broken nodule came 38 ms after its first 2071 (own retail capture of
+/// 2026-09-18, 1043.623 s and 1043.661 s; the second 2071 of that swing came 0.72 s after the
+/// entry), each of the four growths of a shared retail capture of `12_survivors` took one 2071
+/// (156.5 s to 169.6 s), and the tablet of `12a_msq_08_destroyrune` broke on its only 2071
+/// (133.92 s).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Strike {
-    /// A melee swing: one hit on the nearest object in reach.
+    /// A melee swing.
     Swing,
-    /// A spread shot: it breaks the nearest object in its reach (Observed: one blunderbuss shot
-    /// broke the fourth nodule).
+    /// A shot (Observed: one blunderbuss shot broke the fourth nodule).
     Shot,
-}
-
-impl Strike {
-    const fn hits(self) -> u32 {
-        match self {
-            Self::Swing => 1,
-            Self::Shot => HITS_TO_BREAK,
-        }
-    }
 }
 
 /// One player's hits on the level's quest objects.
 #[derive(Debug, Default)]
 pub(super) struct Strikes {
-    /// Hits so far on each object, by its index, and until when a broken one stays broken.
-    objects: HashMap<usize, (u32, Option<u64>)>,
-    /// The counter of the newest input record its swings were read from: the client repeats a
-    /// record in the older copies of its next inputs (swing note: counters 7290, 7289, 7288), so
-    /// a press counts in the first input that carries it only.
-    input_counter: Option<u16>,
+    /// Until when each broken object stays broken, by its index.
+    objects: HashMap<usize, u64>,
 }
 
 impl Strikes {
-    /// Undying: a sim border carries the newest record read: the taker reads none twice.
-    pub(super) const fn continue_from(&mut self, input_counter: Option<u16>) {
-        self.input_counter = input_counter;
+    /// Whether the object of index `index` is broken at `now_ms`.
+    fn broken(&self, index: usize, now_ms: u64) -> bool {
+        self.objects
+            .get(&index)
+            .is_some_and(|until| now_ms < *until)
     }
+
+    /// Undying: a sim border carries no swing counter of the old strike model; the hits
+    /// themselves go through the weapon attacks.
+    pub(super) const fn continue_from(&mut self, _input_counter: Option<u16>) {}
 }
 
 /// The `POITag`s of the territories `territories`.
@@ -180,10 +212,8 @@ pub(super) fn with_coins(coins: u64, gained: u64, cap: Option<u64>) -> u64 {
 /// ([`super::rested::RestedPool::take_bonus`]; Observed, retail `Playthrough_Part_02`: every gain
 /// doubled, kills and quests and `Chart_Location`, and the last one +588 = 314 + 274). Every
 /// gain here is a game event's, and no game event that gives experience has `UseRestedExp` 0.
-///
-/// Undying (T125): the share of its held effects (`XPIncreases` `General`: `BlessedXP` 1.0) adds
-/// to the territory share (Inferred: added, under the same one rounding).
 pub(super) fn gain_experience(player: &mut Player, points: u32, xp: &XpMultipliers) {
+    // Undying (T125): the share of its held effects adds to the territory share.
     let share = player.territory_experience_share + player.effect_experience_share;
     let mut gained = xp.character_gain(points, share);
     if player.fort_experience_bonus {
@@ -220,9 +250,8 @@ impl SimWorld {
         }
     }
 
-    /// The client of player `entity` says it came into territory `territory` (2297), or left it
-    /// (6416); the quests' go-to and exit tasks read it at the next tick, and the zone it lies in
-    /// is the player's last known zone.
+    /// Player `entity` came into territory `territory`, or left it; the quests' go-to and exit
+    /// tasks read it at the next tick, and the zone it lies in is the player's last known zone.
     pub(super) fn territory_changed(&mut self, entity: Entity, territory: u16, inside: bool) {
         let zone = self.content.charting.territory_of(u32::from(territory));
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -270,8 +299,9 @@ impl SimWorld {
         player.territory_experience_share = territory_experience_share(points);
     }
 
-    /// Player `number` (`entity`) reads the lore note of interaction `request`, whose title the
-    /// client names `name`: the read is accepted (3743 kind 47 status 1 with the title, as
+    /// Player `number` (`entity`) reads the lore note of interaction `request` (kind 47, or kind 50
+    /// when it is added to the journal unread: retail answers both the same), whose title the
+    /// client names `name`: the read is accepted (3743 of its kind, status 1, with the title, as
     /// retail) and the note's achievement ([`crate::player_content::LoreNote::achievement`]) is
     /// set, an event of its quest; the first read also
     /// fires the achievement's game event. A title that is no
@@ -330,12 +360,11 @@ impl SimWorld {
         {
             self.fire_game_event(number, &event, now_ms);
         }
-        let play = self.interaction_play(request.kind);
-        self.play_interaction(entity, play);
     }
 
     /// Fires game event `event` for player `number`: its whisper plays on the client (5070),
-    /// its coins, experience, territory standing and item go to the player, it counts on the leaderboards it feeds,
+    /// its coins, experience, territory standing and item go to the player, its status effect
+    /// goes on the player ([`Self::add_event_effect`]), it counts on the leaderboards it feeds,
     /// and it is an event of the quest.
     pub(super) fn fire_game_event(&mut self, number: u64, event: &str, now_ms: u64) {
         let dice = &mut self.dice;
@@ -344,6 +373,9 @@ impl SimWorld {
             .rewards
             .rolled(event, &mut |below| dice.below(below))
             .unwrap_or_default();
+        if let Some(whisper) = &reward.whisper {
+            self.start_whisper(number, whisper);
+        }
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
@@ -353,13 +385,6 @@ impl SimWorld {
                 game_mode: event.to_owned(),
                 value: ONE_COMPLETION,
             });
-            if let Some(whisper) = &reward.whisper {
-                let start = ServerMessage::StartWhisper(StartWhisperMsg::to(
-                    number,
-                    lowercase_crc32(whisper),
-                ));
-                send_now(&mut self.combat_messages, &player.connection, &[start]);
-            }
             grant(
                 &mut player,
                 (&reward, CoinReason::GameEvent),
@@ -377,135 +402,171 @@ impl SimWorld {
         self.quest_event(number, Event::GameEvent(event), now_ms);
     }
 
-    /// The player of `connection` sent the input `records` (newest first) at `now_ms`: a new
-    /// press of the attack key in them is one swing at the quest objects
-    /// ([`Self::strike_quest_objects`]); a press its earlier inputs carried does not count again.
-    pub fn swing_at_quest_objects(
-        &mut self,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) {
-        let Some(&entity) = self.by_connection.get(connection) else {
+    /// Player `number`'s client plays whisper `whisper` (5070 `StartWhisper`, the whisper's
+    /// lowercase CRC32; retail 2026-09-18: `01_IsabellasFirstWhisper_Isabella_01`). A player
+    /// not in the world hears nothing.
+    pub(super) fn start_whisper(&mut self, number: u64, whisper: &str) {
+        let Some(connection) = self.connection_of(number) else {
             return;
         };
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let last = player.strikes.input_counter;
-        let new = |record: &&InputRecord| {
-            last.is_none_or(|last| counter_is_newer(record.u16_after_mask, last))
-        };
-        let pressed = records.iter().filter(new).any(InputRecord::attack_pressed);
-        if let Some(newest) = records.iter().find(new) {
-            player.strikes.input_counter = Some(newest.u16_after_mask);
-        }
-        if pressed {
-            self.strike_quest_objects(entity, Strike::Swing, SWING_REACH_M, now_ms);
-        }
+        let start =
+            ServerMessage::StartWhisper(StartWhisperMsg::to(number, lowercase_crc32(whisper)));
+        send_now(&mut self.combat_messages, &connection, &[start]);
     }
 
-    /// The player of `connection` fired a spread shot at `now_ms` that the server took: it
-    /// strikes the quest objects within its hand weapon's hit-scan range (the stance's light
-    /// attack: `BlunderbussPrimaryFire_Spread`, 14 m in `rangedattackdatabase.radb`).
-    pub fn shoot_at_quest_objects(&mut self, connection: &ConnectionRef, now_ms: u64) {
-        let Some(&entity) = self.by_connection.get(connection) else {
-            return;
-        };
-        if let Some(reach_m) = self.hit_scan_range_m(entity) {
-            self.strike_quest_objects(entity, Strike::Shot, reach_m, now_ms);
-        }
-    }
-
-    /// The hit-scan range of the light attack of the weapon in `entity`'s hand.
-    fn hit_scan_range_m(&self, entity: Entity) -> Option<f32> {
-        let data = &self.combat.data;
-        let (item, _) = self
-            .world
-            .get::<Player>(entity)?
-            .gear
-            .as_ref()?
-            .main_weapon()?;
-        let weapon = data.weapon_of_item(item)?;
-        match data.stance(weapon.stance)?.attack(AttackKind::Light)?.hit {
-            AttackHit::HitScan { range_m, .. } => Some(range_m),
-            AttackHit::Melee { .. } | AttackHit::Projectile { .. } => None,
-        }
-    }
-
-    /// Player `entity` attacks at `now_ms` (`strike`, reaching `reach_m`): the nearest quest
-    /// object in reach whose game event its quest counts, or whose gatherable a waiting item task
-    /// drops from, takes the hits. A broken one is that game event for the quest and gives the
-    /// drops of its gatherable (retail `12a_msq_08_destroyrune` 133.92 s: the tablet's 2071 and
-    /// 2724, then `12A_MSQ_08_RuneShards` in the bag). The client is told when the object's
-    /// capital is known (2071 and 2724 to it), and the break is a whole gather of it
-    /// ([`Self::quest_object_gathered`]). A broken object stays broken for the player for its
-    /// lock, else (a shared object) for its gatherable's `MinRespawnRate` (Inferred).
-    fn strike_quest_objects(&mut self, entity: Entity, strike: Strike, reach_m: f32, now_ms: u64) {
+    /// The quest objects that player `entity` can hit, as targets of its attacks: each object
+    /// within the view radius that one of its quests wants broken
+    /// ([`Self::wants_broken`]), that it broke and that stays broken for it, or that a running
+    /// strike puzzle of it names; by its slot key, at its point, with [`QUEST_OBJECT_BODY`]. A
+    /// swing, a shot and a spell area meet one as they meet a mob ([`SimWorld::attack_places`]).
+    pub(super) fn quest_object_places(&self, entity: Entity) -> Vec<(u64, Position, Capsule)> {
         let Some(at) = self
             .world
             .get::<Body>(entity)
             .map(|body| body.motion.position())
         else {
-            return;
+            return Vec::new();
         };
         let Some(player) = self.world.get::<Player>(entity) else {
-            return;
+            return Vec::new();
         };
-        let number = player.number;
-        let quests = self.quests_of_player(number);
-        if quests.is_empty() {
-            return;
-        }
-        let puzzle_objects = self.open_strike_objects(number);
-        let target = self
-            .content
-            .quest_objects
-            .nearest(at, reach_m, |index, object| {
-                let broken = player
-                    .strikes
-                    .objects
-                    .get(&index)
-                    .and_then(|(_, until)| *until)
-                    .is_some_and(|until| now_ms < until);
-                let puzzle = puzzle_objects
-                    .iter()
-                    .any(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable));
-                puzzle
-                    || (!broken
-                        && quests.iter().any(|quest| {
-                            quest.run.counts_game_event(&object.event)
-                                || (object.drops
-                                    && !quest.run.gather_drops(&object.gatherable).is_empty())
-                        }))
+        let objects = &self.content.quest_objects;
+        let puzzles = self.open_strike_objects(player.number);
+        objects
+            .within(at, self.settings.interest_radius_m)
+            .filter(|(index, object)| {
+                puzzle_of(&puzzles, object).is_some()
+                    || player.strikes.broken(*index, self.last_now_ms)
+                    || self.wants_broken(player.number, object)
             })
             .map(|(index, object)| {
-                let known = object.id;
-                let drops = object.drops.then(|| lowercase_crc32(&object.gatherable));
-                let puzzle = puzzle_objects
-                    .iter()
-                    .find(|gatherable| gatherable.eq_ignore_ascii_case(&object.gatherable))
-                    .copied();
                 (
-                    index,
-                    object.event.clone(),
-                    object.respawn_ms,
-                    known,
-                    drops,
-                    puzzle,
+                    quest_object_number(index),
+                    object.position,
+                    QUEST_OBJECT_BODY,
                 )
-            });
-        let Some((index, event, respawn_ms, known, drops, puzzle)) = target else {
-            return;
+            })
+            .collect()
+    }
+
+    /// Whether a quest of player `number` wants quest object `object` broken: one counts its
+    /// game event, an active task names one of its quest tags
+    /// ([`crate::player_content::QuestObject::quest_tags`]), or a waiting item task drops from
+    /// its gatherable.
+    fn wants_broken(&self, number: u64, object: &QuestObject) -> bool {
+        self.quests_of_player(number).iter().any(|quest| {
+            quest.run.counts_game_event(&object.event)
+                || object
+                    .quest_tags
+                    .iter()
+                    .any(|tag| quest.run.enables_interact(tag))
+                || (object.drops && !quest.run.gather_drops(&object.gatherable).is_empty())
+        })
+    }
+
+    /// The quest object of player `entity` ([`Self::quest_object_places`]) whose capital is the
+    /// level entity `solid`, by its slot key: a shot that stops on a solid of that entity hits
+    /// the object. Inferred: a retail shot that meets the level names the entity of the solid
+    /// it met (module doc of [`super::projectile`], **Level stops**); the level solids of each
+    /// growth of `12_survivors` stand up to 2.8 m around its point, beyond
+    /// [`QUEST_OBJECT_BODY`] in places, so a shot at its side meets them first.
+    pub(super) fn quest_object_of_solid(&self, entity: Entity, solid: u64) -> Option<u64> {
+        let objects = &self.content.quest_objects;
+        self.quest_object_places(entity)
+            .into_iter()
+            .map(|(number, _, _)| number)
+            .find(|number| {
+                quest_object_index(*number)
+                    .and_then(|index| objects.get(index))
+                    .is_some_and(|object| object.id == Some(solid))
+            })
+    }
+
+    /// The quest objects of player `entity` ([`Self::quest_object_places`]) whose bodies reach
+    /// within `radius_m` of `centre` (a spell area's pass), by their slot keys.
+    pub(super) fn quest_objects_within(
+        &self,
+        entity: Entity,
+        centre: Position,
+        radius_m: f32,
+    ) -> Vec<u64> {
+        self.quest_object_places(entity)
+            .into_iter()
+            .filter(|(_, at, body)| at.horizontal_distance(centre) <= radius_m + body.radius_m)
+            .map(|(number, _, _)| number)
+            .collect()
+    }
+
+    /// The quest objects of player `entity` that the pellets of its spread shot `request` name
+    /// by their capitals' ids, within `range_m` of it, by their slot keys, each once (Observed:
+    /// retail newchar 2026-09-18 1059.215 s, the 2719 pellets named the growth
+    /// `03a797e418179389` from 10.9 m; 2071 and 2724 on it at 1059.245 s).
+    pub(super) fn quest_objects_of_pellets(
+        &self,
+        entity: Entity,
+        request: &SpreadshotRequestMsg,
+        range_m: f32,
+    ) -> Vec<u64> {
+        let Some(from) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return Vec::new();
         };
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        // Retail answers each hit with a 2071 on the object and a 2724 to its gatherable
-        // controller (newchar 2026-09-18, every nodule hit).
-        if let Some(id) = known {
-            let hit =
-                DamageDealtMsg::on_level_object(number, gde_ref_of(id), id, strike == Strike::Shot);
+        let named: Vec<u64> = request.hits.iter().map(|hit| hit.facet_entity).collect();
+        let objects = &self.content.quest_objects;
+        self.quest_object_places(entity)
+            .into_iter()
+            .filter(|(number, at, _)| {
+                at.horizontal_distance(from) <= range_m
+                    && quest_object_index(*number)
+                        .and_then(|index| objects.get(index)?.id)
+                        .is_some_and(|id| named.contains(&id))
+            })
+            .map(|(number, _, _)| number)
+            .collect()
+    }
+
+    /// The hit of player `entity` (its number `number`) on `target` at `now_ms`: `None` when
+    /// `target` is no quest object; a refusal when it is none of the player's
+    /// ([`Self::quest_object_places`]). The player gets the hit's 2071 and the 2724 of the
+    /// object's gatherable controller (retail: every hit, newchar 2026-09-18 and
+    /// `12-5_survivors`, also on a growth broken 0.76 s before, 1044.381 s). A gong of a strike
+    /// puzzle is struck and never breaks; a broken object breaks no more; any other breaks: a
+    /// whole gather of it ([`Self::quest_object_gathered`]), the drops of its gatherable (retail
+    /// `12a_msq_08_destroyrune` 133.92 s: the tablet's 2071 and 2724, then
+    /// `12A_MSQ_08_RuneShards` in the bag) and its game event for the quests. It stays broken
+    /// for the player for its lock, else (a shared object) for its gatherable's
+    /// `MinRespawnRate` (Inferred).
+    pub(super) fn quest_object_hit(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        target: u64,
+        now_ms: u64,
+    ) -> Option<Result<AttackOutcome, AttackRefusal>> {
+        let index = quest_object_index(target)?;
+        let object = self.content.quest_objects.get(index)?.clone();
+        if !self
+            .quest_object_places(entity)
+            .iter()
+            .any(|(place, _, _)| *place == target)
+        {
+            return Some(Err(AttackRefusal::UnknownTarget));
+        }
+        let strike = self.strike_of(entity);
+        let at = self.world.get::<Body>(entity)?.motion.position();
+        let player = self.world.get::<Player>(entity)?;
+        let connection = player.connection.clone();
+        let broken = player.strikes.broken(index, now_ms);
+        if let Some(id) = object.id {
+            let hit = DamageDealtMsg::on_level_object(
+                number,
+                phased_gde_ref(id, level_phase(player)),
+                id,
+                strike == Strike::Shot,
+            );
             let ended = GatheringInterruptedMsg {
                 header: FacetHeader {
                     target: id.wrapping_add(component::NODULE_GATHERABLE_CONTROLLER),
@@ -514,52 +575,69 @@ impl SimWorld {
             };
             send_now(
                 &mut self.combat_messages,
-                &player.connection,
+                &connection,
                 &[
                     ServerMessage::DamageDealt(hit),
                     ServerMessage::GatheringInterrupted(ended),
                 ],
             );
         }
-        // A gong of a strike puzzle: each hit strikes it (retail `99f_msq_er_meetwiseman`: one
-        // 2071 and 2724 per gong, the puzzle's end with the third), and it never breaks.
-        if let Some(gatherable) = puzzle {
-            self.puzzle_struck(number, gatherable, now_ms);
-            return;
+        let hit = Some(Ok(AttackOutcome::Hit { target, amount: 0 }));
+        if let Some(puzzle) = puzzle_of(&self.open_strike_objects(number), &object) {
+            self.puzzle_struck(number, puzzle, now_ms);
+            return hit;
         }
-        let (hits, until) = player.strikes.objects.entry(index).or_default();
-        *hits = if until.is_some() { 0 } else { *hits } + strike.hits();
-        *until = None;
-        let needed = if drops.is_some() {
-            DAMAGEABLE_HITS_TO_BREAK
-        } else {
-            HITS_TO_BREAK
-        };
-        if *hits < needed {
-            return;
+        if broken {
+            return hit;
         }
-        *hits = 0;
-        *until = Some(now_ms.saturating_add(respawn_ms));
+        self.world
+            .get_mut::<Player>(entity)?
+            .strikes
+            .objects
+            .insert(index, now_ms.saturating_add(object.respawn_ms));
         // The break's whole gather (retail: with the break's 2724); an instanced object stays
         // broken for the player as long as its lock.
-        let locked_ms = known.and_then(|_| self.quest_object_gathered(entity, index, at));
+        let locked_ms = object
+            .id
+            .and_then(|_| self.quest_object_gathered(entity, index, at));
         if let Some(locked_ms) = locked_ms
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
             player
                 .strikes
                 .objects
-                .insert(index, (0, Some(now_ms.saturating_add(locked_ms))));
+                .insert(index, now_ms.saturating_add(locked_ms));
         }
-        tracing::info!(player = number, object = index, %event, "quest object broken");
-        if let Some(gatherable) = drops
+        tracing::info!(player = number, object = index, event = %object.event, "quest object broken");
+        if let Some(source) = object
+            .drops
+            .then(|| lowercase_crc32(&object.gatherable))
             .and_then(|crc| self.content.gatherables.get(crc))
             .cloned()
         {
-            let loot = self.quest_drops(number, None, &gatherable);
+            let loot = self.quest_drops(number, None, &source);
             self.give_loot(number, loot, ItemReason::GameEvent, now_ms);
         }
-        self.quest_event(number, Event::GameEvent(&event), now_ms);
+        self.quest_event(number, Event::GameEvent(&object.event), now_ms);
+        hit
+    }
+
+    /// How player `entity`'s hits name a quest object: a shot when the light attack of the
+    /// weapon in its hand is no melee attack, else a swing (Observed: retail newchar 2026-09-18,
+    /// a swing's 2071 `0x28` with a small shake, the blunderbuss pellets' `0x29` with none).
+    fn strike_of(&self, entity: Entity) -> Strike {
+        let data = &self.combat.data;
+        let hit = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref()?.main_weapon())
+            .and_then(|(item, _)| data.weapon_of_item(item))
+            .and_then(|weapon| data.stance(weapon.stance)?.attack(AttackKind::Light))
+            .map(|attack| &attack.hit);
+        match hit {
+            Some(AttackHit::Projectile { .. } | AttackHit::HitScan { .. }) => Strike::Shot,
+            Some(AttackHit::Melee { .. }) | None => Strike::Swing,
+        }
     }
 
     /// Player `entity`, standing at `at`, gathers quest object `index` whole at the server's
@@ -593,7 +671,8 @@ impl SimWorld {
         let server_ms = self.server_ms;
         let mut player = self.world.get_mut::<Player>(entity)?;
         if let Some(lock) = lock {
-            lock.list_for(&mut player, gde_ref_of(id), tag, server_ms);
+            let object = phased_gde_ref(id, level_phase(&player));
+            lock.list_for(&mut player, object, tag, server_ms);
         }
         let whole = object_gathered_whole(id, &mut player.gathers, instanced.is_none());
         player.extra_members.push(whole);
@@ -645,9 +724,11 @@ impl SimWorld {
                     .filter(|index| !player.detected.contains(index))
                     .filter_map(|index| {
                         let object = self.content.quest_objects.get(*index)?;
-                        let locked = object
-                            .id
-                            .is_some_and(|id| player.loot.opened(&gde_ref_of(id)));
+                        let locked = object.id.is_some_and(|id| {
+                            player
+                                .loot
+                                .opened(&phased_gde_ref(id, level_phase(&player)))
+                        });
                         let event = (!locked).then_some(&object.event)?;
                         quests
                             .is_some_and(|quests| {
@@ -678,11 +759,13 @@ mod tests {
 
     use nw_content::achievements::AchievementIndexes;
     use nw_content::rewards::{Reward, Rewards};
-    use nw_messages::client_input::LORE_KIND;
+    use nw_messages::ServerMessage;
+    use nw_messages::client_input::{ADD_TO_JOURNAL_KIND, LORE_KIND};
 
     use nw_content::gathering::{InstancedGathers, InstancedObject};
     use nw_content::interact_tags::{InteractTags, VariantTag};
     use nw_messages::LOOT_QUEST_OBJECT;
+    use nw_messages::entity_ids::gde_ref_of;
     use nw_world::capitals::capital_id;
 
     use super::*;
@@ -690,9 +773,20 @@ mod tests {
     use crate::player_content::{LoreNote, LoreNotes, PlayerContent};
     use crate::world::gathering::tests::with_resets;
     use crate::world::level_flow::AchievementRules;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
+    use crate::world::tests::{
+        NOW, SERVER_TIME, admit_at, connection, messages_for, world_with_spawns,
+    };
 
     const PLAYER: u64 = 4;
+
+    /// The `GdeRef` of the level object of GDE id `id` for an open-world player.
+    fn object_ref(id: u64) -> [u8; nw_messages::RAW_ID_LEN] {
+        phased_gde_ref(id, OPEN_WORLD_PHASE_ID)
+    }
+    /// `MB::GDEMetadataReplicatedState`.
+    const GDE_METADATA_CLASS: u64 = 10;
+    /// `MB::DamageReceiverComponentReplicatedState`.
+    const DAMAGE_RECEIVER_CLASS: u64 = 1528;
 
     #[test]
     fn a_gain_takes_its_size_again_from_the_rested_pool_while_it_lasts() {
@@ -734,29 +828,6 @@ mod tests {
         );
     }
 
-    /// Undying (T125): a held `BlessedXP` (`General=1.0`) doubles a character experience gain.
-    #[test]
-    fn an_experience_effect_share_raises_the_character_gain() {
-        const POINTS: u32 = 150;
-        let mut world = world_with_spawns(Vec::new());
-        world
-            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let xp = world.content.gameplay.xp.clone();
-        let base = xp.character_gain(POINTS, 0.0);
-        let doubled = xp.character_gain(POINTS, 1.0);
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        player.rested = crate::world::rested::RestedPool::default();
-        let before = player.experience;
-        gain_experience(&mut player, POINTS, &xp);
-        assert_eq!(player.experience, before + base);
-        player.effect_experience_share = 1.0;
-        let before = player.experience;
-        gain_experience(&mut player, POINTS, &xp);
-        assert_eq!(player.experience, before + doubled);
-    }
-
     /// A journal lore note of build 25810808 and its game event (2 experience points).
     const TITLE: &str = "@Weavers_Title_01_01";
     const ACHIEVEMENT: &str = "Lore_unlock_Weavers_Title_01_01";
@@ -786,6 +857,97 @@ mod tests {
             )],
             [],
         )
+    }
+
+    /// Live 2026-12-01: the group of the boat landing spawn group's capital (the point of
+    /// `Gimmick_BreakingWallsCannon` at 6766.87, 2175.18 of the open world) put a damage
+    /// receiver state on a spawner component, and each game client that came within view of it
+    /// closed in `SpawnerComponentClientFacet`.
+    #[test]
+    fn only_a_hit_object_s_capital_gets_the_card_and_damage_receiver() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+
+        const CANNON: &str = "Gimmick_BreakingWallsCannon";
+        const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
+        const NODULE_GUID: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+        const BOAT_GROUP_GUID: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+        const BOAT_GROUP_EAST_M: f32 = 10.0;
+        const INTEREST: u16 = 5;
+        let gatherables = Gatherables::build([Gatherable {
+            id: CANNON.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (0, 0),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: None,
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(CANNON_EVENT.to_owned()),
+            animation: None,
+        }]);
+        let point = |x| GatherablePoint {
+            gatherable_id: lowercase_crc32(CANNON),
+            position: [x, 0.0, 0.0],
+            ..GatherablePoint::default()
+        };
+        let capital = |guid: &str, slice: &str, x| Capital {
+            id: guid.to_owned(),
+            slice_name: slice.to_owned(),
+            position: [x, 0.0, 0.0],
+            ..Capital::default()
+        };
+        let objects = QuestObjects::build(
+            &[point(0.0), point(BOAT_GROUP_EAST_M)],
+            &gatherables,
+            &DetectionSpheres::default(),
+            &std::collections::HashSet::from([CANNON_EVENT.to_lowercase()]),
+            &[
+                capital(NODULE_GUID, "slices/IO_Custom_MSQ_CorruptedNodule_A", 0.0),
+                capital(
+                    BOAT_GROUP_GUID,
+                    "WorldEvents/Universal/BoatLanding/POI/Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master",
+                    BOAT_GROUP_EAST_M,
+                ),
+            ],
+        );
+        let slot = Slot {
+            interest: INTEREST,
+            new: true,
+        };
+        let nodule = group(
+            &objects,
+            QUEST_OBJECT_ENTITY_BASE,
+            slot,
+            OPEN_WORLD_PHASE_ID,
+        )
+        .expect("the nodule's group");
+        let members: Vec<(u64, u64)> = nodule
+            .members
+            .iter()
+            .map(|member| (member.component, member.state.type_index()))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (CARD_COMPONENT, GDE_METADATA_CLASS),
+                (OBJECT_DAMAGE_RECEIVER_COMPONENT, DAMAGE_RECEIVER_CLASS)
+            ]
+        );
+        assert!(
+            objects.get(1).is_some_and(|object| object.id.is_some()),
+            "the spawn group's capital is known"
+        );
+        assert_eq!(
+            group(
+                &objects,
+                QUEST_OBJECT_ENTITY_BASE + 1,
+                slot,
+                OPEN_WORLD_PHASE_ID
+            ),
+            None,
+            "a spawn group's capital gets no group"
+        );
     }
 
     #[test]
@@ -876,6 +1038,7 @@ mod tests {
             &DetectionSpheres::default(),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
+            &HashMap::new(),
             &[capital],
         );
         let mut content = PlayerContent {
@@ -893,8 +1056,8 @@ mod tests {
         with_resets(&mut content);
         world.content = Arc::new(content);
         world.start_quest(PLAYER, QUEST, NOW).expect("accepted");
-        world.strike_quest_objects(entity, Strike::Swing, SWING_REACH_M, NOW);
-        let tablet = gde_ref_of(capital_id(TABLET_GUID).expect("guid"));
+        world.quest_object_hit(entity, PLAYER, QUEST_OBJECT_ENTITY_BASE, NOW);
+        let tablet = object_ref(capital_id(TABLET_GUID).expect("guid"));
         let mut player = world.world.get_mut::<Player>(entity).expect("player");
         let entry = player.loot.listed(&tablet).expect("the break's lock");
         assert_eq!(
@@ -933,6 +1096,143 @@ mod tests {
                 .first()
                 .is_some_and(|quest| quest.run.is_done(STEP)),
             "the step is done"
+        );
+    }
+
+    #[test]
+    fn a_hit_breaks_a_damageable_object_whose_tag_an_active_task_names() {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+
+        use crate::objectives::{TaskBook, TaskRow, counted_game_events, quest_drop_sources};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        // Build 25810808 `99A_MSQ_01_LearnSoulwardens`, cut to the first plaque: the fake vines'
+        // only task is a hidden `TaskTriggerArea` that names their tag; no task counts their game
+        // event. Retail 100.999 s: the hit put them in the loot tracker with that tag.
+        const QUEST: &str = "99A_MSQ_01_LearnSoulwardens";
+        const ROOT: &str = "99A_MSQ_01_01B_container_Plaque_01_Vines_optional";
+        const DUMMY_TASK: &str = "99A_MSQ_01_01B_vines_Hidden_Optional_Interact";
+        const DUMMY_VOLUME: &str = "TriggerVol_MSQ_DummyTask";
+        const ACTUAL_TASK: &str = "99A_MSQ_01_01B_vines_Interact";
+        const ACTUAL_EVENT: &str = "99A_MSQ_01_01_Vine_Actual_Interact";
+        const VINES: &str = "99A_MSQ_01_01_Vines_Fake";
+        const VINES_EVENT: &str = "99A_MSQ_01_01_Vines_Fake_Interact";
+        const VINES_TAG: &str = "IO_99A_MSQ_01_01_Vines_Fake";
+        const VINES_GUID: &str = "0b71b7eb-2ff8-a6af-ee73-a96ac4ccb5a5";
+        const RESPAWN_MS: u64 = 200_000;
+        const GATHER_MS: u64 = 1_000;
+        let rows = vec![
+            TaskRow {
+                task_id: ROOT.to_owned(),
+                kind: "PartialTaskContainer".to_owned(),
+                sub_tasks: vec![ACTUAL_TASK.to_owned(), DUMMY_TASK.to_owned()],
+                ..TaskRow::default()
+            },
+            TaskRow {
+                task_id: ACTUAL_TASK.to_owned(),
+                kind: "TaskGameEvent".to_owned(),
+                item_name: Some(ACTUAL_EVENT.to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            },
+            TaskRow {
+                task_id: DUMMY_TASK.to_owned(),
+                kind: "TaskTriggerArea".to_owned(),
+                target_tag: Some(DUMMY_VOLUME.to_owned()),
+                interact_tag: Some(VINES_TAG.to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            },
+        ];
+        let gatherables = Gatherables::build([Gatherable {
+            id: VINES.to_owned(),
+            gather_ms: GATHER_MS,
+            respawn_ms: (RESPAWN_MS, RESPAWN_MS),
+            loot_table: None,
+            loot_container: true,
+            tradeskill: Some("None".to_owned()),
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(VINES_EVENT.to_owned()),
+            animation: None,
+        }]);
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let quest_tags = HashMap::from([(VINES.to_lowercase(), vec![VINES_TAG.to_owned()])]);
+        let quest_objects = QuestObjects::with_drops(
+            &[GatherablePoint {
+                gatherable_id: lowercase_crc32(VINES),
+                position: [at.x, at.y, at.z],
+                ..GatherablePoint::default()
+            }],
+            &gatherables,
+            &DetectionSpheres::default(),
+            &counted_game_events(&rows),
+            &quest_drop_sources(&rows),
+            &quest_tags,
+            &[Capital {
+                id: VINES_GUID.to_owned(),
+                slice_name: "WorldEvent_Object_MSQ_0008_ObscuringVine_Fake".to_owned(),
+                position: [at.x, at.y, at.z],
+                ..Capital::default()
+            }],
+        );
+        let mut content = PlayerContent {
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: ROOT.to_owned(),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(rows),
+            ),
+            gatherables,
+            quest_objects,
+            instanced_gathers: quest_instanced(VINES_GUID),
+            interact_tags: InteractTags::build(&HashMap::new(), [], []).with_gatherables([(
+                lowercase_crc32(VINES),
+                VariantTag {
+                    tag: VINES_TAG.to_owned(),
+                    only_on_quest: true,
+                },
+            )]),
+            ..(*world.content).clone()
+        };
+        with_resets(&mut content);
+        world.content = Arc::new(content);
+        let vines = object_ref(capital_id(VINES_GUID).expect("guid"));
+        let looted = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .loot
+                .listed(&vines)
+                .map(|entry| entry.interact_tag)
+        };
+        world.quest_object_hit(entity, PLAYER, QUEST_OBJECT_ENTITY_BASE, NOW);
+        assert_eq!(looted(&world), None, "no quest names their tag");
+        world.start_quest(PLAYER, QUEST, NOW).expect("accepted");
+        world.quest_object_hit(entity, PLAYER, QUEST_OBJECT_ENTITY_BASE, NOW);
+        assert_eq!(
+            looted(&world),
+            Some(lowercase_crc32(VINES_TAG)),
+            "the active hidden task names their tag"
+        );
+        assert!(
+            world
+                .quests_of_player(PLAYER)
+                .first()
+                .is_some_and(|quest| !quest.run.is_done(ACTUAL_TASK)),
+            "the broken fake vines are not the plaque's vines"
         );
     }
 
@@ -1109,7 +1409,7 @@ mod tests {
             .get::<Body>(entity)
             .map(|body| body.motion.position())
             .expect("body");
-        let entry = player.loot.listed(&gde_ref_of(coffin)).expect("its lock");
+        let entry = player.loot.listed(&object_ref(coffin)).expect("its lock");
         assert_eq!(
             (entry.kind, entry.interact_tag),
             (LOOT_QUEST_OBJECT, lowercase_crc32(COFFIN_TAG))
@@ -1142,7 +1442,7 @@ mod tests {
         };
         assert!(player.loot.due(far, SERVER_TIME + 1, None, 2).is_some());
         assert!(
-            player.loot.listed(&gde_ref_of(coffin)).is_none(),
+            player.loot.listed(&object_ref(coffin)).is_none(),
             "beyond 100 m: off the list"
         );
     }
@@ -1162,7 +1462,7 @@ mod tests {
         detect_at(&mut world, entity, inside, NOW);
         assert_eq!(whole_gathers_of(&world, entity, coffin), [(3, 2)]);
         let player = world.world.get::<Player>(entity).expect("player");
-        assert!(!player.loot.opened(&gde_ref_of(coffin)), "no lock");
+        assert!(!player.loot.opened(&object_ref(coffin)), "no lock");
         detect_at(&mut world, entity, away, NOW + 1);
         detect_at(&mut world, entity, inside, NOW + 2);
         assert_eq!(whole_gathers_of(&world, entity, coffin), [(3, 2), (6, 4)]);
@@ -1264,5 +1564,349 @@ mod tests {
             after_first,
             "a note read again gives nothing more"
         );
+    }
+
+    #[test]
+    fn a_note_added_to_the_journal_counts_as_a_read_and_gives_its_experience() {
+        let (mut world, entity, request) = lore_reader(LoreNote::of(LORE_ID, TITLE, None));
+        let added = InteractionRequest {
+            kind: ADD_TO_JOURNAL_KIND,
+            ..request
+        };
+        world.interact(&connection(PLAYER), added, TITLE.as_bytes(), NOW);
+        let answers = messages_for(&world.take_messages(), &connection(PLAYER));
+        assert!(
+            answers.iter().any(|message| matches!(message,
+                ServerMessage::InteractionValidated(answer)
+                    if answer.kind == ADD_TO_JOURNAL_KIND
+                        && answer.status == 1
+                        && answer.name == TITLE.as_bytes())),
+            "{answers:?}"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            player
+                .flow
+                .has_achievement(&world.achievement_rules, ACHIEVEMENT)
+        );
+        assert!(player.experience > 0, "its game event's experience");
+    }
+
+    /// A made-up corruption growth for the growth tests: its quest waits for one of its game
+    /// events; its capital is a growth slice, instanced as the four of `12_survivors`.
+    const GROWTH_QUEST: &str = "q_growths";
+    const GROWTH_ROOT: &str = "t_growths_root";
+    const GROWTH_TASK: &str = "t_growths";
+    const GROWTH: &str = "test_growth";
+    const GROWTH_EVENT: &str = "test_growth_interact";
+    const GROWTH_GUID: &str = "11112222-3333-4444-5555-666677778888";
+    const GROWTH_SLICE: &str = "slices/IO_Custom_MSQ_CorruptedNodule_A";
+    const GROWTH_RESPAWN_MS: u64 = 200_000;
+    /// A bow's reach from the growth: beyond every swing, within the view radius.
+    const SHOT_RANGE_M: f32 = 30.0;
+    /// The longest range of the test shots.
+    const SHOT_REACH_M: f32 = 60.0;
+    /// Any row: a quest object takes a hit of every row.
+    const SHOT_ROW: &str = "test_shot";
+    /// The phase of the test's growth card (retail newchar 2026-09-18: area 9011's).
+    const RETAIL_PHASE: u64 = 0xc5af_9466_6ad2_7005;
+
+    /// A world whose player is on the growth quest, the growth `north_m` north of it; the
+    /// player's entity, its place and the growth's GDE id.
+    fn growth_world(north_m: f32) -> (SimWorld, Entity, Position, u64) {
+        use nw_content::gathering::{DetectionSpheres, Gatherable, Gatherables};
+        use nw_world::records::{Capital, GatherablePoint};
+
+        use crate::objectives::{TaskBook, TaskRow, counted_game_events};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        let rows = vec![
+            TaskRow {
+                task_id: GROWTH_ROOT.to_owned(),
+                kind: "SimpleTaskContainer".to_owned(),
+                sub_tasks: vec![GROWTH_TASK.to_owned()],
+                ..TaskRow::default()
+            },
+            TaskRow {
+                task_id: GROWTH_TASK.to_owned(),
+                kind: "TaskGameEvent".to_owned(),
+                kill_enemy_type: Some(GROWTH_EVENT.to_owned()),
+                target_qty: Some(1),
+                ..TaskRow::default()
+            },
+        ];
+        let gatherables = Gatherables::build([Gatherable {
+            id: GROWTH.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (GROWTH_RESPAWN_MS, GROWTH_RESPAWN_MS),
+            loot_table: None,
+            loot_container: false,
+            tradeskill: None,
+            tool_required: false,
+            by_hand: true,
+            game_event: Some(GROWTH_EVENT.to_owned()),
+            animation: None,
+        }]);
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let growth_at = [at.x, at.y + north_m, at.z];
+        let quest_objects = QuestObjects::build(
+            &[GatherablePoint {
+                gatherable_id: lowercase_crc32(GROWTH),
+                position: growth_at,
+                ..GatherablePoint::default()
+            }],
+            &gatherables,
+            &DetectionSpheres::default(),
+            &counted_game_events(&rows),
+            &[Capital {
+                id: GROWTH_GUID.to_owned(),
+                slice_name: GROWTH_SLICE.to_owned(),
+                position: growth_at,
+                ..Capital::default()
+            }],
+        );
+        let mut content = PlayerContent {
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: GROWTH_QUEST.to_owned(),
+                    root: GROWTH_ROOT.to_owned(),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(rows),
+            ),
+            gatherables,
+            quest_objects,
+            instanced_gathers: quest_instanced(GROWTH_GUID),
+            ..(*world.content).clone()
+        };
+        with_resets(&mut content);
+        world.content = Arc::new(content);
+        world
+            .start_quest(PLAYER, GROWTH_QUEST, NOW)
+            .expect("accepted");
+        let id = capital_id(GROWTH_GUID).expect("guid");
+        (world, entity, at, id)
+    }
+
+    /// A hit scan of [`SHOT_REACH_M`] from the player of `world` straight north at `NOW`, landed:
+    /// the results of the flights that got there.
+    fn shoot_north(world: &mut SimWorld, entity: Entity, from: Position) -> Vec<bool> {
+        use crate::world::projectile::{AimLine, Shot, ShotHit};
+        let places = world.attack_places(entity);
+        let north = AimLine {
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        world.cast(
+            &connection(PLAYER),
+            (Shot::hit_scan(SHOT_REACH_M), ShotHit::plain(SHOT_ROW)),
+            (from, north),
+            &places,
+            NOW,
+        );
+        world
+            .projectile_flights_due(NOW)
+            .iter()
+            .map(|result| matches!(result, Ok(AttackOutcome::Hit { .. })))
+            .collect()
+    }
+
+    /// Whether the player of `world` finished the growth task.
+    fn growth_counted(world: &SimWorld) -> bool {
+        world
+            .quests_of_player(PLAYER)
+            .first()
+            .is_some_and(|quest| quest.run.is_done(GROWTH_TASK))
+    }
+
+    /// Owner order 2026-12-18: a growth takes a hit from a weapon's real range. Retail broke
+    /// growths with blunderbuss pellets from 10.9 m and swings from 3.97 to 6.24 m; before,
+    /// the server broke one only within 4 m of a swing's key press or by a spread shot, and a
+    /// bow's or a musket's shot never met it.
+    #[test]
+    fn a_shot_from_thirty_metres_breaks_a_growth_and_counts_it() {
+        let (mut world, entity, from, id) = growth_world(SHOT_RANGE_M);
+        let number = quest_object_number(0);
+        assert_eq!(
+            world
+                .attack_places(entity)
+                .iter()
+                .find(|(place, _, _)| *place == number),
+            Some(&(
+                number,
+                Position {
+                    y: from.y + SHOT_RANGE_M,
+                    ..from
+                },
+                QUEST_OBJECT_BODY
+            )),
+            "every attack meets the growth's body"
+        );
+        assert_eq!(shoot_north(&mut world, entity, from), [true]);
+        assert!(growth_counted(&world), "the quest counts the break");
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            player.loot.listed(&object_ref(id)).is_some(),
+            "the break's lock names the growth in the player's phase"
+        );
+        assert!(
+            player.loot.listed(&gde_ref_of(id)).is_none(),
+            "not in the zero phase the client's growth is not in"
+        );
+    }
+
+    /// A growth's level solids stand around its point, wider than its body in places: a shot
+    /// that stops on one hits the growth.
+    #[test]
+    fn a_shot_that_stops_on_a_growth_s_own_solid_breaks_it() {
+        /// A level whose only solid is a wall of the growth's entity across the shot's way.
+        struct GrowthSolid {
+            wall_y: f32,
+            entity: u64,
+        }
+        impl nw_sim_core::Ground for GrowthSolid {
+            fn height_at(&self, _x: f32, _y: f32) -> Option<f32> {
+                None
+            }
+
+            fn first_solid(&self, from: Position, to: Position) -> Option<(Position, Option<u64>)> {
+                let rise = to.y - from.y;
+                if rise.abs() <= f32::EPSILON || (from.y - self.wall_y) * (to.y - self.wall_y) > 0.0
+                {
+                    return None;
+                }
+                let share = (self.wall_y - from.y) / rise;
+                let at = Position {
+                    x: from.x + (to.x - from.x) * share,
+                    y: self.wall_y,
+                    z: from.z + (to.z - from.z) * share,
+                };
+                Some((at, Some(self.entity)))
+            }
+        }
+        /// The solid stands this far before the growth's body.
+        const SOLID_BEFORE_BODY_M: f32 = 0.3;
+        let (mut world, entity, from, id) = growth_world(SHOT_RANGE_M);
+        world.ground = Arc::new(GrowthSolid {
+            wall_y: from.y + SHOT_RANGE_M - QUEST_OBJECT_BODY.radius_m - SOLID_BEFORE_BODY_M,
+            entity: id,
+        });
+        assert_eq!(
+            world.quest_object_of_solid(entity, id),
+            Some(quest_object_number(0))
+        );
+        assert_eq!(shoot_north(&mut world, entity, from), [true]);
+        assert!(growth_counted(&world));
+    }
+
+    /// Retail newchar 2026-09-18 1043.623 s and 1044.381 s: the second swing at a growth broken
+    /// 0.76 s before got its 2071 and 2724 too, and the growth stayed broken.
+    #[test]
+    fn a_broken_growth_takes_hits_and_does_not_break_again() {
+        let (mut world, entity, _, id) = growth_world(SHOT_RANGE_M);
+        let number = quest_object_number(0);
+        let hit = |world: &mut SimWorld| world.quest_object_hit(entity, PLAYER, number, NOW);
+        assert!(matches!(
+            hit(&mut world),
+            Some(Ok(AttackOutcome::Hit { .. }))
+        ));
+        world.combat_messages.clear();
+        assert!(matches!(
+            hit(&mut world),
+            Some(Ok(AttackOutcome::Hit { .. }))
+        ));
+        let sent = messages_for(&world.combat_messages, &connection(PLAYER));
+        assert!(
+            sent.iter().any(|message| matches!(message,
+                ServerMessage::DamageDealt(dealt)
+                    if dealt.u64_c == id && dealt.raw_16 == object_ref(id))),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|message| matches!(message, ServerMessage::GatheringInterrupted(_))),
+            "{sent:?}"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        let whole_gathers = player
+            .extra_members
+            .iter()
+            .filter(|member| matches!(member.state, MemberState::Gathering(_)))
+            .count();
+        assert_eq!(whole_gathers, 1, "one whole gather, at the break");
+    }
+
+    /// Retail: a level entity's card names it with its sector's phase (newchar 2026-09-18: the
+    /// phasing update at 448.373 s and the growth cards at 990.962 s).
+    #[test]
+    fn a_growth_s_card_names_it_in_the_player_s_phase() {
+        let (world, _, _, id) = growth_world(SHOT_RANGE_M);
+        let slot = Slot {
+            interest: 1,
+            new: true,
+        };
+        let card = group(
+            &world.content.quest_objects,
+            quest_object_number(0),
+            slot,
+            RETAIL_PHASE,
+        )
+        .expect("the growth's group")
+        .members
+        .into_iter()
+        .find_map(|member| match member.state {
+            MemberState::GdeMetadata(card) => card.gde_ref,
+            _ => None,
+        });
+        assert_eq!(card, Some(phased_gde_ref(id, RETAIL_PHASE)));
+    }
+
+    /// A growth no quest of the player wants is no target.
+    #[test]
+    fn a_growth_without_its_quest_is_no_target() {
+        let (mut world, entity, _, _) = growth_world(SHOT_RANGE_M);
+        world.quests.clear();
+        let number = quest_object_number(0);
+        assert!(
+            !world
+                .attack_places(entity)
+                .iter()
+                .any(|(place, _, _)| *place == number)
+        );
+        assert_eq!(
+            world.quest_object_hit(entity, PLAYER, number, NOW),
+            Some(Err(AttackRefusal::UnknownTarget))
+        );
+    }
+
+    /// Undying (T125): a held `BlessedXP` (`General=1.0`) doubles a character experience gain.
+    #[test]
+    fn an_experience_effect_share_raises_the_character_gain() {
+        const POINTS: u32 = 150;
+        let mut world = world_with_spawns(Vec::new());
+        world
+            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
+            .expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let xp = world.content.gameplay.xp.clone();
+        let base = xp.character_gain(POINTS, 0.0);
+        let doubled = xp.character_gain(POINTS, 1.0);
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.rested = crate::world::rested::RestedPool::default();
+        let before = player.experience;
+        gain_experience(&mut player, POINTS, &xp);
+        assert_eq!(player.experience, before + base);
+        player.effect_experience_share = 1.0;
+        let before = player.experience;
+        gain_experience(&mut player, POINTS, &xp);
+        assert_eq!(player.experience, before + doubled);
     }
 }

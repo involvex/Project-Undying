@@ -58,7 +58,7 @@ pub(crate) type FieldSpec = (&'static str, FieldValue, bool);
 /// Behaviour names in files.
 pub(crate) const BEHAVIOURS: [&str; 4] = ["wander", "guard", "patrol", "idle"];
 /// Path mode names in files.
-pub(crate) const PATH_MODES: [&str; 3] = ["loop", "back_and_forth", "once"];
+pub(crate) const PATH_MODES: [&str; 4] = ["loop", "back_and_forth", "once", "random"];
 
 /// The fields of a point or own kind.
 pub(crate) fn record_fields(kind: Kind) -> &'static [FieldSpec] {
@@ -540,6 +540,9 @@ mod tests {
         );
     }
 
+    // `LT_A.toml` and `lt_a.toml` are distinct ids only on a case-sensitive filesystem; on
+    // Windows they name the same file, so no DuplicateId is reported. Unix-only check.
+    #[cfg(unix)]
     #[test]
     fn ids_that_differ_only_in_case_are_one_id() {
         let errors = problems(&[

@@ -68,6 +68,34 @@ const NS_PER_MS: u64 = 1_000_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 /// `m_singlePlayerInstanceState` after a trial ended (retail: 0 in the state after every exit).
 const SINGLE_PLAYER_ENDED: u8 = 0;
+/// Seconds from a trial's activation to the `m_singlePlayerDungeonTime` its client gets: the
+/// time is the end of the wait for the 946, not the activation. Observed: 59.90 to 59.98 s after
+/// the 6776 `Success` in each of the 76 retail trial entries of 85 `Success` answers in 78
+/// ledgers (sweep 2026-12-18; each ledger's clock set by the server's `enterSoloTrialCooldownTime`
+/// at its 946), and the same time in the state inside the trial. Live 2026-12-18
+/// (`QuestGawain`, on the build with the queued early `Success`): our time was the activation
+/// itself, and the client sent no 946 (Inferred: it saw the wait as over).
+const SOLO_TRIAL_ENTRY_WAIT_SECONDS: u64 = 60;
+
+/// How long an activation waits for the director before its client gets the 6776 `Success`
+/// (Observed: retail answered a 5037 with its 6776 in 39 to 124 ms, median 46 ms, in every
+/// ledger; the move after the 946 then took up to 15.1 s with no cancel, one run 61.592 s to
+/// 76.738 s). Live 2026-12-08: our 6776 waited 5.7 s for a cold instance sim, and the client
+/// cancelled the entry before its 946. The queued arena state goes with it
+/// ([`ArenaPlayer::state`]).
+const DIRECTOR_ANSWER_WAIT_MS: u64 = 124;
+
+/// An activation that waits for the director's answer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DirectorWait {
+    /// When it went to the director (sim ms).
+    since_ms: u64,
+    /// The Unix ns at which its client got the 6776 `Success` before the director answered
+    /// (the activation's time); `None` before.
+    answered_ns: Option<u64>,
+    /// Its 946 came before the director answered: the player goes in at the grant.
+    enter: bool,
+}
 
 /// An instance the director gave the player: it enters it at its 946.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +104,8 @@ pub(super) struct Reservation {
     sim: SimSlot,
     phase: u64,
     crc: u32,
-    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime`).
+    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime` less
+    /// [`SOLO_TRIAL_ENTRY_WAIT_SECONDS`]).
     activated_ns: u64,
     /// The mutation difficulty asked for; `None` for a normal run.
     mutation_difficulty: Option<u8>,
@@ -112,7 +141,7 @@ pub(super) struct ArenaPlayer {
     /// The mutation difficulty its last activation asked for; `None` for a normal run.
     difficulty: Option<u8>,
     /// A request waits for the director.
-    waiting: bool,
+    waiting: Option<DirectorWait>,
     /// The instance it may enter.
     reservation: Option<Reservation>,
     /// The move into or out of an instance that waits for its handoff.
@@ -203,7 +232,7 @@ impl ArenaPlayer {
     pub(super) fn queued_game_mode(&self) -> Option<u32> {
         match &self.reservation {
             Some(reservation) => Some(reservation.crc),
-            None if self.waiting => self.selected,
+            None if self.waiting.is_some() => self.selected,
             None => None,
         }
     }
@@ -248,11 +277,14 @@ impl ArenaPlayer {
         let solo = mode.is_some_and(|mode| mode.kind == InstanceKind::SoloTrial);
         // Retail: `isInArena` from the 946 on, cleared at the 926 before the level change.
         let in_arena = record.stay.is_some() && !self.exiting;
-        let queued = self.reservation.is_some() && record.stay.is_none();
+        // An early `Success` ([`DIRECTOR_ANSWER_WAIT_MS`]) is queued too: live 2026-12-15, the
+        // client got a `Success` with no queued state, cancelled, and sent no 946.
         let trial_time = self
             .reservation
             .as_ref()
-            .map(|reservation| reservation.activated_ns);
+            .map(|reservation| reservation.activated_ns)
+            .or_else(|| self.waiting.and_then(|wait| wait.answered_ns));
+        let queued = trial_time.is_some() && record.stay.is_none();
         let single_player_state = if !solo {
             None
         } else if record.stay.is_some() {
@@ -282,9 +314,15 @@ impl ArenaPlayer {
             mutation_award: record.mutation_award.then_some(true),
             single_player_state,
             single_player_time_ns: single_player_state
-                .and(trial_time.or(record.stay.as_ref().map(|stay| stay.activated_ns))),
+                .and(trial_time.or(record.stay.as_ref().map(|stay| stay.activated_ns)))
+                .map(Self::entry_deadline_ns),
             game_mode_index: single_player_state.and(mode.map(|mode| mode.game_mode_index)),
         }
+    }
+
+    /// The `m_singlePlayerDungeonTime` of a trial activated at Unix ns `activated_ns`.
+    const fn entry_deadline_ns(activated_ns: u64) -> u64 {
+        activated_ns.saturating_add(SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
     }
 
     /// The change its client should get now: the children that moved since the last state, or
@@ -601,14 +639,22 @@ impl SimWorld {
             }
             ArenaClientMsg::RequestRemoteEnterDungeon { flag, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity)
-                    && !player.arena.waiting
+                    && player.arena.waiting.is_none()
                     && player.arena.reservation.is_none()
                 {
                     player.arena.difficulty = difficulty_of_request(flag);
                 }
                 self.activate(entity, true);
             }
-            ArenaClientMsg::TeleportIntoDungeon { .. } => self.teleport_in(entity, now_ms),
+            ArenaClientMsg::TeleportIntoDungeon { .. } => {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    && let Some(wait) = &mut player.arena.waiting
+                {
+                    wait.enter = true;
+                    return;
+                }
+                self.teleport_in(entity, now_ms);
+            }
             ArenaClientMsg::ForfeitArena { .. } => self.exit_instance(entity),
         }
     }
@@ -786,7 +832,7 @@ impl SimWorld {
             }
             self.activate(entity, false);
             if let Some(mut player) = self.world.get_mut::<Player>(entity)
-                && !player.arena.waiting
+                && player.arena.waiting.is_none()
             {
                 player.arena.group_finder_start = false;
             }
@@ -889,7 +935,7 @@ impl SimWorld {
             return Vec::new();
         };
         let arena = &player.arena;
-        if arena.waiting || arena.reservation.is_some() || arena.record.stay.is_some() {
+        if arena.waiting.is_some() || arena.reservation.is_some() || arena.record.stay.is_some() {
             return vec![GM_EXPEDITION_QUEUED.to_owned()];
         }
         let id = found.id.clone();
@@ -900,7 +946,7 @@ impl SimWorld {
         }
         self.activate(entity, false);
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && !player.arena.waiting
+            && player.arena.waiting.is_none()
         {
             player.arena.gm_expedition = false;
             return vec![format!(
@@ -1001,7 +1047,7 @@ impl SimWorld {
             return;
         };
         // The 5037 that comes with the 946 finds the instance given.
-        if player.arena.waiting || player.arena.reservation.is_some() {
+        if player.arena.waiting.is_some() || player.arena.reservation.is_some() {
             return;
         }
         // Undying: inside an instance the entry is refused, not left unanswered (T329; Inferred:
@@ -1049,8 +1095,12 @@ impl SimWorld {
             self.answer_activation(entity, number, refusal);
             return;
         }
+        let since_ms = self.last_now_ms;
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.arena.waiting = true;
+            player.arena.waiting = Some(DirectorWait {
+                since_ms,
+                ..DirectorWait::default()
+            });
         }
         self.instance_requests.push((
             connection,
@@ -1079,6 +1129,33 @@ impl SimWorld {
         self.send_to(entity, &[answer]);
     }
 
+    /// The activations that waited [`DIRECTOR_ANSWER_WAIT_MS`] for the director at `now_ms`: their
+    /// clients get the 6776 `Success` and the queued arena state now, as retail's, and the
+    /// player goes in when the director grants the instance ([`SimWorld::instance_reply`]).
+    pub(super) fn answer_slow_activations(&mut self, now_ms: u64) {
+        let answered_ns = unix_ns(self.server_ms);
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        let mut slow = Vec::new();
+        for (entity, mut player) in query.iter_mut(&mut self.world) {
+            let number = player.number;
+            if player.arena.group_finder_start {
+                continue;
+            }
+            if let Some(wait) = &mut player.arena.waiting
+                && wait.answered_ns.is_none()
+                && now_ms.saturating_sub(wait.since_ms) >= DIRECTOR_ANSWER_WAIT_MS
+            {
+                wait.answered_ns = Some(answered_ns);
+                player.arena.touched = true;
+                slow.push((entity, number));
+            }
+        }
+        for (entity, number) in slow {
+            self.answer_activation(entity, number, ActivateResponse::Success);
+            self.push_arena_change(entity);
+        }
+    }
+
     /// The requests for the director since the last call.
     pub fn take_instance_requests(&mut self) -> Vec<(ConnectionRef, InstanceRequest)> {
         std::mem::take(&mut self.instance_requests)
@@ -1098,7 +1175,7 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        player.arena.waiting = false;
+        let wait = player.arena.waiting.take();
         let quiet = std::mem::take(&mut player.arena.group_finder_start);
         let gm_expedition = std::mem::take(&mut player.arena.gm_expedition);
         let number = player.number;
@@ -1121,7 +1198,8 @@ impl SimWorld {
                     sim,
                     phase,
                     crc,
-                    activated_ns,
+                    // The time its client got with an early `Success` stays.
+                    activated_ns: wait.and_then(|wait| wait.answered_ns).unwrap_or(activated_ns),
                     mutation_difficulty,
                     arena: None,
                 };
@@ -1146,11 +1224,18 @@ impl SimWorld {
             }
         };
         // Retail sent a Group Finder member no 6776 (module doc of `group_finder_started`).
-        if !(quiet && response == ActivateResponse::Success) {
+        // A client that already got its `Success` early gets no second one.
+        let early = wait.is_some_and(|wait| wait.answered_ns.is_some());
+        if !(quiet && response == ActivateResponse::Success)
+            && !(early && response == ActivateResponse::Success)
+        {
             self.answer_activation(entity, number, response);
         }
         self.push_arena_change(entity);
-        if gm_expedition {
+        if wait.is_some_and(|wait| wait.enter) && response == ActivateResponse::Success {
+            let now_ms = self.last_now_ms;
+            self.teleport_in(entity, now_ms);
+        } else if gm_expedition {
             self.gm_expedition_reply(entity, connection, granted, refusal);
         } else if let Some((instance, members)) = granted
             && self.enters_at_once(entity)
@@ -1577,7 +1662,10 @@ impl SimWorld {
         let mode = match (&player.arena.reservation, &player.arena.record.stay) {
             (_, Some(stay)) => content.instances.by_id(&stay.game_mode),
             (Some(reservation), None) => content.instances.by_crc(reservation.crc),
-            (None, None) => None,
+            (None, None) => player
+                .arena
+                .queued_game_mode()
+                .and_then(|crc| content.instances.by_crc(crc)),
         };
         let Some(change) = player.arena.change(mode) else {
             return;
@@ -2066,7 +2154,10 @@ pub(super) mod tests {
             Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
         );
         assert_eq!(queued.game_mode_index, Some(48));
-        assert_eq!(queued.single_player_time_ns, Some(NOW_NS));
+        assert_eq!(
+            queued.single_player_time_ns,
+            Some(NOW_NS + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+        );
         // Inside: in arena, not queued, state 4.
         arena.record.stay = Some(InstanceStay {
             instance: Uuid::from_u128(7),
@@ -2195,6 +2286,20 @@ pub(super) mod tests {
     }
 
     const PLAYER: u64 = 41;
+
+    /// A game master's instance exit (the admin page) takes the player out as its own exit does.
+    #[test]
+    fn an_admin_exit_takes_the_player_out_of_its_instance() {
+        trial_round_trip(|inside, _, _| {
+            assert_eq!(
+                inside.admin_action(
+                    &nw_bus::AdminAction::ExitInstance { entity: PLAYER },
+                    crate::world::tests::NOW,
+                ),
+                nw_bus::AdminReply::Done
+            );
+        });
+    }
 
     #[test]
     fn a_player_goes_into_a_solo_trial_and_back_by_the_handoff_path() {
@@ -2935,5 +3040,336 @@ pub(super) mod tests {
         let woken = crate::world::tests::tick(&mut inside, NOW + 2_000);
         assert!(!inside.instance_run.as_ref().expect("run").asleep);
         assert!(woken.parts.gameplay > 0.0);
+    }
+
+    /// The arena state the client of `PLAYER` has.
+    fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        open.world
+            .get::<Player>(entity)
+            .expect("player")
+            .arena
+            .shown
+            .clone()
+            .expect("shown")
+    }
+
+    /// Queues `PLAYER` for the test trial and grants `instance`.
+    fn queue_trial(open: &mut SimWorld, opened: bool) -> u64 {
+        use crate::world::tests::{NOW, connection, join};
+        let header = SimWorld::arena_header(PLAYER);
+        let mode = trial();
+        open.content = content();
+        join(open, PLAYER, ENTRY_X);
+        crate::world::tests::tick(open, NOW);
+        let who = connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteInteract {
+                header,
+                game_mode: mode.crc,
+            },
+            NOW,
+        );
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
+            NOW,
+        );
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &who,
+            Ok(InstanceReply::Granted {
+                instance: Uuid::from_u128(7),
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened,
+            }),
+        );
+        activation_ns
+    }
+
+    /// Retail order at the door (all 76 retail trial entries): the queued state carries a time
+    /// 60 s after the activation, then the 946; the state inside keeps that time. Live
+    /// 2026-12-18: the time was the activation itself, and no 946 came.
+    #[test]
+    fn the_queued_trial_time_ends_the_wait_for_the_946_a_minute_after_the_activation() {
+        use crate::world::tests::{NOW, connection, world_with_spawns};
+
+        let mut open = world_with_spawns(Vec::new());
+        let activation_ns = queue_trial(&mut open, true);
+        let header = SimWorld::arena_header(PLAYER);
+        let who = connection(PLAYER);
+        let deadline_ns = activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND;
+        crate::world::tests::tick(&mut open, NOW + 1);
+        let queued = shown_arena(&mut open);
+        assert_eq!(queued.queued, Some(true));
+        assert_eq!(
+            queued.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
+        );
+        assert_eq!(queued.game_mode_index, Some(TRIAL_INDEX));
+        assert_eq!(queued.single_player_time_ns, Some(deadline_ns));
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let inside = shown_arena(&mut open);
+        assert_eq!(
+            inside.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ENTERED)
+        );
+        assert_eq!(inside.single_player_time_ns, Some(deadline_ns));
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
+    /// A player who logged out and back in at the door asks again for the trial it is already a
+    /// member of. The director gives back the open instance (`opened` false); the queued state
+    /// waits 60 s from this activation, and the 946 enters.
+    #[test]
+    fn after_a_relog_the_open_trial_queues_again_with_the_full_wait_and_the_946_enters() {
+        use crate::world::tests::{NOW, connection, world_with_spawns};
+
+        let mut open = world_with_spawns(Vec::new());
+        let activation_ns = queue_trial(&mut open, false);
+        crate::world::tests::tick(&mut open, NOW + 1);
+        assert_eq!(
+            shown_arena(&mut open).single_player_time_ns,
+            Some(activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+        );
+        let header = SimWorld::arena_header(PLAYER);
+        let who = connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
+    /// Discord report 1582794184916738188 item 1: an instance sim whose game mode has gates but
+    /// no level script starts the gates once, not again on every tick.
+    #[test]
+    fn a_game_mode_without_a_script_starts_its_gates_once() {
+        use crate::config::TICK_MS;
+        use crate::world::tests::NOW;
+
+        let mode = trial();
+        let mut gate_level = super::super::gates::tests::level();
+        gate_level.game_modes = vec![mode.id.clone()];
+        let content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([trial()]),
+            dungeon_gates: nw_content::dungeon_gates::DungeonGates::new(
+                String::new(),
+                vec![gate_level],
+                std::collections::BTreeMap::new(),
+            ),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let map = &mode.map;
+        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level =
+            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
+        let mut inside = SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
+            crate::world::tests::slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        );
+        assert_eq!(
+            inside.open_instance(Uuid::from_u128(7), &mode.id, PHASE, Vec::new(), None, NOW),
+            InstanceOpened::Opened
+        );
+        crate::world::tests::tick(&mut inside, NOW);
+        assert!(inside.dungeon_run.is_none(), "no script");
+        assert!(inside.dungeon_gates.is_some(), "the gates start");
+        inside.dungeon_gates = None;
+        crate::world::tests::tick(&mut inside, NOW + TICK_MS);
+        assert!(
+            inside.dungeon_gates.is_none(),
+            "the gates do not start again"
+        );
+    }
+
+    /// A director that answers slowly: the client gets its `Success` after
+    /// [`DIRECTOR_ANSWER_WAIT_MS`], with the queued trial state, its 946 waits, and the grant
+    /// takes the player in with no second `Success` and the same trial time.
+    #[test]
+    fn a_slow_director_answer_activates_at_once_and_the_grant_takes_the_waiting_946_in() {
+        use crate::world::tests::{NOW, connection, join, world_with_spawns};
+
+        let header = SimWorld::arena_header(PLAYER);
+        let mode = trial();
+        let mut open = world_with_spawns(Vec::new());
+        open.content = content();
+        join(&mut open, PLAYER, ENTRY_X);
+        let who = connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteInteract {
+                header,
+                game_mode: mode.crc,
+            },
+            NOW,
+        );
+        crate::world::tests::tick(&mut open, NOW);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
+            NOW,
+        );
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let early = NOW + DIRECTOR_ANSWER_WAIT_MS - 1;
+        assert!(
+            !arena_messages(&mut open, early).iter().any(|message| matches!(
+                message,
+                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+                    response: ActivateResponse::Success,
+                    ..
+                })
+            )),
+            "the director still has the request"
+        );
+        let answered = NOW + DIRECTOR_ANSWER_WAIT_MS;
+        assert!(
+            arena_messages(&mut open, answered).iter().any(|message| matches!(
+                message,
+                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+                    response: ActivateResponse::Success,
+                    ..
+                })
+            ))
+        );
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let queued = open
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .arena
+            .shown
+            .clone()
+            .expect("a state went out");
+        assert_eq!(queued.queued, Some(true));
+        assert_eq!(
+            queued.single_player_state,
+            Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
+        );
+        let trial_time = queued.single_player_time_ns;
+        assert!(trial_time.is_some(), "{queued:?}");
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            answered,
+        );
+        let waiting = crate::world::tests::tick(&mut open, answered + PHASING_BEFORE_HANDOFF_MS);
+        assert!(waiting.handoffs.is_empty(), "no instance yet");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &who,
+            Ok(InstanceReply::Granted {
+                instance: Uuid::from_u128(7),
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened: true,
+            }),
+        );
+        let granted = answered + PHASING_BEFORE_HANDOFF_MS + 1;
+        assert!(
+            !arena_messages(&mut open, granted).iter().any(|message| matches!(
+                message,
+                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+                    response: ActivateResponse::Success,
+                    ..
+                })
+            )),
+            "one Success only"
+        );
+        let reserved = open
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .arena
+            .reservation
+            .clone();
+        assert_eq!(
+            reserved.map(|reservation| ArenaPlayer::entry_deadline_ns(reservation.activated_ns)),
+            trial_time,
+            "the grant keeps the trial time"
+        );
+        let entered = crate::world::tests::tick(&mut open, granted + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+    }
+
+    /// A refusal after the early `Success` reaches the client, and the player stays.
+    #[test]
+    fn a_refusal_after_the_early_answer_reaches_the_client() {
+        use crate::world::tests::{NOW, connection, join, world_with_spawns};
+
+        let header = SimWorld::arena_header(PLAYER);
+        let mode = trial();
+        let mut open = world_with_spawns(Vec::new());
+        open.content = content();
+        join(&mut open, PLAYER, ENTRY_X);
+        let who = connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteInteract {
+                header,
+                game_mode: mode.crc,
+            },
+            NOW,
+        );
+        crate::world::tests::tick(&mut open, NOW);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
+            NOW,
+        );
+        open.take_instance_requests();
+        let answered = NOW + DIRECTOR_ANSWER_WAIT_MS;
+        assert!(
+            arena_messages(&mut open, answered).iter().any(|message| matches!(
+                message,
+                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+                    response: ActivateResponse::Success,
+                    ..
+                })
+            ))
+        );
+        open.instance_reply(
+            &who,
+            Ok(InstanceReply::Refused {
+                reason: InstanceRefusal::NoInstanceSim,
+            }),
+        );
+        assert!(
+            arena_messages(&mut open, answered + 1).contains(&ServerMessage::Arena(
+                ArenaServerMsg::ActivateResult {
+                    header,
+                    response: ActivateResponse::EntranceBusy,
+                }
+            ))
+        );
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let player = open.world.get::<Player>(entity).expect("player");
+        assert!(player.arena.waiting.is_none() && player.arena.reservation.is_none());
+        assert_eq!(
+            player.arena.shown.as_ref().and_then(|shown| shown.queued),
+            Some(false),
+            "the queue the early answer showed ends"
+        );
     }
 }

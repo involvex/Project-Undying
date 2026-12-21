@@ -28,14 +28,14 @@ use nw_world::capitals::parse_capitals;
 use nw_world::collision::Affine;
 use nw_world::dungeon_scripts::{
     AliasMob, AreaRefill, Chest, Detector, DungeonScripts, DungeonScriptsError, EffectArea,
-    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice, Spawn,
-    SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective, Target, TargetMob,
-    TargetSlice, TimedMob, TriggerArea,
+    Encounter, HazardObject, LevelScript, OPEN_WORLD_LEVEL, ObjectiveSpec, RandomizerChoice,
+    SliceVariant, Spawn, SpawnRandomizer, SpawnerMember, Stage, StageAction, StageObjective,
+    Target, TargetMob, TargetSlice, TimedMob, TriggerArea,
 };
 use nw_world::level_script::{
-    Action, AliasSlice, AssetRef, DYNAMIC_SLICE_SUFFIX, LevelScriptError, ObjectiveKind,
-    ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform, VitalsVariant,
-    alias_slices, pak_path, slice_script, timeline_clip_starts,
+    Action, AliasSlice, AssetRef, BossPhaseConfig, DYNAMIC_SLICE_SUFFIX, LevelScriptError,
+    ObjectiveKind, ReplicatedKind, ScriptEntity, SliceScript, Spawner, SpawnerKind, Transform,
+    VitalsVariant, alias_slices, pak_path, slice_script, timeline_clip_starts,
 };
 use nw_world::metadata::{MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{Capital, PatrolPath};
@@ -244,16 +244,7 @@ impl SliceSource for PakSlices<'_> {
         }
         let mut root = None;
         for (entry, bytes) in self.index.read_each(&[path.to_owned()], |_, bytes| bytes) {
-            let bytes = without_azcs(bytes?).map_err(|source| DungeonScriptsBuildError::Azcs {
-                path: entry.clone(),
-                source,
-            })?;
-            root = Some(parse_object_stream(&bytes).map_err(|source| {
-                DungeonScriptsBuildError::ObjectStream {
-                    path: entry.clone(),
-                    source,
-                }
-            })?);
+            root = Some(slice_root(&entry, bytes?)?);
         }
         self.read.insert(path.to_owned(), root.clone());
         Ok(root)
@@ -264,6 +255,22 @@ impl SliceSource for PakSlices<'_> {
     ) -> Result<Option<&HashMap<[u8; ASSET_ID_LEN], String>>, DungeonScriptsBuildError> {
         self.catalog().map(Some)
     }
+}
+
+/// The ObjectStream root of the pak entry `path` of `bytes`.
+///
+/// # Errors
+///
+/// Returns [`DungeonScriptsBuildError`] when the entry is not a readable ObjectStream.
+pub(crate) fn slice_root(path: &str, bytes: Vec<u8>) -> Result<Element, DungeonScriptsBuildError> {
+    let bytes = without_azcs(bytes).map_err(|source| DungeonScriptsBuildError::Azcs {
+        path: path.to_owned(),
+        source,
+    })?;
+    parse_object_stream(&bytes).map_err(|source| DungeonScriptsBuildError::ObjectStream {
+        path: path.to_owned(),
+        source,
+    })
 }
 
 /// What a build found and left out.
@@ -388,7 +395,7 @@ fn is_catacomb_tile(path: &str) -> bool {
 }
 
 /// The file name of the pak path `path`.
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -404,7 +411,7 @@ const NAMED_EVENT_GROUP_PREFIX: &str = "enc_worldevent_";
 const NAMED_EVENT_GROUP_SUFFIX: &str = "_spawngroup.dynamicslice";
 
 /// Whether the slice at `path` is a spawn group of the open world.
-fn is_spawn_group(path: &str) -> bool {
+pub(crate) fn is_spawn_group(path: &str) -> bool {
     let file = file_name(path);
     let named_event = file.starts_with(NAMED_EVENT_GROUP_PREFIX)
         && file.ends_with(NAMED_EVENT_GROUP_SUFFIX)
@@ -429,7 +436,7 @@ fn is_capitals_of(path: &str, folder: &str) -> bool {
 
 /// The levels of every capital of `paths` whose slice is a level script of `wanted`, as
 /// (script path, placement).
-fn script_placements(
+pub(crate) fn script_placements(
     index: &PakIndex,
     folder: &str,
     wanted: impl Fn(&str) -> bool,
@@ -922,6 +929,10 @@ pub struct MobTables {
     /// retail captures showed it with as a mob, objects left out ([`MobSources::seen`],
     /// [`nw_content::mob_prefabs::MobPrefab::is_object`]).
     pub seen: HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
+    /// ([`crate::plant_gatherables::variation_gatherables`]): a slice's selected variant names
+    /// its gatherable before its own controller does.
+    pub variants: HashMap<(String, String), String>,
 }
 
 impl MobTables {
@@ -932,6 +943,7 @@ impl MobTables {
             families: &self.families,
             prefabs: Some(&self.prefabs),
             seen: &self.seen,
+            variants: &self.variants,
         }
     }
 }
@@ -949,6 +961,14 @@ pub fn mob_tables(tables: &Tables, layout: &ContentLayout) -> MobTables {
             .iter()
             .filter(|(_, prefab)| !prefab.is_object())
             .map(|((vitals, asset), _)| (asset, vitals))
+            .collect(),
+        variants: crate::plant_gatherables::variation_gatherables(tables)
+            .map(|(table, variant, entry)| {
+                (
+                    (table.to_lowercase(), variant.to_lowercase()),
+                    entry.to_owned(),
+                )
+            })
             .collect(),
     }
 }
@@ -1080,6 +1100,8 @@ fn build_encounter(
         report.encounters_with_schedule += 1;
     }
     encounter.rewards = spawned_script.rewards().cloned();
+    encounter.participant_tracker = spawned_script.participant_tracker().cloned();
+    encounter.map_type = spawned_script.territory();
     if entity.rules.is_some() {
         report.encounters_with_spawner_rules += 1;
     }
@@ -1115,7 +1137,7 @@ fn spawn_points(script: &SliceScript, spawner: u64) -> impl Iterator<Item = u64>
 
 /// The entries of the alias asset at `path`; none (and the path noted in `missing`) when it is
 /// not there.
-fn read_alias(
+pub(crate) fn read_alias(
     source: &mut impl SliceSource,
     path: &str,
     missing: &mut Vec<String>,
@@ -1297,6 +1319,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                         on_activated: *on_activated,
                         on_deactivated: *on_deactivated,
                     },
+                    ObjectiveKind::CutsceneFinished { cutscene } => {
+                        ObjectiveSpec::CutsceneFinished {
+                            cutscene: cutscene.clone(),
+                        }
+                    }
                     ObjectiveKind::WaitForParent => ObjectiveSpec::WaitForParent,
                     ObjectiveKind::InvasionWave => ObjectiveSpec::InvasionWave,
                     ObjectiveKind::SliceSpawned {
@@ -1358,6 +1385,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             spawn_group: None,
             difficulty: None,
             rewards: None,
+            participant_tracker: None,
+            map_type: None,
             objectives_component: root.objectives_component.map(u64::from),
             schedule: None,
         })
@@ -1619,11 +1648,22 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             Some((live, refill, hazard)) => (live, Some(refill), Some(hazard)),
             None => (mobs_per_spawn, found.refill, None),
         };
+        let gatherable = script
+            .as_ref()
+            .and_then(|script| self.gatherable_of(script));
+        let variant = script
+            .as_ref()
+            .and_then(SliceScript::selected_variant)
+            .map(|(table, id)| SliceVariant {
+                table: table.to_owned(),
+                id: id.to_owned(),
+            });
         Ok(TargetSlice {
             path: slice.path.clone(),
             guid: slice.guid,
             percent,
             mob,
+            boss_phases: found.boss_phases,
             mobs_per_spawn: mobs_per_spawn.max(ONE_MOB),
             waypoints: self.waypoints(&slice.path)?,
             difficulty: slice_difficulty(&slice.path),
@@ -1631,6 +1671,8 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             refill,
             alias_mobs,
             spawned_slices,
+            gatherable,
+            variant,
             family,
             timed_mobs,
             lifetime_s,
@@ -1640,6 +1682,25 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             gather_mobs,
             members,
         })
+    }
+
+    /// The gatherable of slice script `script`: its selected variant's row in its variation table
+    /// ([`MobSources::variants`]), else its gatherable controller's own. Observed: the breach
+    /// core `darkness_core_major_portal_dt1` selects `CorruptionCore_Major_Portal_DT1` of
+    /// `Gatherable_Darkness` while its controller names `DarknessMinorMonolithDT1`, and the
+    /// retail client gathered `DarknessMajorPortalDT1` (`Corrupted-Breaches-Portal-Big-lvl25`
+    /// 170.1 s); the same rule as the plants' ([`crate::plant_gatherables`]).
+    fn gatherable_of(&self, script: &SliceScript) -> Option<String> {
+        script
+            .selected_variant()
+            .and_then(|(table, variant)| {
+                self.mobs
+                    .variants
+                    .get(&(table.to_lowercase(), variant.to_lowercase()))
+            })
+            .map(String::as_str)
+            .or_else(|| script.gatherable())
+            .map(str::to_owned)
     }
 
     /// The spawners the prefab spawn randomizer of `script` picks from ([`SpawnRandomizer`]):
@@ -1998,7 +2059,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             .creature_vitals()
             .filter(|row| self.mobs.seen.contains(&(slice.guid, lowercase_crc32(row))));
         if let Some(vitals_id) = seen_row {
-            return Ok(SliceMobs::one(vitals_id, &path));
+            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if let Some(variant) = script.variant() {
             // A spawner slice with more than one spawner entity makes one mob for each (the
@@ -2010,10 +2071,11 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 .collect();
             let members = self.spawner_members(&path, &script, &spawners)?;
             let mut variant = variant.clone();
+            let spawned = self.spawned_creature(&script)?;
             if variant.vitals_id.is_empty()
-                && let Some(row) = self.spawned_creature_row(&script)?
+                && let Some((row, _)) = &spawned
             {
-                variant.vitals_id = row;
+                variant.vitals_id.clone_from(row);
             }
             return Ok(SliceMobs {
                 variant: Some(variant),
@@ -2022,6 +2084,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                 refill: None,
                 alias_mobs: Vec::new(),
                 members,
+                boss_phases: spawned.map(|(_, phases)| phases).unwrap_or_default(),
             });
         }
         if let Some(vitals_id) = self
@@ -2029,7 +2092,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
             .prefabs
             .and_then(|prefabs| prefabs.get(&slice.guid))
         {
-            return Ok(SliceMobs::one(vitals_id, &path));
+            return Ok(SliceMobs::one(vitals_id, &path).with_boss_phases(&script));
         }
         if depth == 0 {
             return Ok(SliceMobs::default());
@@ -2125,6 +2188,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
                     };
                 found.by_difficulty = by_difficulty;
                 found.refill = area.or(mobs.refill);
+                found.boss_phases = mobs.boss_phases;
             }
         }
         // A creature slice whose own spawners spawn mobs is a body that calls its adds: its mob
@@ -2136,7 +2200,7 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         if found.variant.is_some()
             && let Some(row) = script.creature_vitals()
         {
-            return Ok(SliceMobs::one(row, &path));
+            return Ok(SliceMobs::one(row, &path).with_boss_phases(&script));
         }
         Ok(found)
     }
@@ -2182,21 +2246,23 @@ impl<'a, S: SliceSource> EncounterBuilder<'a, S> {
         Ok(Some(rows))
     }
 
-    /// The creature row of the slice that the first spawner of `script` spawns
+    /// The creature row and boss phases of the slice that the first spawner of `script` spawns
     /// ([`Self::spawned_slices`]): a point spawner whose `AIVariantProviderComponent` names no
     /// row spawns its creature slice with that slice's own row. Observed (game paks, build
     /// 25810808): `pointspawner_1wp_angryearth_sandworm_00` names no row and spawns
     /// `slices/characters/sandworm`, whose creature row is `Sandworm`, the row of the retail
     /// mob of that slice (mob prefab table); the world boss point spawners
     /// (`pointspawner_1wp_worldboss_admiralbrute`) are the same.
-    fn spawned_creature_row(
+    fn spawned_creature(
         &mut self,
         script: &SliceScript,
-    ) -> Result<Option<String>, DungeonScriptsBuildError> {
+    ) -> Result<Option<(String, Vec<BossPhaseConfig>)>, DungeonScriptsBuildError> {
         for path in self.spawned_slices(script)? {
             let spawned = read_script(&mut *self.source, &path, &mut self.report.missing_slices)?;
-            if let Some(row) = spawned.as_ref().and_then(SliceScript::creature_vitals) {
-                return Ok(Some(row.to_owned()));
+            if let Some(spawned) = &spawned
+                && let Some(row) = spawned.creature_vitals()
+            {
+                return Ok(Some((row.to_owned(), spawned.boss_phases().to_vec())));
             }
         }
         Ok(None)
@@ -2235,6 +2301,8 @@ struct SliceMobs {
     alias_mobs: Vec<(VitalsVariant, u32)>,
     /// Each point spawner of a spawner slice with mixed mobs ([`TargetSlice::members`]).
     members: Vec<Member>,
+    /// The boss phases of its mob's creature slice ([`TargetSlice::boss_phases`]).
+    boss_phases: Vec<BossPhaseConfig>,
 }
 
 /// One point spawner of a spawner slice with mixed mobs, as read ([`SpawnerMember`]).
@@ -2280,6 +2348,15 @@ impl SliceMobs {
             refill: None,
             alias_mobs: Vec::new(),
             members: Vec::new(),
+            boss_phases: Vec::new(),
+        }
+    }
+
+    /// It with the boss phases of creature slice `script` ([`SliceScript::boss_phases`]).
+    fn with_boss_phases(self, script: &SliceScript) -> Self {
+        Self {
+            boss_phases: script.boss_phases().to_vec(),
+            ..self
         }
     }
 }
@@ -2358,6 +2435,9 @@ pub struct MobSources<'a> {
     /// vitals row it had ([`MobTables::seen`]): a creature slice spawns with its own creature
     /// row only when this holds the pair ([`EncounterBuilder::mob_of`]).
     pub seen: &'a HashSet<([u8; ASSET_ID_LEN], u32)>,
+    /// The `GatherableEntryID` of each variation row, by lower-case table id and variant id
+    /// ([`MobTables::variants`]).
+    pub variants: &'a HashMap<(String, String), String>,
 }
 
 /// `asset` when it names a pak path.
@@ -2584,8 +2664,15 @@ mod tests {
         ENCOUNTER_MANAGER_TYPE, ENCOUNTER_STAGE_TYPE, GATHERABLE_CONTROLLER_TYPE,
         POINT_SPAWNER_TYPE, PREFAB_SPAWNER_TYPE, VARIANT_PROVIDER_TYPE, objective_type,
     };
+    use nw_world::level_script::{
+        GATHERABLE_ENTRY_NAME, SELECTED_VARIANT_NAME, VARIATION_DATA_TYPE, VARIATION_TABLE_NAME,
+    };
 
     use super::*;
+
+    /// No variation rows: the slices' own gatherables.
+    static NO_VARIANTS: std::sync::LazyLock<HashMap<(String, String), String>> =
+        std::sync::LazyLock::new(HashMap::new);
 
     const SCRIPT: &str = "slices/dungeon/levelscripts/testdungeon.dynamicslice";
     const ENCOUNTER: &str = "slices/dungeon_eventmanager/encounters/dg_enc_test_boss.dynamicslice";
@@ -2921,6 +3008,7 @@ mod tests {
                 families: &HashMap::new(),
                 prefabs: None,
                 seen: &HashSet::new(),
+                variants: &NO_VARIANTS,
             },
             &points,
             &mut report,
@@ -3029,6 +3117,7 @@ mod tests {
                 families: &HashMap::new(),
                 prefabs: None,
                 seen: &HashSet::new(),
+                variants: &NO_VARIANTS,
             },
             &[],
             &mut DungeonScriptsReport::default(),
@@ -3068,6 +3157,7 @@ mod tests {
                 families: &HashMap::new(),
                 prefabs: None,
                 seen: &HashSet::new(),
+                variants: &NO_VARIANTS,
             },
             &[],
             &mut report,
@@ -3127,6 +3217,7 @@ mod tests {
                 families: &HashMap::new(),
                 prefabs: None,
                 seen: &HashSet::new(),
+                variants: &NO_VARIANTS,
             },
             &[],
             &mut report,
@@ -3153,6 +3244,7 @@ mod tests {
                 families: &HashMap::new(),
                 prefabs: None,
                 seen: &HashSet::new(),
+                variants: &NO_VARIANTS,
             },
             &[],
             &mut report,
@@ -3263,6 +3355,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -3303,6 +3396,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &unseen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -3393,6 +3487,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -3437,6 +3532,119 @@ mod tests {
     /// A creature slice whose creature vitals component names `vitals`.
     fn creature_with_row(vitals: &str) -> Element {
         slice(vec![entity(1, "Creature", vec![creature_vitals(vitals)])])
+    }
+
+    /// A start object's gather is its selected variant's row when its variation table holds
+    /// one, else its controller's own gatherable: the breach core
+    /// `darkness_core_major_portal_dt1` selects `CorruptionCore_Major_Portal_DT1` and names
+    /// `DarknessMinorMonolithDT1`, and the retail client gathered `DarknessMajorPortalDT1`
+    /// (`Corrupted-Breaches-Portal-Big-lvl25` 170.1 s); the wolf lure names its own.
+    #[test]
+    fn a_start_object_gathers_its_variant_s_row_else_its_own_gatherable() {
+        const CORE: &str =
+            "slices/darkness/events/general/core/darkness_core_major_portal_dt1.dynamicslice";
+        const LURE: &str =
+            "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+        const TABLE: &str = "Gatherable_Darkness";
+        const CORE_VARIANT: &str = "CorruptionCore_Major_Portal_DT1";
+        const CORE_GATHERABLE: &str = "DarknessMajorPortalDT1";
+        const MASTER_GATHERABLE: &str = "DarknessMinorMonolithDT1";
+        const LURE_GATHERABLE: &str = "98_Syndicate_01_WolfLure";
+        const LURE_TABLE: &str = "Gatherable_Quest";
+        let controller = |gatherable: &str| {
+            typed(
+                named(
+                    "element",
+                    vec![Element::with_value(
+                        GATHERABLE_ENTRY_NAME,
+                        gatherable.as_bytes().to_vec(),
+                    )],
+                ),
+                GATHERABLE_CONTROLLER_TYPE,
+            )
+        };
+        let variation = |table: &str, variant: &str| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        Element::with_value(VARIATION_TABLE_NAME, table.as_bytes().to_vec()),
+                        Element::with_value(SELECTED_VARIANT_NAME, variant.as_bytes().to_vec()),
+                    ],
+                ),
+                VARIATION_DATA_TYPE,
+            )
+        };
+        let mut source = Slices(HashMap::from([
+            (
+                CORE.to_owned(),
+                slice(vec![entity(
+                    1,
+                    "Core",
+                    vec![
+                        controller(MASTER_GATHERABLE),
+                        variation(TABLE, CORE_VARIANT),
+                    ],
+                )]),
+            ),
+            (
+                LURE.to_owned(),
+                slice(vec![entity(
+                    1,
+                    "Lure",
+                    vec![
+                        controller(LURE_GATHERABLE),
+                        variation(LURE_TABLE, LURE_GATHERABLE),
+                    ],
+                )]),
+            ),
+        ]));
+        let variants = HashMap::from([(
+            (TABLE.to_lowercase(), CORE_VARIANT.to_lowercase()),
+            CORE_GATHERABLE.to_owned(),
+        )]);
+        let mut report = DungeonScriptsReport::default();
+        let (levels, families, seen) = (HashMap::new(), HashMap::new(), HashSet::new());
+        let mut builder = EncounterBuilder::new(
+            &mut source,
+            MobSources {
+                levels: &levels,
+                families: &families,
+                prefabs: None,
+                seen: &seen,
+                variants: &variants,
+            },
+            &mut report,
+        );
+        let gathers = |builder: &mut EncounterBuilder<'_, Slices>, path: &str| {
+            let slice = AssetRef {
+                path: path.to_owned(),
+                guid: [3; ASSET_ID_LEN],
+            };
+            builder.target_slice(&slice, 0).expect("slice").gatherable
+        };
+        assert_eq!(
+            gathers(&mut builder, CORE).as_deref(),
+            Some(CORE_GATHERABLE),
+            "its variant's row"
+        );
+        assert_eq!(
+            gathers(&mut builder, LURE).as_deref(),
+            Some(LURE_GATHERABLE),
+            "no row of its variant: its own"
+        );
+        let lure = AssetRef {
+            path: LURE.to_owned(),
+            guid: [3; ASSET_ID_LEN],
+        };
+        assert_eq!(
+            builder.target_slice(&lure, 0).expect("slice").variant,
+            Some(SliceVariant {
+                table: LURE_TABLE.to_owned(),
+                id: LURE_GATHERABLE.to_owned(),
+            }),
+            "the card names the variant the slice selects"
+        );
     }
 
     /// A creature vitals component naming `vitals`.
@@ -3499,6 +3707,7 @@ mod tests {
                     families: &families,
                     prefabs: None,
                     seen,
+                    variants: &NO_VARIANTS,
                 },
                 &mut report,
             );
@@ -3592,6 +3801,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -3657,6 +3867,7 @@ mod tests {
                     families: &families,
                     prefabs: None,
                     seen: &seen,
+                    variants: &NO_VARIANTS,
                 },
                 &mut report,
             );
@@ -3810,6 +4021,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -3933,6 +4145,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -4080,6 +4293,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -4114,6 +4328,7 @@ mod tests {
             families: &HashMap::new(),
             prefabs: None,
             seen: &HashSet::new(),
+            variants: &NO_VARIANTS,
         };
         let mut report = DungeonScriptsReport::default();
         let encounter = retail_placed_encounter(&mut source, &placement, mobs, &[], &mut report)
@@ -4541,6 +4756,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -4634,6 +4850,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
@@ -4675,6 +4892,7 @@ mod tests {
                 families: &families,
                 prefabs: None,
                 seen: &seen,
+                variants: &NO_VARIANTS,
             },
             &mut report,
         );
