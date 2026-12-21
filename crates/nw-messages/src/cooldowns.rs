@@ -147,34 +147,26 @@ pub struct ConsumableCooldown {
     pub end_us: u64,
     /// CRC-32 of the lowercase cooldown id (the group of consumables that share it).
     pub group: u32,
+    /// CRC-32 of the lowercase id of the consumable whose use started the group's cooldown.
+    pub started_by: u32,
 }
 
 impl ConsumableCooldown {
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
-        let consumable = reader.u32()?;
-        let end_us = reader.u64()?;
-        let group = reader.u32()?;
-        let again = reader.u32()?;
-        if again != consumable {
-            return Err(MessageError::Unsized {
-                field: FIELD,
-                byte: 0,
-            });
-        }
         Ok(Self {
-            consumable,
-            end_us,
-            group,
+            consumable: reader.u32()?,
+            end_us: reader.u64()?,
+            group: reader.u32()?,
+            started_by: reader.u32()?,
         })
     }
 
-    /// Retail writes the consumable twice: before the end time and after the group.
     fn write(&self, writer: &mut Writer) {
         writer
             .u32(self.consumable)
             .u64(self.end_us)
             .u32(self.group)
-            .u32(self.consumable);
+            .u32(self.started_by);
     }
 }
 
@@ -283,6 +275,7 @@ mod tests {
                 consumable: 0x5731_5d70,
                 end_us: 0x0003_0130_0c2a_3e84,
                 group: 0x3be0_a54a,
+                started_by: 0x5731_5d70,
             }])
         );
         let mut writer = Writer::new();

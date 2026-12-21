@@ -19,6 +19,7 @@ use std::sync::Arc;
 use bevy_ecs::entity::Entity;
 use nw_bus::ItemState;
 use nw_bus::LootLimitCount;
+use nw_bus::{CarriedLoot, CarriedLootRange, Point, StoredPoint};
 use nw_content::loot::{LootContext, LootRoll};
 use nw_content::loot_limits::{LimitCount, LootLimitCounts, LootLimitRules};
 use nw_content::perks::{chance_hit, rarity};
@@ -641,7 +642,13 @@ pub(super) enum LimitsSent {
 impl PlayerLoot {
     /// The loot of a player that arrives with loot limit counts `counts` (a join or a handoff).
     pub(super) fn with_limits(counts: &[LootLimitCount]) -> Self {
-        Self {
+        Self::arriving(counts, &[])
+    }
+
+    /// The loot of a player that arrives with loot limit counts `counts` and tracker entries
+    /// `tracker` ([`Self::carried`]).
+    pub(super) fn arriving(counts: &[LootLimitCount], tracker: &[CarriedLoot]) -> Self {
+        let mut loot = Self {
             limits: LootLimitCounts::from_counts(counts.iter().map(|count| LimitCount {
                 id: count.limit_id.clone(),
                 count: count.count,
@@ -649,7 +656,64 @@ impl PlayerLoot {
                 ends_ns: count.ends_ns,
             })),
             ..Self::default()
+        };
+        for carried in tracker {
+            let point = carried.position.point();
+            let entry = TrackedLoot {
+                bag: carried.bag,
+                state: carried.state,
+                kind: carried.kind,
+                reset_ns: carried.reset_ns,
+                looted_ns: carried.looted_ns,
+                privileged: carried.privileged,
+                position: [point.x, point.y, point.z],
+                interact_tag: carried.interact_tag,
+                rarity: carried.rarity,
+            };
+            if let Some(range) = carried.range {
+                loot.ranges.insert(
+                    carried.bag,
+                    EntryRange {
+                        radius_m: f32::from_bits(range.radius_bits),
+                        daily_reset: range.daily_reset,
+                    },
+                );
+            }
+            if carried.away {
+                loot.away.push(entry);
+            } else {
+                loot.tracked.push(entry);
+            }
         }
+        loot
+    }
+
+    /// Its tracker entries, listed and away, with their ranges, for a save or a handoff.
+    pub(super) fn carried(&self) -> Vec<CarriedLoot> {
+        let listed = self.tracked.iter().map(|entry| (entry, false));
+        let away = self.away.iter().map(|entry| (entry, true));
+        listed
+            .chain(away)
+            .map(|(entry, away)| {
+                let [x, y, z] = entry.position;
+                CarriedLoot {
+                    bag: entry.bag,
+                    state: entry.state,
+                    kind: entry.kind,
+                    reset_ns: entry.reset_ns,
+                    looted_ns: entry.looted_ns,
+                    privileged: entry.privileged,
+                    position: StoredPoint::of(Point { x, y, z }),
+                    interact_tag: entry.interact_tag,
+                    rarity: entry.rarity,
+                    away,
+                    range: self.ranges.get(&entry.bag).map(|range| CarriedLootRange {
+                        radius_bits: range.radius_m.to_bits(),
+                        daily_reset: range.daily_reset,
+                    }),
+                }
+            })
+            .collect()
     }
 
     /// Its loot limit counts, for a save or a handoff.

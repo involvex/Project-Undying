@@ -9,6 +9,7 @@ pub mod ai_data;
 #[cfg(all(test, feature = "ai-replay"))]
 mod ai_replay;
 pub mod ai_trace;
+pub mod alias_spawners;
 pub mod breach_tiers;
 pub mod build;
 pub mod camp_slices;
@@ -32,6 +33,7 @@ pub mod extra_members;
 pub mod ftue_entities;
 pub mod leaderboards;
 pub mod level_doors;
+pub mod item_icons;
 pub mod map_tiles;
 pub mod melee_shapes;
 pub mod mob_prefabs;
@@ -43,6 +45,7 @@ pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;
 pub mod quest_volumes;
+pub mod random_encounters;
 pub mod quick_courses;
 pub mod realm_pack;
 pub mod reconstructed_trees; // Undying: rebuilt 1.460 mob trees

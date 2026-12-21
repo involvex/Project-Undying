@@ -359,7 +359,6 @@ struct Names {
     initial_delay: u32,
     reapply_delay: u32,
     runtime_active: u32,
-    vertices: u32,
 }
 
 impl Names {
@@ -377,7 +376,6 @@ impl Names {
             initial_delay: lowercase_crc32("m_initialDelaySeconds"),
             reapply_delay: lowercase_crc32("m_reapplicationDelaySeconds"),
             runtime_active: lowercase_crc32("IsRuntimeActive"),
-            vertices: lowercase_crc32("Vertices"),
         }
     }
 }
@@ -469,19 +467,29 @@ pub fn mesh_contains(points: &[Vec3], triangles: &[[u16; 3]], local: Vec3) -> bo
     crossings % 2 == 1
 }
 
-/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
-/// mesh; `None` when it has fewer than three corners or no height.
-fn component_prism(
-    component: &Element,
-    names: &Names,
-) -> Result<Option<Geometry>, EffectAreasError> {
+/// The outline of a polygon prism: its corners in its entity's plane and its height up from it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrismOutline {
+    /// The corners (`Vertices`), x and y in the entity's plane, in order.
+    pub corners: Vec<[f32; 2]>,
+    /// `Height`, metres up from the plane.
+    pub height: f32,
+}
+
+/// The outline of `component`, a [`POLYGON_PRISM_TYPE`] component; `None` when it has no
+/// height.
+///
+/// # Errors
+///
+/// Returns [`ObjectStreamError`] when its height is not a float.
+pub fn prism_outline(component: &Element) -> Result<Option<PrismOutline>, ObjectStreamError> {
     let Some(height) = find(component, SHAPE_HEIGHT_NAME, PRISM_DEPTH)
         .map(Element::as_f32)
         .transpose()?
     else {
         return Ok(None);
     };
-    let corners = find(component, names.vertices, PRISM_DEPTH)
+    let corners = find(component, lowercase_crc32("Vertices"), PRISM_DEPTH)
         .map(|vertices| {
             vertices
                 .children
@@ -496,7 +504,16 @@ fn component_prism(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    Ok(prism_mesh(&corners, height))
+    Ok(Some(PrismOutline { corners, height }))
+}
+
+/// The corners and the height of `component`, a [`POLYGON_PRISM_TYPE`] component, as its closed
+/// mesh; `None` when it has fewer than three corners or no height.
+fn component_prism(
+    component: &Element,
+    _names: &Names,
+) -> Result<Option<Geometry>, EffectAreasError> {
+    Ok(prism_outline(component)?.and_then(|outline| prism_mesh(&outline.corners, outline.height)))
 }
 
 /// The area of `component` of entity `owner`; `None` when it neither gives nor removes an

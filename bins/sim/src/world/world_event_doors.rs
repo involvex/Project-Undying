@@ -567,6 +567,8 @@ mod tests {
             by_x: vec![at],
             present: true,
             events: Vec::new(),
+            cutscenes_ended: Vec::new(),
+            cutscenes_playing: Vec::new(),
         }
     }
 

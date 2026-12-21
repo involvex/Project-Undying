@@ -776,6 +776,7 @@ fn player_quests(saved: SavedQuests) -> PlayerQuests {
     PlayerQuests {
         active,
         done: saved.done,
+        cooldowns: saved.cooldowns,
         ..PlayerQuests::default()
     }
 }
@@ -794,6 +795,28 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 count: limit.count,
                 counted_ns: limit.counted_ns,
                 ends_ns: limit.ends_ns,
+            })
+            .collect(),
+        loot_tracker: saved
+            .loot_tracker
+            .into_iter()
+            .map(|entry| nw_bus::CarriedLoot {
+                bag: entry.bag,
+                state: entry.state,
+                kind: entry.kind,
+                reset_ns: entry.reset_ns,
+                looted_ns: entry.looted_ns,
+                privileged: entry.privileged,
+                position: nw_bus::StoredPoint::from_bits(entry.position),
+                interact_tag: entry.interact_tag,
+                rarity: entry.rarity,
+                away: entry.away,
+                range: entry
+                    .range
+                    .map(|(radius_bits, daily_reset)| nw_bus::CarriedLootRange {
+                        radius_bits,
+                        daily_reset,
+                    }),
             })
             .collect(),
         masteries: saved.masteries,
@@ -839,6 +862,7 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
         vitals: saved
@@ -865,6 +889,7 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         pvp_wanted: saved.log_out_state.pvp_wanted,
         cyclic_turns: saved.log_out_state.cyclic_turns,
         fishing_bait: saved.log_out_state.fishing_bait,
+        held_weapon_option: saved.log_out_state.held_weapon_option,
         // The account's, put in by [`with_account_season`].
         season: nw_bus::PlayerSeason::default(),
         rested_experience: saved.rested.experience,
@@ -874,6 +899,15 @@ fn player_progression(saved: SavedProgression, now_ns: u64) -> PlayerProgression
         } else {
             now_ns.saturating_sub(saved.rested.saved_ns)
         },
+        community_goals: saved
+            .community_goals
+            .into_iter()
+            .map(|goal| nw_bus::CarriedCommunityGoal {
+                territory: goal.territory,
+                mission_seed: goal.mission_seed,
+                unavailable_missions: goal.unavailable_missions,
+            })
+            .collect(),
     }
 }
 
@@ -1388,12 +1422,14 @@ mod tests {
                 serde_json::to_value(&run).expect("json"),
             )],
             done: vec!["01_SoleSurvivor2".to_owned()],
+            cooldowns: Vec::new(),
         });
         assert_eq!(good.active, [("12_GetOffBeach".to_owned(), run)]);
         assert_eq!(good.done, ["01_SoleSurvivor2"]);
         let bad = player_quests(SavedQuests {
             active: vec![("Q".to_owned(), serde_json::json!({"tasks": "no"}))],
             done: Vec::new(),
+            cooldowns: Vec::new(),
         });
         assert!(bad.active.is_empty());
     }
@@ -1404,6 +1440,8 @@ mod tests {
             experience: 1_250,
             coins: 375,
             achievements: vec![14_809, 15_317],
+            loot_tracker: Vec::new(),
+            community_goals: Vec::new(),
             loot_limits: vec![nw_db::SavedLootLimit {
                 limit_id: "2hwarhammer_ftue_corruptedsailer_v2".to_owned(),
                 count: 1,
@@ -1466,6 +1504,7 @@ mod tests {
                 group: 0x7a1d_2c34,
                 consumable: 0x0b6e_19f2,
                 end_us: 846_118_020_000_000,
+                started_by: 0x0b6e_19f2,
             }],
             status_effects: vec![
                 saved_food(false),
@@ -1489,6 +1528,7 @@ mod tests {
                 pvp_wanted: true,
                 cyclic_turns: std::collections::BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
             },
             rested: nw_db::SavedRested {
                 experience: RESTED_EXPERIENCE,
@@ -1565,6 +1605,7 @@ mod tests {
                     group: 0x7a1d_2c34,
                     consumable: 0x0b6e_19f2,
                     end_us: 846_118_020_000_000,
+                    started_by: 0x0b6e_19f2,
                 }],
                 status_effects: vec![
                     nw_bus::PlayerStatusEffect {
@@ -1601,9 +1642,11 @@ mod tests {
                 pvp_wanted: true,
                 cyclic_turns: std::collections::BTreeMap::from([("puzzlestone_a".to_owned(), 3)]),
                 fishing_bait: Some("FishingBaitT2".to_owned()),
+                held_weapon_option: Some(25),
                 season: nw_bus::PlayerSeason::default(),
                 rested_experience: RESTED_EXPERIENCE,
                 away_ns: AWAY_NS,
+                ..PlayerProgression::default()
             }
         );
     }

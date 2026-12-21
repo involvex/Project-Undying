@@ -222,6 +222,9 @@ pub const PLAY_CINEMATIC_VIDEO_KIND: u8 = 81;
 /// The interaction kind of a lore note the player reads (retail 2026-09-18: Kubikiri's
 /// Occupation and La Rousette's Manifest on the start beach).
 pub const LORE_KIND: u8 = 47;
+/// The interaction kind of a lore note added to the journal unread (retail answers it as a
+/// read).
+pub const ADD_TO_JOURNAL_KIND: u8 = 50;
 /// The interaction kind of a town's war board (retail `sign_up_for_invasion` 26.047 s, name
 /// `@ui_territory_board_war`).
 pub const WAR_BOARD_KIND: u8 = 61;
@@ -980,6 +983,18 @@ impl InputRecord {
             right: held(RIGHT_KEY),
             jump: held(JUMP_KEY),
         }
+    }
+
+    /// Whether the autorun is on in this record: the forward navigation input is set with no
+    /// forward key. The client's `ForwardNav` is `moveforward` or the tag `AutoRun` (the virtual
+    /// input of `playeractions_nav.actionlist`), so its bit without the key is the client's
+    /// `AutoRun` tag (retail autorun capture `brim_runtoggle_spam`: from record 188 on the
+    /// records carry the forward navigation bit alone). A record with the left stick moved is
+    /// no autorun: no retail pad record shows the bit, so the stick's move stays as it was.
+    pub fn autorun_on(&self) -> bool {
+        self.slot_bit(FORWARD_NAV_KEY.0, FORWARD_NAV_KEY.1)
+            && !self.slot_bit(FORWARD_KEY.0, FORWARD_KEY.1)
+            && self.left_stick().is_none()
     }
 
     /// Whether the player presses the walk toggle in this record.
@@ -2174,7 +2189,6 @@ mod tests {
         // Retail autorun capture (`brim_runtoggle_spam`): record 187 presses the autorun key,
         // records 188 on carry the forward navigation bit alone.
         const PRESS: [u64; 10] = [0, 0x100_0000, 0, 0, 0, 0, 0, 0, 0, 0];
-        const AUTORUN: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(standing_with(PRESS).move_keys(), MoveKeys::default());
         let running = standing_with(AUTORUN);
         assert_eq!(
@@ -2184,6 +2198,30 @@ mod tests {
                 ..MoveKeys::default()
             }
         );
+        assert!(running.autorun_on());
+        assert!(!standing_with(PRESS).autorun_on());
+    }
+
+    /// A retail autorun record's slot values (`brim_runtoggle_spam` record 188 on): the forward
+    /// navigation bit alone.
+    const AUTORUN: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn the_forward_key_is_no_autorun() {
+        // Newchar capture: every record with the forward key carries the forward navigation bit.
+        const FORWARD_HELD: [u64; 10] = [0x4000, 0, 0, 0, 0, 0, 0x1_0000_0000, 0, 0, 0];
+        let held = standing_with(FORWARD_HELD);
+        assert!(held.move_keys().forward);
+        assert!(!held.autorun_on());
+    }
+
+    #[test]
+    fn a_moved_left_stick_is_no_autorun() {
+        const FULL_FORWARD: u8 = 255;
+        let mut stick = standing_with(AUTORUN);
+        stick.slots.bytes[LEFT_STICK_BYTES[1]] = FULL_FORWARD;
+        assert!(stick.left_stick().is_some());
+        assert!(!stick.autorun_on());
     }
 
     #[test]

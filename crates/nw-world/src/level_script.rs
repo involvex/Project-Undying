@@ -44,9 +44,21 @@ use nw_formats::objectstream::{Element, ObjectStreamError, UUID_SIZE, lowercase_
 use serde::{Deserialize, Serialize};
 
 use crate::collision::Geometry;
+use crate::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline};
 use crate::slice_data::{Basis, GUID_LEN, IDENTITY, SliceDataError, transform_from_bytes};
 use crate::slice_triggers::TriggerEvent;
 
+/// `{418D3A41-A6F7-47BD-8F7D-33AE499CC523}` `ParticipantTrackerComponent` (the class name is in
+/// `NewWorld.exe`, `FUN_1427282c0`; its server facet's fields in `FUN_142732050`). Observed: the
+/// root of `enc_worldevent_99b_msq_yonasretreat` holds one ([`ParticipantTracker`]).
+pub const PARTICIPANT_TRACKER_TYPE: [u8; UUID_SIZE] = [
+    0x41, 0x8d, 0x3a, 0x41, 0xa6, 0xf7, 0x47, 0xbd, 0x8f, 0x7d, 0x33, 0xae, 0x49, 0x9c, 0xc5, 0x23,
+];
+/// The name CRC of a participant tracker's grace period, `m_gracePeriodSec` (Observed: 10).
+pub const PARTICIPANT_GRACE_NAME: u32 = 0x7112_5b33;
+/// The name CRC of a participant tracker's game event, `m_participantAddedGameEventId`
+/// (Observed: `99B_MSQ_05_YonasRetreatProx_Added`).
+pub const PARTICIPANT_ADDED_EVENT_NAME: u32 = 0xa80d_5483;
 /// `{48866F1B-791B-4606-A20C-22153D1750FA}` `EncounterManagerComponent`.
 pub const ENCOUNTER_MANAGER_TYPE: [u8; UUID_SIZE] = [
     0x48, 0x86, 0x6f, 0x1b, 0x79, 0x1b, 0x46, 0x06, 0xa2, 0x0c, 0x22, 0x15, 0x3d, 0x17, 0x50, 0xfa,
@@ -97,6 +109,17 @@ pub const CREATURE_VITALS_TYPE: [u8; UUID_SIZE] = [
 /// `dg_catacombs_extraction_bloodbeast` holds `Lost_Bloodbeast_Catacombs_Extraction`, and the
 /// retail mob of that slice has the vitals CRC `0d513e33` of that row (`CATACOMBS5` 1604.9 s).
 pub const CREATURE_VITALS_NAME: u32 = 0x9304_da38;
+/// `m_bossPhaseData` of `Javelin::BossPhaseComponent` (field list `FUN_1425e0e40`): the boss's
+/// phases in order, each a `BossPhaseConfig` (fields `FUN_1425e1010`). Observed in the creature
+/// slices of `Lost_Monarch` (8 phases), `Werewolf_Asena_MSQ_Pt2` (6) and
+/// `Damned_Cultist_Named_03` (3).
+pub const BOSS_PHASE_DATA_NAME: u32 = 0xd814_49c1;
+/// `m_blackboardPhaseKey` of a `BossPhaseConfig`: the tree fact its phase counts in.
+const BLACKBOARD_PHASE_KEY_NAME: u32 = 0xcec2_c7f4;
+/// `m_waveNumber` of a `WaveEndedBossPhaseConfig` (`FUN_1425e19b0`).
+const WAVE_NUMBER_NAME: u32 = 0xed00_cccf;
+/// `m_healthPercent` of a `HealthThresholdBossPhaseConfig` (`FUN_1425e6a30`).
+const HEALTH_PERCENT_NAME: u32 = 0xf467_82de;
 /// `{8B86F1ED-3CA0-4E28-B816-4F5BA3267C13}` `AIVariantProviderComponent`.
 pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
     0x8b, 0x86, 0xf1, 0xed, 0x3c, 0xa0, 0x4e, 0x28, 0xb8, 0x16, 0x4f, 0x5b, 0xa3, 0x26, 0x7c, 0x13,
@@ -105,6 +128,28 @@ pub const VARIANT_PROVIDER_TYPE: [u8; UUID_SIZE] = [
 pub const DETECTION_VOLUME_TYPE: [u8; UUID_SIZE] = [
     0x41, 0xbc, 0x3b, 0xb3, 0xef, 0x30, 0x41, 0xe4, 0xb7, 0x51, 0x12, 0xc4, 0xea, 0xb9, 0x7c, 0x0e,
 ];
+/// `{7C7256B3-CAD2-4782-A5FD-7EDFE8D9E311}`: a damage volume of a spell slice (class name
+/// Unknown): a query shape (`m_shape`), a cast type ([`DAMAGE_CAST_TYPE_NAME`]) and a damage
+/// row ([`DAMAGE_TABLE_NAME`], [`DAMAGE_ROW_NAME`]). Observed: the great axe's
+/// `greataxe_gravitywell_vortex` holds three, `VortexPull` (radius 4,
+/// `GreatAxe_GravityWell_Vortex`), `VortexRoot` (no shape of its own, beside a detection
+/// capsule of radius 0.5; `GreatAxe_GravityWell_Vortex_Root`) and `Burst` (4,
+/// `GreatAxe_GravityWell_Burst`), all of cast type [`EXPLOSION_CAST`].
+pub const DAMAGE_VOLUME_TYPE: [u8; UUID_SIZE] = [
+    0x7c, 0x72, 0x56, 0xb3, 0xca, 0xd2, 0x47, 0x82, 0xa5, 0xfd, 0x7e, 0xdf, 0xe8, 0xd9, 0xe3, 0x11,
+];
+/// The cast type field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `ec1de8d0`).
+pub const DAMAGE_CAST_TYPE_NAME: u32 = 0xec1d_e8d0;
+/// The damage table field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `75d412f9`).
+pub const DAMAGE_TABLE_NAME: u32 = 0x75d4_12f9;
+/// The damage row field of [`DAMAGE_VOLUME_TYPE`] (name Unknown, CRC `a8dc00cf`).
+pub const DAMAGE_ROW_NAME: u32 = 0xa8dc_00cf;
+/// The cast type of the damage volumes of the spell slices (`ExplosionCast`): a volume that
+/// takes each target inside it once while its entity is active (Inferred from the Gravity Well
+/// slice: `VortexRoot` hits in a detection capsule that the slice turns off at 1.0 s).
+pub const EXPLOSION_CAST: &str = "ExplosionCast";
+/// How deep the fields of a [`DAMAGE_VOLUME_TYPE`] component lie under it.
+const DAMAGE_VOLUME_DEPTH: usize = 4;
 /// `{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}` `TriggerAreaComponent` (the client's type id
 /// function `FUN_140d65c30`, called by the component's allocator `FUN_140964980`).
 pub const TRIGGER_AREA_TYPE: [u8; UUID_SIZE] = [
@@ -129,6 +174,21 @@ pub const CYLINDER_SHAPE_TYPE: [u8; UUID_SIZE] = [
 pub const CAPSULE_SHAPE_TYPE: [u8; UUID_SIZE] = [
     0x96, 0x7e, 0xc1, 0x3d, 0x36, 0x4d, 0x46, 0x96, 0xab, 0x5c, 0xc0, 0x0c, 0xc0, 0x5a, 0x23, 0x05,
 ];
+/// `{5BA2D1FC-DB9D-4B81-88C9-89787D5C19F1}` the game's rigid body component: its
+/// `m_configuration` holds a collision filter (`m_strFilter`), an own query shape
+/// (`m_collisionShape`) and that shape's offset (`m_center`) (`content-tool` collision build).
+pub const GAME_RIGID_BODY_TYPE: [u8; UUID_SIZE] = [
+    0x5b, 0xa2, 0xd1, 0xfc, 0xdb, 0x9d, 0x4b, 0x81, 0x88, 0xc9, 0x89, 0x78, 0x7d, 0x5c, 0x19, 0xf1,
+];
+/// `{C6651A66-23D4-4508-B4AD-180C516655A8}` `QueryShapeBox`: `m_box`, its half size (the client
+/// builds it from bounds as `(max - min) * 0.5`, `FUN_143534110`).
+pub const QUERY_SHAPE_BOX_TYPE: [u8; UUID_SIZE] = [
+    0xc6, 0x65, 0x1a, 0x66, 0x23, 0xd4, 0x45, 0x08, 0xb4, 0xad, 0x18, 0x0c, 0x51, 0x66, 0x55, 0xa8,
+];
+/// The collision filter of the rigid body that a damageable structure takes its hits on
+/// (Observed: the `Collision` entity of `worldevent_destr_starterbeach_cave_veil_00`, the Demon
+/// Storm veil).
+pub const DAMAGEABLE_STRUCTURE_FILTER: &str = "DamageableStructure";
 /// The full size field of [`BOX_SHAPE_TYPE`] (`Dimensions`).
 pub const SHAPE_DIMENSIONS_NAME: u32 = 0xe27d_8ba5;
 /// The radius field of the engine's round shapes (`Radius`).
@@ -141,6 +201,20 @@ const HALF: f32 = 0.5;
 pub const GATHERABLE_CONTROLLER_TYPE: [u8; UUID_SIZE] = [
     0x0b, 0x38, 0x2a, 0xf4, 0x79, 0x46, 0x46, 0x98, 0x92, 0x23, 0x20, 0x6d, 0x11, 0x87, 0xb6, 0x12,
 ];
+/// `m_gatherableEntryId`: the field of a [`GATHERABLE_CONTROLLER_TYPE`] component that names its
+/// gatherable (the lower-case CRC-32 of that client string).
+pub const GATHERABLE_ENTRY_NAME: u32 = 0x2d69_6003;
+/// `Javelin::VariationDataComponent` (`{4A2D9C0A-B147-4186-A9E0-5805B610D3CC}` in the client's
+/// reflection, `FUN_1442dbfb0`): the variation table and variant of a slice.
+pub const VARIATION_DATA_TYPE: [u8; UUID_SIZE] = [
+    0x4a, 0x2d, 0x9c, 0x0a, 0xb1, 0x47, 0x41, 0x86, 0xa9, 0xe0, 0x58, 0x05, 0xb6, 0x10, 0xd3, 0xcc,
+];
+/// The field of a [`VARIATION_DATA_TYPE`] component that names its variation table (field name
+/// Unknown; `Gatherable_Trees`, `Gatherable_Quest`).
+pub const VARIATION_TABLE_NAME: u32 = 0x095a_1d04;
+/// `m_selectedVariant`: the field of a [`VARIATION_DATA_TYPE`] component that names its variant
+/// (the lower-case CRC-32 of that client string; `98_Syndicate_01_WolfLure`).
+pub const SELECTED_VARIANT_NAME: u32 = 0xcd0e_5c71;
 /// `{6C2FC842-F451-4B45-9D7D-A6EE954DF025}`: the component whose replica is the position state
 /// (class 13) of a level object (Observed: its replica index is the position member's component
 /// in the Amrine gates; its name is Unknown).
@@ -230,6 +304,25 @@ pub const PREFAB_SPAWN_RANDOMIZER_TYPE: [u8; UUID_SIZE] = [
 pub const DETECTABLE_OBJECT_TYPE: [u8; UUID_SIZE] = [
     0x1e, 0x63, 0x54, 0xa4, 0xe9, 0x70, 0x4b, 0x41, 0xb9, 0xe1, 0x1b, 0xe1, 0x5d, 0xdd, 0xc8, 0xde,
 ];
+/// `{DEE3F31F-BD45-481B-B8E4-F18F57465DA8}`: the territory component. Its `Territory Id` is a
+/// `TerritoryID` as text. Observed on the territory shape entities (`poi_<id>_<name>` of the open
+/// world's `slices/pois/territories/` slices and the areas and zones of `slices/pois/zones/`,
+/// `"40102"`) and on the root entity of each corrupted breach slice, whose id is the kind of its
+/// world map point (`8001` in `enc_darkness_minor_monolith_00`, `8006` in
+/// `enc_darkness_major_portal_00`).
+pub const TERRITORY_TYPE: [u8; UUID_SIZE] = [
+    0xde, 0xe3, 0xf3, 0x1f, 0xbd, 0x45, 0x48, 0x1b, 0xb8, 0xe4, 0xf1, 0x8f, 0x57, 0x46, 0x5d, 0xa8,
+];
+/// The territory id field of [`TERRITORY_TYPE`] (`Territory Id`).
+pub const TERRITORY_ID_NAME: u32 = 0x2c5a_65b9;
+/// `{22B10178-39B6-4C12-BB37-77DB45FDD3B6}`: the engine's own `TransformComponent` (fields
+/// `Transform`, `LocalTransform` and `Parent`), not the game's transform with `m_localTM`.
+/// Observed: the territory shape entities of the open world's `slices/pois/` slices carry it.
+pub const ENGINE_TRANSFORM_TYPE: [u8; UUID_SIZE] = [
+    0x22, 0xb1, 0x01, 0x78, 0x39, 0xb6, 0x4c, 0x12, 0xbb, 0x37, 0x77, 0xdb, 0x45, 0xfd, 0xd3, 0xb6,
+];
+/// The place field of [`ENGINE_TRANSFORM_TYPE`] in its slice (`Transform`).
+const ENGINE_TRANSFORM_NAME: u32 = 0x77b2_81ad;
 /// The name CRC of a timeline component's layer bindings, `LayerEntityAssignments` (the
 /// lower-case CRC-32 of the name; Observed in `io_worldevent_1624_diskatumshield`).
 pub const LAYER_ASSIGNMENTS_NAME: u32 = 0xf5ad_439c;
@@ -270,6 +363,14 @@ pub mod objective_type {
     pub const WAIT_FOR_PARENT: [u8; UUID_SIZE] = [
         0xbf, 0xbd, 0x64, 0x66, 0x77, 0x38, 0x43, 0x78, 0xb2, 0x2d, 0x40, 0x2c, 0x00, 0xf2, 0x7a,
         0xb0,
+    ];
+    /// `{5E59BFFB-6AF1-4330-A64A-B8B5F8C35C9F}` `CutsceneFinishedObjective` (type id
+    /// `FUN_1426f79e0`, reflection `FUN_1426dbb70`, field `m_cutsceneName` `FUN_1426f5850`).
+    /// Observed in `QuestGawain`'s `Intro Phase 1 - Play Intro IGC`: cutscene
+    /// `12A_MSQ_24_GawainLochnirPreFight_IGC`, 56 s, succeed on its time limit.
+    pub const CUTSCENE_FINISHED: [u8; UUID_SIZE] = [
+        0x5e, 0x59, 0xbf, 0xfb, 0x6a, 0xf1, 0x43, 0x30, 0xa6, 0x4a, 0xb8, 0xb5, 0xf8, 0xc3, 0x5c,
+        0x9f,
     ];
     /// `{CDDD161A-9A85-4B81-9F7F-18845C6560C9}` `InvasionWaveObjective`.
     pub const INVASION_WAVE: [u8; UUID_SIZE] = [
@@ -342,6 +443,9 @@ pub enum LevelScriptError {
     /// An asset reference is shorter than its hint length says.
     #[error("level script: an asset reference of {0} bytes")]
     Asset(usize),
+    /// A territory component names a territory id that is not a number.
+    #[error("level script: territory id {0:?} is not a number")]
+    TerritoryId(String),
 }
 
 /// An asset a slice names: its GUID and its pak path (lower case, `/`, `.dynamicslice` for a
@@ -484,6 +588,11 @@ pub enum ObjectiveKind {
         on_activated: bool,
         /// `m_completeOnDeactivated`.
         on_deactivated: bool,
+    },
+    /// `CutsceneFinishedObjective`: the players' client cutscene `cutscene` ends.
+    CutsceneFinished {
+        /// `m_cutsceneName`.
+        cutscene: String,
     },
     /// `WaitForParentObjective`.
     WaitForParent,
@@ -680,6 +789,8 @@ pub struct ScriptEntity {
     pub rules: Option<SpawnerRules>,
     /// Its rewards by difficulty.
     pub rewards: Option<DifficultyRewards>,
+    /// Its participant tracker.
+    pub participant_tracker: Option<ParticipantTracker>,
     /// Its creature vitals row ([`CREATURE_VITALS_TYPE`]): a creature slice's own mob.
     pub creature_vitals: Option<String>,
     /// It holds a [`CREATURE_VITALS_TYPE`] component, with or without a row.
@@ -705,6 +816,68 @@ pub struct ScriptEntity {
     /// The [`SCHEDULE_CONSTRAINT_TYPE`] element inside one of its components; `None` without
     /// one.
     pub schedule: Option<ScheduleConstraint>,
+    /// The box its [`GAME_RIGID_BODY_TYPE`] of filter [`DAMAGEABLE_STRUCTURE_FILTER`] takes hits
+    /// on; `None` without one.
+    pub damage_box: Option<DamageBox>,
+    /// The gatherable its gatherable controller names ([`GATHERABLE_ENTRY_NAME`]); `None`
+    /// without one, or when it names none.
+    pub gatherable: Option<String>,
+    /// The variation table and selected variant its [`VARIATION_DATA_TYPE`] component names;
+    /// `None` without one, or when it names no table or no variant.
+    pub variation: Option<(String, String)>,
+    /// Its `IsRuntimeActive` is false: it does not activate as the level loads.
+    pub inactive_at_load: bool,
+    /// Its [`DAMAGE_VOLUME_TYPE`] components of cast type [`EXPLOSION_CAST`], in stream order.
+    pub explosions: Vec<Explosion>,
+    /// The `TerritoryID` its [`TERRITORY_TYPE`] component names; `None` without one or with an
+    /// empty id.
+    pub territory: Option<u16>,
+    /// The outline of its [`POLYGON_PRISM_TYPE`] component; `None` without one.
+    pub prism: Option<PrismOutline>,
+    /// The place in its slice of its [`ENGINE_TRANSFORM_TYPE`] component (`Transform`); `None`
+    /// without one. [`SliceScript::placement_of`] does not read it.
+    pub engine_place: Option<Transform>,
+    /// The phases of its boss phase component ([`BOSS_PHASE_DATA_NAME`]); empty without one.
+    pub boss_phases: Vec<BossPhaseConfig>,
+}
+
+/// One phase of a boss ([`BOSS_PHASE_DATA_NAME`]): the tree fact it counts in and what ends it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BossPhaseConfig {
+    /// `m_blackboardPhaseKey`: `Intro_Phase` or `Boss_Phase`.
+    pub key: String,
+    /// What ends it.
+    pub end: BossPhaseEnd,
+}
+
+/// What ends a boss phase.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum BossPhaseEnd {
+    /// `WaveEndedBossPhaseConfig`: the end of the encounter's user wave of this number.
+    WaveEnded(u32),
+    /// `HealthThresholdBossPhaseConfig`: the boss's health below this percent of its max.
+    HealthBelow(f32),
+}
+
+/// A damage volume of cast type [`EXPLOSION_CAST`] ([`DAMAGE_VOLUME_TYPE`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Explosion {
+    /// The radius of its own query shape (`m_shape` `m_radius`), metres; `None`: it hits in its
+    /// entity's detection volume (Gravity Well's `VortexRoot`, a capsule of radius 0.5).
+    pub radius_m: Option<f32>,
+    /// Its damage table ([`DAMAGE_TABLE_NAME`]).
+    pub table: String,
+    /// Its damage row ([`DAMAGE_ROW_NAME`]).
+    pub row: String,
+}
+
+/// The hit box of a damageable structure, in its entity's frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DamageBox {
+    /// Its middle (`m_center`), metres.
+    pub centre: [f32; 3],
+    /// Its half size along its x, y and z (`m_box`), metres.
+    pub half_extents: [f32; 3],
 }
 
 /// The schedule a spawner spawns in ([`SCHEDULE_CONSTRAINT_TYPE`]).
@@ -807,6 +980,15 @@ impl SliceScript {
             .find_map(|entity| entity.variant.as_ref())
     }
 
+    /// The boss phases of the slice ([`ScriptEntity::boss_phases`]); empty when no entity has a
+    /// boss phase component.
+    pub fn boss_phases(&self) -> &[BossPhaseConfig] {
+        self.entities
+            .iter()
+            .find(|entity| !entity.boss_phases.is_empty())
+            .map_or(&[], |entity| entity.boss_phases.as_slice())
+    }
+
     /// The creature vitals row of the slice, when it is a creature slice
     /// ([`CREATURE_VITALS_TYPE`]).
     pub fn creature_vitals(&self) -> Option<&str> {
@@ -827,6 +1009,13 @@ impl SliceScript {
         self.entities
             .iter()
             .find_map(|entity| entity.rewards.as_ref())
+    }
+
+    /// The participant tracker of the slice, when an entity holds one.
+    pub fn participant_tracker(&self) -> Option<&ParticipantTracker> {
+        self.entities
+            .iter()
+            .find_map(|entity| entity.participant_tracker.as_ref())
     }
 
     /// The component of the slice's first gatherable controller state, when it has one.
@@ -880,6 +1069,30 @@ impl SliceScript {
             .collect()
     }
 
+    /// The gatherable of the slice's first gatherable controller that names one.
+    pub fn gatherable(&self) -> Option<&str> {
+        self.entities
+            .iter()
+            .find_map(|entity| entity.gatherable.as_deref())
+    }
+
+    /// The variation table and selected variant of the slice's first variation data component
+    /// that names both.
+    pub fn selected_variant(&self) -> Option<(&str, &str)> {
+        self.entities.iter().find_map(|entity| {
+            entity
+                .variation
+                .as_ref()
+                .map(|(table, variant)| (table.as_str(), variant.as_str()))
+        })
+    }
+
+    /// The territory id of the slice's first territory component: for an encounter root, the
+    /// kind of its world map point.
+    pub fn territory(&self) -> Option<u16> {
+        self.entities.iter().find_map(|entity| entity.territory)
+    }
+
     /// The loot table of the slice's loot container, when it is one.
     pub fn loot_table(&self) -> Option<&str> {
         self.entities
@@ -926,9 +1139,26 @@ pub struct DifficultyRewards {
     pub global_event: String,
 }
 
+/// The participants of an encounter ([`PARTICIPANT_TRACKER_TYPE`]): the game event a player
+/// gets when it becomes one, and how long one stays one out of the encounter's volume.
+///
+/// Observed (`99b_msq_05_findingfort`, 127.894 s): the server sent the step
+/// `99B_MSQ_05_d_02_01_02_GameEvent_DefendAdded` complete (event
+/// `99B_MSQ_05_YonasRetreatProx_Added`, the yonas retreat root's event) when the player came
+/// 29.9 m (horizontally) from the root, whose detection sphere is 30 m. The client sent no
+/// interaction then.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParticipantTracker {
+    /// `m_gracePeriodSec`.
+    pub grace_period_s: u32,
+    /// `m_participantAddedGameEventId`; empty for none.
+    pub added_event: String,
+}
+
 struct Names {
     id: u32,
     name: u32,
+    is_runtime_active: u32,
     components: u32,
     entities: u32,
     local_tm: u32,
@@ -970,6 +1200,7 @@ struct Names {
     required: u32,
     tracked_phase: u32,
     event_id: u32,
+    cutscene_name: u32,
     target_entity: u32,
     on_activated: u32,
     on_deactivated: u32,
@@ -996,6 +1227,11 @@ struct Names {
     schedule_id: u32,
     value: u32,
     invert: u32,
+    rigid_configuration: u32,
+    collision_shape: u32,
+    collision_filter: u32,
+    shape_centre: u32,
+    half_box: u32,
 }
 
 impl Names {
@@ -1003,6 +1239,7 @@ impl Names {
         Self {
             id: lowercase_crc32("Id"),
             name: lowercase_crc32("Name"),
+            is_runtime_active: lowercase_crc32("IsRuntimeActive"),
             components: lowercase_crc32("Components"),
             entities: lowercase_crc32("Entities"),
             local_tm: lowercase_crc32("m_localTM"),
@@ -1044,6 +1281,7 @@ impl Names {
             required: lowercase_crc32("m_requiredCount"),
             tracked_phase: lowercase_crc32("m_trackedPhase"),
             event_id: lowercase_crc32("m_eventId"),
+            cutscene_name: lowercase_crc32("m_cutsceneName"),
             target_entity: lowercase_crc32("m_targetEntityId"),
             on_activated: lowercase_crc32("m_completeOnActivated"),
             on_deactivated: lowercase_crc32("m_completeOnDeactivated"),
@@ -1070,6 +1308,11 @@ impl Names {
             schedule_id: lowercase_crc32("m_scheduleId"),
             value: lowercase_crc32("Value"),
             invert: lowercase_crc32("m_invert"),
+            rigid_configuration: lowercase_crc32("m_configuration"),
+            collision_shape: lowercase_crc32("m_collisionShape"),
+            collision_filter: lowercase_crc32("m_strFilter"),
+            shape_centre: lowercase_crc32("m_center"),
+            half_box: lowercase_crc32("m_box"),
         }
     }
 }
@@ -1170,6 +1413,63 @@ pub fn engine_shape(component: &Element) -> Result<Option<Geometry>, LevelScript
     })
 }
 
+/// The hit box of the rigid body `component`: its configuration's own query box when its
+/// collision filter is [`DAMAGEABLE_STRUCTURE_FILTER`]; `None` for another filter or shape.
+fn damage_box(component: &Element, names: &Names) -> Result<Option<DamageBox>, LevelScriptError> {
+    let Some(config) = component.child(names.rigid_configuration) else {
+        return Ok(None);
+    };
+    let filter = config
+        .child(names.collision_filter)
+        .map_or(Ok(""), Element::as_string)?;
+    if filter != DAMAGEABLE_STRUCTURE_FILTER {
+        return Ok(None);
+    }
+    let Some(shape) = config
+        .child(names.collision_shape)
+        .and_then(|shapes| shapes.children.first())
+        .filter(|shape| shape.type_id == QUERY_SHAPE_BOX_TYPE)
+    else {
+        return Ok(None);
+    };
+    let Some(half_extents) = shape
+        .child(names.half_box)
+        .map(Element::as_vec3)
+        .transpose()?
+    else {
+        return Ok(None);
+    };
+    let centre = config
+        .child(names.shape_centre)
+        .map(Element::as_vec3)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(Some(DamageBox {
+        centre,
+        half_extents,
+    }))
+}
+
+/// The phases of a boss phase component's [`BOSS_PHASE_DATA_NAME`] list: each entry's config
+/// holds its key in its base class and its wave number or health percent beside it.
+fn boss_phases(data: &Element) -> Result<Vec<BossPhaseConfig>, LevelScriptError> {
+    data.children
+        .iter()
+        .map(|entry| {
+            let key = text(entry, BLACKBOARD_PHASE_KEY_NAME, FIELD_DEPTH)?;
+            let end = if let Some(wave) = find(entry, WAVE_NUMBER_NAME, FIELD_DEPTH) {
+                BossPhaseEnd::WaveEnded(wave.as_u32()?)
+            } else {
+                let percent = find(entry, HEALTH_PERCENT_NAME, FIELD_DEPTH).ok_or(
+                    LevelScriptError::Missing("boss phase", "m_waveNumber or m_healthPercent"),
+                )?;
+                BossPhaseEnd::HealthBelow(percent.as_f32()?)
+            };
+            Ok(BossPhaseConfig { key, end })
+        })
+        .collect()
+}
+
 fn flag(element: &Element, name_crc: u32) -> Result<bool, LevelScriptError> {
     find(element, name_crc, FIELD_DEPTH)
         .map_or(Ok(false), Element::as_bool)
@@ -1252,6 +1552,18 @@ fn difficulty_rewards(component: &Element) -> Result<Option<DifficultyRewards>, 
         events,
         global_event: text(component, GLOBAL_SUCCESS_EVENT_NAME, FIELD_DEPTH)?,
     }))
+}
+
+/// The map type of map point component `component`; `None` when it names none.
+fn territory_id(component: &Element) -> Result<Option<u16>, LevelScriptError> {
+    let text = text(component, TERRITORY_ID_NAME, FIELD_DEPTH)?;
+    let id = text.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    id.parse()
+        .map(Some)
+        .map_err(|_| LevelScriptError::TerritoryId(text.clone()))
 }
 
 /// The id an entity reference holds: `EntityId` → `Id`, or the `Id` right in it.
@@ -1340,6 +1652,9 @@ fn objective(class: &Element, names: &Names) -> Result<Option<Objective>, LevelS
                 .unwrap_or(NO_ENTITY),
             on_activated: flag(class, names.on_activated)?,
             on_deactivated: flag(class, names.on_deactivated)?,
+        },
+        objective_type::CUTSCENE_FINISHED => ObjectiveKind::CutsceneFinished {
+            cutscene: text(class, names.cutscene_name, FIELD_DEPTH)?,
         },
         objective_type::WAIT_FOR_PARENT => ObjectiveKind::WaitForParent,
         objective_type::INVASION_WAVE => ObjectiveKind::InvasionWave,
@@ -1601,6 +1916,11 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             .map_or(Ok(""), Element::as_string)?
             .trim()
             .to_owned(),
+        inactive_at_load: element
+            .child(names.is_runtime_active)
+            .map(Element::as_bool)
+            .transpose()?
+            == Some(false),
         ..ScriptEntity::default()
     };
     let mut destroys_spawns_on_deactivate = false;
@@ -1636,10 +1956,19 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             read.schedule = schedule_constraint(constraint, names)?;
         }
         read.replicated.extend(replicated(component, names)?);
+        if let Some(data) = component.child(BOSS_PHASE_DATA_NAME) {
+            read.boss_phases = boss_phases(data)?;
+        }
         read.destroys_slice |= component.type_id == DESTROY_GDE_TYPE;
         read.trigger_area |= component.type_id == TRIGGER_AREA_TYPE;
         match component.type_id {
             ENCOUNTER_MANAGER_TYPE => read.manager = Some(manager(component, names)?),
+            PARTICIPANT_TRACKER_TYPE => {
+                read.participant_tracker = Some(ParticipantTracker {
+                    grace_period_s: number(component, PARTICIPANT_GRACE_NAME)?,
+                    added_event: text(component, PARTICIPANT_ADDED_EVENT_NAME, FIELD_DEPTH)?,
+                });
+            }
             ENCOUNTER_STAGE_TYPE => read.stage = Some(stage(component, names)?),
             OBJECTIVES_TYPE => {
                 read.objectives_component = Some(
@@ -1679,6 +2008,20 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
             BOX_SHAPE_TYPE | SPHERE_SHAPE_TYPE | CYLINDER_SHAPE_TYPE | CAPSULE_SHAPE_TYPE => {
                 read.shape = engine_shape(component)?;
             }
+            DAMAGE_VOLUME_TYPE
+                if text(component, DAMAGE_CAST_TYPE_NAME, DAMAGE_VOLUME_DEPTH)?
+                    == EXPLOSION_CAST =>
+            {
+                let radius_m = find(component, names.shape, DAMAGE_VOLUME_DEPTH)
+                    .and_then(|shape| find(shape, names.radius, FIELD_DEPTH))
+                    .map(Element::as_f32)
+                    .transpose()?;
+                read.explosions.push(Explosion {
+                    radius_m,
+                    table: text(component, DAMAGE_TABLE_NAME, DAMAGE_VOLUME_DEPTH)?,
+                    row: text(component, DAMAGE_ROW_NAME, DAMAGE_VOLUME_DEPTH)?,
+                });
+            }
             DETECTION_VOLUME_TYPE => {
                 read.detection_radius_m = component
                     .child(names.shape)
@@ -1703,8 +2046,26 @@ fn entity(element: &Element, names: &Names) -> Result<ScriptEntity, LevelScriptE
                     .map(|data| entity_event(data, names))
                     .transpose()?
                     .flatten();
+                let gatherable = text(component, GATHERABLE_ENTRY_NAME, FIELD_DEPTH)?;
+                read.gatherable = (!gatherable.is_empty()).then_some(gatherable);
+            }
+            VARIATION_DATA_TYPE => {
+                let table = text(component, VARIATION_TABLE_NAME, FIELD_DEPTH)?;
+                let variant = text(component, SELECTED_VARIANT_NAME, FIELD_DEPTH)?;
+                read.variation =
+                    (!table.is_empty() && !variant.is_empty()).then_some((table, variant));
             }
             TIMELINE_TYPE => read.timeline_layers = timeline_layers(component, names)?,
+            GAME_RIGID_BODY_TYPE => read.damage_box = damage_box(component, names)?,
+            TERRITORY_TYPE => read.territory = territory_id(component)?,
+            POLYGON_PRISM_TYPE => read.prism = prism_outline(component)?,
+            ENGINE_TRANSFORM_TYPE => {
+                read.engine_place = component
+                    .child(ENGINE_TRANSFORM_NAME)
+                    .map(|place| transform_from_bytes(&place.value))
+                    .transpose()?
+                    .map(|(basis, translation)| Transform { basis, translation });
+            }
             PREFAB_SPAWN_RANDOMIZER_TYPE => {
                 read.randomizer = Some(RandomizerRules {
                     picks: [
@@ -1842,6 +2203,30 @@ mod tests {
         }
     }
 
+    /// An entity whose `IsRuntimeActive` is 0 does not activate as the level loads; one without
+    /// the field, or with 1, does.
+    #[test]
+    fn an_entity_of_is_runtime_active_0_is_inactive_at_load() {
+        let mut off = entity(
+            1,
+            "WorldEvent_RandomEncounter_LuckyRabbit_Spawner",
+            Vec::new(),
+        );
+        off.children.push(value("IsRuntimeActive", &[0]));
+        let mut on = entity(2, "Teleporter", Vec::new());
+        on.children.push(value("IsRuntimeActive", &[1]));
+        let plain = entity(3, "Functionality", Vec::new());
+
+        let script = slice_script(&slice(vec![off, on, plain])).expect("script");
+
+        let inactive: Vec<bool> = script
+            .entities
+            .iter()
+            .map(|entity| entity.inactive_at_load)
+            .collect();
+        assert_eq!(inactive, [true, false, false]);
+    }
+
     /// The Starstone `AreaMutatorStart` holds a box of `Dimensions` 3 x 20 x 20 under its
     /// `Configuration`; the Empyrean one a sphere of `Radius` 30.
     #[test]
@@ -1901,6 +2286,126 @@ mod tests {
             }))
         );
         assert_eq!(engine_shape(&named("element", Vec::new())), Ok(None));
+    }
+
+    /// The Demon Storm veil's `Collision` entity
+    /// (`worldevent_destr_starterbeach_cave_veil_00`): a rigid body whose own filter is
+    /// `Structure` and whose `m_configuration` is a `DamageableStructure` box of half size
+    /// 1.6 x 2.5 x 4 m, its middle at -1.6, 0.5, 4.
+    #[test]
+    fn a_damageable_structure_rigid_body_gives_its_hit_box() {
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<_>>()
+        };
+        let body = |filter: &str, shape_type: [u8; UUID_SIZE]| {
+            typed(
+                named(
+                    "element",
+                    vec![
+                        value("m_strFilter", b"Structure"),
+                        named(
+                            "m_configuration",
+                            vec![
+                                value("m_center", &floats(&[-1.6, 0.5, 4.0])),
+                                named(
+                                    "m_collisionShape",
+                                    vec![typed(
+                                        named(
+                                            "element",
+                                            vec![value("m_box", &floats(&[1.6, 2.5, 4.0]))],
+                                        ),
+                                        shape_type,
+                                    )],
+                                ),
+                                value("m_strFilter", filter.as_bytes()),
+                            ],
+                        ),
+                    ],
+                ),
+                GAME_RIGID_BODY_TYPE,
+            )
+        };
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "Collision",
+            vec![body(DAMAGEABLE_STRUCTURE_FILTER, QUERY_SHAPE_BOX_TYPE)],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.entities[0].damage_box,
+            Some(DamageBox {
+                centre: [-1.6, 0.5, 4.0],
+                half_extents: [1.6, 2.5, 4.0],
+            })
+        );
+        for other in [
+            body("Structure", QUERY_SHAPE_BOX_TYPE),
+            body(DAMAGEABLE_STRUCTURE_FILTER, BOX_SHAPE_TYPE),
+        ] {
+            let script =
+                slice_script(&slice(vec![entity(1, "Collision", vec![other])])).expect("script");
+            assert_eq!(script.entities[0].damage_box, None);
+        }
+    }
+
+    /// The layout of the gravity well vortex's `VortexPull` damage volume (client data,
+    /// `greataxe_gravitywell_vortex.dynamicslice`): its shape and cast type one level down, its
+    /// damage row in a struct beside them.
+    fn damage_volume(cast: &str, radius_m: f32, row: &str) -> Element {
+        typed(
+            named(
+                "element",
+                vec![
+                    named(
+                        "volume",
+                        vec![
+                            named(
+                                "m_shape",
+                                vec![named(
+                                    "element",
+                                    vec![value("m_radius", &radius_m.to_be_bytes())],
+                                )],
+                            ),
+                            Element::with_value(DAMAGE_CAST_TYPE_NAME, cast.as_bytes().to_vec()),
+                        ],
+                    ),
+                    named(
+                        "damage",
+                        vec![
+                            Element::with_value(DAMAGE_TABLE_NAME, b"DamageTable".to_vec()),
+                            Element::with_value(DAMAGE_ROW_NAME, row.as_bytes().to_vec()),
+                        ],
+                    ),
+                ],
+            ),
+            DAMAGE_VOLUME_TYPE,
+        )
+    }
+
+    #[test]
+    fn an_explosion_cast_damage_volume_reads_its_radius_and_row() {
+        const PULL_RADIUS_M: f32 = 4.0;
+        let script = slice_script(&slice(vec![entity(
+            1,
+            "VortexPull",
+            vec![
+                damage_volume(EXPLOSION_CAST, PULL_RADIUS_M, "GreatAxe_GravityWell_Vortex"),
+                damage_volume("OtherCast", PULL_RADIUS_M, "Other"),
+            ],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.entities[0].explosions,
+            vec![Explosion {
+                radius_m: Some(PULL_RADIUS_M),
+                table: "DamageTable".to_owned(),
+                row: "GreatAxe_GravityWell_Vortex".to_owned(),
+            }],
+            "only the explosion cast"
+        );
     }
 
     fn named(name: &str, children: Vec<Element>) -> Element {
@@ -2127,6 +2632,35 @@ mod tests {
             ),
             entity(LOCATION, "Location", vec![transform(ENCOUNTER, OFFSET)]),
         ])
+    }
+
+    /// `QuestGawain`'s `Intro Phase 1 - Play Intro IGC` waits for its cutscene, 56 s, and
+    /// succeeds at that limit.
+    #[test]
+    fn a_cutscene_objective_reads_its_cutscene_and_its_time_limit() {
+        const IGC_S: u32 = 56;
+        const CUTSCENE: &str = "12A_MSQ_24_GawainLochnirPreFight_IGC";
+        let class = typed(
+            named(
+                "element",
+                vec![
+                    base(IGC_S, true),
+                    value("m_cutsceneName", CUTSCENE.as_bytes()),
+                ],
+            ),
+            objective_type::CUTSCENE_FINISHED,
+        );
+        assert_eq!(
+            objective(&class, &Names::new()).expect("objective"),
+            Some(Objective {
+                time_limit_s: IGC_S,
+                succeed_on_timeout: true,
+                failure: false,
+                kind: ObjectiveKind::CutsceneFinished {
+                    cutscene: CUTSCENE.to_owned(),
+                },
+            })
+        );
     }
 
     #[test]
@@ -2496,6 +3030,65 @@ mod tests {
         }
     }
 
+    /// The first three phases of `Lost_Monarch`'s boss phase component as its creature slice
+    /// holds them: two intro waves and a health threshold, each config in a list entry with its
+    /// key in its base class.
+    #[test]
+    fn a_boss_phase_component_reads_its_keys_waves_and_health_threshold() {
+        const BOSS: u64 = 0x81;
+        const INTRO_WAVES: [u32; 2] = [0, 1];
+        const FIGHT_TO_PERCENT: f32 = 90.0;
+        let config = |key: &str, end: Element| {
+            pointer(named(
+                "element",
+                vec![
+                    named(
+                        "BaseClass1",
+                        vec![
+                            value("m_encounterOnlyBossPhaseConfig", &[1]),
+                            value("m_blackboardPhaseKey", key.as_bytes()),
+                        ],
+                    ),
+                    end,
+                ],
+            ))
+        };
+        let component = named(
+            "element",
+            vec![named(
+                "m_bossPhaseData",
+                vec![
+                    config(
+                        "Intro_Phase",
+                        value("m_waveNumber", &INTRO_WAVES[0].to_be_bytes()),
+                    ),
+                    config(
+                        "Intro_Phase",
+                        value("m_waveNumber", &INTRO_WAVES[1].to_be_bytes()),
+                    ),
+                    config(
+                        "Boss_Phase",
+                        value("m_healthPercent", &FIGHT_TO_PERCENT.to_be_bytes()),
+                    ),
+                ],
+            )],
+        );
+        let script = slice_script(&slice(vec![entity(BOSS, "Lost_Monarch", vec![component])]))
+            .expect("script");
+        let phase = |key: &str, end| BossPhaseConfig {
+            key: key.to_owned(),
+            end,
+        };
+        assert_eq!(
+            script.boss_phases(),
+            [
+                phase("Intro_Phase", BossPhaseEnd::WaveEnded(INTRO_WAVES[0])),
+                phase("Intro_Phase", BossPhaseEnd::WaveEnded(INTRO_WAVES[1])),
+                phase("Boss_Phase", BossPhaseEnd::HealthBelow(FIGHT_TO_PERCENT)),
+            ]
+        );
+    }
+
     /// The stronghold siren's `Wave_02` shape: a user wave whose `SliceSpawnedObjective` tracks
     /// three of a slice, on a root whose objectives component has replica index 4.
     #[test]
@@ -2801,6 +3394,62 @@ mod tests {
         assert!(plain.rewards().is_none());
     }
 
+    /// The lure of `io_worldevent_syndicate01_wolflure` (Observed layout): its gatherable
+    /// controller names `98_Syndicate_01_WolfLure`, the gatherable the retail client gathered
+    /// (`factionintro_syndicate_01` 101.407 s, kind 14 of CRC 1577925192); the breach root
+    /// `enc_darkness_minor_monolith_00` names its map type `8001`.
+    #[test]
+    fn a_slice_names_its_gatherable_and_its_territory() {
+        const LURE: &str = "98_Syndicate_01_WolfLure";
+        const MINOR_MONOLITH_MAP_TYPE: u16 = 8001;
+        let controller = typed(
+            named(
+                "element",
+                vec![Element::with_value(
+                    GATHERABLE_ENTRY_NAME,
+                    LURE.as_bytes().to_vec(),
+                )],
+            ),
+            GATHERABLE_CONTROLLER_TYPE,
+        );
+        let variation = typed(
+            named(
+                "element",
+                vec![
+                    Element::with_value(VARIATION_TABLE_NAME, b"Gatherable_Quest".to_vec()),
+                    Element::with_value(SELECTED_VARIANT_NAME, LURE.as_bytes().to_vec()),
+                ],
+            ),
+            VARIATION_DATA_TYPE,
+        );
+        let lure = slice_script(&slice(vec![entity(1, "Lure", vec![controller, variation])]))
+            .expect("script");
+        assert_eq!(lure.gatherable(), Some(LURE));
+        assert_eq!(lure.selected_variant(), Some(("Gatherable_Quest", LURE)));
+        assert_eq!(lure.territory(), None);
+        let map_point = |text: &str| {
+            typed(
+                named(
+                    "element",
+                    vec![Element::with_value(
+                        TERRITORY_ID_NAME,
+                        text.as_bytes().to_vec(),
+                    )],
+                ),
+                TERRITORY_TYPE,
+            )
+        };
+        let breach = slice_script(&slice(vec![entity(1, "Breach", vec![map_point("8001")])]))
+            .expect("script");
+        assert_eq!(breach.territory(), Some(MINOR_MONOLITH_MAP_TYPE));
+        assert_eq!(breach.gatherable(), None);
+        assert_eq!(breach.selected_variant(), None);
+        assert_eq!(
+            slice_script(&slice(vec![entity(1, "Bad", vec![map_point("north")])])),
+            Err(LevelScriptError::TerritoryId("north".to_owned()))
+        );
+    }
+
     /// The success event of the quest encounter `enc_quest_04a_side02_obeliskdefenders_01`
     /// (Observed layout): an empty rewards list beside the global event its quest waits for.
     #[test]
@@ -2824,6 +3473,42 @@ mod tests {
         let rewards = script.rewards().expect("rewards");
         assert!(rewards.events.is_empty());
         assert_eq!(rewards.global_event, "04A_Side02_02_Encounter_01_Success");
+    }
+
+    /// The participant tracker of the yonas retreat root (Observed layout of
+    /// `enc_worldevent_99b_msq_yonasretreat`: `BaseClass1` → `m_serverFacetPtr` → the grace
+    /// period and the added event).
+    #[test]
+    fn an_encounter_root_names_its_participant_added_event() {
+        const GRACE_S: u32 = 10;
+        const ADDED: &str = "99B_MSQ_05_YonasRetreatProx_Added";
+        let facet = named(
+            "m_serverFacetPtr",
+            vec![
+                Element::with_value(PARTICIPANT_GRACE_NAME, GRACE_S.to_be_bytes().to_vec()),
+                Element::with_value(PARTICIPANT_ADDED_EVENT_NAME, ADDED.as_bytes().to_vec()),
+            ],
+        );
+        let tracker = typed(
+            named("element", vec![named("BaseClass1", vec![facet])]),
+            PARTICIPANT_TRACKER_TYPE,
+        );
+        let script = slice_script(&slice(vec![entity(
+            ENCOUNTER,
+            "Enc_WorldEvent_99B_MSQ_YonasRetreat",
+            vec![tracker],
+        )]))
+        .expect("script");
+        assert_eq!(
+            script.participant_tracker(),
+            Some(&ParticipantTracker {
+                grace_period_s: GRACE_S,
+                added_event: ADDED.to_owned(),
+            })
+        );
+        let plain =
+            slice_script(&slice(vec![entity(ENCOUNTER, "Plain", Vec::new())])).expect("script");
+        assert!(plain.participant_tracker().is_none());
     }
 
     /// The trigger sources of the open world events: a prefab spawn randomizer's counts (the

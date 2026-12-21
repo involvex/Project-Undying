@@ -592,6 +592,21 @@ impl SimWorld {
                 self.clear_area(area, &left(&area.mobs_in, &inside), &[]);
                 area.mobs_in.retain(|mob| inside.contains(mob));
             }
+            if let Some(row) = area.spell.damage_row.clone() {
+                for object in self.quest_objects_within(caster, area.centre, radius) {
+                    if !area.hit.contains(&object) {
+                        area.hit.push(object);
+                        results.push(self.hit_paced(
+                            connection,
+                            object,
+                            &row,
+                            None,
+                            Pace::of(false),
+                            now_ms,
+                        ));
+                    }
+                }
+            }
         }
         if !effects.is_empty() && FRIEND_TARGETS.contains(&targets.as_str()) {
             let inside = if targets == SELF_TARGET {

@@ -31,7 +31,8 @@ use nw_content::player_sequences::DodgeLoad;
 use nw_content::recipe_cooldowns::{CooldownCount, RecipeCooldownCounts};
 use nw_messages::alc::PLAYER_DATA_BITS_HIGH;
 use nw_messages::client_input::{
-    CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND, PLAY_CINEMATIC_VIDEO_KIND,
+    ADD_TO_JOURNAL_KIND, CRAFTING_STATION_KIND, GATHER_KIND, LOOT_KIND, LORE_KIND,
+    PLAY_CINEMATIC_VIDEO_KIND,
     REVIVE_PLAYER_KIND, TALK_KIND, TOWN_BOARD_KIND, TRIGGER_KIND, WAR_BOARD_KIND,
     WATER_GATHER_KIND,
 };
@@ -79,6 +80,7 @@ mod breach_map;
 mod camp_raid;
 mod camps;
 mod capture_the_flag;
+mod community_goals;
 mod catacombs;
 mod charms;
 mod claim_entities;
@@ -165,6 +167,7 @@ mod points;
 mod progression;
 mod projectile;
 mod puzzles;
+mod quest_cooldowns;
 mod quest_objects;
 mod quest_tracker;
 mod quest_walk;
@@ -211,6 +214,7 @@ mod supply_generators;
 mod title_choice;
 mod town_projects;
 mod town_props;
+pub(crate) mod world_map;
 mod town_stations;
 mod trade_plan;
 mod tradeskill;
@@ -1061,6 +1065,11 @@ struct Player {
     quest: Option<QuestTracker>,
     /// The objectives it finished.
     done_quests: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose schedule is a reset
+    /// point, Unix ms ([`quest_cooldowns`]).
+    quest_cooldowns: Vec<(String, u64)>,
+    /// The town board state of each territory ([`community_goals`]).
+    community_goals: Vec<nw_bus::CarriedCommunityGoal>,
     /// Whether its quests changed since they were last taken for a save.
     quests_unsaved: bool,
     /// The version of the newest quest tracker lists its client got from the sim before: this
@@ -1267,6 +1276,7 @@ impl Player {
             coins: self.coins,
             achievements: self.flow.achievement_bits(),
             loot_limits: self.loot.limit_counts(),
+            loot_tracker: self.loot.carried(),
             masteries: self.masteries.carried(),
             attributes: self.attributes.carried(),
             weapon_points: self.masteries.carried_points(),
@@ -1302,6 +1312,7 @@ impl Player {
                     group: cooldown.group,
                     consumable: cooldown.consumable,
                     end_us: cooldown.end_us,
+                    started_by: cooldown.started_by,
                 })
                 .collect(),
             vitals: self.health_sent.map(|health| nw_bus::VitalsAtSave {
@@ -1317,10 +1328,12 @@ impl Player {
                 .map(|(stone, turns)| (stone.clone(), *turns))
                 .collect(),
             fishing_bait: self.fishing.bait().map(str::to_owned),
+            held_weapon_option: self.gear.as_ref().map(Gear::active),
             season: self.season.carried(),
             rested_experience: self.rested.experience(),
             // A handoff counts no time away.
             away_ns: 0,
+            community_goals: self.community_goals.clone(),
         }
     }
 
@@ -1456,10 +1469,18 @@ pub struct SimWorld {
     social_inputs: Vec<nw_bus::SocialInput>,
     /// The encounters of the running instance's level script.
     dungeon_run: Option<dungeon_script::DungeonRun>,
+    /// The instance and daily choice whose gates, nodes and script this sim last started: a
+    /// game mode with no level script (a war) starts them once, not on every tick.
+    dungeon_started: Option<(Uuid, bool)>,
+    /// The client cutscenes the players ended since the last script tick
+    /// ([`dungeon_script::ScriptView::cutscenes_ended`]).
+    cutscenes_ended: Vec<u32>,
     /// The gates of the running instance ([`gates`]).
     dungeon_gates: Option<gates::LevelGates>,
     /// The encounters of the open world, on the sim of its level.
     world_events: Option<dungeon_script::DungeonRun>,
+    /// The world map points of every sim ([`world_map`]).
+    world_map: world_map::WorldMap,
     /// The schedules a game master opened on this sim, by lower case id: until when, Unix ms
     /// ([`schedule_gate`]).
     schedule_openings: std::collections::HashMap<String, u64>,
@@ -1523,6 +1544,8 @@ pub struct SimWorld {
     mob_health_shown: FxHashMap<u64, u32>,
     /// The boss phase of each boss mob that left phase 0.
     boss_phases: HashMap<u64, u32>,
+    /// How many `Boss_Phase` entries of a boss with phase data ended.
+    boss_fight_phases: HashMap<u64, u32>,
     /// The boss phase each shown boss mob last sent.
     boss_phases_shown: FxHashMap<u64, u32>,
     /// When each boss mob with an engage phase took its first target ([`boss_phases`]).
@@ -1678,6 +1701,9 @@ pub enum QuestRefusal {
     /// Its `ScheduleId` names a schedule that is closed now (a season event's).
     #[error("the schedule of this quest is closed")]
     ScheduleClosed,
+    /// Its cooldown after the last completion still runs.
+    #[error("the cooldown of this quest still runs")]
+    Cooldown,
     /// A reset of a quest the player neither runs nor finished.
     #[error("the player has not taken this quest")]
     NotTaken,
@@ -1804,6 +1830,7 @@ impl SimWorld {
             creature_animations: animations_of(&content.creature_animations),
             mob_health_shown: FxHashMap::default(),
             boss_phases: HashMap::new(),
+            boss_fight_phases: HashMap::new(),
             boss_phases_shown: FxHashMap::default(),
             boss_engaged_ms: HashMap::new(),
             invulnerable_shown: FxHashMap::default(),
@@ -1828,8 +1855,12 @@ impl SimWorld {
             unnumbered_actions: FxHashSet::default(),
             card_chunk_min: CARD_CHUNK_MIN,
             guard_segments_shown: FxHashMap::default(),
+            mobs: mob_bodies::Tracked::new({
+                let mut mobs = Mobs::new(Arc::clone(&combat.spawns), &combat);
+                mobs.set_spawn_looks(Arc::clone(&content.spawn_looks));
+                mobs
+            }),
             content,
-            mobs: mob_bodies::Tracked::new(Mobs::new(Arc::clone(&combat.spawns), &combat)),
             mob_bodies: mob_bodies::MobBodies::default(),
             raw_ids: IdHolder::new(),
             ghost_ids: HashSet::new(),
@@ -1881,8 +1912,11 @@ impl SimWorld {
             raids: raids::SimRaids::default(),
             social_inputs: Vec::new(),
             dungeon_run: None,
+            dungeon_started: None,
+            cutscenes_ended: Vec::new(),
             dungeon_gates: None,
             world_events: None,
+            world_map: world_map::WorldMap::default(),
             schedule_openings: std::collections::HashMap::new(),
             enemy_spawns: quest_walk::EnemySpawns::default(),
             item_tables: quest_walk::ItemTables::default(),
@@ -2033,7 +2067,10 @@ impl SimWorld {
             items: admit.items.clone(),
             inventory: admit.inventory.clone(),
             drawn_weapon: None,
-            active_weapon: None,
+            active_weapon: gear::relog_option(
+                admit.progression.held_weapon_option,
+                admit.progression.away_ns,
+            ),
             progression: admit.progression.clone(),
             saved: true,
             mastery_versions: (0, 0),
@@ -2528,6 +2565,14 @@ impl SimWorld {
         }
     }
 
+    /// Whether the player of `connection` is frozen for its handoff.
+    pub fn player_frozen(&self, connection: &ConnectionRef) -> bool {
+        self.by_connection
+            .get(connection)
+            .and_then(|entity| self.world.get::<Player>(*entity))
+            .is_some_and(|player| player.frozen)
+    }
+
     /// Moves the player of `connection` to `next`, received at `now_ms`, when the movement checks
     /// (M4 spec section 7.2 with sections 15 and 16) allow it.
     ///
@@ -2547,11 +2592,7 @@ impl SimWorld {
             .by_connection
             .get(connection)
             .ok_or(MoveError::NotInWorld)?;
-        if self
-            .world
-            .get::<Player>(entity)
-            .is_some_and(|player| player.frozen)
-        {
+        if self.player_frozen(connection) {
             return Err(MoveError::Frozen);
         }
         if self
@@ -2652,6 +2693,14 @@ impl SimWorld {
         now_ms: u64,
     ) -> Option<(Result<GroundCheck, MoveError>, Position)> {
         let entity = *self.by_connection.get(connection)?;
+        if self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.frozen)
+        {
+            let at = self.world.get::<Body>(entity)?.motion.position();
+            return Some((Err(MoveError::Frozen), at));
+        }
         self.travel_loaded(entity, now_ms);
         let server_at = self.world.get::<Body>(entity)?.motion.position();
         let held_left_ms = self.reaction_left_ms(entity, now_ms);
@@ -3285,6 +3334,7 @@ impl SimWorld {
         self.mob_health_shown.remove(&entity);
         self.look_targets.remove(&entity);
         self.boss_phases_shown.remove(&entity);
+        self.boss_fight_phases.remove(&entity);
         self.invulnerable_shown.remove(&entity);
     }
 
@@ -3514,6 +3564,8 @@ impl SimWorld {
         self.tick_invasion();
         play.part(10);
         player_attacks.extend(self.tick_turrets(now_ms));
+        self.answer_slow_activations(now_ms);
+        self.quest_cooldowns_due();
         self.tick_queue();
         self.tick_afk(now_ms);
         self.tick_earn(now_ms);
@@ -3962,6 +4014,9 @@ impl SimWorld {
         if !def.repeatable && done.iter().any(|id| id.eq_ignore_ascii_case(&def.id)) {
             return Err(QuestRefusal::Done);
         }
+        if self.quest_cooling(entity, &def.id) {
+            return Err(QuestRefusal::Cooldown);
+        }
         let owner = crate::objectives::RunOwner {
             player: number,
             quest: def.id.clone(),
@@ -4095,6 +4150,7 @@ impl SimWorld {
             })
             .unwrap_or_default();
         tracing::info!(player = number, objective = %quest.def.id, "quest done");
+        let cooldown_ends_ms = self.quest_cooldown_end(&quest.def);
         self.scripts.push(scripts::ScriptEvent::QuestDone {
             player: number,
             objective: quest.def.id.clone(),
@@ -4108,6 +4164,9 @@ impl SimWorld {
                 .any(|id| id.eq_ignore_ascii_case(&quest.def.id))
             {
                 player.done_quests.push(quest.def.id.clone());
+            }
+            if let Some(ends_ms) = cooldown_ends_ms {
+                quest_cooldowns::start(&mut player.quest_cooldowns, &quest.def.id, ends_ms);
             }
             player.quests_unsaved = true;
             if let Some(achievement) = &quest.def.achievement {
@@ -4797,7 +4856,12 @@ impl SimWorld {
     fn stow_for_interaction(&mut self, connection: &ConnectionRef, request: &InteractionRequest) {
         self.set_interacting(connection);
         let back = match request.kind {
-            TALK_KIND | LORE_KIND | CRAFTING_STATION_KIND | REVIVE_PLAYER_KIND | TRIGGER_KIND => {
+            TALK_KIND
+            | LORE_KIND
+            | ADD_TO_JOURNAL_KIND
+            | CRAFTING_STATION_KIND
+            | REVIVE_PLAYER_KIND
+            | TRIGGER_KIND => {
                 None
             }
             GATHER_KIND
@@ -4989,7 +5053,9 @@ impl SimWorld {
                     self.open_governor_desk(entity, number, request, name);
                 }
                 CRAFTING_STATION_KIND => self.open_station(entity, number, request),
-                LORE_KIND => self.read_lore(entity, number, request, name, now_ms),
+                LORE_KIND | ADD_TO_JOURNAL_KIND => {
+                    self.read_lore(entity, number, request, name, now_ms)
+                }
                 GATHER_KIND => {
                     if !self.outpost_rush_portal_gather(entity, number, request, now_ms) {
                         self.gather_open_world(entity, number, request, name, now_ms);
@@ -5405,7 +5471,10 @@ impl SimWorld {
                 ClientFacetMsg::CinematicEnded { cinematic, .. } => {
                     Some(Event::CinematicEnded(cinematic))
                 }
-                ClientFacetMsg::CutsceneEnded { .. } => ended_cutscene.map(Event::CutsceneEnded),
+                ClientFacetMsg::CutsceneEnded { .. } => {
+                    self.cutscenes_ended.extend(ended_cutscene);
+                    ended_cutscene.map(Event::CutsceneEnded)
+                }
                 ClientFacetMsg::UiScreenOpened { screen, .. } => {
                     Some(Event::UiScreenOpened(screen))
                 }
@@ -5434,9 +5503,12 @@ impl SimWorld {
             ClientFacetMsg::CinematicEnded { cinematic, .. } => {
                 run.event(Event::CinematicEnded(cinematic), mobs, now_ms)
             }
-            ClientFacetMsg::CutsceneEnded { .. } => ended_cutscene
-                .map(|cutscene| run.event(Event::CutsceneEnded(cutscene), mobs, now_ms))
-                .unwrap_or_default(),
+            ClientFacetMsg::CutsceneEnded { .. } => {
+                self.cutscenes_ended.extend(ended_cutscene);
+                ended_cutscene
+                    .map(|cutscene| run.event(Event::CutsceneEnded(cutscene), mobs, now_ms))
+                    .unwrap_or_default()
+            }
             ClientFacetMsg::UiScreenOpened { screen, .. } => {
                 run.event(Event::UiScreenOpened(screen), mobs, now_ms)
             }
@@ -6458,6 +6530,8 @@ impl SimWorld {
                     teleports: 0,
                     quest: None,
                     done_quests: arrival.quests.done.clone(),
+                    quest_cooldowns: arrival.quests.cooldowns.clone(),
+                    community_goals: arrival.progression.community_goals.clone(),
                     quests_unsaved: !arrival.saved,
                     tracker_floor: arrival.quests.tracker_version,
                     experience: arrival.progression.experience,
@@ -6471,7 +6545,10 @@ impl SimWorld {
                     coins: arrival.progression.coins,
                     coins_changed: false,
                     coin_changes: Vec::new(),
-                    loot: loot_bag::PlayerLoot::with_limits(&arrival.progression.loot_limits),
+                    loot: loot_bag::PlayerLoot::arriving(
+                        &arrival.progression.loot_limits,
+                        &arrival.progression.loot_tracker,
+                    ),
                     progression_saved: arrival.saved.then(|| arrival.progression.clone()),
                     masteries: progression::Masteries::of(
                         &arrival_masteries,
@@ -6545,6 +6622,11 @@ impl SimWorld {
                             consumable: cooldown.consumable,
                             end_us: cooldown.end_us,
                             group: cooldown.group,
+                            started_by: if cooldown.started_by == 0 {
+                                cooldown.consumable
+                            } else {
+                                cooldown.started_by
+                            },
                         })
                         .collect(),
                     cooldowns_changed: !arrival.progression.consumable_cooldowns.is_empty(),
@@ -6850,6 +6932,7 @@ fn quests_of(
             })
             .collect(),
         done: player.done_quests.clone(),
+        cooldowns: player.quest_cooldowns.clone(),
         tracker_version: player.tracker_shown(),
     }
 }
@@ -7774,6 +7857,9 @@ impl Neighbourhood<'_> {
                                 .own_faction_card(self.now_ms, self.server_time)
                                 .member()?,
                         );
+                        if let Some(goals) = player.community_goals_card() {
+                            put_member(&mut group.members, goals);
+                        }
                     }
                     if achievements.is_some() {
                         player.mount.achievements_changed();
@@ -7971,7 +8057,12 @@ impl Neighbourhood<'_> {
                 if number >= quest_objects::QUEST_OBJECT_ENTITY_BASE {
                     groups.extend(
                         player.slots.slot(number).and_then(|slot| {
-                            quest_objects::group(self.quest_objects, number, slot)
+                            quest_objects::group(
+                                self.quest_objects,
+                                number,
+                                slot,
+                                quest_objects::level_phase(player),
+                            )
                         }),
                     );
                     continue;
@@ -9003,6 +9094,20 @@ mod tests {
                     .expect("known")
                     .expect("decodes")
             })
+            .collect()
+    }
+
+    pub(super) fn own_member_states(
+        outgoing: &[Outgoing],
+        who: &ConnectionRef,
+    ) -> Vec<MemberState> {
+        bundle_of(outgoing, who)
+            .map(|bundle| SlotRead::of(&bundle).expect("read").updates)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(SlotUpdate::is_local_player)
+            .flat_map(|update| update.members)
+            .map(|member| member.state)
             .collect()
     }
 
@@ -11930,12 +12035,22 @@ mod tests {
             "the whisper plays: {read:?}"
         );
 
-        // Two swings break the nodule; a shot breaks it again once it is back. The client
-        // repeats the first press in its next input: it does not count again.
-        let here = InputPosition::from_metres(X, 10.0, 50.0).expect("finite");
-        let press = |counter| nw_messages::ClientInputMsg::attack(here, counter).records;
-        world.swing_at_quest_objects(&who, &press(FIRST_PRESS), at);
-        world.swing_at_quest_objects(&who, &press(FIRST_PRESS), at + TICK_MS);
+        // Two hits break the nodule; a hit breaks it again once it is back.
+        let body = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let (nodule, _) = world
+            .content
+            .quest_objects
+            .nearest(body, 8.0, |_, object| object.id == Some(NODULE_ID))
+            .expect("the nodule");
+        let nodule = quest_objects::QUEST_OBJECT_ENTITY_BASE + nodule as u64;
+        world
+            .quest_object_hit(entity, 1, nodule, at)
+            .expect("a quest object")
+            .expect("the first hit");
         assert!(
             world.quests_of_player(1)[0]
                 .run
@@ -11958,11 +12073,19 @@ mod tests {
                 })),
             "the retail 2724 of nodule A: {hit:?}"
         );
-        world.swing_at_quest_objects(&who, &press(SECOND_PRESS), at);
+        world
+            .quest_object_hit(entity, 1, nodule, at)
+            .expect("a quest object")
+            .expect("the second hit");
         let tracked = world
             .world
             .get::<Player>(entity)
-            .map(|player| player.loot.opened_kind(&crafting::gde_ref_of(NODULE_ID)))
+            .map(|player| {
+                player.loot.opened_kind(&nw_messages::entity_ids::phased_gde_ref(
+                    NODULE_ID,
+                    quest_objects::level_phase(player),
+                ))
+            })
             .expect("player");
         assert_eq!(
             tracked,
@@ -11984,10 +12107,16 @@ mod tests {
             "retail 12-5: the break's gather state names the nodule"
         );
         let (_, at) = step(&mut world, SWING_GAP_MS);
-        world.shoot_at_quest_objects(&who, at);
+        world
+            .quest_object_hit(entity, 1, nodule, at)
+            .expect("a quest object")
+            .expect("a hit while broken");
         assert!(!done(&world, "Nodules"), "broken until it grows back");
         let (_, at) = step(&mut world, NODULE_RESPAWN_MS);
-        world.shoot_at_quest_objects(&who, at);
+        world
+            .quest_object_hit(entity, 1, nodule, at)
+            .expect("a quest object")
+            .expect("the hit after it grew back");
         assert!(done(&world, "Nodules"));
 
         // The treasure: a gather of its quest object drops it.
@@ -16602,6 +16731,113 @@ mod tests {
         );
     }
 
+    /// A `Daily` repeatable quest finished at the retail time of `0699_0101_Barkimedes_v2`
+    /// (2026-06-13 16:49:22 UTC, an EU Central server) cools down until the daily reset
+    /// (2026-06-14 03:00 UTC): it is refused before, its `AchievementId` clears at the reset, and
+    /// the cooldown goes with a save and a handoff ([`quest_cooldowns`]).
+    #[test]
+    fn a_daily_repeatable_quest_cools_down_until_the_daily_reset() {
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, QuestBook};
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::generated::ScheduleData;
+        use nw_content::loot_limits::{LootLimitRules, LootLimits};
+        use nw_content::resets::{ResetClock, ServerRegion};
+        use nw_content::schedules::Schedules;
+        const DAILY: &str = "Daily";
+        const DONE_MARK: &str = "Q_Daily_Done";
+        const DONE_BIT: u32 = 100;
+        /// The server times (ms since 2000-01-01) of the completion and of the reset.
+        const DONE_SERVER_MS: u64 = 834_684_562_000;
+        const RESET_SERVER_MS: u64 = 834_721_200_000;
+        const RESET_UNIX_MS: u64 = 1_781_406_000_000;
+        let mut world = quest_world();
+        let content = Arc::make_mut(&mut world.content);
+        content.achievements = AchievementIndexes::build([(DONE_MARK.to_owned(), DONE_BIT)]);
+        content.quests = QuestBook::build(
+            [ObjectiveRow {
+                id: REPEATABLE_QUEST.to_owned(),
+                root: "d_root".to_owned(),
+                repeatable: true,
+                achievement: Some(DONE_MARK.to_owned()),
+                schedule: Some(DAILY.to_owned()),
+                ..ObjectiveRow::default()
+            }],
+            TaskBook::new(vec![
+                TaskRow {
+                    task_id: "d_root".to_owned(),
+                    kind: "ConsecutiveTaskContainer".to_owned(),
+                    sub_tasks: vec!["d_wait".to_owned()],
+                    ..TaskRow::default()
+                },
+                TaskRow {
+                    task_id: "d_wait".to_owned(),
+                    kind: "TaskTimer".to_owned(),
+                    duration: Some(QUEST_SECONDS),
+                    ..TaskRow::default()
+                },
+            ]),
+        );
+        content.schedules = Schedules::build(
+            &[ScheduleData {
+                comments: None,
+                end_date: None,
+                end_weekday: None,
+                main_menu_coat_override: None,
+                main_menu_override: None,
+                schedule_id: DAILY.to_owned(),
+                scheduled_quest_description: None,
+                start_date: Some("*-*-*TDailyCooldown".to_owned()),
+                start_weekday: None,
+                utc: None,
+            }],
+            &[],
+        );
+        content.loot_limits = Some(LootLimitRules {
+            limits: LootLimits::default(),
+            clock: ResetClock {
+                region: ServerRegion::EuCentral,
+            },
+        });
+        world.achievement_rules = AchievementRules::of(
+            &world.content.achievements,
+            &world.content.archetype_unlocks,
+        );
+        world.server_ms = DONE_SERVER_MS;
+        let entity = world.player_by_number(1).expect("player");
+        let has_mark = |world: &SimWorld| {
+            world.world.get::<Player>(entity).is_some_and(|player| {
+                player
+                    .flow
+                    .has_achievement(&world.achievement_rules, DONE_MARK)
+            })
+        };
+        world.start_quest(1, REPEATABLE_QUEST, NOW).expect("start");
+        world.tick_quests(NOW + QUEST_TIMER_MS);
+        assert!(has_mark(&world), "set at the completion");
+        let saved = world
+            .departures()
+            .pop()
+            .and_then(|departure| departure.quests)
+            .expect("quests");
+        assert_eq!(
+            saved.cooldowns,
+            [(REPEATABLE_QUEST.to_owned(), RESET_UNIX_MS)],
+            "a save and a handoff carry it"
+        );
+        world.server_ms = RESET_SERVER_MS - 1;
+        world.quest_cooldowns_due();
+        assert_eq!(
+            world.start_quest(1, REPEATABLE_QUEST, NOW),
+            Err(QuestRefusal::Cooldown)
+        );
+        assert!(has_mark(&world), "kept until the reset");
+        world.server_ms = RESET_SERVER_MS;
+        world.quest_cooldowns_due();
+        assert!(!has_mark(&world), "clear at the reset");
+        assert_eq!(world.start_quest(1, REPEATABLE_QUEST, NOW), Ok(()));
+    }
+
     #[test]
     fn a_saved_quest_resumes_at_login_and_a_changed_tree_drops_it() {
         let mut world = quest_world();
@@ -18512,6 +18748,32 @@ mod tests {
         assert_eq!(
             world.move_to(&mover, at(BORDER_X + 51.0), NOW + ONE_SECOND_MS),
             Err(MoveError::Frozen)
+        );
+        let entity = world.by_connection[&mover];
+        let frozen_at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let before = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .input_counter;
+        let record = camera_record(9, frozen_at, LookDir { yaw: 0.0, pitch: 0.2 }, [0.0; 2], FORWARD_SLOTS);
+        assert_eq!(
+            world.move_from_input(&mover, &[record], NOW + A_BIT_LATER_MS),
+            Some((Err(MoveError::Frozen), frozen_at))
+        );
+        assert_eq!(
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .input_counter,
+            before,
+            "the taker runs the newer record"
         );
         assert!(tick(&mut world, NOW + 1).handoffs.is_empty());
         let near = world_with_one_near_the_border();

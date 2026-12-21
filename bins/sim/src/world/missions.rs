@@ -175,7 +175,10 @@ impl SimWorld {
             territory: row.territory,
         };
         match self.accept_quest(number, &row.id, Some(take), now_ms) {
-            Ok(()) => tracing::info!(player = number, mission = %row.id, "mission taken"),
+            Ok(()) => {
+                tracing::info!(player = number, mission = %row.id, "mission taken");
+                self.note_community_goal(number, row.territory, mission);
+            }
             Err(refusal) => {
                 tracing::debug!(player = number, mission = %row.id, %refusal, "mission refused");
             }

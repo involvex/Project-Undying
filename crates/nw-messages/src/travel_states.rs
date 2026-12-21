@@ -429,6 +429,9 @@ pub mod home_point_kind {
     /// points). The world map asks for a point of this kind in a territory first, then for a
     /// spirit shrine (`FUN_143589fe0`).
     pub const TOWN: u32 = 7;
+    /// The start beach's watchtower (`StartingBeach`, retail kind 8): a new character's home
+    /// point until its first inn check-in (Observed, `Make_Characters`).
+    pub const STARTING_BEACH: u32 = 8;
     /// A player's camp (`@CampTn_MasterName`, a 1 s cooldown).
     pub const CAMP: u32 = 9;
     /// A charted spirit shrine (`@ui_spirit_shrine`, no cooldown: 131 of 131 retail points) or

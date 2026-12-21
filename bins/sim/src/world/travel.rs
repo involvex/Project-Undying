@@ -65,6 +65,7 @@ use nw_bus::{
 };
 use nw_content::camps::default_camp;
 use nw_content::progression::{AZOTH_PROGRESSION, CAMPING_PROGRESSION};
+use nw_content::respawn_points::nearest_respawn_point;
 use nw_messages::alc::{PLAYER_DATA_BITS_HIGH, TRAVEL_DATA_BITS_HIGH};
 use nw_messages::facet::component as player_component;
 use nw_messages::items::{FIRST_VERSION, FullList};
@@ -84,7 +85,7 @@ use nw_messages::{
     InteractionRequest, MemberState, NS_PER_MS, RAW_ID_LEN, ServerMessage,
     TeleportWithLoadingScreenMsg, TravelClientMsg, TravelServerMsg,
 };
-use nw_sim_core::{Ground, Position};
+use nw_sim_core::{Ground, Position, StartBeach};
 
 use crate::charting::CHART_EVENT;
 use crate::objectives::Event;
@@ -218,6 +219,8 @@ const SPIRIT_SHRINE_POINT_NAME: &[u8] = b"@ui_spirit_shrine";
 const TOWN_POINT_NAME: &[u8] = b"@Respawn_OutpostName";
 /// The index of a single home point of an entity (every inn, house and camp of retail).
 const SINGLE_POINT: u32 = 0;
+/// The recall cooldown of the start beach's watchtower, ms (retail kind 8).
+const BEACH_POINT_COOLDOWN_MS: u64 = 30_000;
 /// `lastHouseRequestResponse` (0 in every retail body).
 const NO_HOUSE_RESPONSE: u8 = 0;
 /// The house flags retail sets on 756 of 804 owned houses.
@@ -749,21 +752,29 @@ impl SimWorld {
     /// runs.
     fn inn_recall(&mut self, entity: Entity, number: u64, now_ms: u64) {
         let unix_ms = self.unix_ms();
-        let cooldown_ms = self.content.travel.inn_cooldown_ms;
-        let inn = self.world.get::<Player>(entity).and_then(|player| {
+        let rules = &self.content.travel;
+        let landing = self.world.get::<Player>(entity).and_then(|player| {
             let saved = &player.travel.saved;
+            let (landing, cooldown_ms) = match saved.inn {
+                Some(inn) => (rules.inn_landing(inn), rules.inn_cooldown_ms),
+                None => (
+                    start_beach(&player.done_quests, self.quests_of_player(number))
+                        .map(StartBeach::home_position),
+                    BEACH_POINT_COOLDOWN_MS,
+                ),
+            };
             let ready = saved.inn_recalled_ms.saturating_add(cooldown_ms) <= unix_ms
                 || saved.inn_recalled_ms == 0;
-            saved.inn.filter(|_| ready)
+            landing.filter(|_| ready)
         });
-        match inn.and_then(|inn| self.content.travel.inn_landing(inn)) {
+        match landing {
             Some([x, y, z]) => {
                 self.start_channel(entity, number, Position { x, y, z }, now_ms, Purpose::Inn);
             }
             None => {
                 tracing::info!(
                     player = number,
-                    "inn recall refused (no inn or its cooldown runs)"
+                    "inn recall refused (no inn nor start beach, or its cooldown runs)"
                 );
                 self.send_travel(entity, &[housing(number, fast_travel_failed)]);
             }
@@ -1148,6 +1159,7 @@ impl SimWorld {
         let unix_ms = self.unix_ms();
         let rules = &self.content.travel;
         let achievement_rules = &self.achievement_rules;
+        let quests = &self.quests;
         let mut query = self.world.query::<&mut Player>();
         for mut player in query.iter_mut(&mut self.world) {
             let number = player.number;
@@ -1182,7 +1194,11 @@ impl SimWorld {
                 let shrines = rules.charted_shrine_points(|achievement| {
                     player.flow.has_achievement(achievement_rules, achievement)
                 });
-                let body = home_state(&player.travel, rules, &shrines).body();
+                let beach = start_beach(
+                    &player.done_quests,
+                    quests.get(&number).map_or(&[][..], Vec::as_slice),
+                );
+                let body = home_state(&player.travel, rules, &shrines, beach).body();
                 members.push((PLAYER_HOME_COMPONENT, PLAYER_HOME_TYPE_INDEX, body));
             }
             if due.camping {
@@ -2456,14 +2472,20 @@ impl SimWorld {
     }
 
     /// Where player `entity`, dead at `died_at`, respawns at its own home point `point`: its
-    /// camp's respawn point, when it died within [`CAMP_RESPAWN_RANGE_M`] of it, or one of its
-    /// houses.
+    /// camp's respawn point, when it died within [`CAMP_RESPAWN_RANGE_M`] of it, its start
+    /// beach's watchtower ([`Self::start_beach_point`]), or one of its houses.
     pub(super) fn own_spawn_point(
         &self,
         entity: Entity,
         point: u64,
         died_at: Position,
     ) -> Option<[f32; 3]> {
+        if let Some(beach) = self
+            .start_beach_point(entity)
+            .filter(|beach| beach.home_entity() == point)
+        {
+            return Some(beach.home_position());
+        }
         let travel = &self.world.get::<Player>(entity)?.travel;
         if let Some(camp) = travel.camp.filter(|camp| camp.facet() == point) {
             let Position { x, y, z } = camp.spawn_point;
@@ -2479,6 +2501,32 @@ impl SimWorld {
                 let Point { x, y, z } = home.position.point();
                 [x, y, z]
             })
+    }
+
+    /// The start beach whose watchtower is a home point of player `entity` ([`home_state`]): the
+    /// beach of its first quest, before its first inn check-in. The point is a respawn point of
+    /// the client's `StartingBeach` respawn type (8, the home point kind
+    /// [`home_point_kind::STARTING_BEACH`]; Observed, `RespawnTypeEnum` in `FUN_1434f8e30`).
+    pub(super) fn start_beach_point(&self, entity: Entity) -> Option<StartBeach> {
+        let player = self.world.get::<Player>(entity)?;
+        if player.travel.saved.inn.is_some() {
+            return None;
+        }
+        start_beach(&player.done_quests, self.quests_of_player(player.number))
+    }
+
+    /// The respawn place nearest `died_at` (horizontally) that player `entity` knows: the
+    /// Observed open-world respawn points ([`nearest_respawn_point`]) and its start beach's
+    /// watchtower while that is one of its home points ([`Self::start_beach_point`]). A discord
+    /// report: a new character that died on the Windsward beach came back at the nearest
+    /// open-world point, an outpost 970 m away, while its own respawn list held the beach.
+    pub(super) fn nearest_known_respawn(&self, entity: Entity, died_at: Position) -> [f32; 3] {
+        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        let distance = |[x, y, _]: [f32; 3]| (x - died_at.x).hypot(y - died_at.y);
+        self.start_beach_point(entity)
+            .map(StartBeach::home_position)
+            .filter(|beach| distance(*beach) < distance(open_world))
+            .unwrap_or(open_world)
     }
 
     /// Player `number` moves item `index` of the home it is in.
@@ -2608,7 +2656,17 @@ fn housing_state(travel: &TravelState, rules: &TravelRules, unix_ms: u64) -> Pla
     }
 }
 
-/// The home points of `travel`: its bound inn, its houses, its camp's respawn point, the spirit
+/// The start beach of a player that finished the objectives `done` and runs `active`: the beach
+/// whose first quest it holds or finished ([`StartBeach::objective`]).
+fn start_beach(done: &[String], active: &[super::ActiveQuest]) -> Option<StartBeach> {
+    done.iter()
+        .map(String::as_str)
+        .chain(active.iter().map(|quest| quest.def.id.as_str()))
+        .find_map(StartBeach::of_objective)
+}
+
+/// The home points of `travel`: its bound inn, else the watchtower of its start beach `beach`,
+/// its houses, its camp's respawn point, the spirit
 /// shrines and crow's nests it charted (`shrines`) and the towns and outposts it has been in. The
 /// state names no used point ([`PlayerHomeState::home_point_id`]): a named inn starts its 900 s
 /// recall cooldown again in the client at each send (live 2026-11-08: the end was the login's
@@ -2617,6 +2675,7 @@ fn home_state(
     travel: &TravelState,
     rules: &TravelRules,
     shrines: &[ShrinePoint],
+    beach: Option<StartBeach>,
 ) -> PlayerHomeState {
     let saved = &travel.saved;
     let point =
@@ -2648,6 +2707,18 @@ fn home_state(
             inn_cooldown_end_ns(saved.inn_recalled_ms, rules.inn_cooldown_ms),
             home_point_kind::INN,
         ))
+    });
+    // Retail sent the watchtower point from the first open-world arrival and never after the
+    // inn check-in (Inferred: the inn takes its place).
+    let watchtower = beach.filter(|_| saved.inn.is_none()).map(|beach| {
+        point(
+            beach.home_entity(),
+            beach.home_name().as_bytes().to_vec(),
+            beach.home_position(),
+            BEACH_POINT_COOLDOWN_MS.saturating_mul(NS_PER_MS),
+            inn_cooldown_end_ns(saved.inn_recalled_ms, BEACH_POINT_COOLDOWN_MS),
+            home_point_kind::STARTING_BEACH,
+        )
     });
     let houses = saved.homes.iter().map(|home| {
         let Point { x, y, z } = home.position.point();
@@ -2714,6 +2785,7 @@ fn home_state(
             version: Some(travel.homes_version),
             elements: inn
                 .into_iter()
+                .chain(watchtower)
                 .chain(houses)
                 .chain(camp)
                 .chain(shrines)
@@ -4400,6 +4472,36 @@ mod tests {
         assert_eq!(world.content.travel.inn_cooldown_ms, INN_COOLDOWN_MS);
     }
 
+    /// The start beach's watchtower is a respawn place of a new character dead near it, until
+    /// its first inn check-in takes the point's place in its home points.
+    #[test]
+    fn the_beach_watchtower_is_a_respawn_place_until_the_first_inn() {
+        let mut world = world();
+        let entity = entity(&mut world);
+        let died_at = StartBeach::Windsward.start();
+        let open_world = nearest_respawn_point([died_at.x, died_at.y, died_at.z]);
+        assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .done_quests
+            .push(StartBeach::Windsward.objective().to_owned());
+        assert_eq!(
+            world.nearest_known_respawn(entity, died_at),
+            StartBeach::Windsward.home_position()
+        );
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .travel
+            .saved
+            .inn = Some(INN);
+        assert_eq!(world.start_beach_point(entity), None);
+        assert_eq!(world.nearest_known_respawn(entity, died_at), open_world);
+    }
+
     #[test]
     fn a_teleporter_and_an_inn_check_in_from_far_away_are_refused() {
         let mut world = world();
@@ -4580,7 +4682,7 @@ mod tests {
         ] {
             assert!(classes.contains(&class), "class {class}");
         }
-        let homes = home_state(&player.travel, &world.content.travel, &[]);
+        let homes = home_state(&player.travel, &world.content.travel, &[], None);
         let points = homes.home_points.expect("list").elements;
         assert_eq!(points.len(), 1);
         assert_eq!(
@@ -4665,6 +4767,7 @@ mod tests {
             &TravelState::default(),
             &TravelRules::default(),
             &[shrine, crows_nest],
+            None,
         );
         let points = state.home_points.expect("list").elements;
         assert_eq!(points.len(), 2);
@@ -4707,7 +4810,7 @@ mod tests {
             visited_towns: vec![MOUNTAINHOME],
             ..PlayerTravel::default()
         });
-        let points = home_state(&state, &town_rules(), &[])
+        let points = home_state(&state, &town_rules(), &[], None)
             .home_points
             .expect("list")
             .elements;

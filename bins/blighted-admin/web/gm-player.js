@@ -18,6 +18,7 @@ const KIND_WORDS = new Map(PLACE_KINDS);
 const PLAYER_COMMANDS = Object.freeze({
   heal: (entity) => ['heal', { entity }],
   kill: (entity) => ['kill', { entity }],
+  'exit-instance': (entity) => ['exit-instance', { entity }],
   kick: (entity) => ['kick', { entity }],
   'god-on': (entity) => ['god', { entity, on: true }],
   'god-off': (entity) => ['god', { entity, on: false }],
@@ -55,6 +56,7 @@ const MARKUP = `
     <button type="button" data-command="heal">Heal</button>
     <button type="button" data-command="god-on">God on</button>
     <button type="button" data-command="god-off">God off</button>
+    <button type="button" data-command="exit-instance">Send out of instance</button>
     <button type="button" class="danger" data-command="kill">Kill</button>
     <button type="button" class="danger" data-command="kick">Kick</button>
   </div>

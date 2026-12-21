@@ -55,14 +55,17 @@ const INTRO_LIMIT_MS: u64 = 72_300;
 /// 1294.927 -> 1295.611 s, the end of `_Wave 1 - Intro` too; live 2026-11-25 16:03-16:07Z no
 /// tree of ours sent it and the trial stayed in its intro after her death); the Starstone
 /// Barrows boss's `Intro 1 - Play` 21.70 s (`EXP-Starstone-Barrows` 820.502 -> 842.2 s) and
-/// 21.665 s (`starstone_barrows_group_run_2` 1305.100 -> 1326.765 s).
-const INTRO_EVENT_AFTER_MS: [(&str, u64); 6] = [
+/// 21.665 s (`starstone_barrows_group_run_2` 1305.100 -> 1326.765 s); `Lost_Monarch`'s
+/// (`QuestGawain`) `Intro Phase 2 - Intro` 3.066 s (`12a_msq_24_defeatgawain-Lost-Legacy`
+/// 206.103 -> 209.169 s).
+const INTRO_EVENT_AFTER_MS: [(&str, u64); 7] = [
     ("FL_Mammoth_Boss_DG_FirstLight_01", 2_667),
     ("Evil_Knight_Heavy_CommanderLoth_Boss", 7_002),
     ("Trial_Quest_Dracula_Boss_Alecksi", 7_052),
     ("FL_Medusa", 13_749),
     ("Werewolf_Asena_MSQ_Pt2", 684),
     ("AncientGuardian_Heavy_Boss_Named_DG_Everfall_00", 21_700),
+    ("Lost_Monarch", 3_066),
 ];
 /// The game modes whose bosses take these rules: the expeditions and the trials (their ids
 /// start so).
@@ -302,6 +305,11 @@ impl SimWorld {
         for &(boss, intro_over) in &bosses {
             if pair.is_some_and(|((brute, _), (horus, _))| boss == brute || boss == horus)
                 || self.boss_fights.scripted(boss)
+                || self
+                    .mobs
+                    .vitals_of(boss)
+                    .and_then(super::boss_phases::intro_rule)
+                    .is_some()
             {
                 continue;
             }
@@ -478,6 +486,14 @@ mod tests {
         assert!(
             intro_events_due(lowercase_crc32(BRUTE), awaited(), STARTED + after_ms).is_empty(),
             "the Brute's own rules"
+        );
+        // The Lost Legacy boss: `Intro Phase 2 - Intro` 206.103 -> 209.169 s (retail).
+        const GAWAIN_INTRO_MS: u64 = 3_066;
+        let gawain = lowercase_crc32("Lost_Monarch");
+        assert!(intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS - 1).is_empty());
+        assert_eq!(
+            intro_events_due(gawain, awaited(), STARTED + GAWAIN_INTRO_MS),
+            ["Intro_Complete"]
         );
     }
 

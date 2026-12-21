@@ -1124,6 +1124,7 @@ impl SimWorld {
             return;
         };
         let Some(&outpost) = self.economy.posts.get(&number) else {
+            tracing::warn!(player = number, "order with no trading post open");
             return refused(self, failure::INVALID_OUTPOST);
         };
         let content = Arc::clone(&self.content);

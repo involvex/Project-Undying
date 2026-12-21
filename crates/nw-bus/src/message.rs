@@ -810,6 +810,10 @@ pub struct PlayerQuests {
     pub active: Vec<(String, QuestRun)>,
     /// The ids of the finished objectives.
     pub done: Vec<String>,
+    /// The end of the cooldown of each finished repeatable objective whose `ScheduleId` is a
+    /// reset point: (objective id, Unix ms; world migration 0061).
+    #[serde(default)]
+    pub cooldowns: Vec<(String, u64)>,
     /// The version of the newest quest tracker lists the client has; the next sim's lists go on
     /// above it, with or without an active quest (live 2026-09-18: the tutorial's lists ended at
     /// version 44 and the beach sim started at 2, so the client dropped every beach quest list,
@@ -830,6 +834,9 @@ pub struct PlayerProgression {
     pub achievements: Vec<u32>,
     /// Its loot limit counts, ended ones too, by limit id.
     pub loot_limits: Vec<LootLimitCount>,
+    /// Its loot tracker entries, listed and away (world migration 0060).
+    #[serde(default)]
+    pub loot_tracker: Vec<CarriedLoot>,
     /// The total experience of each weapon mastery, by its `CategoricalProgressionData` id
     /// (world migration 0007).
     pub masteries: BTreeMap<String, u32>,
@@ -912,6 +919,9 @@ pub struct PlayerProgression {
     /// The bait on its fishing pole: its item id (world migration 0034).
     #[serde(default)]
     pub fishing_bait: Option<String>,
+    /// The main-hand option slot it had selected (world migration 0057).
+    #[serde(default)]
+    pub held_weapon_option: Option<u32>,
     /// Its season pass state (world migration 0041).
     #[serde(default)]
     pub season: PlayerSeason,
@@ -922,6 +932,21 @@ pub struct PlayerProgression {
     /// its rested experience; 0 on a handoff, which counts no time away.
     #[serde(default)]
     pub away_ns: u64,
+    /// Its town board state of each territory (world migration 0090).
+    #[serde(default)]
+    pub community_goals: Vec<CarriedCommunityGoal>,
+}
+
+/// The town board state of one territory, as a join, a handoff and a save carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedCommunityGoal {
+    /// The territory id.
+    pub territory: u16,
+    /// `m_missionSeed`: the seed of the refresh period of the list.
+    pub mission_seed: u32,
+    /// `m_unavailableMissions`: CRC-32 of the lowercase `MissionID` of each town project mission
+    /// it took in that period, in the order taken.
+    pub unavailable_missions: Vec<u32>,
 }
 
 /// A player's season pass state (world migration 0041), as a join, a handoff and a save carry
@@ -995,10 +1020,13 @@ pub struct PlayerAbilityCooldown {
 pub struct PlayerConsumableCooldown {
     /// The CRC-32 of the lowercase `CooldownId`: the consumables that share it.
     pub group: u32,
-    /// The CRC-32 of the lowercase `ConsumableID` that started it.
+    /// The CRC-32 of the lowercase `ConsumableID` it holds back.
     pub consumable: u32,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
+    /// The CRC-32 of the lowercase `ConsumableID` whose use started it.
+    #[serde(default)]
+    pub started_by: u32,
 }
 
 /// A player's faction (world migration 0025), as a join, a handoff and a save carry it: the
@@ -1194,6 +1222,43 @@ pub struct LootLimitCount {
     pub counted_ns: u64,
     /// Unix nanoseconds when it goes back to 0.
     pub ends_ns: u64,
+}
+
+/// One loot tracker entry of a player (world migration 0060), as a join, a handoff and a
+/// save carry it: a bag it may loot or a looted object it may not open again before the reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLoot {
+    /// The bag's or object's entity id.
+    pub bag: [u8; 16],
+    /// `m_lootState`.
+    pub state: u32,
+    /// `m_lootType`.
+    pub kind: u32,
+    /// `m_resetTime`, Unix ns.
+    pub reset_ns: u64,
+    /// `m_lootedTime`, Unix ns.
+    pub looted_ns: u64,
+    /// `m_requiresPrivilegedLooters`.
+    pub privileged: bool,
+    /// `m_position`.
+    pub position: StoredPoint,
+    /// `m_interactTag`.
+    pub interact_tag: u32,
+    /// The byte after `m_interactTag`: the best rarity of the bag's items.
+    pub rarity: u8,
+    /// It is off the replicated list: its looter was beyond its range.
+    pub away: bool,
+    /// The range by which it follows its looter, when it has one.
+    pub range: Option<CarriedLootRange>,
+}
+
+/// How a looted object's tracker entry follows its looter, as [`CarriedLoot`] carries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedLootRange {
+    /// The object's slice's `m_aoiRadius`, as the bit pattern of its metres (`f32::to_bits`).
+    pub radius_bits: u32,
+    /// The entry ends at the world's daily reset.
+    pub daily_reset: bool,
 }
 
 /// One recipe cooldown count of a player (`nw_content::recipe_cooldowns`).
@@ -2122,6 +2187,7 @@ mod tests {
             experience: 1_250,
             coins: 375,
             achievements: vec![14_809, 15_317],
+            loot_tracker: Vec::new(),
             loot_limits: vec![LootLimitCount {
                 limit_id: "2hwarhammer_ftue_corruptedsailer_v2".to_owned(),
                 count: 1,
@@ -2171,6 +2237,7 @@ mod tests {
                 group: u32::MAX,
                 consumable: u32::MAX,
                 end_us: u64::MAX,
+                started_by: u32::MAX,
             }],
             status_effects: vec![PlayerStatusEffect {
                 consumable_id: "FoodRecoveryT2".to_owned(),
@@ -2217,6 +2284,8 @@ mod tests {
             },
             rested_experience: u32::MAX,
             away_ns: u64::MAX,
+            held_weapon_option: Some(25),
+            community_goals: Vec::new(),
         }
     }
 
@@ -2511,6 +2580,7 @@ mod tests {
                     },
                 )],
                 done: vec!["01_SoleSurvivor2".to_owned()],
+                cooldowns: Vec::new(),
                 tracker_version: 7,
             },
         };

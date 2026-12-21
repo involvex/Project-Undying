@@ -20,6 +20,7 @@ mod character_save;
 mod conflicts;
 mod earn;
 mod connect;
+mod community_goals;
 mod consumable_cooldowns;
 mod control_points;
 mod economy_check;
@@ -31,6 +32,7 @@ mod gather_nodes;
 mod invasions;
 mod items;
 mod log_out_state;
+mod loot_tracker;
 mod meta_achievements;
 mod migrate;
 mod mounts;
@@ -58,6 +60,7 @@ mod travel;
 mod wars;
 mod world_audit;
 mod world_clock;
+mod world_map;
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_db;
@@ -106,6 +109,7 @@ pub use conflicts::{
     advance_conflicts, declare_in_lottery, territory_conflicts, war_cost,
 };
 pub use connect::{DatabaseConfig, GlobalDatabase, connect, connect_lazy, connect_options};
+pub use community_goals::SavedCommunityGoal;
 pub use consumable_cooldowns::SavedConsumableCooldown;
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
@@ -137,7 +141,10 @@ pub use items::{
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
     save_character_items,
 };
-pub use log_out_state::{SavedAbilityCooldown, SavedLogOutState, SavedVitals};
+pub use log_out_state::{
+    ENDLESS_COOLDOWN_END_US, SavedAbilityCooldown, SavedLogOutState, SavedVitals,
+};
+pub use loot_tracker::SavedTrackedLoot;
 pub use meta_achievements::SavedSlot;
 pub use migrate::{GLOBAL_MIGRATOR, WORLD_MIGRATOR, check_schema};
 pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
@@ -194,9 +201,10 @@ pub use territory::{
     set_territory_owner, territory_claim_counts, territory_owners,
 };
 pub use town_projects::{
-    PROJECT_ACTIVE, PROJECT_BLOCKING, PROJECT_CANCELLED, PROJECT_COMPLETED, PROJECT_EXPIRED,
-    ProjectProgress, ProjectRefusal, ProjectStart, ProjectStarted, TownProject, add_project_points,
-    advance_town_projects, cancel_town_project, start_town_project, town_projects,
+    LifestyleBuff, PROJECT_ACTIVE, PROJECT_BLOCKING, PROJECT_CANCELLED, PROJECT_COMPLETED,
+    PROJECT_EXPIRED, ProjectBuff, ProjectProgress, ProjectRefusal, ProjectStart, ProjectStarted,
+    TownProject, add_project_points, advance_town_projects, cancel_town_project, lifestyle_buffs,
+    start_town_project, town_projects,
 };
 pub use trading_post::AUDIT_TRADE as ECONOMY_KIND_PLAYER_TRADE;
 pub use trading_post::{
@@ -218,6 +226,7 @@ pub use wars::{
 };
 pub use world_audit::{WorldAuditEntry, WorldAuditKind, insert_world_audit};
 pub use world_clock::{set_world_clock, world_clock_start};
+pub use world_map::{WorldMapPoint, store_world_map_points, world_map_points};
 
 /// What Discord says about a user at one login.
 #[derive(Debug, Clone, PartialEq, Eq)]

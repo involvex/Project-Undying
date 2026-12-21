@@ -207,4 +207,18 @@ pub enum ToolError {
         /// Failures found.
         count: usize,
     },
+    /// The alias spawner file cannot be written.
+    #[error(transparent)]
+    AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// The alias asset of a spawner does not read.
+    #[error("{path}: {source}")]
+    AliasEntries {
+        /// The alias asset.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
+    /// The random encounter file cannot be written.
+    #[error(transparent)]
+    RandomEncounters(#[from] nw_world::random_encounters::RandomEncountersError),
 }

@@ -49,11 +49,15 @@ fn reuse_port(_: &Socket) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
+    #[cfg(unix)]
     const BUFFER_BYTES: usize = 1 << 20;
+    #[cfg(unix)]
     const LOOPBACK: &str = "127.0.0.1:0";
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_socket_gets_its_buffers_and_can_share_a_port() {
         let address = LOOPBACK.parse().expect("address");

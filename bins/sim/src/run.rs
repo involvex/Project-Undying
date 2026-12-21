@@ -31,6 +31,7 @@ use nw_sim_core::walk_map::{MOB_BODY, WalkMapGround};
 use nw_sim_core::walk_map_file::WalkMapFile;
 use nw_sim_core::{LevelGround, level_bounds};
 use nw_world::WorldFile;
+use nw_world::alias_spawners::{AliasSpawners, SpawnLooks, other_row_spawns};
 use nw_world::camps::CampSlices;
 use nw_world::catacomb_tiles::{CatacombSolids, CatacombTiles};
 use nw_world::claim_plots::ClaimPlots;
@@ -38,6 +39,7 @@ use nw_world::collision::{LevelCollision, QueryFilter};
 use nw_world::collision_index::{CollisionIndex, NavMarkIndex};
 use nw_world::dungeon_scripts::{DungeonScripts, Encounter, TargetSlice};
 use nw_world::quest_volumes::LevelQuestVolumes;
+use nw_world::random_encounters::{EncounterSpawns, RandomEncounters, master_place_spawns};
 use nw_world::quick_courses::QuickCoursePaths;
 use nw_world::records::VitalsSpawn;
 use nw_world::roads::RoadMap;
@@ -51,6 +53,7 @@ use crate::gameplay::{GameplayError, load_gameplay, load_shop};
 use crate::mob_ai::{LookAssets, MobAi, SliceVitals, SpawnAi, resolve_ai};
 use crate::mobs::{SpawnFilter, sim_spawns, spawns_of_level};
 use crate::player_content::{MobLooks, PlayerContent};
+use crate::random_encounters::{day_seed, keep_picked_choices};
 use crate::server::{
     Databases, LATENCY_BUCKETS_SECONDS, LoopSettings, METRIC_HANDOFF_SECONDS,
     METRIC_HANDOFF_TAKE_SECONDS, METRIC_SNAPSHOT_SECONDS, METRIC_TICK_PART_SECONDS,
@@ -236,7 +239,25 @@ pub fn load_walk_map_file(layout: &ContentLayout, level: &str) -> Option<Arc<Wal
 pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
     let layout = ContentLayout::open(content_dir, &build)?;
-    let world_file = Arc::new(WorldFile::load(&layout, &config.level)?);
+    let mut world_file = WorldFile::load(&layout, &config.level)?;
+    let random_encounters = match RandomEncounters::load(&layout) {
+        Ok(encounters) => {
+            let added = encounters.add_unlisted_spawns(&mut world_file);
+            tracing::info!(
+                added_spawns = added,
+                "random encounters: the scene mobs the level does not list"
+            );
+            Some(encounters)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no random encounters: such a master stands the mobs of all its listed scenes; make the file with `content-tool random-encounters`"
+            );
+            None
+        }
+    };
+    let world_file = Arc::new(world_file);
     let level_collision =
         LevelCollision::load(&layout, &config.level).map_err(RunError::Collision)?;
     log_memory("world file and level collision");
@@ -543,6 +564,58 @@ pub fn load_level(config: &SimConfig, content_dir: &Path) -> Result<LoadedLevel,
         languages = emote_texts.languages.len() + 1,
         "emote lines"
     );
+    let mut spawn_looks = match AliasSpawners::load(&layout) {
+        Ok(spawners) => {
+            let mut looks = SpawnLooks::of(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = looks.merged(),
+                extra_spawns = looks.dropped(),
+                unmatched = looks.unmatched(),
+                "alias spawners: one mob each, of a look picked at each spawn"
+            );
+            let other_rows =
+                other_row_spawns(&spawners, &world_file.level.name, &world_file.vitals);
+            tracing::info!(
+                spawners = spawners.row_spawners.len(),
+                dropped_spawns = other_rows.len(),
+                "point spawners: another row the level lists beside a spawner's own row on its place does not stand"
+            );
+            looks.drop_spawns(other_rows);
+            looks
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "no alias spawners: such a spawner spawns one mob per alias entry, all of one look; make the file with `content-tool alias-spawners`"
+            );
+            SpawnLooks::default()
+        }
+    };
+    if let Some(encounters) = &random_encounters {
+        let (masters, unmatched) =
+            EncounterSpawns::of(encounters, &world_file.level.name, &world_file.vitals);
+        let dropped = keep_picked_choices(&mut spawn_looks, &masters, day_seed());
+        tracing::info!(
+            masters = masters.len(),
+            dropped_spawns = dropped,
+            unmatched_choices = unmatched,
+            "random encounters: one scene each, picked by weight"
+        );
+        let held = encounters.held_spawns(&world_file.level.name, &world_file.vitals);
+        tracing::info!(
+            spawners = encounters.held.len(),
+            dropped_spawns = held.len(),
+            "spawners held at load (inactive, behind a schedule or of a random encounter scene): their mobs do not stand from the start"
+        );
+        spawn_looks.drop_spawns(held);
+        let on_master_places = master_place_spawns(&world_file, &masters);
+        tracing::info!(
+            dropped_spawns = on_master_places.len(),
+            "random encounter masters: the spawns the level lists on a master's own place do not stand"
+        );
+        spawn_looks.drop_spawns(on_master_places);
+    }
+    content.spawn_looks = Arc::new(spawn_looks);
     content.shop = load_shop(&config.edge_config)?;
     // T075: one rule grants every retail cosmetic; off, none is granted.
     if content.shop.all_cosmetics_free {
@@ -1026,7 +1099,8 @@ pub type WorldParts = (WorldSettings, CombatSettings, Arc<[Option<SpawnAi>]>);
 /// Returns [`RunError`] when the world settings of `config` are not valid.
 pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts, RunError> {
     let world_file = level.ground.terrain();
-    let level_spawns = spawns_of_level(&config.level, &world_file.vitals);
+    let spawn_looks = &level.content.spawn_looks;
+    let level_spawns = spawns_of_level(&config.level, &spawn_looks.kept(&world_file.vitals));
     let scripted_at: Vec<[f32; 3]> = level
         .content
         .dungeon_scripts
@@ -1042,7 +1116,7 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         .unwrap_or_default();
     let scripted =
         config.role == SimRole::Instance && level.content.dungeon_scripts.has_level(&config.level);
-    let all_ai = resolve_ai(world_file, &level.mob_ai);
+    let all_ai = spawn_looks.kept(&resolve_ai(world_file, &level.mob_ai)[..]);
     let (script_spawns, script_ai) = if scripted {
         without_script_mob_copies(
             &level_spawns,
@@ -1073,6 +1147,16 @@ pub fn world_parts(config: &SimConfig, level: &LoadedLevel) -> Result<WorldParts
         left_out = level_spawns.len() - spawns.len(),
         "mob spawns; the encounter spawns the open map does not run are left out"
     );
+    for (vitals_id, (count, at)) in level.content.mob_looks.without_look(spawns.iter()) {
+        tracing::info!(
+            vitals_id,
+            spawns = count,
+            x = at[0],
+            y = at[1],
+            z = at[2],
+            "mob kind without a look: a client shows its mobs as nothing"
+        );
+    }
     let world = config.world_settings(
         level_bounds(&world_file.level),
         world_file.level.ocean_level,

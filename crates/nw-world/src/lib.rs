@@ -2,6 +2,7 @@
 //! Typed New World world data (M1b spec): levels, ground height, spawn and point lists,
 //! capitals, the world file, and the level collision file with its search index.
 
+pub mod alias_spawners;
 pub mod camps;
 pub mod capitals;
 pub mod catacomb_tiles;
@@ -18,6 +19,7 @@ pub mod level_script;
 pub mod map_tiles;
 pub mod metadata;
 pub mod quest_volumes;
+pub mod random_encounters;
 pub mod quick_courses;
 pub mod records;
 pub mod roads;

@@ -183,6 +183,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | `just live <sims>` | Starts a local test world and the live panel (see "Live panel") |
 | `just capture-check` | Decodes every capture ledger under `local-data/captures/` and prints counts |
 | `just map-tiles` | Writes the open world map tiles into `local-data/content/map/` from your install |
+| `just item-icons` | Writes the item icons of the admin gear page into `local-data/content/item-icons/` from your install |
 
 ## Content data
 
@@ -243,6 +244,8 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `open-world/encounter-objects.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
+| `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner stands one mob per alias entry, all of one look |
+| `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its listed scenes |
 | `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
 | `wars/invasion-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
 | `wars/outpost-structures.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
@@ -562,9 +565,18 @@ export NW_GAME_DIR="/path/to/steamapps/common/New World"
 just map-tiles
 ```
 
+### Item icons
+
+`content-tool item-icons` reads the content bundle and lists every item a game master can give (the items of the sim's item index: the `MasterItemDefinitions` rows that are not housing rows, then the housing items). It finds the icon of each item in your install by the file name of its `IconPath` (`lyshineui/images/icons/**/<icon>.dds`: the folder of the item type first, then the other item folders, then the other icon folders; never `items_hires`). It writes each one as `local-data/content/item-icons/<icon>.png` and prints the icon names it cannot find. The icons are game data. They stay in the git-ignored `local-data/`.
+
+```bash
+export NW_GAME_DIR="/path/to/steamapps/common/New World"
+just item-icons
+```
+
 ### blighted-admin
 
-`blighted-admin serve` serves the admin pages on `http://127.0.0.1:9180/` (`config/blighted-admin.toml`, overrides `BLIGHTED_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Blighted-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
+`blighted-admin serve` serves the admin pages on `http://127.0.0.1:9180/` (`config/blighted-admin.toml`, overrides `BLIGHTED_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. The gear page (`/gear`) lists every item a game master can give and shows an icon when `just item-icons` wrote it; a give goes through the same GM give-item route as the GM page. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Blighted-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
 
 ```bash
 cargo run --release -p blighted-admin -- serve

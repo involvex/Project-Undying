@@ -419,12 +419,18 @@ impl Settlements {
     /// The wire id of the settlement whose capital is nearest to `(x, y)`, within `reach_m`;
     /// `None` far from every one.
     pub fn nearest_within(&self, x: f32, y: f32, reach_m: f32) -> Option<u64> {
-        let distance = |s: &Settlement| (s.x - x).hypot(s.y - y);
+        self.closest(x, y)
+            .filter(|(_, distance_m)| *distance_m <= reach_m)
+            .map(|(id, _)| id)
+    }
+
+    /// The wire id of the settlement whose capital is nearest to `(x, y)`, at any distance, and
+    /// that distance in metres; `None` in a level with no settlement.
+    pub fn closest(&self, x: f32, y: f32) -> Option<(u64, f32)> {
         self.all
             .iter()
-            .filter(|settlement| distance(settlement) <= reach_m)
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            .map(|settlement| settlement.id)
+            .map(|settlement| (settlement.id, (settlement.x - x).hypot(settlement.y - y)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 }
 

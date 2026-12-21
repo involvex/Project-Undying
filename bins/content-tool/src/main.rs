@@ -14,6 +14,7 @@ use content_tool::ability_instances::build_ability_instances;
 use content_tool::ai_data::{
     AiDataReport, DEFAULT_SERVER_PAK, SERVER_PAK_ENV, ammo_prefabs, build_ai_data,
 };
+use content_tool::alias_spawners::build_alias_spawners;
 use content_tool::ai_trace::{
     AiTrace, DEFAULT_TRACE_PATH, read_creatures, trace_ledger, write_trace,
 };
@@ -43,6 +44,7 @@ use content_tool::error::ToolError;
 use content_tool::ftue_entities::{FtueScan, Timeline, read_ledger, write_table};
 use content_tool::leaderboards::write_leaderboard_table;
 use content_tool::level_doors::{LevelDoorsReport, build_level_doors};
+use content_tool::item_icons::{ItemIconsReport, run_item_icons};
 use content_tool::map_tiles::{MapTilesReport, YIndex, run_map_tiles};
 use content_tool::mob_prefabs::{
     DEFAULT_CAPTURE_ROOTS, LedgerSource, MobPrefabsError, PrefabTable, SourceList,
@@ -52,6 +54,7 @@ use content_tool::mob_prefabs::{
 use content_tool::music_charts::build_music_charts;
 use content_tool::player_abilities::{PlayerAbilitiesReport, build_abilities};
 use content_tool::player_attacks::{BundleRows, PlayerAttacksReport, build_stances, read_sources};
+use content_tool::random_encounters::build_random_encounters;
 use content_tool::quest_volumes::{QuestVolumesReport, build_quest_volumes};
 use content_tool::quick_courses::build_quick_courses;
 use content_tool::realm_pack::install::{TableOutcome, install_pack};
@@ -68,14 +71,15 @@ use nw_content::ContentBundle;
 use nw_content::breach_tiers::BreachTiers;
 use nw_content::client_build::load_client_build;
 use nw_content::combat::{CombatData, CombatRows};
+use nw_content::item_catalog::ItemCatalog;
 use nw_content::creature_animations::write_rows;
 use nw_content::layout::{
-    ABILITY_INSTANCES, AI_DATA, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
+    ABILITY_INSTANCES, AI_DATA, ALIAS_SPAWNERS, BREACH_TIERS, CAMP_SLICES, CATACOMB_LEVEL, CATACOMB_TILES,
     CLAIM_PLOTS, COLLISION, COLLISION_LEVELS, CONTENT_DIR_ENV, CREATURE_ANIMATIONS, ContentLayout,
     DEFAULT_CONTENT_DIR, DUNGEON_GATES, DUNGEON_SCRIPTS, EFFECT_AREAS, EMOTE_TEXTS, FTUE_ENTITIES,
     FileRef, LEADERBOARDS, LEVEL_DOORS, LEVEL_DOORS_LEVELS, LevelFile, MOB_PREFABS, MUSIC_CHARTS,
     OPEN_WORLD_LEVEL, PLAYER_ABILITIES, PLAYER_ATTACKS, QUEST_VOLUMES, QUEST_VOLUMES_LEVELS,
-    QUICK_COURSES, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, STEPS, STORE, Step,
+    QUICK_COURSES, RANDOM_ENCOUNTERS, RETAIL_BUNDLE, RETAIL_WORLD, ROADS, ROADS_LEVELS, STEPS, STORE, Step,
     StepLevels, StepSpec, WATER, WATER_LEVELS,
 };
 use nw_content::manifest::{record, record_made_from};
@@ -219,6 +223,9 @@ enum Command {
         #[arg(long)]
         formats_only: bool,
     },
+    /// Writes the icon of every item the admin gear page lists as a PNG file into the item icon
+    /// folder of the content folder (`<content-dir>/item-icons/`).
+    ItemIcons,
     /// Checks that every vitals spawn finds its combat rows, and our mob health against nwdb.info.
     CombatCheck {
         /// Level whose world file is checked.
@@ -338,6 +345,14 @@ enum Command {
     /// Writes the camp slice file: the spawn group components, asset id and respawn point of
     /// every camp slice, from the game paks.
     CampSlices,
+    /// Writes the alias spawner file: the vitals row and the alias entries (slice, asset,
+    /// `Percent`) of each open world point spawner capital that spawns one of several slices of
+    /// an alias, from the game paks and the open world file.
+    AliasSpawners,
+    /// Writes the random encounter file: every scene each open world random encounter master
+    /// may spawn at each of its locations, with the world place and vitals row of each mob of
+    /// the scene there, from the game paks.
+    RandomEncounters,
     /// Writes the catacombs tile file: the gameplay and art slice, the slots and the encounters
     /// of every tile variation of the catacombs generation rules, and the power-up slices, from
     /// the game paks (reads the mob prefab table), and the catacombs level's collision file.
@@ -787,6 +802,40 @@ fn run_step(
             );
             vec![FileRef::build(CAMP_SLICES)]
         }
+        Step::AliasSpawners => {
+            let report = build_alias_spawners(&source()?, layout)?;
+            println!(
+                "{}: {} alias spawners with {} entries, {} spawners of a named row ({} aliases \
+                 missing: {:?})",
+                report.path.display(),
+                report.spawners,
+                report.entries,
+                report.row_spawners,
+                report.missing_aliases.len(),
+                report.missing_aliases
+            );
+            vec![FileRef::build(ALIAS_SPAWNERS)]
+        }
+        Step::RandomEncounters => {
+            let report = build_random_encounters(&paks()?, layout)?;
+            println!(
+                "{}: {} random encounters with {} choices of {} mobs, of {} capitals ({} skipped); \
+                 {} held spawners with {} mobs, of {} other capitals ({} \
+                 unread), missing {:?}",
+                report.path.display(),
+                report.encounters,
+                report.choices,
+                report.mobs,
+                report.capitals,
+                report.skipped,
+                report.held,
+                report.held_mobs,
+                report.scanned_capitals,
+                report.unread_capitals,
+                report.missing_slices
+            );
+            vec![FileRef::build(RANDOM_ENCOUNTERS)]
+        }
         Step::QuickCourses => {
             let report = build_quick_courses(&source()?, layout)?;
             println!(
@@ -969,6 +1018,8 @@ fn run(cli: Cli) -> Result<(), ToolError> {
         Command::EmoteTexts => with_build_levels(Step::EmoteTexts)?,
         Command::CatacombTiles => with_build_levels(Step::CatacombTiles)?,
         Command::CampSlices => with_build_levels(Step::CampSlices)?,
+        Command::AliasSpawners => with_build_levels(Step::AliasSpawners)?,
+        Command::RandomEncounters => with_build_levels(Step::RandomEncounters)?,
         Command::ClaimPlots => with_build_levels(Step::ClaimPlots)?,
         Command::AbilityInstances => with_build_levels(Step::AbilityInstances)?,
         Command::QuickCourses => with_build_levels(Step::QuickCourses)?,
@@ -1002,6 +1053,17 @@ fn run(cli: Cli) -> Result<(), ToolError> {
                 &layout.map_dir(),
                 y_index,
                 formats_only,
+            )?);
+        }
+        Command::ItemIcons => {
+            let bundle = ContentBundle::load(&layout)?;
+            let catalog = ItemCatalog::from_tables(&bundle.tables, &bundle.text);
+            drop(bundle);
+            let source = GameSource::open(game_dir(cli.game_dir.as_deref())?)?;
+            print_item_icons(&run_item_icons(
+                &source,
+                &catalog,
+                &layout.item_icons_dir(),
             )?);
         }
         Command::CombatCheck { level, nwdb_dir } => {
@@ -1672,6 +1734,19 @@ fn print_timeline(name: &str, timeline: &Timeline) {
         timeline.changes.len(),
         timeline.despawns
     );
+}
+
+fn print_item_icons(report: &ItemIconsReport) {
+    println!(
+        "item-icons: {} of {} icon names written",
+        report.written, report.wanted
+    );
+    println!("formats: {:?}", report.formats);
+    println!("icon names with no pak entry: {}", report.missing.len());
+    println!("unreadable icons (left out): {}", report.unreadable.len());
+    for (path, reason) in &report.unreadable {
+        println!("  {path}: {reason}");
+    }
 }
 
 fn print_map_tiles(report: &MapTilesReport) {

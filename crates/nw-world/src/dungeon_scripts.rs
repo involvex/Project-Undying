@@ -18,7 +18,7 @@ use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
 use crate::collision::{Affine, Geometry, shape_contains};
-use crate::level_script::{DifficultyRewards, SpawnerRules};
+use crate::level_script::{BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnerRules};
 use crate::records::PatrolPath;
 use crate::slice_data::GUID_LEN;
 
@@ -70,6 +70,11 @@ pub struct TargetSlice {
     /// The mob its spawner slice names; `None` for a creature slice (the sim looks its GUID up
     /// in the mob prefab table) or a slice that is no mob.
     pub mob: Option<TargetMob>,
+    /// The boss phases of its creature: of its own slice, else of the creature slice its
+    /// spawner spawns ([`crate::level_script::BOSS_PHASE_DATA_NAME`]); empty for a mob without
+    /// a boss phase component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boss_phases: Vec<BossPhaseConfig>,
     /// How many mobs one spawn of the slice makes: 1 for a spawner slice; the spawns of a
     /// nested encounter slice (the storm priest's minion portal spawns two swarmers).
     #[serde(default = "one_mob")]
@@ -118,6 +123,20 @@ pub struct TargetSlice {
     /// `CATACOMBS5` and `CATACOMBS6`, no card of the minion's asset `631c64ab...`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawned_slices: Vec<String>,
+    /// The gatherable its gatherable controller names (`m_gatherableEntryId`): a start
+    /// object's gather. Observed: `io_worldevent_syndicate01_wolflure` names
+    /// `98_Syndicate_01_WolfLure`, the gatherable the retail client gathered
+    /// (`factionintro_syndicate_01` 101.407 s), which its slice name does not give. `None`
+    /// without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gatherable: Option<String>,
+    /// The variation table and the variant its `VariationDataComponent` selects
+    /// ([`crate::level_script::SliceScript::selected_variant`]). A start object's card names its
+    /// variant by the variant's row in that table of the client build. Observed:
+    /// `io_worldevent_syndicate01_wolflure` selects `98_Syndicate_01_WolfLure` of
+    /// `Gatherable_Quest`. `None` without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<SliceVariant>,
     /// The `Family` of its mob's vitals row (`VitalsBaseData`); empty when it has no mob or the
     /// row names none. An encounter keeps one family ([`Encounter`] runs in the sim).
     /// Observed: each catacomb room's mobs were of one family, though the rooms' aliases
@@ -182,6 +201,15 @@ impl TargetSlice {
             .iter()
             .chain(self.members.iter().map(|member| &member.mob))
     }
+}
+
+/// The variation table and the variant a slice selects ([`TargetSlice::variant`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceVariant {
+    /// The variation table's id (`Gatherable_Quest`).
+    pub table: String,
+    /// The variant's id (`98_Syndicate_01_WolfLure`).
+    pub id: String,
 }
 
 /// One point spawner of a spawner slice with mixed mobs ([`TargetSlice::members`]).
@@ -361,6 +389,18 @@ pub enum ObjectiveSpec {
         /// Completes on `Deactivate`.
         on_deactivated: bool,
     },
+    /// The players end the client cutscene `cutscene` (they play it to its end or skip it). The
+    /// client names the cutscene it plays by the CRC-32 of the lower-case name (6703, 6706)
+    /// and sends 6705 at its end with no name. Observed: `QuestGawain`'s
+    /// `12A_MSQ_24_GawainLochnirPreFight_IGC` is `28bc7cb3`; its stage ended 28 and 50 ms after
+    /// the client's 6705 of a skip (`MSQ5-lv25` 1526.92 s, 5.23 s in;
+    /// `Playthrough_Part_02` 1928.33 s, 12.83 s in), and at its 56 s limit when the player
+    /// watched it to the end (`12a_msq_24_defeatgawain-Lost-Legacy` 206.103 s, the 6705 at
+    /// 206.87 s).
+    CutsceneFinished {
+        /// The cutscene's name (`m_cutsceneName`).
+        cutscene: String,
+    },
     /// Completes with its stage's parent.
     WaitForParent,
     /// Every spawn of the stage's timeline spawned and died.
@@ -505,6 +545,14 @@ pub struct Encounter {
     /// Its rewards by difficulty (a corrupted breach's root).
     #[serde(default)]
     pub rewards: Option<DifficultyRewards>,
+    /// Its root's participant tracker; `None` for a root without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_tracker: Option<ParticipantTracker>,
+    /// The type of its world map point, as its root names it (Observed: the corrupted breach
+    /// roots, 8001 minor monolith to 8009 the small major portals); `None` for an encounter
+    /// without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_type: Option<u16>,
     /// The component number of its root's objectives component (class 3857 on the wire,
     /// `{A42A47DB-4F14-41C6-81D1-19A95BA99F84}` in the slice); `None` for a root without one.
     /// Observed: the replica index of that component is the retail member's component number
@@ -559,8 +607,9 @@ pub struct EncounterTasks {
 /// `time_limit_s` makes a task. Observed (74 retail encounter roots of 28 slices, encounter
 /// objectives note): WaitForParent makes none (2 of 2); EncounterEvent only with a time limit
 /// (overseerzane's 1 s `Wave_01_Intro` is task 3, morgaine's untimed `Intro` none); BossPhase
-/// only with a tracked slice or alias (8 of 8 with one, morgaine's two without none); every other
-/// kind always (SliceDestroyed also without a target, 35 of 35).
+/// only with a tracked slice or alias (8 of 8 with one, morgaine's two without none);
+/// CutsceneFinished none (`QuestGawain` in 3 retail runs: no `EncounterObjectiveCutsceneFinished`
+/// task); every other kind always (SliceDestroyed also without a target, 35 of 35).
 const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static str> {
     match kind {
         ObjectiveSpec::SliceDestroyed { .. } => Some("EncounterObjectiveSliceDestroyed"),
@@ -577,18 +626,22 @@ const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static 
         ObjectiveSpec::SliceSpawned { .. } => Some("EncounterObjectiveSliceSpawned"),
         ObjectiveSpec::BossPhase { target: None, .. }
         | ObjectiveSpec::EncounterEvent { .. }
+        | ObjectiveSpec::CutsceneFinished { .. }
         | ObjectiveSpec::WaitForParent => None,
     }
 }
 
 impl Encounter {
-    /// The task tree of its objective (client `FUN_144466230`, encounter objectives note): the
-    /// objectives of its [`Stage::user_wave`] stages, the top stages in order and each stage
-    /// followed by its child stages, that make a task ([`task_class`]). Each task takes the next
-    /// index and its own `ConsecutiveTaskContainer<index>` the one after it; the root container
-    /// takes the index after the last. `None` when no objective makes a task or the indexes pass
-    /// the wire's one byte (Inferred: the client's counter is a byte).
-    pub fn objective_tasks(&self) -> Option<EncounterTasks> {
+    /// Its [`Stage::user_wave`] stages in tree order: the top stages in order, each stage
+    /// followed by its child stages. A boss's `WaveEndedBossPhaseConfig` counts its
+    /// `m_waveNumber` in this order. Observed: `Lost_Monarch`'s waves 0, 1, 2, 4 and 6 are the
+    /// first, second, third, fifth and seventh child of `Phase01 - Kill Sir Gawain`, and his
+    /// phase changed 16-32 ms after each of them ended (`12a_msq_24_defeatgawain-Lost-Legacy`
+    /// 150.103, 206.103, 209.169, 254.386 and 281.798 s); `Werewolf_Asena_MSQ_Pt2`'s waves 2, 3
+    /// and 6 are the first, second and fifth child of `_Wave 2 - Fight`, after the two children
+    /// of `_Wave 1 - Intro` (`quest_18018-The-Wolf-s-Den`: her phases 3, 4 and 6 came with the
+    /// ends of those children).
+    pub fn user_waves(&self) -> Vec<usize> {
         let mut order = Vec::new();
         let mut pending: Vec<usize> = self.top_stages.iter().rev().copied().collect();
         while let Some(stage) = pending.pop() {
@@ -600,10 +653,21 @@ impl Encounter {
                 pending.extend(def.children.iter().rev());
             }
         }
+        order.retain(|&stage| self.stages.get(stage).is_some_and(|def| def.user_wave));
+        order
+    }
+
+    /// The task tree of its objective (client `FUN_144466230`, encounter objectives note): the
+    /// objectives of its [`Stage::user_wave`] stages, the top stages in order and each stage
+    /// followed by its child stages, that make a task ([`task_class`]). Each task takes the next
+    /// index and its own `ConsecutiveTaskContainer<index>` the one after it; the root container
+    /// takes the index after the last. `None` when no objective makes a task or the indexes pass
+    /// the wire's one byte (Inferred: the client's counter is a byte).
+    pub fn objective_tasks(&self) -> Option<EncounterTasks> {
         let mut tasks = Vec::new();
         let mut index = FIRST_TASK_INDEX;
-        for stage in order {
-            let Some(def) = self.stages.get(stage).filter(|def| def.user_wave) else {
+        for stage in self.user_waves() {
+            let Some(def) = self.stages.get(stage) else {
                 continue;
             };
             for (objective, spec) in def.objectives.iter().enumerate() {
@@ -766,6 +830,30 @@ impl DungeonScripts {
             .map(|task| task.task.as_str())
     }
 
+    /// The gatherable that spawned slice `path` names ([`TargetSlice::gatherable`]), in any
+    /// game mode's script.
+    pub fn slice_gatherable(&self, path: &str) -> Option<&str> {
+        self.game_modes
+            .values()
+            .flat_map(|script| &script.encounters)
+            .flat_map(|encounter| &encounter.targets)
+            .flat_map(|target| &target.slices)
+            .filter(|slice| slice.path == path)
+            .find_map(|slice| slice.gatherable.as_deref())
+    }
+
+    /// The variant that spawned slice `path` selects ([`TargetSlice::variant`]), in any game
+    /// mode's script.
+    pub fn slice_variant(&self, path: &str) -> Option<&SliceVariant> {
+        self.game_modes
+            .values()
+            .flat_map(|script| &script.encounters)
+            .flat_map(|encounter| &encounter.targets)
+            .flat_map(|target| &target.slices)
+            .filter(|slice| slice.path == path)
+            .find_map(|slice| slice.variant.as_ref())
+    }
+
     /// Whether a game mode on level `folder` has a script.
     pub fn has_level(&self, folder: &str) -> bool {
         self.game_modes
@@ -781,6 +869,9 @@ mod tests {
     const BUILD: &str = "25810808";
     const LEVEL: &str = "nw_dungeon_windsward_00";
     const MODE: &str = "DungeonAmrine";
+    const BOSS_GATHERABLE: &str = "Boss_Start";
+    const BOSS_VARIATION_TABLE: &str = "Gatherable_Quest";
+    const BOSS_MAP_TYPE: u16 = 8005;
 
     fn scripts() -> DungeonScripts {
         let encounter = Encounter {
@@ -824,11 +915,17 @@ mod tests {
                     }),
                     mobs_per_spawn: 1,
                     waypoints: None,
+                    boss_phases: Vec::new(),
                     difficulty: None,
                     difficulty_mobs: BTreeMap::new(),
                     refill: None,
                     alias_mobs: Vec::new(),
                     spawned_slices: vec!["slices/characters/undead_brute.dynamicslice".to_owned()],
+                    gatherable: Some(BOSS_GATHERABLE.to_owned()),
+                    variant: Some(SliceVariant {
+                        table: BOSS_VARIATION_TABLE.to_owned(),
+                        id: BOSS_GATHERABLE.to_owned(),
+                    }),
                     family: "Lost".to_owned(),
                     timed_mobs: vec![TimedMob {
                         delay_s: 2.0,
@@ -887,6 +984,7 @@ mod tests {
                     }],
                 }],
             }],
+            map_type: Some(BOSS_MAP_TYPE),
             ..Encounter::default()
         };
         DungeonScripts {
@@ -951,6 +1049,22 @@ mod tests {
         );
         assert!(read.game_mode("QuestCaerDun").is_none());
         assert!(read.has_level(LEVEL) && !read.has_level("newworld_vitaeeterna"));
+        assert_eq!(read.slice_gatherable("boss"), Some(BOSS_GATHERABLE));
+        assert_eq!(
+            read.slice_variant("boss"),
+            Some(&SliceVariant {
+                table: BOSS_VARIATION_TABLE.to_owned(),
+                id: BOSS_GATHERABLE.to_owned(),
+            })
+        );
+        assert_eq!(read.slice_variant("no_such_slice"), None);
+        assert_eq!(read.slice_gatherable("no_such_slice"), None);
+        assert_eq!(
+            read.game_mode(MODE)
+                .and_then(|script| script.encounters.first())
+                .and_then(|encounter| encounter.map_type),
+            Some(BOSS_MAP_TYPE)
+        );
     }
 
     fn objective(kind: ObjectiveSpec, time_limit_s: u32) -> StageObjective {

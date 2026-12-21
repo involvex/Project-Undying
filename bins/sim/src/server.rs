@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::world::day_night::ClockDone;
+use crate::world::world_map::MapDone;
 use crate::world::land_claims::TerritoryDone;
 use crate::world::store_purchase::{GrantAnswer, StoreGrant};
 use crate::world::transmog::SkinJob;
@@ -649,6 +650,8 @@ struct Loop {
     territory_jobs: JoinSet<TerritoryDone>,
     /// The world clock anchor reads and sets that run (day and night module).
     clock_jobs: JoinSet<ClockDone>,
+    /// The world map sync jobs that run (world map module).
+    map_jobs: JoinSet<MapDone>,
     /// The company reads of the capture the flag participants that run.
     company_reads: JoinSet<Result<Vec<CompanyListing>, nw_db::DbError>>,
     /// The expedition requests that wait for the director.
@@ -789,6 +792,7 @@ pub async fn serve(
         store_grants: JoinSet::new(),
         territory_jobs: JoinSet::new(),
         clock_jobs: JoinSet::new(),
+        map_jobs: JoinSet::new(),
         company_reads: JoinSet::new(),
         instance_link: InstanceLink::default(),
         gm_forwards: JoinSet::new(),
@@ -978,6 +982,13 @@ pub async fn serve(
                 Err(error) => {
                     tracing::error!(%error, "world clock job task failed");
                     state.world.clock_job_lost();
+                }
+            },
+            Some(done) = state.map_jobs.join_next() => match done {
+                Ok(done) => state.world.map_done(done),
+                Err(error) => {
+                    tracing::error!(%error, "world map job task failed");
+                    state.world.map_job_lost();
                 }
             },
             Some(done) = state.company_reads.join_next() => match done {
@@ -1861,6 +1872,13 @@ impl Loop {
             metrics::counter!(METRIC_BAD_MESSAGES).increment(1);
             return;
         };
+        // A player frozen for its handoff reads no input: its offer carries its last record, and
+        // the taker runs the newer ones (live 2026-12-19 04:19:15: a teleport's giver ran record
+        // 16022 after its offer, and the taker ran it again).
+        if self.world.player_frozen(connection) {
+            metrics::counter!(METRIC_FROZEN_MOVES).increment(1);
+            return;
+        }
         self.world.afk_input(connection, &input.records);
         self.world.travel_input(connection, &input.records);
         // The mount keys first: a dash or a ride changes the speeds the move takes.
@@ -1877,8 +1895,6 @@ impl Loop {
             }
             None => self.world.interaction_over(connection, now_ms),
         }
-        self.world
-            .swing_at_quest_objects(connection, &input.records, now_ms);
         // With the fishing pole out the attack key casts and reels, and while performing it
         // plays notes: no swing.
         self.world.fishing_input(connection, &input.records, now_ms);
@@ -2048,6 +2064,15 @@ impl Loop {
             .spawn(async move { company_listings(&db, &ids).await });
     }
 
+    /// Runs the world map sync job of the world, when one is due (world map module).
+    fn run_map_jobs(&mut self, now_ms: u64) {
+        if let Some(job) = self.world.take_map_job(now_ms) {
+            let db = self.db.clone();
+            let sim = self.settings.sim_id.to_string();
+            self.map_jobs.spawn(async move { job.run(&db, &sim).await });
+        }
+    }
+
     /// Runs the world clock job of the world, when one is due (day and night module).
     fn run_clock_jobs(&mut self, now_ms: u64) {
         if let Some(job) = self.world.take_clock_jobs(now_ms) {
@@ -2162,9 +2187,6 @@ impl Loop {
         let now_ms = self.now_ms();
         tracing::debug!(pellets = request.pellets.len(), "spread shot");
         let results = self.world.spreadshot(connection, &request, now_ms);
-        if results.iter().any(Result::is_ok) {
-            self.world.shoot_at_quest_objects(connection, now_ms);
-        }
         for result in results {
             self.attack_result(result);
         }
@@ -2664,6 +2686,7 @@ impl Loop {
         self.run_skin_jobs();
         self.run_territory_jobs(now_ms);
         self.run_clock_jobs(now_ms);
+        self.run_map_jobs(now_ms);
         self.run_company_reads();
         self.run_store_grants();
         self.run_afk_removals();
@@ -3392,6 +3415,7 @@ fn saved_quests(quests: &PlayerQuests) -> SavedQuests {
             })
             .collect(),
         done: quests.done.clone(),
+        cooldowns: quests.cooldowns.clone(),
     }
 }
 
@@ -3430,6 +3454,25 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 count: limit.count,
                 counted_ns: limit.counted_ns,
                 ends_ns: limit.ends_ns,
+            })
+            .collect(),
+        loot_tracker: progression
+            .loot_tracker
+            .iter()
+            .map(|entry| nw_db::SavedTrackedLoot {
+                bag: entry.bag,
+                state: entry.state,
+                kind: entry.kind,
+                reset_ns: entry.reset_ns,
+                looted_ns: entry.looted_ns,
+                privileged: entry.privileged,
+                position: entry.position.bits(),
+                interact_tag: entry.interact_tag,
+                rarity: entry.rarity,
+                away: entry.away,
+                range: entry
+                    .range
+                    .map(|range| (range.radius_bits, range.daily_reset)),
             })
             .collect(),
         // The season experience is the account's ([`saved_account_season`]).
@@ -3490,6 +3533,7 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
                 group: cooldown.group,
                 consumable: cooldown.consumable,
                 end_us: cooldown.end_us,
+                started_by: cooldown.started_by,
             })
             .collect(),
         log_out_state: nw_db::SavedLogOutState {
@@ -3511,12 +3555,22 @@ fn saved_progression(progression: &PlayerProgression, taken_at_ms: u64) -> Saved
             pvp_wanted: progression.pvp_wanted,
             cyclic_turns: progression.cyclic_turns.clone(),
             fishing_bait: progression.fishing_bait.clone(),
+            held_weapon_option: progression.held_weapon_option,
         },
         // The next join counts the time away from this save.
         rested: nw_db::SavedRested {
             experience: progression.rested_experience,
             saved_ns: taken_at_ms.saturating_mul(NS_PER_MS),
         },
+        community_goals: progression
+            .community_goals
+            .iter()
+            .map(|goal| nw_db::SavedCommunityGoal {
+                territory: goal.territory,
+                mission_seed: goal.mission_seed,
+                unavailable_missions: goal.unavailable_missions.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -5051,6 +5105,7 @@ mod tests {
                 Some(SavedQuests {
                     active: Vec::new(),
                     done: vec![DONE_QUEST.to_owned()],
+                    cooldowns: Vec::new(),
                 })
             );
         })

@@ -96,6 +96,9 @@ skip = [
     { crate = "toml_edit@0.22.27", reason = "figment 0.10 (config) uses toml 0.8; bevy_ecs macros (build time only) use toml_edit 0.25" },
     { crate = "winnow@0.5.40", reason = "launcher: toml_edit 0.19 and 0.20 (gtk-rs 0.18 macros) use winnow 0.5" },
     { crate = "winnow@0.7.15", reason = "figment 0.10 (config) uses toml 0.8; bevy_ecs macros (build time only) use toml_edit 0.25" },
+    { crate = "windows-sys@0.45.0", reason = "older Windows crates pin windows-sys 0.45; the rest of the graph uses 0.52, 0.60 and 0.61" },
+    { crate = "windows-sys@0.52.0", reason = "errno (rustix, signal-hook-registry) and rustls-platform-verifier (reqwest) pin windows-sys 0.52; bevy_platform and anstyle-query/anstyle-wincon (anstream) use 0.61" },
+    { crate = "windows-sys@0.60.2", reason = "some Windows crates pin windows-sys 0.60; bevy_platform and anstyle use 0.61" },
 ]
 
 [sources]

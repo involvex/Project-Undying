@@ -115,6 +115,8 @@ pub enum PathMode {
     BackAndForth,
     /// The mob stays at the last point.
     Once,
+    /// To a random point other than the one it is at.
+    Random,
 }
 
 /// A patrol path.

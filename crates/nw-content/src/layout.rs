@@ -7,7 +7,7 @@
 //! hard link is never written through.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub const CONTENT_DIR_ENV: &str = "NW_CONTENT_DIR";
 pub const DEFAULT_CONTENT_DIR: &str = "local-data/content";
 /// The folder of the admin map tiles, beside the build folders (`<content_dir>/map/<level>/`).
 pub const MAP_FOLDER: &str = "map";
+/// The folder of the admin item icons, beside the build folders (`<content_dir>/item-icons/`).
+pub const ITEM_ICONS_FOLDER: &str = "item-icons";
 /// The folder of the level folders inside a topic folder.
 const LEVELS_FOLDER: &str = "levels";
 /// The extension a file has while it is written, before the rename.
@@ -125,6 +127,8 @@ pub const LEVEL_DOORS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 pub const QUEST_VOLUMES_LEVELS: [&str; COLLISION_LEVEL_COUNT] = COLLISION_LEVELS;
 /// The level of the collision file `catacomb-tiles` builds.
 const CATACOMB_TILES_LEVELS: [&str; 1] = [CATACOMB_LEVEL];
+/// The level whose world file names the capitals of `alias-spawners`.
+const ALIAS_SPAWNERS_LEVELS: [&str; 1] = [OPEN_WORLD_LEVEL];
 
 /// The topic folder of a content file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -265,9 +269,7 @@ impl ContentFile {
     /// The file's path in a build folder, with [`LEVEL_PLACEHOLDER`] for a level-scoped file
     /// (`levels/<level>/world.bin`).
     pub fn pattern(&self) -> String {
-        relative_path(self, Some(LEVEL_PLACEHOLDER))
-            .to_string_lossy()
-            .into_owned()
+        slash_path(&relative_path(self, Some(LEVEL_PLACEHOLDER)))
     }
 
     /// The file's extension with its dot (`.json`).
@@ -371,6 +373,10 @@ content_files! {
     CLAIM_PLOTS: BuildFile = "claim-plots", OpenWorld, "claim-plots.json", Scope::Build, Install;
     /// The camp slices.
     CAMP_SLICES: BuildFile = "camp-slices", OpenWorld, "camp-slices.json", Scope::Build, Install;
+    /// The alias point spawners of the open world: one mob per spawner, of one of its slices.
+    ALIAS_SPAWNERS: BuildFile = "alias-spawners", OpenWorld, "alias-spawners.json", Scope::Build, Install;
+    /// The random encounter masters of the open world: one scene each, of its choices.
+    RANDOM_ENCOUNTERS: BuildFile = "random-encounters", OpenWorld, "random-encounters.json", Scope::Build, Install;
     /// The war instances of every fort.
     WAR_FORTS: BuildFile = "war-forts", Wars, "war-forts.json", Scope::Build, Pack;
     /// The invasions of every fort.
@@ -454,6 +460,10 @@ pub enum Step {
     EmoteTexts,
     /// `camp-slices`.
     CampSlices,
+    /// `alias-spawners`.
+    AliasSpawners,
+    /// `random-encounters`.
+    RandomEncounters,
     /// `quick-courses`.
     QuickCourses,
     /// `store`.
@@ -558,7 +568,7 @@ const fn install_step(
 }
 
 /// Every step, in build order: each step's inputs come from steps before it or the pack.
-pub const STEPS: [StepSpec; 24] = [
+    pub const STEPS: [StepSpec; 26] = [
     install_step(
         Step::RetailBundle,
         "build",
@@ -678,6 +688,20 @@ pub const STEPS: [StepSpec; 24] = [
         "camp-slices",
         StepLevels::None,
         &[StepFile::Build(CAMP_SLICES)],
+        &[],
+    ),
+    install_step(
+        Step::AliasSpawners,
+        "alias-spawners",
+        StepLevels::Named(&ALIAS_SPAWNERS_LEVELS),
+        &[StepFile::Build(ALIAS_SPAWNERS)],
+        &[StepFile::Level(WORLD)],
+    ),
+    install_step(
+        Step::RandomEncounters,
+        "random-encounters",
+        StepLevels::None,
+        &[StepFile::Build(RANDOM_ENCOUNTERS)],
         &[],
     ),
     install_step(
@@ -969,6 +993,11 @@ impl ContentLayout {
         self.content_dir.join(MAP_FOLDER)
     }
 
+    /// The folder of the admin item icons: `<content_dir>/item-icons/`.
+    pub fn item_icons_dir(&self) -> PathBuf {
+        self.content_dir.join(ITEM_ICONS_FOLDER)
+    }
+
     /// The path of a file per build.
     pub fn file(&self, file: BuildFile) -> PathBuf {
         self.build_dir.join(relative_path(file.0, None))
@@ -1242,6 +1271,18 @@ pub fn is_temp_file(path: &Path) -> bool {
         .is_some_and(|extension| extension == TEMP_EXTENSION)
 }
 
+/// `path` with `/` between its parts. Logical content paths are manifest keys and README
+/// entries, not filesystem paths, so they use `/` on every platform. On Linux `\` is a file
+/// name character, not a separator, so only the platform separator is swapped.
+pub fn slash_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if MAIN_SEPARATOR == '/' {
+        text.into_owned()
+    } else {
+        text.replace(MAIN_SEPARATOR, "/")
+    }
+}
+
 fn create_parent(path: &Path) -> std::io::Result<()> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => std::fs::create_dir_all(parent),
@@ -1468,6 +1509,25 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_path_joins_its_parts_with_a_slash() {
+        let joined = Path::new("levels")
+            .join(LEVEL_PLACEHOLDER)
+            .join("world.bin");
+        assert_eq!(
+            slash_path(&joined),
+            format!("levels/{LEVEL_PLACEHOLDER}/world.bin")
+        );
+    }
+
+    /// On Linux `\\` is a file name character, not a separator, so it stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_slash_path_keeps_a_backslash_in_a_unix_file_name() {
+        assert_eq!(slash_path(Path::new("a\\b/c")), "a\\b/c");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn linking_a_file_that_is_already_the_link_leaves_no_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
         let retail = dir.path().join("retail.bin");
@@ -1479,6 +1539,7 @@ mod tests {
         assert!(temp_files(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn writing_the_same_bytes_leaves_the_file_as_it_is() {
         let dir = tempfile::tempdir().unwrap();
