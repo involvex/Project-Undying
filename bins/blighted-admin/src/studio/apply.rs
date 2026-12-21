@@ -2,8 +2,6 @@
 //! The Apply job (spec section 5.4): check, write the merged files, restart the world through
 //! the control FIFO of `scripts/live-stack.sh`, and wait for every sim to start again.
 
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -16,10 +14,6 @@ use serde::Serialize;
 use crate::live::lock;
 use crate::studio::Studio;
 
-/// The line that restarts the world (`scripts/live-stack.sh`).
-const RESTART_LINE: &[u8] = b"restart-world\n";
-/// Linux `O_NONBLOCK`: opening the FIFO fails at once when nothing reads it.
-const OPEN_NONBLOCK: i32 = 0o4000;
 /// Time between two looks at the sims while waiting.
 const SIM_POLL: Duration = Duration::from_millis(250);
 
@@ -243,10 +237,27 @@ impl Studio {
 }
 
 /// Writes the restart line to the control FIFO; fails at once when nothing reads it.
+#[cfg(unix)]
 fn write_restart(fifo: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    /// The line that restarts the world (`scripts/live-stack.sh`).
+    const RESTART_LINE: &[u8] = b"restart-world\n";
+    /// Linux `O_NONBLOCK`: opening the FIFO fails at once when nothing reads it.
+    const OPEN_NONBLOCK: i32 = 0o4000;
+
     std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(OPEN_NONBLOCK)
         .open(fifo)?
         .write_all(RESTART_LINE)
+}
+
+#[cfg(not(unix))]
+fn write_restart(_fifo: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "live stack control FIFO is only supported on Unix",
+    ))
 }
