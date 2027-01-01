@@ -1,6 +1,6 @@
 # Docker preparation
 
-Native Windows LAN (`scripts/lan-up.ps1`) stays the daily driver. These files are ready to build after the Docker-drive HDD move. Until then, only parse the compose files; do not `docker build`.
+Native Windows LAN (`scripts/infra.ps1`) stays the daily driver. These files are ready to build after the Docker-drive HDD move. Until then, only parse the compose files; do not `docker build`.
 
 ## What is here
 

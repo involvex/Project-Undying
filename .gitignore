@@ -64,6 +64,8 @@ secrets/
 .idea/
 .fleet/
 .cursor/
+!.cursor/
+!.cursor/environment.json
 .windsurf/
 .zed/
 .history/

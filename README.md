@@ -45,6 +45,19 @@ To play, you need the launcher and a patched copy of your own game. Follow [docs
   run under bash. `just test-sim-fast` and `just test-sim-slow` need `flock` and `ionice`, so they
   run on Linux only.
 
+## Local LAN (Windows)
+
+Daily play on this Windows box uses the native stack, not Docker. After `scripts\lan-setup.ps1` and a release build into `target-lan\release`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\infra.ps1 -Action Up
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\infra.ps1 -Action Status
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\infra.ps1 -Action Down
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\infra.ps1 -Action Down -Infra
+```
+
+`Up` starts Postgres/Redis/NATS, the five game processes, and `mists-admin` on `127.0.0.1:9181`. If a stack port is held by a leftover Cursed Mists process, `Up` stops that process first. If a foreign process holds the port, `Up` aborts and prints the PID, name, and path. The older `scripts\lan-up.ps1` / `lan-down.ps1` / `lan-infra-up.ps1` commands still work as components.
+
 ## Quick start
 
 ```bash
@@ -932,7 +945,7 @@ Because your changes are open under the same licence, any fix you make can come 
 
 Every fork starts from the same code, so one fix helps all of them. Please:
 
-- report the bugs you find: [open an issue](https://github.com/involvex/Project-Undying/issues);
+- report the bugs you find: [open an issue](https://github.com/involvex/cursed-mists/issues);
 - send your fixes as a pull request against the `main` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
 - link back to this project from your fork.
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Stop the Cursed Mists LAN game processes started by lan-up.ps1.
+# Stop the Cursed Mists LAN game processes started by lan-up.ps1, plus mists-admin.
 [CmdletBinding()]
 param()
 
@@ -8,7 +8,7 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $PidFile = Join-Path $Root 'local-data\logs\lan-pids.json'
 
 # Prefer graceful close for sim/gateway so the sim can save players.
-$order = @('rep-gateway', 'sim', 'social', 'world-director', 'edge-http')
+$order = @('mists-admin', 'rep-gateway', 'sim', 'social', 'world-director', 'edge-http')
 
 function Stop-Named([string]$Name) {
     $procs = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
