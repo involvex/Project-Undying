@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The authenticator of an account (global migration 0012): its sealed RFC 6238 secret, the
+//! The authenticator of an account (global migration 0015): its sealed RFC 6238 secret, the
 //! newest time step used and the keyed hashes of its recovery codes. `nw-login` makes and checks
 //! the codes; this module only stores what it gets.
 

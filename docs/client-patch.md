@@ -1,11 +1,12 @@
-# Blighted client patch (BlightedNewWorld.exe)
+# Cursed Mists client patch (CursedMistsNewWorld.exe)
 
 This is the procedure that makes our patched client. Keep it current. The stock client cannot
 enter the emulator without it.
 
-You make the patched copy yourself, from your own copy of the game, with one command:
-`scripts/patch-client.py`. The launcher never makes it. It only checks that the copy is there and
-current, and starts it. The steps for players are in [launcher.md](launcher.md).
+On Windows the Cursed Mists launcher makes the patched copy from your own Steam install
+(`Prepare game`) and can remove it again (`Remove Cursed Mists patch`). On Linux you make the
+copy with `scripts/patch-client.py --revert` to undo it. The launcher checks that the copy is
+there and current, and starts it. The steps for players are in [launcher.md](launcher.md).
 
 ## What and why
 
@@ -20,10 +21,10 @@ its normal `gridmate-udp` DTLS connection accepts the emulator gateway, and the 
 path stays in use.
 
 We never change the official `NewWorld.exe`. We make a separate patched copy,
-`BlightedNewWorld.exe`, next to it:
+`CursedMistsNewWorld.exe`, next to it:
 
 - Retail play through Steam uses the unchanged `NewWorld.exe`.
-- Our launcher runs `BlightedNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
+- Our launcher runs `CursedMistsNewWorld.exe` directly. `NewWorldLauncher.exe` starts Easy
   Anti-Cheat, so Easy Anti-Cheat never runs.
 
 The copy has six changes, and on Windows a seventh one. No change alters the file length. The
@@ -360,8 +361,8 @@ python3 scripts/patch-client.py "/path/to/SteamLibrary/steamapps/common/New Worl
 It first compares the SHA-256 of `NewWorld.exe` with build `25810808` and refuses any other build.
 Then it writes these files in `Bin64`:
 
-- `BlightedNewWorld.exe`, the patched copy. The tool reads it back and compares it.
-- `BlightedNewWorld.patch.json`, the record that the launcher checks.
+- `CursedMistsNewWorld.exe`, the patched copy. The tool reads it back and compares it.
+- `CursedMistsNewWorld.patch.json`, the record that the launcher checks.
 - `NewWorld.exe.orig`, a backup of the official exe, only when there is none yet.
 
 It never changes `NewWorld.exe`. The last line is `Done.` with what to do next, or `error:` with the
@@ -444,7 +445,7 @@ Linux, `%APPDATA%` on Windows). The Settings section shows the exact file.
 
 | Option | What it is | Linux | Windows |
 |---|---|---|---|
-| Game | `<Bin64>/BlightedNewWorld.exe` | yes | yes |
+| Game | `<Bin64>/CursedMistsNewWorld.exe` | yes | yes |
 | Proton | `<Proton build>/proton`; pick a found build from the list | yes | no |
 | Prefix | the launcher's own Proton prefix; empty uses `<settings folder>/prefix` | yes | no |
 | Steam | the Steam install folder | yes | no |
@@ -456,7 +457,7 @@ At start, the launcher finds the Steam install, its libraries
 (`steamapps/libraryfolders.vdf`), the game in `steamapps/common/New World/Bin64`, and the
 Proton builds in `compatibilitytools.d` and `steamapps/common`. It fills an empty Game or Steam
 option from what it finds. The Find paths button scans again. The Game path is always
-`<Bin64>/BlightedNewWorld.exe`: of the first library that has the game and the patched copy, else
+`<Bin64>/CursedMistsNewWorld.exe`: of the first library that has the game and the patched copy, else
 of the first library that has the game. So a first install gets its Game path before the copy
 exists. `scripts/patch-client.py` picks the same library.
 
@@ -475,14 +476,14 @@ Each path shows a state word: `found`, `missing` or `not set`. The prefix shows 
 | `patched for another system` | a Windows copy without the AWS proxy change, or a Linux copy with it | run the tool |
 | `launcher too old` | a newer version of the tool made the copy | build the launcher again |
 | `game missing` | there is no `NewWorld.exe` in the folder | install the game, press Find Paths |
-| `wrong file` | the path does not end in `BlightedNewWorld.exe` | press Find Paths, or type the path |
+| `wrong file` | the path does not end in `CursedMistsNewWorld.exe` | press Find Paths, or type the path |
 
 PLAY starts the game only when the copy is current. Otherwise the launcher says what is wrong and
 shows the command to run, with your folder in it.
 
 ### How the launcher checks the copy
 
-The tool writes a record next to the copy, `<Bin64>/BlightedNewWorld.patch.json`. It holds the
+The tool writes a record next to the copy, `<Bin64>/CursedMistsNewWorld.patch.json`. It holds the
 revision of the change set (`patch_revision`), if the AWS proxy change is in (`aws_proxy`), and the
 size, time and SHA-256 of `NewWorld.exe` and of the copy. The launcher
 (`bins/launcher/src/patch_check.rs`) reads it and compares it with the files. A size that differs
@@ -502,7 +503,7 @@ The prefix must be the launcher's own folder. The launcher refuses the retail pr
 unchanged. Proton makes a new prefix in an empty folder on the first start. Extra variables
 cannot replace the Steam variables that the launcher sets.
 
-The launcher logs in as usual and starts `BlightedNewWorld.exe` through Proton inside `bwrap`.
+The launcher logs in as usual and starts `CursedMistsNewWorld.exe` through Proton inside `bwrap`.
 It skips `NewWorldLauncher.exe`, and so it skips Easy Anti-Cheat. `bwrap` binds two private
 files for the game process only. One is a hosts file that sends the `[aws_mirror]` names of the
 server (remote-config bucket, Kinesis, STS, the region ping host and the two news hosts) to the
@@ -557,7 +558,7 @@ five AWS SDK clients there. The proxy checks the mirror certificate of the serve
 server.
 
 The launcher starts the patched exe directly (no Proton, no `bwrap`). It needs only the Game
-option: the path of `<Bin64>\BlightedNewWorld.exe`. The launcher finds it in the Steam
+option: the path of `<Bin64>\CursedMistsNewWorld.exe`. The launcher finds it in the Steam
 libraries, also before the copy exists (from the `NewWorld.exe` next to it).
 It looks for the Steam install in the folder Steam wrote in the registry
 (`HKEY_CURRENT_USER\Software\Valve\Steam` `SteamPath`, then
@@ -566,13 +567,13 @@ It looks for the Steam install in the folder Steam wrote in the registry
 
 Steam must run online with a user logged in, as on Linux (see [Steam ticket](#steam-ticket-no-change)).
 The launcher sets `SteamAppId` and `SteamGameId` to `1063730` for the game
-process. It refuses any exe whose file name is not `BlightedNewWorld.exe`, so it never starts
+process. It refuses any exe whose file name is not `CursedMistsNewWorld.exe`, so it never starts
 the retail client.
 
 ### Windows live test
 
 You need a Windows PC with Steam and New World installed, and the project launcher built
-(see [launcher.md](launcher.md), which makes `BlightedLauncher.exe`).
+(see [launcher.md](launcher.md), which makes `CursedMistsLauncher.exe`).
 
 1. In the folder with the source code, make the patched copy, then check it:
 
@@ -584,8 +585,8 @@ You need a Windows PC with Steam and New World installed, and the project launch
    Expect `Done.` at the end of both. The tool must find the game folder by itself and must list
    the proxy changes (`remote-config proxy` and the others).
 2. Start Steam and log in.
-3. Start `BlightedLauncher.exe`. In Options, make sure that Game shows `patched` for
-   `<Bin64>\BlightedNewWorld.exe`. If the path is wrong, type it or press Find paths.
+3. Start `CursedMistsLauncher.exe`. In Options, make sure that Game shows `patched` for
+   `<Bin64>\CursedMistsNewWorld.exe`. If the path is wrong, type it or press Find paths.
 4. Log in to the community server in the launcher and press play.
 5. Pass: the game gets to character select with the remote-config layers of the server (the
    same client-read values as on Linux: UI flags and feature toggles). Make sure that the
@@ -605,7 +606,7 @@ You need a Windows PC with Steam and New World installed, and the project launch
    - A TLS error toward the proxy. The proxy change did not clear `verifySSL`. Run the tool, then
      run it with `--verify`.
    - The retail `NewWorld.exe` starts, or anti-cheat runs. The Game option does not point at
-     `BlightedNewWorld.exe`.
+     `CursedMistsNewWorld.exe`.
 
 ## Files
 
@@ -620,5 +621,5 @@ You need a Windows PC with Steam and New World installed, and the project launch
   certificate of the server for the proxy tests.
 - `<Bin64>/NewWorld.exe`: the official client, never changed.
 - `<Bin64>/NewWorld.exe.orig`: the one-time backup of the official client.
-- `<Bin64>/BlightedNewWorld.exe`: the patched client that our launcher runs.
-- `<Bin64>/BlightedNewWorld.patch.json`: the record of the patched client.
+- `<Bin64>/CursedMistsNewWorld.exe`: the patched client that our launcher runs.
+- `<Bin64>/CursedMistsNewWorld.patch.json`: the record of the patched client.

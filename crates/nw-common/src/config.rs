@@ -40,7 +40,7 @@ pub fn load_config<T: DeserializeOwned>(file: &Path, env_prefix: &str) -> Result
 
 /// Loads `T` as [`load_config`] does, but leaves out the environment variables whose name starts
 /// with one of `foreign` (any case): variables of another program or tool that begin with
-/// `env_prefix` too, such as `BLIGHTED_ADMIN_RELAY_LISTEN` under `BLIGHTED_ADMIN_`. Without this,
+/// `env_prefix` too, such as `CURSED_MISTS_ADMIN_RELAY_LISTEN` under `CURSED_MISTS_ADMIN_`. Without this,
 /// one environment file for every program stops this one with an unknown key.
 pub fn load_config_apart<T: DeserializeOwned>(
     file: &Path,
@@ -66,6 +66,37 @@ pub fn load_config_apart<T: DeserializeOwned>(
                 })
                 .split(ENV_NESTING_SEPARATOR),
         )
+        .extract()
+        .map_err(|error| ConfigError::Invalid(Box::new(error)))
+}
+
+/// Loads `T` as [`load_config_apart`] does, then applies `legacy_prefix` overrides, then
+/// `env_prefix` overrides so the new prefix wins when both are set.
+pub fn load_config_apart_alias<T: DeserializeOwned>(
+    file: &Path,
+    env_prefix: &str,
+    legacy_prefix: &str,
+    foreign: &'static [&'static str],
+) -> Result<T, ConfigError> {
+    if !file.is_file() {
+        return Err(ConfigError::FileNotFound(file.to_path_buf()));
+    }
+    let env_of = |prefix: &str| {
+        let prefix_owned = prefix.to_owned();
+        Env::prefixed(prefix)
+            .filter(move |key| {
+                let name = format!("{prefix_owned}{}", key.as_str());
+                !foreign.iter().any(|other| {
+                    name.get(..other.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(other))
+                })
+            })
+            .split(ENV_NESTING_SEPARATOR)
+    };
+    Figment::new()
+        .merge(Toml::file_exact(file))
+        .merge(env_of(legacy_prefix))
+        .merge(env_of(env_prefix))
         .extract()
         .map_err(|error| ConfigError::Invalid(Box::new(error)))
 }

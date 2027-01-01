@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Shared Linux build of one workspace binary. Content and secrets are never copied in.
+# Build from the repo root:
+#   docker build -f deploy/Dockerfile.rust-service --build-arg PACKAGE=edge-http --build-arg BIN=edge-http .
+
+ARG PACKAGE=edge-http
+ARG BIN=edge-http
+
+FROM rust:1.95-bookworm AS build
+ARG PACKAGE
+ARG BIN
+WORKDIR /src
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang pkg-config libssl-dev perl \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release -p "${PACKAGE}" --bin "${BIN}"
+
+FROM debian:bookworm-slim
+ARG BIN
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home /var/lib/cursed-mists --create-home cursed
+COPY --from=build /src/target/release/${BIN} /usr/local/bin/service
+USER cursed
+ENV RUST_LOG=info
+# Callers override the probe. edge-http HTTPS is not plain HTTP; compose uses a TCP check.
+HEALTHCHECK --interval=10s --timeout=3s --retries=12 CMD curl -fsS "http://127.0.0.1:9100/metrics" || exit 1
+ENTRYPOINT ["/usr/local/bin/service"]

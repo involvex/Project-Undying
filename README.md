@@ -1,4 +1,4 @@
-# Blighted New World emulator
+# Cursed Mists
 
 A preservation server emulator for New World: Aeternum. The official servers shut down on 2027-01-31.
 
@@ -15,7 +15,7 @@ A preservation server emulator for New World: Aeternum. The official servers shu
 Design: the architecture spec is kept locally (not in git).
 Research: [docs/NEW_WORLD_EMULATOR_RESEARCH.md](docs/NEW_WORLD_EMULATOR_RESEARCH.md)
 Progress: [docs/progress.json](docs/progress.json) holds what is done, what is missing, and what comes next. [docs/progress.html](docs/progress.html) shows it: serve `docs/` with a web server (for example `python3 -m http.server -d docs`) and open the page.
-Client patch: you patch your own copy of the game with `scripts/patch-client.py`. It makes `BlightedNewWorld.exe`, which can enter the emulator, and leaves `NewWorld.exe` as it is. [docs/client-patch.md](docs/client-patch.md) tells what it changes and when to run it again.
+Client patch: the launcher (or `scripts/patch-client.py`) makes `CursedMistsNewWorld.exe` from your own copy of the game, which can enter the emulator, and leaves `NewWorld.exe` as it is. [docs/client-patch.md](docs/client-patch.md) tells what it changes and when to run it again.
 
 ## Licences
 
@@ -143,7 +143,7 @@ Players use the launcher, which they build from this source code: [docs/launcher
 |---|---|
 | `just check` | Game-data guard, format, lint, test, dependency policy, script tests, web tests |
 | `just test-scripts` | Tests of the shell and Python scripts in `scripts/` (tests needing Linux-only tools skip on other platforms) |
-| `just test-web` | Tests of the admin page code (`bins/blighted-admin/web/*.test.mjs`) |
+| `just test-web` | Tests of the admin page code (`bins/mists-admin/web/*.test.mjs`) |
 | `just size` | Prints the build folder size; fails above 10 GiB |
 | `just clean-old` | Deletes build files older than 7 days |
 | `just infra-up` / `just infra-down` | Starts / stops PostgreSQL, Valkey, NATS, Prometheus, Grafana |
@@ -281,7 +281,7 @@ The mob AI data (`mobs/ai-data.bin`) is made from one more game file, `Server.pa
 
 ### Where the content folder lives
 
-One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, blighted-admin, old-client-bot), `content-tool` (its `--content-dir` option reads the variable), and every `just` recipe read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
+One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, mists-admin, old-client-bot), `content-tool` (its `--content-dir` option reads the variable), and every `just` recipe read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
 
 ### Recovery
 
@@ -369,11 +369,11 @@ Every server reads its file in `config/`, and `--config <file>` picks another. A
 | `status-reporter` | `config/status-reporter.toml` | `NW_REPORTER_` |
 | `client-bot` | `config/client-bot.toml` | `NW_BOT_` |
 | `old-client-bot` | `config/old-client-bot.toml` | `NW_BOT_` |
-| `blighted-admin` | `config/blighted-admin.toml` | `BLIGHTED_ADMIN_` |
-| `blighted-admin relay` | `config/blighted-admin-relay.toml` | `BLIGHTED_ADMIN_RELAY_` |
+| `mists-admin` | `config/mists-admin.toml` | `CURSED_MISTS_ADMIN_` |
+| `mists-admin relay` | `config/mists-admin-relay.toml` | `CURSED_MISTS_ADMIN_RELAY_` |
 | every server but `rep-gateway` and `voice-server` (client build) | `config/client-build.toml` | `NW_CLIENT_` |
 
-A variable with a program's prefix that names no key of its file stops that program at its start, so a typo shows at once. Two variables are left to another program: `blighted-admin` skips the relay's `BLIGHTED_ADMIN_RELAY_` variables, and the bots skip `NW_BOT_LINK_FAULTS`. So one environment file can hold the variables of every program.
+A variable with a program's prefix that names no key of its file stops that program at its start, so a typo shows at once. Two variables are left to another program: `mists-admin` skips the relay's `CURSED_MISTS_ADMIN_RELAY_` variables, and the bots skip `NW_BOT_LINK_FAULTS`. So one environment file can hold the variables of every program.
 
 A comment above each key of these files says what the key does and which values it takes. [`config/servers.env.example`](config/servers.env.example) lists every environment variable that the servers read: the secrets, the content and game folders, and the debug switches. Copy it to `local-data/m3-test.env` and set your own values. A server that you start with systemd needs the file as its `EnvironmentFile=`.
 
@@ -394,7 +394,7 @@ cargo run -p launcher
 
 `edge-http aws-mirror-certificate` makes the self-signed certificate of the `[aws_mirror]` hosts in `config/edge.toml`. It never replaces a file. When the host list changes, move the two old files away and make the certificate again. The launcher maps those Amazon host names to this server for the game process only (see [docs/client-patch.md](docs/client-patch.md)). The two news hosts serve the files in `config/cms/` (`[cms]` in `config/edge.toml`): the message of the day, the news stories and the menu tiles, and their images. The tracked files have no news. `ping_listen` (port 80, plain HTTP) answers the client's region ping on `dynamodb.us-east-1.amazonaws.com`; the `setcap` right covers it too.
 
-The game's store sells the store mounts of the game data. `[shop]` in `config/edge.toml` turns it on or off (`enabled`). Each mount costs its retail price in Marks of Fortune (`mount_price`, `[shop.mount_prices]`), paid from the account's wallet; `free = true` makes every mount cost 0, as retail did in its last weeks. Every account holds the Rise of the Angry Earth expansion. `blighted-admin give-marks <login name> <amount>` gives an account Marks of Fortune. `edge-http` serves the catalog, each account's unlocks and its wallet from the store table (`services/store.json` of the build folder of the content folder); a purchase in the game unlocks the mount for the account (global migration 0005; run `edge-http migrate` after this update). Each `sim` also sends the game what the account holds (the expansion, its store mounts, its Marks of Fortune and its tokens) on the game connection, at login and after each purchase; an account that gets Marks of Fortune from `give-marks` while it plays sees them after its next login. Each store call is logged (`store call`).
+The game's store sells the store mounts of the game data. `[shop]` in `config/edge.toml` turns it on or off (`enabled`). Each mount costs its retail price in Marks of Fortune (`mount_price`, `[shop.mount_prices]`), paid from the account's wallet; `free = true` makes every mount cost 0, as retail did in its last weeks. Every account holds the Rise of the Angry Earth expansion. `mists-admin give-marks <login name> <amount>` gives an account Marks of Fortune. `edge-http` serves the catalog, each account's unlocks and its wallet from the store table (`services/store.json` of the build folder of the content folder); a purchase in the game unlocks the mount for the account (global migration 0005; run `edge-http migrate` after this update). Each `sim` also sends the game what the account holds (the expansion, its store mounts, its Marks of Fortune and its tokens) on the game connection, at login and after each purchase; an account that gets Marks of Fortune from `give-marks` while it plays sees them after its next login. Each store call is logged (`store call`).
 
 Experience is normal by default: 1.0 for every gain, as retail without an event. The `[experience]` section of `config/edge.toml` sets each kind on its own: `character`, `umbral_crystals`, one value per trade skill (`[experience.trade_skills]`), per weapon mastery (`[experience.weapon_masteries]`) and per territory's standing (`[experience.territory_standing]`). A comment above each setting says what it changes. The server sends these values to the game, and the sims use the same values. Restart `edge-http` and the sims after a change.
 
@@ -435,7 +435,7 @@ If the game stops before character select, keep the `Game.log` lines and the `re
 
 `old-client-bot` does what the game does up to that point. It logs in over HTTPS, makes a character when the account has none, waits in the queue, and registers with the gateway.
 
-The stock game client cannot connect to the gateway. It trusts only one certificate that is built into the game. The patched copy `BlightedNewWorld.exe` does not verify the server certificate, so it can connect (see [docs/client-patch.md](docs/client-patch.md)). The test client trusts the gateway's own certificate instead.
+The stock game client cannot connect to the gateway. It trusts only one certificate that is built into the game. The patched copy `CursedMistsNewWorld.exe` does not verify the server certificate, so it can connect (see [docs/client-patch.md](docs/client-patch.md)). The test client trusts the gateway's own certificate instead.
 
 Set up the gateway once:
 
@@ -667,12 +667,12 @@ export NW_GAME_DIR="/path/to/steamapps/common/New World"
 just item-icons
 ```
 
-### blighted-admin
+### mists-admin
 
-`blighted-admin serve` serves the admin pages on `http://127.0.0.1:9180/` (`config/blighted-admin.toml`, overrides `BLIGHTED_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Blighted-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
+`mists-admin serve` serves the admin pages on `http://127.0.0.1:9181/` (`config/mists-admin.toml`, overrides `CURSED_MISTS_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Cursed-Mists-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
 
 ```bash
-cargo run --release -p blighted-admin -- serve
+cargo run --release -p mists-admin -- serve
 ```
 
 For the capture viewer, it lists every `ledger.bin` under `local-data/captures/` with the name of its `metadata.json`. For an open-world session, it also shows the title of the saved Discord post that holds its archive. Message type names come from the install's `typeindex.json` joined with the Aeternum-World names (set `NW_GAME_DIR`). Then they come from the local packet catalog archive (`local-data/packet-catalog/types.json`, saved by its `archive.py` from their public API).
@@ -744,8 +744,8 @@ The site then serves HTTPS only. It refuses to start when one of these keys or a
 Users log in with their game account and need an admin rank: `csr`, `game_master` or `head_admin`. Give or remove a rank from the server shell. Name the account by its login name, or a Discord account by its Discord username or Discord user id:
 
 ```bash
-blighted-admin grant-rank ada game_master
-blighted-admin revoke-rank ada
+mists-admin grant-rank ada game_master
+mists-admin revoke-rank ada
 ```
 
 A server in Discord mode adds `[access.discord]` with the `client_id` of the game login's Discord app and `client_secret_env`, the variable with its secret. The login page then shows only **Log in with Discord**: a site has one login method, and name and password login is off. Add `https://<first [access] host>/login/discord/callback` as a redirect of that app. Only a Discord user who has logged in to the game, with an admin rank, gets in. The ban and rank forms of the GM page also take a Discord username or Discord user id.
@@ -759,12 +759,12 @@ The admin site reads the files, the bus and the processes of the game machine, s
 1. Make the certificates once. Use the name by which the game machine reaches the relay:
 
    ```bash
-   blighted-admin relay-keys --relay-name admin-relay.example.org
+   mists-admin relay-keys --relay-name admin-relay.example.org
    ```
 
    This writes `relay.pem`, `relay-key.pem`, `agent.pem` and `agent-key.pem` into `local-data/admin-relay/`. It never replaces a file.
-2. On the relay machine, put `relay.pem`, `relay-key.pem` and `agent.pem` in `local-data/admin-relay/` and run `blighted-admin relay` (`config/blighted-admin-relay.toml`). `listen` takes the browsers. Without `tls` it serves plain HTTP, so put a TLS proxy in front (the session cookie is `Secure`). `agent_listen` takes the game machine; open it to the game machine only.
-3. On the game machine, put `agent.pem`, `agent-key.pem` and `relay.pem` in `local-data/admin-relay/`. In a copy of `config/blighted-admin.toml`, set server mode with `hosts` (the public admin name) and the global database, remove `listen`, and add:
+2. On the relay machine, put `relay.pem`, `relay-key.pem` and `agent.pem` in `local-data/admin-relay/` and run `mists-admin relay` (`config/mists-admin-relay.toml`). `listen` takes the browsers. Without `tls` it serves plain HTTP, so put a TLS proxy in front (the session cookie is `Secure`). `agent_listen` takes the game machine; open it to the game machine only.
+3. On the game machine, put `agent.pem`, `agent-key.pem` and `relay.pem` in `local-data/admin-relay/`. In a copy of `config/mists-admin.toml`, set server mode with `hosts` (the public admin name) and the global database, remove `listen`, and add:
 
    ```toml
    [access.relay]
@@ -775,7 +775,7 @@ The admin site reads the files, the bus and the processes of the game machine, s
    private_key_pem_path = "local-data/admin-relay/agent-key.pem"
    ```
 
-   Then run `blighted-admin serve --config <that file>`. It connects again 5 s after a lost connection. While it is not connected, the relay answers 503.
+   Then run `mists-admin serve --config <that file>`. It connects again 5 s after a lost connection. While it is not connected, the relay answers 503.
 
 GM commands go to the sim that owns the target, which the site finds from the sim snapshots and the cell table. A command waits up to 5 s for the answer of the sim. Every command and every login writes a row to the audit log. On the live page, select a player or a bot for these commands:
 
@@ -843,7 +843,7 @@ Chat commands skip the admin site's audit log. The sim logs each line and its an
 
 `sim --config config/sim.toml quest-walk --report <file.md> [--only <id prefix>]` plays every quest of the sim's level with a test character in a world of its own (no database, no bus) and writes which quests end and, for each other one, the step it stops at and why. Talks, accepts, territory entries, topics, cinematics and turn-ins go through the client's calls; kills, gathers, crafts and catches go in as the server's game events, after a check that the level has the mob, the item source, the recipe or the place.
 
-`old-client-bot play --account <name> --backstory <Archetype_X> --quests <ids> --activities <kinds> --report <file.md>` runs one bot on running servers through the client's calls. Its account needs the `game_master` rank (`blighted-admin grant-rank`). `--character <name>` names the character it plays; a name the account does not have makes a new character on that account. It leaves the tutorial, plays the quests in the order their requirements allow (it plays the quest that gives a missing achievement first), and then the activities: `level`, `pvp`, `harvest`, `craft`, `town-craft` (at a settlement station), `inn`, `shrine`, `dungeon`, `board`, `group`, `mount` (after the mount quest), `music`, `company` (a game master's company owns a town and the bot opens its war board), `enemy-company` (the bot makes a company of another faction, the attacker of a war test), `war-signup` and `invasion-signup` (the bot signs up at a war board for a game master's war or invasion, which ends with the run). Each step waits for the server's proof. It gathers a quest object or a gatherable for a step's item, and fights the placed mobs when a step counts only one spawn group; else a game master line spawns the mobs or gives the item. The bot logs in with a password, so it needs an edge in `password` mode.
+`old-client-bot play --account <name> --backstory <Archetype_X> --quests <ids> --activities <kinds> --report <file.md>` runs one bot on running servers through the client's calls. Its account needs the `game_master` rank (`mists-admin grant-rank`). `--character <name>` names the character it plays; a name the account does not have makes a new character on that account. It leaves the tutorial, plays the quests in the order their requirements allow (it plays the quest that gives a missing achievement first), and then the activities: `level`, `pvp`, `harvest`, `craft`, `town-craft` (at a settlement station), `inn`, `shrine`, `dungeon`, `board`, `group`, `mount` (after the mount quest), `music`, `company` (a game master's company owns a town and the bot opens its war board), `enemy-company` (the bot makes a company of another faction, the attacker of a war test), `war-signup` and `invasion-signup` (the bot signs up at a war board for a game master's war or invasion, which ends with the run). Each step waits for the server's proof. It gathers a quest object or a gatherable for a step's item, and fights the placed mobs when a step counts only one spawn group; else a game master line spawns the mobs or gives the item. The bot logs in with a password, so it needs an edge in `password` mode.
 
 `old-client-bot expedition --accounts <leader>,<member>,... --report <file.md> [--game-mode DungeonAmrine]` runs a group of such bots (each account with the `game_master` rank, all with the first account's password): an expedition opens only for at least its game mode's `MinGroupSize`. The leader invites the others once they are in the world, each accepts, the leader enters from afar and the others follow into the same instance. Each bot then walks a few metres around the entry with input records (the keyboard on even seats, a game pad on odd ones) and asks `!where` after each leg; the report sets each server place against the level's collision floor.
 
@@ -900,7 +900,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and commit rules.
 
 ### Our code
 
-Blighted Emu is free software. The code written for this project is under the GNU Affero General Public License, version 3 or later (`LICENSE`), unless the `Cargo.toml` of a crate names another licence. The launcher and `nw-oodle` are GPL-3.0-or-later, and `nw-formats` is MIT OR Apache-2.0. Third-party libraries keep their own licences, which you must respect. `deny.toml` lists the licences that this project accepts. OpenSSL 3 is under the Apache License 2.0, which is compatible with the GPL and AGPL version 3, so no extra linking exception is needed.
+Cursed Mists is free software. The code written for this project is under the GNU Affero General Public License, version 3 or later (`LICENSE`), unless the `Cargo.toml` of a crate names another licence. The launcher and `nw-oodle` are GPL-3.0-or-later, and `nw-formats` is MIT OR Apache-2.0. Third-party libraries keep their own licences, which you must respect. `deny.toml` lists the licences that this project accepts. OpenSSL 3 is under the Apache License 2.0, which is compatible with the GPL and AGPL version 3, so no extra linking exception is needed.
 
 ### What our licence does not cover
 
@@ -914,7 +914,7 @@ Those remain the property of their respective owners and are used here only for 
 
 ### Not affiliated
 
-Blighted Emu is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
+Cursed Mists is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
 
 ### Fork and change the code
 
@@ -932,8 +932,8 @@ Because your changes are open under the same licence, any fix you make can come 
 
 Every fork starts from the same code, so one fix helps all of them. Please:
 
-- report the bugs you find: [open an issue](https://github.com/BlightedEmu/blighted-emu/issues);
-- send your fixes as a pull request against the `dev` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
+- report the bugs you find: [open an issue](https://github.com/involvex/Project-Undying/issues);
+- send your fixes as a pull request against the `main` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
 - link back to this project from your fork.
 
 The project comes with no warranty (see `LICENSE`).

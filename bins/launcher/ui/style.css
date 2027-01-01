@@ -285,6 +285,15 @@ button:disabled { opacity: .45; cursor: default; }
 .track { height: 6px; background: var(--stone); border-radius: var(--corner); margin-top: 8px; overflow: hidden; }
 .fill { height: 100%; width: 0; background: var(--violet); }
 .error { color: var(--bad); font-size: 14px; }
+.prepare { display: grid; gap: 8px; padding: var(--gap-sm, 8px) 0; border-top: 1px solid var(--rule); }
+.prepare .track { margin-top: 0; }
+.prepare-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.prepare .button { justify-self: start; }
+#prepare-game-hint { margin-top: 6px; }
+.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.steps li { display: flex; gap: 8px; align-items: center; color: var(--ink-2); font-size: 13px; }
+.steps li[data-tone="ready"] { color: var(--ink, inherit); }
+.steps li[data-tone="fault"] { color: var(--bad); }
 
 @media (max-width: 760px) {
   body { flex-direction: column; overflow-y: auto; }

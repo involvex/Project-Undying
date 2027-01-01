@@ -77,6 +77,12 @@ pub fn is_totp_code(text: &str) -> bool {
 ///
 /// # Errors
 ///
+/// The secret bytes of a stored base32 authenticator secret.
+#[must_use]
+pub fn secret_from_base32(text: &str) -> Option<Vec<u8>> {
+    BASE32_NOPAD.decode(text.as_bytes()).ok()
+}
+
 /// Returns the OpenSSL error when HMAC-SHA1 fails.
 pub fn matching_step(
     secret: &[u8],

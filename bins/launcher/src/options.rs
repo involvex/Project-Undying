@@ -92,7 +92,7 @@ impl ProtonSwitch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchOptions {
-    /// The patched game copy, `.../Bin64/BlightedNewWorld.exe`.
+    /// The patched game copy, `.../Bin64/CursedMistsNewWorld.exe`.
     pub game_exe: String,
     /// The `proton` program (Linux).
     pub proton: String,

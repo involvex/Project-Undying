@@ -7,7 +7,7 @@
 //! (`Ent_Xpack_RiseOfTheAngryEarth_Owner`) and the balance of the store currency. After the
 //! purchase (1285) it must hold the mount's bit too, and the balance must not be higher than
 //! before. In a store with prices the account needs Marks of Fortune first:
-//! `blighted-admin give-marks <login name> <amount>`.
+//! `mists-admin give-marks <login name> <amount>`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 

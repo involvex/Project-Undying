@@ -105,16 +105,13 @@ const INPUT_BUFFER_BYTES: usize = 256;
 const SNMP_PATH: &str = "/proc/net/snmp";
 
 #[derive(Parser)]
-#[command(
-    name = "old-client-bot",
-    about = "Client bot of the Blighted New World emulator."
-)]
+#[command(name = "old-client-bot", about = "Client bot of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. The password comes from `NW_SECRET_BOT_PASSWORD`.
     #[arg(long, default_value = DEFAULT_CONFIG)]
     config: PathBuf,
     /// Writes the plain carrier datagrams of the first client to this capture ledger, which
-    /// `blighted-admin` opens like a recorded session.
+    /// `mists-admin` opens like a recorded session.
     #[arg(long, global = true)]
     ledger: Option<PathBuf>,
     #[command(subcommand)]

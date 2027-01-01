@@ -9,7 +9,7 @@ readonly PATCH_SCRIPT="$SCRIPT_DIR/patch-client.py"
 run_patch() {
     python3 "$PATCH_SCRIPT" --any-build "$@"
 }
-readonly RECORD_NAME="BlightedNewWorld.patch.json"
+readonly RECORD_NAME="CursedMistsNewWorld.patch.json"
 # The verify-setter signature the tool searches for, and the six bytes it replaces.
 readonly SIGNATURE_HEX="8991580100004c898188010000c3"
 readonly NOPS_HEX="909090909090"
@@ -241,7 +241,7 @@ PY
 
 # 1) Patch creates the copy and the backup, and leaves the official unchanged.
 bin64="$work_dir/good/Bin64"
-patched="$bin64/BlightedNewWorld.exe"
+patched="$bin64/CursedMistsNewWorld.exe"
 make_bin64 "$bin64" yes yes yes
 cp "$bin64/NewWorld.exe" "$work_dir/official.before"
 run_patch "$bin64" >/dev/null
@@ -255,34 +255,34 @@ if cmp -s "$bin64/NewWorld.exe.orig" "$work_dir/official.before"; then
 else
   fail "backup equals the original"
 fi
-got="$(dd if="$bin64/BlightedNewWorld.exe" bs=1 skip="$SIG_OFFSET" count=6 2>/dev/null | xxd -p)"
+got="$(dd if="$bin64/CursedMistsNewWorld.exe" bs=1 skip="$SIG_OFFSET" count=6 2>/dev/null | xxd -p)"
 if [[ "$got" == "$NOPS_HEX" ]]; then
   pass "patched copy has NOPs at the verify-mode write"
 else
   fail "patched copy has NOPs (got $got)"
 fi
 official_size="$(stat -c %s "$bin64/NewWorld.exe")"
-patched_size="$(stat -c %s "$bin64/BlightedNewWorld.exe")"
+patched_size="$(stat -c %s "$bin64/CursedMistsNewWorld.exe")"
 if [[ "$official_size" == "$patched_size" ]]; then
   pass "patched copy keeps the file length"
 else
   fail "patched copy keeps the file length"
 fi
 # The bytes after the patched six must still match the original signature tail.
-tail_got="$(dd if="$bin64/BlightedNewWorld.exe" bs=1 skip="$((SIG_OFFSET + 6))" count=8 2>/dev/null | xxd -p)"
+tail_got="$(dd if="$bin64/CursedMistsNewWorld.exe" bs=1 skip="$((SIG_OFFSET + 6))" count=8 2>/dev/null | xxd -p)"
 if [[ "$tail_got" == "4c898188010000c3" ]]; then
   pass "patched copy keeps the callback write and RET"
 else
   fail "patched copy keeps the callback write and RET (got $tail_got)"
 fi
 
-got="$(dd if="$bin64/BlightedNewWorld.exe" bs=1 skip="$SLOT_OFFSET" count=8 2>/dev/null | xxd -p)"
+got="$(dd if="$bin64/CursedMistsNewWorld.exe" bs=1 skip="$SLOT_OFFSET" count=8 2>/dev/null | xxd -p)"
 if [[ "$got" == "$SONIC_VA_HEX" ]]; then
   pass "patched copy points the Steam EndSession slot at the Sonic function"
 else
   fail "patched copy points the Steam EndSession slot at the Sonic function (got $got)"
 fi
-got="$(dd if="$bin64/BlightedNewWorld.exe" bs=1 skip="$STEAM_OFFSET" count=20 2>/dev/null | xxd -p)"
+got="$(dd if="$bin64/CursedMistsNewWorld.exe" bs=1 skip="$STEAM_OFFSET" count=20 2>/dev/null | xxd -p)"
 if [[ "$got" == "${STEAM_HEX:0:40}" ]]; then
   pass "patched copy keeps the Steam function body"
 else
@@ -311,7 +311,7 @@ if run_patch "$bin64" --verify >/dev/null; then
 else
   fail "--verify passes on a correct copy"
 fi
-printf 'X' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$SIG_OFFSET" count=1 conv=notrunc 2>/dev/null
+printf 'X' | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$SIG_OFFSET" count=1 conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails on a tampered copy"
 else
@@ -320,7 +320,7 @@ fi
 
 # The shadow account check must be part of --verify: tampering it back to 1 must fail.
 run_patch "$bin64" >/dev/null
-printf '\x01' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$SHADOW_YES_OFFSET" count=1 conv=notrunc 2>/dev/null
+printf '\x01' | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$SHADOW_YES_OFFSET" count=1 conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the shadow account yes byte is tampered to 1"
 else
@@ -330,7 +330,7 @@ fi
 # --verify must also fail when the paste filter is the retail one again.
 run_patch "$bin64" >/dev/null
 printf '%s' '[a-zA-Z0-9_ .+=()[\]~-]+' \
-  | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$PASTE_FILTER_OFFSET" conv=notrunc 2>/dev/null
+  | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$PASTE_FILTER_OFFSET" conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the paste filter is tampered back"
 else
@@ -339,21 +339,21 @@ fi
 
 # --verify must also fail when any one of the three AGID gate bytes is tampered back.
 run_patch "$bin64" >/dev/null
-printf '\x01' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$AGID_ENABLE_FLAG_OFFSET" count=1 conv=notrunc 2>/dev/null
+printf '\x01' | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$AGID_ENABLE_FLAG_OFFSET" count=1 conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the AGID link enable byte is tampered to 1"
 else
   pass "--verify fails when the AGID link enable byte is tampered to 1"
 fi
 run_patch "$bin64" >/dev/null
-printf '\x00\xa3\x02\x00' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$AGID_SECS_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
+printf '\x00\xa3\x02\x00' | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$AGID_SECS_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the AGID cooldown secs is tampered back to 48 hours"
 else
   pass "--verify fails when the AGID cooldown secs is tampered back to 48 hours"
 fi
 run_patch "$bin64" >/dev/null
-printf '\x14\x00\x00\x00' | dd of="$bin64/BlightedNewWorld.exe" bs=1 seek="$AGID_BUTTON_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
+printf '\x14\x00\x00\x00' | dd of="$bin64/CursedMistsNewWorld.exe" bs=1 seek="$AGID_BUTTON_IMM_OFFSET" count=4 conv=notrunc 2>/dev/null
 if run_patch "$bin64" --verify >/dev/null; then
   fail "--verify fails when the AGID button cooldown is tampered back to 20 seconds"
 else
@@ -365,7 +365,7 @@ fi
 no_agid="$work_dir/no-agid/Bin64"
 make_bin64 "$no_agid" yes yes yes yes no
 if run_patch "$no_agid" >/dev/null 2>&1 \
-  || [[ -e "$no_agid/BlightedNewWorld.exe" ]]; then
+  || [[ -e "$no_agid/CursedMistsNewWorld.exe" ]]; then
   fail "missing AGID variable creation sites are refused"
 else
   pass "missing AGID variable creation sites are refused"
@@ -379,7 +379,7 @@ dd if=/dev/zero bs=1 count="$((${#SHADOW_CHECK_HEX} / 2))" conv=notrunc 2>/dev/n
   | tr '\0' '\xcc' \
   | dd of="$no_shadow/NewWorld.exe" bs=1 seek="$SHADOW_CHECK_OFFSET" conv=notrunc 2>/dev/null
 if run_patch "$no_shadow" >/dev/null 2>&1 \
-  || [[ -e "$no_shadow/BlightedNewWorld.exe" ]]; then
+  || [[ -e "$no_shadow/CursedMistsNewWorld.exe" ]]; then
   fail "missing shadow account check signature is refused"
 else
   pass "missing shadow account check signature is refused"
@@ -387,7 +387,7 @@ fi
 
 # 3) --revert removes the patched copy but keeps the official exe.
 run_patch "$bin64" --revert >/dev/null
-if [[ ! -e "$bin64/BlightedNewWorld.exe" && -e "$bin64/NewWorld.exe" ]]; then
+if [[ ! -e "$bin64/CursedMistsNewWorld.exe" && -e "$bin64/NewWorld.exe" ]]; then
   pass "--revert removes only the patched copy"
 else
   fail "--revert removes only the patched copy"
@@ -403,7 +403,7 @@ else
 fi
 no_steam="$work_dir/no-steam/Bin64"
 make_bin64 "$no_steam" yes no yes
-if run_patch "$no_steam" >/dev/null 2>&1 || [[ -e "$no_steam/BlightedNewWorld.exe" ]]; then
+if run_patch "$no_steam" >/dev/null 2>&1 || [[ -e "$no_steam/CursedMistsNewWorld.exe" ]]; then
   fail "missing Steam EndSession signature is refused"
 else
   pass "missing Steam EndSession signature is refused"
@@ -427,9 +427,9 @@ else
 fi
 
 # 6) Without --aws-proxy the AWS client set-ups stay as they are.
-got="$(bytes_at "$bin64/BlightedNewWorld.exe" "$CAVE_OFFSET" 4)"
+got="$(bytes_at "$bin64/CursedMistsNewWorld.exe" "$CAVE_OFFSET" 4)"
 if [[ "$got" == "cccccccc" ]] && cmp -s <(bytes_at "$bin64/NewWorld.exe" "$S3_OFFSET" 64) \
-  <(bytes_at "$bin64/BlightedNewWorld.exe" "$S3_OFFSET" 64); then
+  <(bytes_at "$bin64/CursedMistsNewWorld.exe" "$S3_OFFSET" 64); then
   pass "the AWS clients are unchanged without --aws-proxy"
 else
   fail "the AWS clients are unchanged without --aws-proxy"
@@ -472,7 +472,7 @@ fi
 no_proxy="$work_dir/no-proxy/Bin64"
 make_bin64 "$no_proxy" yes yes no
 if run_patch "$no_proxy" --aws-proxy >/dev/null 2>&1 \
-  || [[ -e "$no_proxy/BlightedNewWorld.exe" ]]; then
+  || [[ -e "$no_proxy/CursedMistsNewWorld.exe" ]]; then
   fail "missing AWS client set-ups are refused with --aws-proxy"
 else
   pass "missing AWS client set-ups are refused with --aws-proxy"
@@ -530,7 +530,7 @@ with open(os.path.join(folder, record_name), encoding="utf-8") as handle:
     record = json.load(handle)
 assert record == {
     "patch_revision": 3, "aws_proxy": aws_proxy == "yes",
-    "official": facts("NewWorld.exe"), "patched": facts("BlightedNewWorld.exe"),
+    "official": facts("NewWorld.exe"), "patched": facts("CursedMistsNewWorld.exe"),
 }, record
 PY
 }
@@ -618,7 +618,7 @@ check_found "the search prefers the library with the copy" "$second"
 search --revert >/dev/null
 check_found "without a copy the first library wins" "$first"
 check "the game folder works as the folder" search "$second"
-check "the game folder has the copy" test -e "$second/Bin64/BlightedNewWorld.exe"
+check "the game folder has the copy" test -e "$second/Bin64/CursedMistsNewWorld.exe"
 
 # 13) The files of older launchers and scripts go; the official pak and its backup stay.
 mkdir -p "$first/assets"

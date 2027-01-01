@@ -4,6 +4,7 @@
 //! `[aws_mirror]` hosts get this server's own certificate.
 
 mod acme;
+mod client_patch;
 mod database;
 mod layers;
 mod run;

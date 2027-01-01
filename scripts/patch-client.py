@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Make the patched copy of the New World client that the emulator needs.
 
-This tool writes a patched copy, ``BlightedNewWorld.exe``, next to the official
+This tool writes a patched copy, ``CursedMistsNewWorld.exe``, next to the official
 ``NewWorld.exe`` (which it never modifies). It needs plain Python 3 and nothing
 else, on Windows and on Linux. With no path it finds the game in the Steam
 libraries. The launcher starts only a copy that this tool made: the tool writes a
-record next to the copy (``BlightedNewWorld.patch.json``), and the launcher
+record next to the copy (``CursedMistsNewWorld.patch.json``), and the launcher
 compares the files with it.
 
 The copy has six changes, and on Windows a seventh one:
@@ -266,9 +266,9 @@ DWORD_LEN = 4
 
 OFFICIAL_NAME = "NewWorld.exe"
 BACKUP_NAME = "NewWorld.exe.orig"
-PATCHED_NAME = "BlightedNewWorld.exe"
+PATCHED_NAME = "CursedMistsNewWorld.exe"
 # What the launcher compares the copy with; bins/launcher/src/patch_check.rs reads it.
-RECORD_NAME = "BlightedNewWorld.patch.json"
+RECORD_NAME = "CursedMistsNewWorld.patch.json"
 TEMPORARY_SUFFIX = ".tmp"
 
 # Files that older launchers and scripts made and nothing reads now, by folder of the game. The
@@ -669,8 +669,15 @@ def remove_old_files(bin64: str) -> None:
 
 def revert(bin64: str) -> None:
     """Delete the patched copy and its record; the official exe and its backup stay."""
-    removed = [name for name in (RECORD_NAME, PATCHED_NAME)
-               if remove_file(os.path.join(bin64, name))]
+    names = (
+        RECORD_NAME,
+        PATCHED_NAME,
+        "UndyingNewWorld.exe",
+        "UndyingNewWorld.patch.json",
+        "BlightedNewWorld.exe",
+        "BlightedNewWorld.patch.json",
+    )
+    removed = [name for name in names if remove_file(os.path.join(bin64, name))]
     remove_old_files(bin64)
     print("Done. Removed: " + ", ".join(removed) if removed else "Done. There was no patched copy.")
 

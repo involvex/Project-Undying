@@ -103,7 +103,7 @@ From the retail captures under `local-data/captures` (folders `catalog` and `ent
 - `[shop] enabled` turns the store on or off (off: an empty catalog, purchases refused, the
   account keeps what it got). `[shop] free` sells every mount for 0; off, a mount costs
   `mount_price` (or its `[shop.mount_prices]` entry) in Marks of Fortune from the account's
-  wallet (`account_wallet`; `blighted-admin give-marks`). The entitlement list holds the wallet
+  wallet (`account_wallet`; `mists-admin give-marks`). The entitlement list holds the wallet
   as retail did (`type` `Wallet`, `freeAmount`, `paidAmount`, `pendingAmount`, `lossAmount`,
   `totalAmount`; every Mark of this server is free).
 - The sim answers 898 for an offer of the table: 5936 at once, then it pays and saves the

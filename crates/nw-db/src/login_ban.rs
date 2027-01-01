@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Login bans (global migration 0012): a refused address, email or Discord user. The login
+//! Login bans (global migration 0015): a refused address, email or Discord user. The login
 //! server checks them at every login path before it makes a session; the admin site adds,
 //! lists and removes them.
 

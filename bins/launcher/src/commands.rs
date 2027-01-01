@@ -17,6 +17,7 @@ use crate::game::open_outside;
 use crate::news::{NewsCache, NewsState, NewsView};
 use crate::news_html::safe_link;
 use crate::options::LaunchOptions;
+use crate::prepare::{self, PrepareState, PrepareView};
 use crate::session::{Job, Session, View, run_guarded};
 use crate::settings::ThemeChoice;
 use crate::updates::{self, UpdateState, UpdateView};
@@ -131,6 +132,118 @@ fn run_job(app: &AppHandle, job: Option<Job>) {
 pub fn start(app: &AppHandle) {
     let job = lock(&app.state::<AppState>().session).start_job();
     run_job(app, job);
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let needs = {
+                let state = app.state::<AppState>();
+                lock(&state.session).needs_prepare()
+            };
+            if needs {
+                let _ = prepare_now(&app);
+            } else {
+                app.state::<PrepareState>().show(&app, PrepareView::Done);
+            }
+        });
+    }
+}
+
+fn prepare_now(app: &AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let mut session = lock(&state.session);
+        if let Err(reason) = session.begin_prepare() {
+            return Err(reason.to_owned());
+        }
+    }
+    send_view(app);
+    let bin64 = {
+        let view = lock(&app.state::<AppState>().session).view();
+        std::path::Path::new(&view.options.game_exe)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    };
+    let state = app.state::<PrepareState>();
+    state.show(
+        app,
+        PrepareView::Running {
+            step: prepare::PrepareStep::Starting,
+            line: String::new(),
+        },
+    );
+    let result = prepare::run(bin64.as_deref(), |step, line| {
+        state.show(
+            app,
+            PrepareView::Running {
+                step,
+                line: line.to_owned(),
+            },
+        );
+    });
+    match result {
+        Ok(exe) => {
+            {
+                let app_state = app.state::<AppState>();
+                lock(&app_state.session).end_prepare(Some(exe));
+            }
+            state.show(app, PrepareView::Done);
+            send_view(app);
+            Ok(())
+        }
+        Err(error) => {
+            {
+                let app_state = app.state::<AppState>();
+                lock(&app_state.session).end_prepare(None);
+            }
+            let text = error.to_string();
+            state.show(
+                app,
+                PrepareView::Failed {
+                    error: text.clone(),
+                },
+            );
+            send_view(app);
+            Err(text)
+        }
+    }
+}
+
+/// The preparation state the page shows.
+#[tauri::command]
+pub fn prepare_view(state: tauri::State<'_, PrepareState>) -> PrepareView {
+    state.view()
+}
+
+/// Makes the patched game copy again.
+#[tauri::command]
+pub fn prepare_game(app: AppHandle) -> Result<(), String> {
+    prepare_now(&app)
+}
+
+/// Removes the patched game copies. The official `NewWorld.exe` stays.
+#[tauri::command]
+pub fn unpatch_game(app: AppHandle) -> Result<usize, String> {
+    let bin64 = {
+        let view = lock(&app.state::<AppState>().session).view();
+        std::path::Path::new(&view.options.game_exe)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    };
+    let Some(bin64) = bin64 else {
+        return Err("Set the Game path in Options first.".to_owned());
+    };
+    if lock(&app.state::<AppState>().session).view().game_running {
+        return Err("Close the game before removing the patch.".to_owned());
+    }
+    let removed = prepare::unpatch(&bin64)?;
+    {
+        let app_state = app.state::<AppState>();
+        lock(&app_state.session).end_prepare(None);
+    }
+    app.state::<PrepareState>().show(&app, PrepareView::Idle);
+    send_view(&app);
+    Ok(removed)
 }
 
 /// The link of a news post when it may open: web and mail links only.
@@ -148,7 +261,9 @@ fn picture_data_url(cache: &NewsCache, id: i64) -> Option<String> {
 /// Everything the page shows, apart from the news and the update.
 #[tauri::command]
 pub fn view(state: State<'_, AppState>) -> View {
-    lock(&state.session).view()
+    let mut session = lock(&state.session);
+    session.migrate_patched_copy();
+    session.view()
 }
 
 /// Connects to the server typed as `server`.
@@ -303,6 +418,35 @@ pub fn news_view(state: State<'_, AppState>) -> NewsView {
 #[tauri::command]
 pub fn news_picture(state: State<'_, AppState>, id: i64) -> Option<String> {
     picture_data_url(lock(&state.news).cache(), id)
+}
+
+/// Saves the recovery codes shown after authenticator setup. `false` when the player cancels.
+#[tauri::command]
+pub fn save_recovery_codes(state: State<'_, AppState>) -> Result<bool, String> {
+    let text = lock(&state.session)
+        .recovery_codes_text()
+        .ok_or_else(|| "There are no recovery codes to save.".to_owned())?;
+    save_text_file(&text)
+}
+
+#[cfg(windows)]
+fn save_text_file(text: &str) -> Result<bool, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save your recovery codes")
+        .set_file_name("cursed-mists-recovery-codes.txt")
+        .add_filter("Text file", &["txt"])
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    std::fs::write(&path, text)
+        .map(|()| true)
+        .map_err(|error| format!("The file could not be saved: {error}"))
+}
+
+#[cfg(not(windows))]
+fn save_text_file(_text: &str) -> Result<bool, String> {
+    Err("Saving to a file works on Windows only. Copy the codes instead.".to_owned())
 }
 
 /// The update state.

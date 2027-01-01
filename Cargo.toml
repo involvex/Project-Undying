@@ -19,6 +19,8 @@ data-encoding = { version = "2.11.1", default-features = false, features = ["all
 # Launcher only: the news pictures go to its page as data addresses (the same major version as
 # tauri's own, so there is one copy).
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+# Launcher only: the authenticator setup draws its otpauth link as a QR code.
+qrcode = { version = "0.14", default-features = false }
 figment = { version = "0.10.19", default-features = false, features = ["toml", "env"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.3.4", default-features = false, features = ["std"] }
@@ -101,6 +103,7 @@ nw-bus = { path = "crates/nw-bus", version = "0.1.0" }
 nw-capture = { path = "crates/nw-capture", version = "0.1.0" }
 nw-carrier = { path = "crates/nw-carrier", version = "0.1.0" }
 nw-common = { path = "crates/nw-common", version = "0.1.0" }
+nw-client-patch = { path = "crates/nw-client-patch", version = "0.1.0" }
 nw-content = { path = "crates/nw-content", version = "0.1.0" }
 nw-db = { path = "crates/nw-db", version = "0.1.0" }
 nw-design = { path = "crates/nw-design", version = "0.1.0" }

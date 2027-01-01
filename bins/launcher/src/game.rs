@@ -115,7 +115,7 @@ pub enum GameError {
 pub struct DirectLaunch {
     /// The Proton program.
     pub proton: PathBuf,
-    /// The game executable to run (for example the patched `BlightedNewWorld.exe`).
+    /// The game executable to run (for example the patched `CursedMistsNewWorld.exe`).
     pub exe: PathBuf,
     /// `STEAM_COMPAT_DATA_PATH`: the launcher's own Proton prefix folder.
     pub compat_data: PathBuf,
@@ -371,7 +371,7 @@ pub fn checked_direct_launch(launch: Option<DirectLaunch>) -> Result<DirectLaunc
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsLaunch {
-    /// The patched game executable to run (`...\Bin64\BlightedNewWorld.exe`).
+    /// The patched game executable to run (`...\Bin64\CursedMistsNewWorld.exe`).
     pub exe: PathBuf,
 }
 
@@ -385,7 +385,7 @@ pub fn checked_windows_launch(launch: Option<WindowsLaunch>) -> Result<WindowsLa
     Ok(launch)
 }
 
-/// `BlightedNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
+/// `CursedMistsNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
 /// the patched game runs directly without Steam's own launcher and without Easy Anti-Cheat. Steam
 /// must run with a user logged in, as on Linux.
 #[cfg(any(windows, test))]

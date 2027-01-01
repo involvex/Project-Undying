@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Sealed contact data of accounts (global migrations 0012 and 0013): the Discord email and the
+//! Sealed contact data of accounts (global migrations 0015 and 0016): the Discord email and the
 //! address of the last login. `nw-login` seals and opens the values with the machine's contact
 //! key; this module stores and reads the sealed bytes and their look-up keys only.
 
@@ -11,7 +11,7 @@ use crate::migrate::GLOBAL_MIGRATOR;
 
 /// The global migration that adds the sealed columns. `migrate_global` seals the plain emails
 /// after it and before the next one, which drops the plain column.
-pub const SEALED_CONTACTS_MIGRATION: i64 = 12;
+pub const SEALED_CONTACTS_MIGRATION: i64 = 15;
 
 /// A sealed value and the keyed hash that finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]

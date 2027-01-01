@@ -134,6 +134,10 @@ pub struct EdgeConfig {
     /// there. Needed only for a world with `[[world.layers]]`.
     #[serde(default)]
     pub nats_url: Option<String>,
+    /// Signed client-interface bundle served at `GET /launcher/client-patch`. Left out, the
+    /// route answers 404 and the launcher skips the update.
+    #[serde(default)]
+    pub client_patch_bundle: Option<PathBuf>,
     /// Worlds, one `[[world]]` block each.
     #[serde(rename = "world")]
     pub worlds: Vec<WorldConfig>,

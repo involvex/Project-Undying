@@ -49,6 +49,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CALL_STOPPED: &str = "The call stopped.";
 /// Why an update cannot start while a call runs (a running Play call is about to start the game).
 pub const BUSY_REFUSAL: &str = "Wait until the launcher has finished the running call";
+/// Whether this launcher can make the patched game copy itself.
+const CAN_PREPARE: bool = cfg!(windows);
+/// Why the game copy cannot be prepared while the game runs.
+pub const PREPARE_GAME_RUNNING_REFUSAL: &str = "Close the game to prepare it again";
+/// Why a second preparation does not start.
+pub const PREPARE_RUNNING_REFUSAL: &str = "The game is already being prepared";
 
 /// Kind of a state, which picks its colour on the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -200,6 +206,18 @@ fn failure(error: &ApiError) -> Event {
     }
 }
 
+/// Fetches and applies the signed interface bundle when a public key is built in. A missing
+/// bundle or an empty key leaves play going; the next Play tries again.
+fn apply_interface_update(api: &LauncherApi, game_exe: &Path) {
+    let Some(key) = crate::client_patch::public_key() else {
+        return;
+    };
+    let Some(assets) = crate::client_patch::assets_dir(game_exe) else {
+        return;
+    };
+    let _ = crate::client_patch::run(api, &assets, &key, |_| ());
+}
+
 /// The job that tells the layer `choices`, gets a game session key and starts the patched game
 /// directly on Windows (the loopback proxy is started first, by [`Session::play`]). Compiled on Linux too, so tests
 /// type-check it, but used only on Windows.
@@ -219,6 +237,12 @@ fn windows_play_job(
         if let Err(error) = require_current(&launch.exe) {
             return Event::Failed(error.to_string());
         }
+        if let Some(bin64) = launch.exe.parent()
+            && let Err(error) = crate::patch_check::require_own_official(bin64)
+        {
+            return Event::Failed(error);
+        }
+        apply_interface_update(&api, &launch.exe);
         let environment = match options.environment(false) {
             Ok(environment) => environment,
             Err(error) => return Event::Failed(error.to_string()),
@@ -261,6 +285,12 @@ fn linux_play_job(
         if let Err(error) = require_current(&launch.exe) {
             return Event::Failed(error.to_string());
         }
+        if let Some(bin64) = launch.exe.parent()
+            && let Err(error) = crate::patch_check::require_own_official(bin64)
+        {
+            return Event::Failed(error);
+        }
+        apply_interface_update(&api, &launch.exe);
         let environment = match options.environment(true) {
             Ok(environment) => environment,
             Err(error) => return Event::Failed(error.to_string()),
@@ -443,6 +473,12 @@ pub struct View {
     pub game_running: bool,
     /// Whether a launcher update downloads and installs; Play is off meanwhile.
     pub updating: bool,
+    /// Whether the patched game copy is present and named correctly.
+    pub game_ready: bool,
+    /// Whether the launcher is making that copy now.
+    pub preparing: bool,
+    /// Whether this launcher can prepare the game copy itself (on Windows).
+    pub can_prepare: bool,
     /// The launcher version.
     pub version: &'static str,
 }
@@ -467,6 +503,8 @@ pub struct Session {
     game_running: bool,
     /// A launcher update downloads and installs; the launcher restarts after it.
     updating: bool,
+    /// The launcher is making the patched game copy.
+    preparing: bool,
     /// The Discord login attempt that waits for the authenticator code.
     discord_code_state: Option<String>,
     /// The authenticator of the logged-in account, once read.
@@ -495,6 +533,7 @@ impl Session {
             proxy: None,
             game_running: false,
             updating: false,
+            preparing: false,
             discord_code_state: None,
             authenticator: None,
             layers: Vec::new(),
@@ -754,7 +793,7 @@ impl Session {
     /// Starts the loopback proxy, then returns the job that checks the launch, gets a game
     /// session key and starts the game. Nothing starts while the game runs.
     pub fn play(&mut self) -> Option<Job> {
-        if self.busy || self.game_running || self.updating {
+        if self.busy || self.game_running || self.updating || self.preparing {
             return None;
         }
         let (api, info, token) = self.logged_in_connection()?;
@@ -1132,7 +1171,65 @@ impl Session {
             settings_file: self.settings_path.display().to_string(),
             game_running: self.game_running,
             updating: self.updating,
+            game_ready: self.game_ready(),
+            preparing: self.preparing,
+            can_prepare: CAN_PREPARE,
             version: VERSION,
+        }
+    }
+
+    /// Whether the Game option names a patched copy that exists on disk.
+    pub fn game_ready(&self) -> bool {
+        let exe = Path::new(&self.settings.options.game_exe);
+        is_patched_copy(exe) && exe.is_file()
+    }
+
+    /// Whether the launcher should prepare the game copy by itself.
+    pub fn needs_prepare(&mut self) -> bool {
+        self.migrate_patched_copy();
+        CAN_PREPARE && !self.game_ready()
+    }
+
+    /// Marks a preparation as running. Returns why it cannot start.
+    pub fn begin_prepare(&mut self) -> Result<(), &'static str> {
+        if self.game_running {
+            return Err(PREPARE_GAME_RUNNING_REFUSAL);
+        }
+        if self.preparing {
+            return Err(PREPARE_RUNNING_REFUSAL);
+        }
+        if self.busy || self.updating {
+            return Err(BUSY_REFUSAL);
+        }
+        self.preparing = true;
+        Ok(())
+    }
+
+    /// The preparation ended. `exe` becomes the Game option when the copy was written.
+    pub fn end_prepare(&mut self, exe: Option<PathBuf>) {
+        self.preparing = false;
+        if let Some(exe) = exe {
+            self.settings.options.game_exe = exe.display().to_string();
+            self.save();
+        }
+    }
+
+    /// The recovery codes of the last authenticator setup, as the file text, while they are
+    /// still on screen.
+    pub fn recovery_codes_text(&self) -> Option<String> {
+        let codes = self.authenticator.as_ref()?.recovery_codes.as_slice();
+        (!codes.is_empty()).then(|| crate::second_factor::recovery_file_text(codes))
+    }
+
+    /// Renames an older patched copy in the Game folder to [`PATCHED_EXE_NAME`].
+    pub fn migrate_patched_copy(&mut self) {
+        let exe = Path::new(&self.settings.options.game_exe);
+        let Some(bin64) = exe.parent() else {
+            return;
+        };
+        if let Some(migrated) = crate::patch_check::migrate_legacy_patched_exe(bin64) {
+            self.settings.options.game_exe = migrated.display().to_string();
+            self.save();
         }
     }
 }

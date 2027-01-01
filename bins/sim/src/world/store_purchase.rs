@@ -659,7 +659,7 @@ impl SimWorld {
     /// A game master gives the account of player `entity` `amount` Marks of Fortune
     /// (`!marks`, the admin action): the loop writes the wallet in the global database, and
     /// the player's client gets the new wallet when it is saved ([`Self::marks_given`]).
-    /// Before, only `blighted-admin give-marks` gave Marks, in the database alone: a player
+    /// Before, only `mists-admin give-marks` gave Marks, in the database alone: a player
     /// who was online saw them after its next login (live 2026-11-26).
     pub(super) fn give_marks(&mut self, entity: u64, amount: i64) -> AdminReply {
         let Some((number, account)) = self

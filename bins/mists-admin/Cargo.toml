@@ -1,0 +1,62 @@
+[package]
+name = "mists-admin"
+version = "0.1.0"
+description = "Local admin web tools: the world map and the capture viewer."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum.workspace = true
+axum-server.workspace = true
+clap.workspace = true
+nw-capture.workspace = true
+nw-common.workspace = true
+nw-content.workspace = true
+nw-db.workspace = true
+nw-design.workspace = true
+nw-formats.workspace = true
+nw-world.workspace = true
+client-bot.workspace = true
+nw-bus.workspace = true
+nw-login.workspace = true
+nw-sim-core.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rep-gateway.workspace = true
+retail-bot.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+sim.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+png.workspace = true
+nw-content = { workspace = true, features = ["test-util"] }
+nw-capture = { workspace = true, features = ["test-util"] }
+nw-login = { workspace = true, features = ["test-util"] }
+nw-messages.workspace = true
+nw-reflect.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+tower.workspace = true
+
+[features]
+# Tests that need the Docker Compose NATS (`just test-infra`).
+infra = ["nw-bus/infra"]
+# Tests that read the installed content of local-data/content.
+local-data = []
+
+[lints]
+workspace = true

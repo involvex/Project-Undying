@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Shared protocol types for the Blighted New World emulator.
+//! Shared protocol types for the Cursed Mists.
 //!
 //! `launcher_api` is the JSON between our launcher and `edge-http`. `game_api` is the JSON the
 //! game client reads and writes before character select. `stats_api` is the stats service the

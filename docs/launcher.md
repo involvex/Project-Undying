@@ -9,7 +9,7 @@ You need these to play:
 
 - Windows 10 or 11, or Linux.
 - Steam, with your own copy of New World installed.
-- Python 3, for the script that patches your copy of the game.
+- On Linux, Python 3, for the script that patches your copy of the game. On Windows the launcher prepares the copy itself.
 - The domain name of the server you want to join.
 - A network connection for the build. It downloads Rust and the libraries of the launcher.
 
@@ -20,11 +20,11 @@ The first build takes a while, because your PC compiles everything from the star
 Do these steps in order.
 
 1. Get the source code. Use one of these two ways:
-   - Without Git: open <https://github.com/BlightedEmu/blighted-emu> in your browser. Click the
+   - Without Git: open <https://github.com/involvex/Project-Undying> in your browser. Click the
      green **Code** button, then **Download ZIP**. Right-click the ZIP file and choose **Extract
      All**.
    - With Git: install [Git for Windows](https://git-scm.com/download/win), then run
-     `git clone https://github.com/BlightedEmu/blighted-emu.git`.
+     `git clone https://github.com/involvex/Project-Undying.git`.
 2. Install the [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
    In the installer, tick **Desktop development with C++**, then click **Install**.
 3. Install Rust: open <https://rustup.rs>, download `rustup-init.exe`, run it and keep the
@@ -46,7 +46,7 @@ Do these steps in order.
    cargo tauri build --no-bundle
    ```
 
-The launcher is now `target\release\BlightedLauncher.exe`, in the folder with the source code.
+The launcher is now `target\release\CursedMistsLauncher.exe`, in the folder with the source code.
 Double-click it to start. You can copy that one file anywhere you like.
 
 Windows 10 and 11 already have the web view that the launcher needs (WebView2).
@@ -85,14 +85,14 @@ Do these steps in order.
 3. Get the source code and go into its folder:
 
    ```bash
-   git clone https://github.com/BlightedEmu/blighted-emu.git
+   git clone https://github.com/involvex/Project-Undying.git
    ```
 
    ```bash
-   cd blighted-emu
+   cd Project-Undying
    ```
 
-   Without Git, open <https://github.com/BlightedEmu/blighted-emu>, click **Code**, then
+   Without Git, open <https://github.com/involvex/Project-Undying>, click **Code**, then
    **Download ZIP**. Extract the ZIP file and open a terminal in the folder that holds
    `Cargo.toml`.
 
@@ -109,11 +109,11 @@ Do these steps in order.
    cd bins/launcher && cargo tauri build --no-bundle
    ```
 
-The launcher is now `target/release/BlightedLauncher`, in the folder with the source code. Start
+The launcher is now `target/release/CursedMistsLauncher`, in the folder with the source code. Start
 it from that folder:
 
 ```bash
-./target/release/BlightedLauncher
+./target/release/CursedMistsLauncher
 ```
 
 (If your terminal is still in `bins/launcher`, run `cd ../..` first.)
@@ -122,24 +122,19 @@ To start the game, Linux also needs a Proton build from Steam. The launcher find
 
 ## Patch your game
 
-The game that Steam installs cannot join these servers. You make a patched copy of it with a Python
-script from the source code. The launcher does not do this for you. Your `NewWorld.exe` stays as it
-is, so you can still play the retail game. What the script changes is in
+The game that Steam installs cannot join these servers. On Windows the launcher makes a patched
+copy (`CursedMistsNewWorld.exe`) with **Prepare game**, and **Remove Cursed Mists patch** deletes
+that copy. On Linux you make the copy with a Python script. Your `NewWorld.exe` stays as it
+is, so you can still play the retail game. What the patch changes is in
 [client-patch.md](client-patch.md).
 
 Close the game, then do these steps.
 
 On Windows:
 
-1. Install Python 3: open <https://www.python.org/downloads/>, download the Windows installer and
-   run it.
-2. Open the folder with the source code in File Explorer. Click the address bar, type `powershell`
-   and press Enter.
-3. Run the script:
-
-   ```powershell
-   py scripts\patch-client.py
-   ```
+1. Start `CursedMistsLauncher`.
+2. Press **Find Paths** if Game is empty, then **Prepare game**.
+3. To undo the copy later, press **Remove Cursed Mists patch**. Steam's `NewWorld.exe` stays.
 
 On Linux:
 

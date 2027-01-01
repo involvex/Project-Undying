@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `BlightedLauncher`: the player launcher window.
+//! `CursedMistsLauncher`: the player launcher window.
 
 // A window program on Windows: no console window opens beside the launcher.
 #![windows_subsystem = "windows"]
@@ -16,7 +16,7 @@ use launcher::steam;
 use launcher::updates::{self, UpdateState};
 
 /// Title of the error box. The window title is in `tauri.conf.json`.
-const APP_NAME: &str = "Blighted New World launcher";
+const APP_NAME: &str = "Cursed Mists launcher";
 
 fn main() -> ExitCode {
     install_crypto_provider();
@@ -44,6 +44,7 @@ fn main() -> ExitCode {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::new(session, news))
+        .manage(launcher::prepare::PrepareState::default())
         .manage(UpdateState::default())
         .invoke_handler(tauri::generate_handler![
             commands::view,
@@ -69,6 +70,10 @@ fn main() -> ExitCode {
             commands::news_picture,
             commands::update_view,
             commands::install_update,
+            commands::prepare_view,
+            commands::prepare_game,
+            commands::unpatch_game,
+            commands::save_recovery_codes,
         ])
         .setup(|app| {
             commands::start(app.handle());

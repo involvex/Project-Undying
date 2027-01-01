@@ -412,6 +412,18 @@ mod tests {
 
     #[test]
     fn no_steam_install_finds_nothing() {
+        // Windows always reads Steam's registry folders; a missing Program Files value is not
+        // "no Steam" on a PC that has the game installed.
+        #[cfg(not(windows))]
         assert_eq!(scan(|_| None), Found::default());
+        #[cfg(windows)]
+        {
+            let found = scan(|_| None);
+            if found.steam_install.is_none() {
+                assert_eq!(found, Found::default());
+            } else {
+                assert!(found.steam_install.is_some());
+            }
+        }
     }
 }

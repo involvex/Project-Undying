@@ -8,7 +8,7 @@
 //! an item the character already owns (in its bag or worn) is left out: a character that plays
 //! again keeps its items, and a copy for each run fills its bag past the weight that roots it
 //! (`IfEncumbered immobilized`: no attack starts). The bot's account
-//! needs the game master rank (`blighted-admin grant-rank <account> game_master`).
+//! needs the game master rank (`mists-admin grant-rank <account> game_master`).
 //!
 //! Every line waits until the bot is in the open world ([`START_LEVEL`]), where the start place
 //! and the quests of the setup are: a new character comes into the tutorial, where the sim

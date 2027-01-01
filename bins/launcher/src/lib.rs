@@ -8,6 +8,7 @@ pub mod api;
 /// The loopback proxy (`docs/re/2026-09-20-windows-launcher-network.md`) for a client patched
 /// with `--aws-proxy`. It sends the game's Amazon calls to the server's own ports.
 pub mod aws_proxy;
+pub mod client_patch;
 pub mod commands;
 #[cfg(windows)]
 pub mod credential_vault;
@@ -18,6 +19,10 @@ pub mod news;
 pub mod news_html;
 pub mod options;
 pub mod patch_check;
+pub mod patch_client;
+/// Game preparation on Windows: the built-in patch script makes the patched game copy.
+pub mod prepare;
+pub mod second_factor;
 pub mod server;
 pub mod session;
 pub mod settings;

@@ -13,6 +13,11 @@
     "allow-remove-server",
     "allow-log-in",
     "allow-discord-log-in",
+    "allow-discord-code",
+    "allow-authenticator-status",
+    "allow-authenticator-begin",
+    "allow-authenticator-confirm",
+    "allow-authenticator-off",
     "allow-read-layers",
     "allow-choose-layer",
     "allow-play",
@@ -24,6 +29,10 @@
     "allow-news-view",
     "allow-news-picture",
     "allow-update-view",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-prepare-view",
+    "allow-prepare-game",
+    "allow-unpatch-game",
+    "allow-save-recovery-codes"
   ]
 }

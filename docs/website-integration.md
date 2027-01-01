@@ -283,7 +283,7 @@ The document has the shape of the retail document. The three top-level members m
     "de-DE-description": ""
   },
   "worldSets": {
-    "live": { "setName": "Blighted" }
+    "live": { "setName": "Cursed Mists" }
   }
 }
 ```

@@ -151,7 +151,7 @@ arrive_m = 2.0
 # bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
 # the client's own tree rules. Before its course each bot then gets the top level, its two weapon
 # ranks and its items with game master lines in chat (!level, !mastery, !give), so every bot
-# account needs the game master rank: blighted-admin grant-rank <account> game_master (the
+# account needs the game master rank: mists-admin grant-rank <account> game_master (the
 # global database of [access]). Left out, the bots have no build and say no game master line.
 # builds_file = "local-data/content/25810808/combat/player-builds.json"
 # The hit volumes of the creatures (`content-tool hit-volumes` writes them): a bot names by them

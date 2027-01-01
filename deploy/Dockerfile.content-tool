@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1
+# One-shot content build from a host-mounted Steam install. The image holds no game data.
+#   docker build -f deploy/Dockerfile.content-tool .
+
+FROM rust:1.95-bookworm AS build
+WORKDIR /src
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang pkg-config libssl-dev perl \
+    && rm -rf /var/lib/apt/lists/*
+COPY . .
+RUN cargo build --release -p content-tool --bin content-tool
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --home /var/lib/cursed-mists --create-home cursed
+COPY --from=build /src/target/release/content-tool /usr/local/bin/content-tool
+USER cursed
+ENTRYPOINT ["/usr/local/bin/content-tool"]
+CMD ["content", "build"]

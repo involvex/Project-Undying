@@ -29,7 +29,7 @@ allow = [
 # Copyleft is allowed only for our own crates, each listed here (spec 5.3).
 exceptions = [
     { crate = "edge-http", allow = ["AGPL-3.0-or-later"] },
-    { crate = "blighted-admin", allow = ["AGPL-3.0-or-later"] },
+    { crate = "mists-admin", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-ai", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-bus", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-capture", allow = ["AGPL-3.0-or-later"] },
@@ -60,6 +60,9 @@ exceptions = [
     { crate = "status-reporter", allow = ["AGPL-3.0-or-later"] },
     { crate = "voice-server", allow = ["AGPL-3.0-or-later"] },
     { crate = "launcher", allow = ["GPL-3.0-or-later"] },
+    { crate = "nw-client-patch", allow = ["GPL-3.0-or-later"] },
+    { crate = "nw-tcp-sniff", allow = ["AGPL-3.0-or-later"] },
+    { crate = "nw-testclient", allow = ["AGPL-3.0-or-later"] },
     # Font files that egui draws text with; OFL and the Ubuntu font licence allow bundling.
     # Launcher only (Tauri): the HTML reader of tauri-utils and the folder lookup of tauri.
     { crate = "cssparser", allow = ["MPL-2.0"] },

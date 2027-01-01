@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "BlightedLauncher",
-  "identifier": "io.github.blightedemu.launcher",
+  "productName": "CursedMistsLauncher",
+  "identifier": "com.cursedmists.launcher",
   "build": {
     "frontendDist": "ui"
   },
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Blighted New World launcher",
+        "title": "Cursed Mists launcher",
         "width": 1080,
         "height": 720,
         "minWidth": 420,
@@ -36,8 +36,8 @@
       "icons/icon.png",
       "icons/icon.ico"
     ],
-    "publisher": "Blighted New World",
-    "shortDescription": "Blighted New World launcher",
+    "publisher": "Cursed Mists",
+    "shortDescription": "Cursed Mists launcher",
     "windows": {
       "nsis": {
         "installMode": "currentUser",
@@ -48,7 +48,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/BlightedEmu/blighted-emu/releases/latest/download/latest.json"
+        "https://github.com/involvex/Project-Undying/releases/latest/download/latest.json"
       ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERDQTc4MEFGMTVEMzI1QUIKUldTckpkTVZyNENuM0NBeTFueCtPZy8ranpZN1h2KzNPNlBmOTNXKzV0aHliTnp0OWRNcVNremwK"
     }

@@ -5,6 +5,7 @@
 
 import { layerPickers } from "./layers.js";
 import { forgetPictures, renderNews } from "./news.js";
+import { setGame, setPrepare } from "./prepare.js";
 import { setGameRunning, setUpdate } from "./update.js";
 
 const { invoke } = window.__TAURI__.core;
@@ -87,7 +88,16 @@ function renderAccount() {
   for (const id of calls) {
     element(id).disabled = view.busy;
   }
-  element("play").disabled = view.busy || view.gameRunning || view.updating;
+  // Play stays off until the patched game copy exists (prepare.js shows why).
+  element("play").disabled =
+    view.busy || view.gameRunning || view.updating || view.preparing || !view.gameReady;
+  setGame({
+    canPrepare: view.canPrepare,
+    gameReady: view.gameReady,
+    preparing: view.preparing,
+    busy: view.busy,
+    gameRunning: view.gameRunning,
+  });
   element("layers").hidden = view.layers.length === 0;
   element("layer-worlds").replaceChildren(
     ...layerPickers(view, document, (worldId, layer) => call("choose_layer", { worldId, layer })),
@@ -282,6 +292,13 @@ element("discord-code-form").addEventListener("submit", (event) => {
   call("discord_code", { code: code.value });
   code.value = "";
 });
+element("recovery-save").addEventListener("click", () => {
+  invoke("save_recovery_codes")
+    .then((saved) => {
+      if (saved) element("authenticator-state").textContent = "Saved. Keep that file somewhere safe.";
+    })
+    .catch(showError);
+});
 element("authenticator-read").addEventListener("click", () => call("authenticator_status"));
 element("authenticator-begin").addEventListener("click", () => call("authenticator_begin"));
 element("authenticator-code-form").addEventListener("submit", (event) => {
@@ -308,8 +325,10 @@ listen("news", ({ payload }) => {
   showNews(payload);
 });
 listen("update", ({ payload }) => setUpdate(payload));
+listen("prepare", ({ payload }) => setPrepare(payload));
 
 showTab("news");
 invoke("view").then(render);
 invoke("news_view").then(showNews);
 invoke("update_view").then(setUpdate);
+invoke("prepare_view").then(setPrepare);

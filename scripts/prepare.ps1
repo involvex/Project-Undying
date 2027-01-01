@@ -1,0 +1,1 @@
+$env:OPENSSL_NO_VENDOR = '1'; $env:OPENSSL_DIR = "$env:USERPROFILE\scoop\apps\openssl\current" ; $env:CARGO_TARGET_DIR = 'E:\repos\Project-Undying\target-lan'

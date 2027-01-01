@@ -14,7 +14,9 @@ use crate::options::LaunchOptions;
 use crate::server::api_base_url;
 
 /// Folder under the user config folder.
-pub const SETTINGS_DIR: &str = "blighted-launcher";
+pub const SETTINGS_DIR: &str = "cursed-mists-launcher";
+/// Older launcher folders read once, then settings are written to [`SETTINGS_DIR`].
+pub const LEGACY_SETTINGS_DIRS: [&str; 2] = ["undying-launcher", "blighted-launcher"];
 /// Settings file name.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// File mode of the settings file on Unix: owner read and write only.
@@ -199,11 +201,28 @@ fn config_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-/// `<user config folder>/blighted-launcher/settings.json`.
+/// `<user config folder>/cursed-mists-launcher/settings.json`. Copies an older
+/// `undying-launcher` or `blighted-launcher` folder once when the new one is missing.
 pub fn default_settings_path() -> Result<PathBuf, SettingsError> {
-    config_dir(|name| std::env::var(name).ok())
-        .map(|dir| dir.join(SETTINGS_DIR).join(SETTINGS_FILE))
-        .ok_or(SettingsError::NoConfigDir)
+    let root = config_dir(|name| std::env::var(name).ok()).ok_or(SettingsError::NoConfigDir)?;
+    let current = root.join(SETTINGS_DIR);
+    if !current.join(SETTINGS_FILE).is_file() {
+        for legacy in LEGACY_SETTINGS_DIRS {
+            let old = root.join(legacy);
+            if old.join(SETTINGS_FILE).is_file() || old.join("dev-server.txt").is_file() {
+                let _ = std::fs::create_dir_all(&current);
+                for name in [SETTINGS_FILE, "dev-server.txt"] {
+                    let from = old.join(name);
+                    let to = current.join(name);
+                    if from.is_file() && !to.exists() {
+                        let _ = std::fs::copy(&from, &to);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(current.join(SETTINGS_FILE))
 }
 
 impl Settings {

@@ -1,19 +1,22 @@
 # The admin site
 
-`blighted-admin` is the team's web tool for the game servers: it shows the live world, acts on
+`mists-admin` is the team's web tool for the game servers: it shows the live world, acts on
 players, edits the game data, and reads capture files.
 
 ## Start it
 
 ```bash
-cargo build --release -p blighted-admin
-target/release/blighted-admin serve
+cargo build --release -p mists-admin
+target/release/mists-admin serve
 ```
 
-It reads `config/blighted-admin.toml` (another file with `--config`) and serves
-http://127.0.0.1:9180. On this PC there is no login (local mode). On a server, `[access]` turns on
-the login (Discord when `[access.discord]` is set), and `[access.relay]` serves the site through a
-relay on another machine.
+It reads `config/mists-admin.toml` (another file with `--config`) and serves
+http://127.0.0.1:9181. On this PC there is no login (local mode). Port 9181 is the LAN default
+because 9180 is often taken. On a server, `[access]` turns on the login: the game account name
+and password, then the authenticator code when that account has one. Discord login is optional
+when `[access.discord]` is set. Players manage their own authenticator on `/account`.
+`[access.relay]` serves the site through a relay on another machine. Sessions live in the global
+database, so a restart of the site keeps logins.
 
 The pages read the files that `just content` (or `just bundle`, `just world`, `just design` and
 `just collision`) writes into the build folder `<content folder>/<build>/`, the map tiles
@@ -208,7 +211,8 @@ How Apply restarts the world is the `restart` setting of `[studio]`:
   not there (the stack was started another way), Apply saves and checks and says to restart the
   world yourself.
 - `command`: runs `restart_command` (the program, then its arguments), for a stack that `just
-  live` does not run.
+  live` does not run. The committed Windows LAN config uses
+  `scripts/lan-restart-sims.ps1`.
 - `none`: restarts nothing. The button then says "Save and check". Restart the world yourself.
 
 On Windows the pipe does not exist: use `command` or `none`.

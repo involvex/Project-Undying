@@ -1,15 +1,15 @@
 [package]
 name = "launcher"
 version = "0.1.1"
-description = "Player launcher: logs in to a community server and starts BlightedNewWorld.exe directly."
+description = "Player launcher: logs in to a community server and starts CursedMistsNewWorld.exe directly."
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
 publish.workspace = true
 
-# the file name players get: BlightedLauncher (.exe on Windows)
+# the file name players get: CursedMistsLauncher (.exe on Windows)
 [[bin]]
-name = "BlightedLauncher"
+name = "CursedMistsLauncher"
 path = "src/main.rs"
 
 [dependencies]
@@ -17,8 +17,10 @@ base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
 image.workspace = true
+nw-client-patch.workspace = true
 nw-protocol.workspace = true
 open.workspace = true
+qrcode.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 rustls.workspace = true
 serde.workspace = true
@@ -42,6 +44,8 @@ tauri-build.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# Same version nw-client-patch uses to seal a test bundle.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util"] }
 tokio-rustls.workspace = true

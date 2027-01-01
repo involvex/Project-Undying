@@ -19,6 +19,8 @@ use crate::server::{api_host, api_host_name, api_port};
 
 /// Time limit of one call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Signed interface-update bundle.
+pub const CLIENT_PATCH_PATH: &str = "/launcher/client-patch";
 
 /// A failed call.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +44,9 @@ pub enum ApiError {
     /// The server sent a login link that is not Discord's login page.
     #[error("the server sent a login link that is not Discord's login page: {0}")]
     NotDiscord(String),
+    /// The interface update bundle is larger than the launcher accepts.
+    #[error("the update is too large")]
+    TooLarge,
 }
 
 /// The Discord login page from a server reply. Only `https://discord.com/oauth2/authorize` with a
@@ -221,6 +226,25 @@ impl LauncherApi {
                     code: code.to_owned(),
                 }),
         )
+    }
+
+    /// Signed interface-update bundle. `None` when this server has no bundle yet.
+    pub fn client_patch(&self, timeout: Duration) -> Result<Option<Vec<u8>>, ApiError> {
+        let response = self
+            .client
+            .get(self.url(CLIENT_PATCH_PATH))
+            .timeout(timeout)
+            .send()
+            .map_err(ApiError::Unreachable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = check_status(response)?;
+        let bytes = response.bytes().map_err(ApiError::BadReply)?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(ApiError::TooLarge);
+        }
+        Ok(Some(bytes.to_vec()))
     }
 
     fn url(&self, path: &str) -> String {

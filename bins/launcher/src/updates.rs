@@ -12,6 +12,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+/// Self-update stays off until updater signing-key custody is decided.
+pub const UPDATES_ENABLED: bool = false;
 /// Event with the [`UpdateView`], sent at each change.
 pub const UPDATE_EVENT: &str = "update";
 /// Event with the [`UpdateProgress`] of a download.
@@ -117,6 +119,11 @@ impl UpdateState {
 
 /// Starts the update check in the background. Login and play never wait for it.
 pub fn start_check(app: AppHandle) {
+    if !UPDATES_ENABLED {
+        let state = app.state::<UpdateState>();
+        state.show(&app, UpdateView::UpToDate);
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         let state = app.state::<UpdateState>();
         let checked = match app.updater() {
@@ -189,6 +196,11 @@ mod tests {
             current: "0.1.0".to_owned(),
             notes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn self_update_stays_off() {
+        const { assert!(!UPDATES_ENABLED) };
     }
 
     #[test]

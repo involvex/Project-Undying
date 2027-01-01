@@ -3,13 +3,9 @@
 -- characters, companies and territories are one for all layers; only the state of a place gets
 -- the layer of the place here. Layers count from 1. 0 is a sim that all layers share (an
 -- instance or the tutorial). Every row from before was made by the only layer of its time, 1.
-
--- A layer's own depleted gather nodes: a node that is empty on one layer still grows on the
--- others.
-ALTER TABLE world_gather_node
-    ADD COLUMN layer INTEGER NOT NULL DEFAULT 1 CHECK (layer BETWEEN 0 AND 256);
-ALTER TABLE world_gather_node DROP CONSTRAINT world_gather_node_pkey;
-ALTER TABLE world_gather_node ADD PRIMARY KEY (level, layer, gde_ref);
+--
+-- The gather-node layer column and primary key already landed in PU
+-- world/0055_gather_node_layer.sql. This migration does not repeat that change.
 
 -- A layer's own live map points: a breach on one layer is not on the map of the others.
 ALTER TABLE world_map_point

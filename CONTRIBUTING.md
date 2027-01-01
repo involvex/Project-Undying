@@ -4,9 +4,8 @@ Thank you for your help with the emulator.
 
 ## Branches
 
-- Make all contributions to the `dev` branch. Open pull requests against `dev`.
-- Do not open pull requests against `main`. `main` changes only when `dev` is merged into it.
-- Make a branch from `dev` for your work, for example `feature/<name>` or `fix/<name>`.
+- Make all contributions to the `main` branch. Open pull requests against `main`.
+- Make a branch from `main` for your work, for example `feature/<name>` or `fix/<name>`.
 
 ## Before a pull request
 

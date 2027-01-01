@@ -14,10 +14,7 @@ const DEFAULT_CONFIG: &str = "config/rep-gateway.toml";
 const DEFAULT_VALID_DAYS: u32 = 3650;
 
 #[derive(Parser)]
-#[command(
-    name = "rep-gateway",
-    about = "World entry point of the Blighted New World emulator."
-)]
+#[command(name = "rep-gateway", about = "World entry point of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. The signing key comes from `NW_SECRET_SIGNING_KEY`.
     #[arg(long, default_value = DEFAULT_CONFIG)]

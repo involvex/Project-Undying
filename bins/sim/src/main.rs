@@ -16,10 +16,7 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const DEFAULT_CONFIG: &str = "config/sim.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "sim",
-    about = "World simulation of the Blighted New World emulator."
-)]
+#[command(name = "sim", about = "World simulation of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. The world database password comes from the variable it names.
     #[arg(long, default_value = DEFAULT_CONFIG)]

@@ -1,7 +1,7 @@
 [package]
 name = "nw-common"
 version = "0.1.0"
-description = "Shared configuration loading and logging for the Blighted New World emulator."
+description = "Shared configuration loading and logging for the Cursed Mists."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

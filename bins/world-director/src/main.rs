@@ -10,10 +10,7 @@ use clap::Parser;
 const DEFAULT_CONFIG: &str = "config/world-director.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "world-director",
-    about = "World director of the Blighted New World emulator."
-)]
+#[command(name = "world-director", about = "World director of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. The world database password comes from the variable it names.
     #[arg(long, default_value = DEFAULT_CONFIG)]

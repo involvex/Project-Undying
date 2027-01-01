@@ -10,10 +10,7 @@ use clap::Parser;
 const DEFAULT_CONFIG: &str = "config/social.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "social",
-    about = "Social service of the Blighted New World emulator."
-)]
+#[command(name = "social", about = "Social service of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. The world database password comes from the variable it names.
     #[arg(long, default_value = DEFAULT_CONFIG)]

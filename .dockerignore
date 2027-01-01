@@ -1,0 +1,8 @@
+.git
+target
+target-lan
+local-data
+**/*.pdb
+**/*.exe
+docs/re
+tools/ghidra

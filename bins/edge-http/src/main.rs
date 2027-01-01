@@ -14,10 +14,7 @@ use edge_http::{
 const DEFAULT_CONFIG: &str = "config/edge.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "edge-http",
-    about = "Login server of the Blighted New World emulator."
-)]
+#[command(name = "edge-http", about = "Login server of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. Secrets come from `NW_SECRET_*` environment variables.
     #[arg(long, default_value = DEFAULT_CONFIG)]

@@ -1,4 +1,4 @@
-# Developer commands for the Blighted New World emulator.
+# Developer commands for Cursed Mists.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 sweep_age_days := "7"
@@ -45,7 +45,7 @@ live sims="4":
 
 # Run the tests of the admin page code (Node built-in test runner, no package).
 test-web:
-    node --test 'bins/blighted-admin/web/*.test.mjs'
+    node --test 'bins/mists-admin/web/*.test.mjs'
 
 # Print the build folder size; fails above 10 GiB (spec 10.6).
 size:
@@ -56,6 +56,19 @@ clean-old:
     cargo sweep --time {{sweep_age_days}}
 
 compose := "docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
+compose_app := "docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.app.yml --env-file deploy/.env"
+
+# Parse the app overlay. Does not build images (that waits for the Docker-drive move).
+docker-config:
+    {{compose_app}} config
+
+# Start infra + app services. Only after the Docker-drive move and a content volume.
+docker-up:
+    {{compose_app}} up -d --wait
+
+# Stop infra + app services. Volumes are kept.
+docker-down:
+    {{compose_app}} down
 
 # Start the infrastructure and wait until every service is healthy.
 infra-up:
@@ -71,7 +84,7 @@ infra-test:
 
 # Tests that need the Docker Compose PostgreSQL, Valkey and NATS. Run `just infra-up` first.
 test-infra:
-    timeout --kill-after={{test_infra_kill_after_s}} {{test_infra_limit_s}} cargo test -p nw-db -p nw-login -p nw-bus -p sim -p rep-gateway -p world-director -p blighted-admin --features nw-db/infra,nw-login/infra,nw-bus/infra,sim/infra,rep-gateway/infra,world-director/infra,blighted-admin/infra
+    timeout --kill-after={{test_infra_kill_after_s}} {{test_infra_limit_s}} cargo test -p nw-db -p nw-login -p nw-bus -p sim -p rep-gateway -p world-director -p mists-admin --features nw-db/infra,nw-login/infra,nw-bus/infra,sim/infra,rep-gateway/infra,world-director/infra,mists-admin/infra
 
 # Tests that read your own New World install. Set NW_GAME_DIR first.
 test-local:

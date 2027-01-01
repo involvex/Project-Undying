@@ -20,7 +20,7 @@
 # local-data/content when it is not set. See "Content data" in README.md.
 
 # The server name that the launcher shows.
-server_name = "Blighted test server"
+server_name = "Cursed Mists"
 # Your own domain. The launcher and the login pages are on https://login.<domain>, and the game
 # pages are on https://game.<domain>. Your TLS certificate must cover both names.
 domain = "example.org"
@@ -48,6 +48,9 @@ max_connections = 4096
 # world director says there which layer a player gets. Keep it on an address that only your
 # servers can reach.
 # nats_url = "nats://127.0.0.1:4222"
+# Signed interface bundle for the launcher (`GET /launcher/client-patch`). Left out, the route
+# is off. The matching `.serial` file is written by `nw-client-patch sign`.
+client_patch_bundle = "local-data/client-patch/bundle.json"
 # How much edge-http logs: "error", "warn", "info", "debug" or "trace", or a filter per module,
 # for example "info,nw_login=debug".
 log_filter = "info"
@@ -182,7 +185,7 @@ private_key_pem_path = "local-data/edge-http/aws-mirror-key.pem"
 # account's Marks of Fortune (the store money). A purchase goes through the game connection to
 # the sim, which takes the price from the account's wallet and saves the unlock. Restart
 # edge-http and the sims after a change. Give an account Marks of Fortune with
-#   blighted-admin give-marks <login name> <amount>
+#   mists-admin give-marks <login name> <amount>
 # (a negative amount takes them away).
 [shop]
 # The file that names the game client build. edge-http reads the store table of that build,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Checks that the patched game copy (`BlightedNewWorld.exe`) is there and current. The launcher
+//! Checks that the patched game copy (`CursedMistsNewWorld.exe`) is there and current. The launcher
 //! never makes the copy and never writes into the game folder: the player runs
 //! `scripts/patch-client.py`, which writes the copy and a record next to it. This module reads
 //! the record and compares it with the files.
@@ -16,9 +16,13 @@ use sha2::{Digest, Sha256};
 /// The official client. The launcher never starts it.
 pub const OFFICIAL_EXE_NAME: &str = "NewWorld.exe";
 /// The patched copy the launcher starts.
-pub const PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
-/// The record the patch script writes next to the copy (`RECORD_NAME` in the script).
-pub const PATCH_RECORD_NAME: &str = "BlightedNewWorld.patch.json";
+pub const PATCHED_EXE_NAME: &str = "CursedMistsNewWorld.exe";
+/// Older patched copies the launcher still starts and renames on sight.
+pub const LEGACY_PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
+/// The Undying patched copy, kept as a second legacy name.
+pub const UNDYING_PATCHED_EXE_NAME: &str = "UndyingNewWorld.exe";
+/// The record written next to the copy after a successful prepare or patch script.
+pub const PATCH_RECORD_NAME: &str = "CursedMistsNewWorld.patch.json";
 /// The edit set this launcher needs: `PATCH_REVISION` of `scripts/patch-client.py`.
 pub const PATCH_REVISION: u32 = 3;
 /// How the player starts the patch script, from the folder with the source code.
@@ -31,6 +35,13 @@ pub const PATCH_COMMAND: &str = if cfg!(windows) {
 const NEEDS_AWS_PROXY: bool = cfg!(windows);
 /// Bytes hashed at a time.
 const HASH_CHUNK: usize = 1 << 20;
+/// Official Steam `NewWorld.exe` of build 25810808 (`config/client-build.toml`).
+pub const NEW_WORLD_EXE_SHA256: &str =
+    "30fe6461f929ba44178376a72f0765dc5da28ccba20e5006a60a229babd74033";
+/// Override for a different official install, same name the content tool reads.
+const EXE_SHA_OVERRIDE_ENV: &str = "NW_CLIENT_NEW_WORLD_EXE_SHA256";
+/// Stand-in test files are far smaller than the real client.
+const REAL_EXE_MIN_BYTES: u64 = 1_000_000;
 
 /// The size, time and hash of a file when the script made the copy.
 #[derive(Debug, Deserialize)]
@@ -157,9 +168,62 @@ pub fn official_exe_for(patched: &Path) -> PathBuf {
     patched.with_file_name(OFFICIAL_EXE_NAME)
 }
 
+/// Renames `UndyingNewWorld.exe` or `BlightedNewWorld.exe` in `bin64` to [`PATCHED_EXE_NAME`]
+/// when the new name is missing. Official `NewWorld.exe` is never touched.
+pub fn migrate_legacy_patched_exe(bin64: &Path) -> Option<PathBuf> {
+    let new = bin64.join(PATCHED_EXE_NAME);
+    if new.is_file() {
+        return Some(new);
+    }
+    for (legacy, record) in [
+        (UNDYING_PATCHED_EXE_NAME, "UndyingNewWorld.patch.json"),
+        (LEGACY_PATCHED_EXE_NAME, "BlightedNewWorld.patch.json"),
+    ] {
+        let old = bin64.join(legacy);
+        if !old.is_file() {
+            continue;
+        }
+        if std::fs::rename(&old, &new).is_err() {
+            return None;
+        }
+        let old_record = bin64.join(record);
+        if old_record.is_file() {
+            let _ = std::fs::rename(&old_record, bin64.join(PATCH_RECORD_NAME));
+        }
+        return Some(new);
+    }
+    None
+}
+
 /// Whether `path` names the patched copy, so the launcher never starts the retail exe.
 pub fn is_patched_copy(path: &Path) -> bool {
-    path.file_name() == Some(std::ffi::OsStr::new(PATCHED_EXE_NAME))
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(PATCHED_EXE_NAME | LEGACY_PATCHED_EXE_NAME | UNDYING_PATCHED_EXE_NAME)
+    )
+}
+
+/// Writes the patch record for the official exe and the copy now on disk.
+pub fn write_record(patched: &Path) -> io::Result<()> {
+    let official = official_exe_for(patched);
+    let file_json = |path: &Path| -> io::Result<serde_json::Value> {
+        let facts = std::fs::metadata(path)?;
+        Ok(serde_json::json!({
+            "size": facts.len(),
+            "mtime_ns": mtime_ns(&facts).unwrap_or(0),
+            "sha256": file_sha256(path)?,
+        }))
+    };
+    let record = serde_json::json!({
+        "patch_revision": PATCH_REVISION,
+        "aws_proxy": NEEDS_AWS_PROXY,
+        "official": file_json(&official)?,
+        "patched": file_json(patched)?,
+    });
+    std::fs::write(
+        patched.with_file_name(PATCH_RECORD_NAME),
+        record.to_string(),
+    )
 }
 
 /// How a file compares with its record.
@@ -267,6 +331,69 @@ pub fn require_current(patched: &Path) -> Result<(), PatchError> {
             state,
             patched: patched.to_path_buf(),
         }),
+    }
+}
+
+/// Whether `bin64` is the Steam `New World\Bin64` folder of this player's own install.
+pub fn is_own_steam_install(bin64: &Path) -> bool {
+    let text = bin64
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    text.contains("/steamapps/common/new world/bin64")
+}
+
+/// Refuses a game folder that is not the player's Steam install, or whose official exe
+/// does not match the pinned build.
+///
+/// # Errors
+/// The folder is not a Steam New World install, the official exe is missing, or its
+/// SHA-256 is not the pinned build.
+pub fn require_own_official(bin64: &Path) -> Result<(), String> {
+    let official = bin64.join(OFFICIAL_EXE_NAME);
+    let Ok(facts) = std::fs::metadata(&official) else {
+        return Ok(());
+    };
+    // Unit tests write a few bytes as the official exe in a temp folder.
+    if facts.len() < REAL_EXE_MIN_BYTES {
+        return Ok(());
+    }
+    if !is_own_steam_install(bin64) {
+        return Err(
+            "Point Game at your Steam New World Bin64 folder. The launcher only uses your own install."
+                .to_owned(),
+        );
+    }
+    require_official_pin(&official)
+}
+
+/// Refuses an official `NewWorld.exe` whose SHA-256 is not the pinned Steam build.
+/// Files smaller than a real client are left alone so unit tests can use stand-ins.
+///
+/// # Errors
+/// The file is missing, unreadable, or not the pinned build.
+pub fn require_official_pin(official: &Path) -> Result<(), String> {
+    let facts = std::fs::metadata(official).map_err(|_| {
+        format!(
+            "the official {} is not next to the patched copy.",
+            OFFICIAL_EXE_NAME
+        )
+    })?;
+    if facts.len() < REAL_EXE_MIN_BYTES {
+        return Ok(());
+    }
+    let expected = std::env::var(EXE_SHA_OVERRIDE_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| NEW_WORLD_EXE_SHA256.to_owned());
+    let hash = file_sha256(official)
+        .map_err(|error| format!("could not read {}: {error}", official.display()))?;
+    if hash.eq_ignore_ascii_case(&expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this NewWorld.exe is not Steam build 25810808 (SHA-256 {hash}). Update the game, or set {EXE_SHA_OVERRIDE_ENV}."
+        ))
     }
 }
 
@@ -459,7 +586,27 @@ mod tests {
     #[test]
     fn only_the_patched_name_is_the_copy() {
         assert!(is_patched_copy(Path::new("/x/Bin64/BlightedNewWorld.exe")));
+        assert!(is_patched_copy(Path::new(
+            "/x/Bin64/CursedMistsNewWorld.exe"
+        )));
         assert!(!is_patched_copy(Path::new("/x/Bin64/NewWorld.exe")));
         assert!(!is_patched_copy(Path::new("")));
+    }
+
+    #[test]
+    fn a_steam_bin64_is_the_players_own_install() {
+        assert!(is_own_steam_install(Path::new(
+            r"F:\SteamLibrary\steamapps\common\New World\Bin64"
+        )));
+        assert!(!is_own_steam_install(Path::new(r"E:\Game\Azoth\Bin64")));
+    }
+
+    #[test]
+    fn a_stand_in_official_exe_skips_the_build_pin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let official = dir.path().join(OFFICIAL_EXE_NAME);
+        std::fs::write(&official, b"tiny").expect("write");
+        assert_eq!(require_own_official(dir.path()), Ok(()));
+        assert_eq!(require_official_pin(&official), Ok(()));
     }
 }

@@ -464,7 +464,9 @@ async fn serve_async(
         ticket_key: TicketKey::valve(),
     };
     let app = with_limits(
-        edge_router(launcher, game, services),
+        edge_router(launcher, game, services).merge(crate::client_patch::client_patch_router(
+            config.client_patch_bundle.clone(),
+        )),
         Duration::from_secs(config.request_timeout_seconds),
         config.max_connections,
     );
