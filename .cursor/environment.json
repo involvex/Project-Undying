@@ -1,5 +1,5 @@
 {
-  "baseInstall": "sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake clang pkg-config libssl-dev perl ca-certificates curl git && (command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal) && export PATH=\"$HOME/.cargo/bin:$PATH\" && (command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked)",
+  "baseInstall": "sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake clang pkg-config libssl-dev perl ca-certificates curl git docker.io docker-compose-v2 && sudo usermod -aG docker ubuntu && (command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal) && export PATH=\"$HOME/.cargo/bin:$PATH\" && (command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked) && cd /tmp && curl -fsSL https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz -o just-1.60.0.tar.gz && tar -xzf just-1.60.0.tar.gz just && sudo install -m 0755 just /usr/local/bin/just && just --version",
   "install": "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo fetch --locked",
-  "start": "sudo service docker start"
+  "start": "exec sudo dockerd"
 }
