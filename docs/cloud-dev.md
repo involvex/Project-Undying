@@ -11,7 +11,7 @@ Paste these strings exactly. They match `.cursor/environment.json`.
 **Base install script**
 
 ```bash
-sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake clang pkg-config libssl-dev perl ca-certificates curl git docker.io docker-compose-v2 && (command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal) && export PATH="$HOME/.cargo/bin:$PATH" && (command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked) && cd /tmp && curl -fsSL https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz -o just-1.60.0.tar.gz && tar -xzf just-1.60.0.tar.gz just && sudo install -m 0755 just /usr/local/bin/just && just --version
+sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake clang pkg-config libssl-dev perl ca-certificates curl git docker.io docker-compose-v2 && sudo usermod -aG docker ubuntu && (command -v rustup >/dev/null || curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal) && export PATH="$HOME/.cargo/bin:$PATH" && (command -v cargo-nextest >/dev/null || cargo install cargo-nextest --locked) && cd /tmp && curl -fsSL https://github.com/casey/just/releases/download/1.60.0/just-1.60.0-x86_64-unknown-linux-musl.tar.gz -o just-1.60.0.tar.gz && tar -xzf just-1.60.0.tar.gz just && sudo install -m 0755 just /usr/local/bin/just && just --version
 ```
 
 **Install script**
@@ -23,12 +23,12 @@ export PATH="$HOME/.cargo/bin:$PATH" && cargo fetch --locked
 **Start script**
 
 ```bash
-sudo service docker start
+exec sudo dockerd
 ```
 
 `baseInstall` and `install` share the Install timeout (default 90 minutes). `cargo-nextest` is installed in Base install because a source build is slow. Feature-branch agents reuse the Build disk and re-run `install` when dependencies change. Do not add a `cargo test --no-run` warm-up unless Build logs show agents spending too long compiling; a full workspace warm-up can hit the timeout.
 
-Rust comes from `rust-toolchain.toml` (currently 1.95.0) after rustup is installed. OpenSSL is vendored on Linux, so the Windows scoop OpenSSL / `OPENSSL_NO_VENDOR` steps do not apply. Base install also installs `docker.io` + `docker-compose-v2` and pinned `just` 1.60.0 to `/usr/local/bin`, so `just docker-config` and `just infra-up` work in cloud; the Start script starts the Docker daemon on each boot.
+Rust comes from `rust-toolchain.toml` (currently 1.95.0) after rustup is installed. OpenSSL is vendored on Linux, so the Windows scoop OpenSSL / `OPENSSL_NO_VENDOR` steps do not apply. Base install also installs `docker.io` + `docker-compose-v2` and pinned `just` 1.60.0 to `/usr/local/bin`, so `just docker-config` and `just infra-up` work in cloud; the Start script execs `sudo dockerd` on each boot because the Ubuntu package ships no init script (`sudo service docker start` cannot work).
 
 ## Dashboard checklist
 
