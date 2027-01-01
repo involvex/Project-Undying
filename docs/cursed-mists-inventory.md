@@ -29,11 +29,11 @@ No `NW_CLIENT_NEW_WORLD_EXE_SHA256` override is needed for the F: install. LAN c
 
 | Repo | GitHub visibility |
 |---|---|
-| `involvex/Project-Undying` | PUBLIC |
+| `involvex/cursed-mists` (renamed from the former Project-Undying GitHub repo) | PUBLIC |
 | `involvex/blighted-emu` | PUBLIC |
 | `involvex/blighted-emu-headless` | PUBLIC |
 
-GitLab remotes exist for Project-Undying (`gitlab.com/Involvex/project-undying`) and blighted-emu (`gitlab.com/Involvex/blighted-emu`). During this roadmap: no public announcement, no GitHub rename, no new domain. Integration work stays on the feature branch; GitLab remains the private backup mirror.
+GitLab remotes exist for Cursed Mists (`gitlab.com/Involvex/cursed-mists`, was `project-undying`) and blighted-emu (`gitlab.com/Involvex/blighted-emu`). The GitHub and GitLab repos were renamed to `cursed-mists`; the public domain stays `projectundying.com`. GitLab remains the private backup mirror.
 
 ## PU-only files to re-apply after base-swap
 

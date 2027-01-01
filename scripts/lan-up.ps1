@@ -9,6 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $Root
+. (Join-Path $PSScriptRoot 'lan-port.ps1')
 
 $EnvFile = Join-Path $Root 'local-data\m3-test.env'
 $EdgeConfig = Join-Path $Root 'local-data\edge-http\edge.toml'
@@ -17,6 +18,9 @@ $PidFile = Join-Path $LogDir 'lan-pids.json'
 
 if (-not (Test-Path $EnvFile)) { throw "Missing $EnvFile — run scripts\lan-setup.ps1 first" }
 if (-not (Test-Path $EdgeConfig)) { throw "Missing $EdgeConfig — run scripts\lan-setup.ps1 first" }
+if (Test-LanPidFileAlive -PidFile $PidFile) {
+    throw "LAN stack already running — use scripts\infra.ps1 -Action Restart or lan-down.ps1 first"
+}
 
 # Prefer a dedicated Undying build dir (avoids shared CARGO_TARGET_DIR locks / OpenSSL fights).
 $candidates = @()
@@ -104,9 +108,6 @@ function Start-Server([string]$Name, [string]$ExeName, [string[]]$ArgumentList) 
     while ((Get-Date) -lt $deadline) {
         $after = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
         $child = $after | Where-Object { $before -notcontains $_.Id } | Select-Object -First 1
-        if (-not $child) {
-            $child = $after | Sort-Object StartTime -Descending | Select-Object -First 1
-        }
         if ($child) { break }
         # Wrapper exited with no child: hard failure.
         if ($wrapper.HasExited -and -not (Test-Path $log)) { break }

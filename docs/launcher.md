@@ -20,11 +20,11 @@ The first build takes a while, because your PC compiles everything from the star
 Do these steps in order.
 
 1. Get the source code. Use one of these two ways:
-   - Without Git: open <https://github.com/involvex/Project-Undying> in your browser. Click the
+   - Without Git: open <https://github.com/involvex/cursed-mists> in your browser. Click the
      green **Code** button, then **Download ZIP**. Right-click the ZIP file and choose **Extract
      All**.
    - With Git: install [Git for Windows](https://git-scm.com/download/win), then run
-     `git clone https://github.com/involvex/Project-Undying.git`.
+     `git clone https://github.com/involvex/cursed-mists.git`.
 2. Install the [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/).
    In the installer, tick **Desktop development with C++**, then click **Install**.
 3. Install Rust: open <https://rustup.rs>, download `rustup-init.exe`, run it and keep the
@@ -85,14 +85,14 @@ Do these steps in order.
 3. Get the source code and go into its folder:
 
    ```bash
-   git clone https://github.com/involvex/Project-Undying.git
+   git clone https://github.com/involvex/cursed-mists.git
    ```
 
    ```bash
-   cd Project-Undying
+   cd cursed-mists
    ```
 
-   Without Git, open <https://github.com/involvex/Project-Undying>, click **Code**, then
+   Without Git, open <https://github.com/involvex/cursed-mists>, click **Code**, then
    **Download ZIP**. Extract the ZIP file and open a terminal in the folder that holds
    `Cargo.toml`.
 

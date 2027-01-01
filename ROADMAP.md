@@ -12,10 +12,11 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 
 - [ ] Play the Windows client through CursedMistsLauncher against `lan.projectundying.com:8443`
 - [ ] Copy retail capture ledgers into `local-data/captures` so `client-bot fleet` can run on this box
+- [ ] Trigger the first Grok cloud Build from `.cursor/environment.json` and smoke-test one cloud agent on `main`
 
 ## Later
 
-- [ ] Public domain and GitHub rename/visibility (budget + AGS-risk review; no announcement in this roadmap)
+- [ ] Public domain purchase (budget + AGS-risk review; no announcement in this roadmap)
 - [ ] Launcher self-update signing
 - [ ] Linux launcher prepare path
 - [ ] Multi-layer public deployment (`ping_listen` and gateway workers > 1 on Linux/Docker)
@@ -41,3 +42,7 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 - [x] Phase 9: Dockerfiles, compose overlay, `.dockerignore`, `docs/docker.md`; `docker compose config` parsed; build/smoke waits for the HDD move
 - [x] Phase 10: `docs/headless-bot.md` and `config/headless.toml.example`; scenario files used as the Windows manual checklist
 - [x] Phase 11: GitHub PR to `main`, GitLab private mirror push, fallback tag kept; `feat/port-blighted-emu-2026-12` left in place until the PR merges
+- [x] Sync local `main` with merged PRs #2 and #4
+- [x] Rename GitHub and GitLab repos to `cursed-mists` (local folder stays `Project-Undying`; domain stays `projectundying.com`)
+- [x] `scripts/infra.ps1` one-command Up/Down/Status/Restart with smart port reclaim
+- [x] Cloud `.cursor/environment.json` and `docs/cloud-dev.md`
