@@ -14,29 +14,37 @@
 //! position members, as before M6-B.
 
 use nw_bus::MobGhost;
-use nw_content::combat::MobGuard;
+use nw_content::combat::CardVitals;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, PrefabPlace};
 use nw_messages::items::FullList;
 use nw_messages::list_delta::ReplicatedList;
+use nw_messages::position::Rotation;
+use nw_messages::stat_multipliers::StatMultiplierTableState;
 use nw_messages::temporary_affiliation::Affiliation;
 use nw_messages::{
-    AlcPosture, AlcStamp, AlcState, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup, BundleMember,
-    BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DATA_BITS_ACTIVE, DEPLETED_GATHERABLE,
-    DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, GATHERABLE_CONTROLLER_TYPE_INDEX,
-    GDE_METADATA_COMPONENT, GatherableControllerState, GdeMetadataReplicatedState, InputPosition,
-    LOCAL_PLAYER_INTEREST, LookDir, LookTargetingState, MAX_BUNDLE_INDEXES, MemberState,
-    MessageError, MobStep, PLAYER_SLICE_ASSET, POS3_LEN, PlayerStates,
+    AlcPosture, AlcStamp, AlcState, Anchor, AssetId, BOSS_PHASE_TYPE_INDEX, BundleGroup,
+    BundleMember, BundlePayload, CardPlace, DAMAGE_RECEIVER_TYPE_INDEX, DEPLETED_GATHERABLE,
+    DYNAMIC_SLICE_SUB_ID, DamageReceiverState, EffectMap, FirstTurn,
+    GATHERABLE_CONTROLLER_TYPE_INDEX, GDE_METADATA_COMPONENT, GatherableControllerState,
+    GdeMetadataReplicatedState, InputPosition, LOCAL_PLAYER_INTEREST, LookTargetingState,
+    MAX_BUNDLE_INDEXES, MemberState, MessageError, MobStep, NORMAL_QUANTIZATION, OwnMigration,
+    OwnTurn, PLAYER_SLICE_ASSET, POS3_LEN, PlayerExtras, PlayerStates,
     PositionInTheWorldReplicatedState, RemoteEffect, RemoteMoveFlags, ReplicatedStateBundle,
-    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT, STATUS_EFFECTS_TYPE_INDEX,
-    ServerMessage, StatusEffectsState, StepPlace, TeleportStep, VitalsData, VitalsSlot0,
-    VitalsState, WorldPosition, boss_phase_change, change_members, offset_from, player_members,
-    raw_id_of_entity, remote_player_members,
+    SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, ServerMessage, StatusEffectsState, StepPlace,
+    TeleportStep, VitalsData, VitalsSlot0, VitalsState, WorldPosition, boss_phase_change,
+    change_members, offset_from, offset_from_metres, player_members, raw_id_of_entity,
+    remote_player_members, teleport_and_migration_id,
 };
 use nw_sim_core::Position;
+use nw_sim_core::combat::first_vitals;
 
 use super::MAX_BUNDLE_MEMBERS;
+use super::encounter_roots::{GATHERED_INTERACT, GATHERING_INTERACT, STOPPED_INTERACT};
+use super::mob_beams::CardBeams;
+use super::mob_links::CardLinks;
 use super::mob_timeline::MobFrame;
 use super::slayer::SlayerDue;
+use super::slice_signals::Pull;
 use super::slots::Slots;
 use crate::player_content::MobLook;
 
@@ -60,9 +68,17 @@ pub(super) const PLAYER_ALC_COMPONENT: u64 = 16;
 /// The component of a mob's `ALCReplicatedState`: the most common mob value in the captures
 /// (4 and 5 both occur; which mob prefab uses which is Unknown).
 pub(super) const MOB_ALC_COMPONENT: u64 = 5;
-/// The component of a creature's `MB::LookTargetingComponentReplicatedState` (retail: 4 on every
-/// tutorial creature).
-const LOOK_TARGETING_COMPONENT: u64 = 4;
+
+/// what happened to a mob at death's door
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DoorStep {
+    /// it fell there
+    Reached,
+    /// it stood up again
+    StoodUp,
+    /// it died after this many ms there
+    Died(u64),
+}
 
 /// What a client needs to show one mob: its entity number, where it is and its vitals.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,12 +95,29 @@ pub(super) struct MobCard {
     pub(super) alc: Option<MobFrame>,
     /// Its health changed since the last bundle step (or it is new).
     pub(super) health_changed: bool,
+    /// it lies at death's door: no health, but not dead
+    pub(super) at_door: bool,
+    /// what of the door changed since the last bundle step
+    pub(super) door_step: Option<DoorStep>,
+    /// Its max health with effects, in ten-thousandths of the plain one, and the version of the
+    /// map that holds it, once it was not the plain one.
+    pub(super) health_multiplier: Option<(u64, u32)>,
+    /// That one changed since the last bundle step.
+    pub(super) health_multiplier_changed: bool,
     /// That change is its first damage: the health it showed before was its maximum.
     pub(super) first_damage: bool,
     /// Its boss phase, for a boss mob that left phase 0.
     pub(super) boss_phase: Option<u32>,
     /// Its boss phase changed since the last bundle step.
     pub(super) boss_phase_changed: bool,
+    /// Its beams, and what of them changed.
+    pub(super) beams: CardBeams,
+    /// what hangs on it
+    pub(super) links: CardLinks,
+    /// how far the gather of it is while it stands, and the component of its interact
+    pub(super) pull: Option<(u64, Pull)>,
+    /// that changed since the last bundle step
+    pub(super) pull_changed: bool,
     /// How it shows that it takes no hits, while it takes none ([`crate::mobs::Mobs::set_invulnerable`]).
     pub(super) invulnerable: Option<crate::mobs::Invulnerable>,
     /// That changed since the last bundle step.
@@ -110,9 +143,8 @@ pub(super) struct MobCard {
     pub(super) blocking: bool,
     /// Its block rose or fell since the last bundle step.
     pub(super) blocking_changed: bool,
-    /// Its guard, for a mob of this sim that can block ([`crate::mobs::Mobs::guard`]): its
-    /// first vitals state carries the guard's stamina ([`VitalsState::with_stamina`]).
-    pub(super) guard: Option<MobGuard>,
+    /// The cells of its vitals row that its first vitals state carries.
+    pub(super) row: CardVitals,
     /// Its guard stamina in whole segments ([`nw_messages::stamina_segments`]), for a mob of
     /// this sim that can block: its card and its states carry it as ALC child 44, from which the
     /// client draws the guard bar.
@@ -120,14 +152,32 @@ pub(super) struct MobCard {
     /// Its guard segments changed since the last state of it that carried them.
     pub(super) guard_segments_changed: bool,
     /// The temporary affiliations (3563) of an Outpost Rush summon: its team's pair, in place
-    /// of its prefab's recorded list ([`summon_affiliations`]).
+    /// of its prefab's list ([`summon_affiliations`]).
     pub(super) affiliations: Option<Vec<Affiliation>>,
+    /// The turn (quaternion x, y, z, w) a mob that stands sends in its position state: a
+    /// damageable structure's slice turn
+    /// ([`crate::mobs::HitBox::spawn_rotation`]). Observed: retail sent each Windsward veil with
+    /// its own spawn group's turn (z 0.99994 for the one turned 179 degrees).
+    pub(super) rotation: Option<[f32; 4]>,
+    /// The copy of its newest state that goes with this tick, when it has no new state
+    /// ([`super::mob_copies`]).
+    pub(super) step_copy: Option<MobStep>,
 }
 
 impl MobCard {
     /// Whether player `player` sees this mob.
     pub(super) fn seen_by(&self, player: u64) -> bool {
         self.owner.is_none_or(|owner| owner == player)
+    }
+
+    /// The new state of this tick, with a changed guard (Observed: retail sent child 44 in the
+    /// states after each blocked hit and each regen step).
+    pub(super) fn new_step(&self) -> Option<MobStep> {
+        let step = self.alc.as_ref()?.step?;
+        Some(MobStep {
+            stamina_segments: self.guard_segments.filter(|_| self.guard_segments_changed),
+            ..step
+        })
     }
 }
 
@@ -145,9 +195,17 @@ pub(super) const fn card_of(
         owner,
         alc: None,
         health_changed: true,
+        at_door: false,
+        door_step: None,
+        health_multiplier: None,
+        health_multiplier_changed: false,
         first_damage: false,
         boss_phase: None,
         boss_phase_changed: false,
+        beams: CardBeams::new(),
+        links: CardLinks::none(),
+        pull: None,
+        pull_changed: false,
         invulnerable: None,
         invulnerable_changed: false,
         remote_effects: None,
@@ -156,14 +214,19 @@ pub(super) const fn card_of(
         skinned_changed: false,
         blocking: false,
         blocking_changed: false,
-        guard: None,
+        row: CardVitals {
+            health_tick_rate: 0.0,
+            stamina: None,
+        },
         guard_segments: None,
         guard_segments_changed: false,
         affiliations: None,
-        asset: None,
+        rotation: None,
+        asset: state.asset,
         server_ms: 0,
         look_target: None,
         look_target_changed: false,
+        step_copy: None,
     }
 }
 
@@ -212,9 +275,14 @@ impl EntityKind {
         }
     }
 
-    /// A mob without a prefab in the table: its card carries a unique asset id derived from
-    /// `entity` (local-player-check note), which the client cannot find, so it shows nothing; an
-    /// all-zero id is not used, so the client's offline cache does not share one key across mobs.
+    /// A mob without a look: its card carries a unique asset id derived from `entity`
+    /// (local-player-check note), which the client cannot find, so it shows nothing; an all-zero
+    /// id is not used, so the client's offline cache does not share one key across mobs. Every
+    /// level spawn has a look (`every_spawn_kind_has_a_look`); a GM spawn names a vitals row
+    /// alone. Observed (data, build 25810808): 4,286 rows of the vitals tables have no look:
+    /// 4,243 that no slice of the paks names in a `CreatureVitals` component, 23 objects that show
+    /// only on their own slice, and 20 whose slices hold no ALC or position component (spell
+    /// and weapon slices such as `ice_pylon`), so no card comes from them.
     pub(super) fn mob(entity: u64) -> Self {
         Self {
             asset: AssetId {
@@ -295,13 +363,11 @@ pub(super) fn entity_group(
     })
 }
 
-/// The first state of an entity at a place: [`AlcState::spawn`] for the client's own player,
-/// [`AlcState::remote_spawn`] for an entity it only sees.
-type FirstState = fn(CardPlace, AlcStamp) -> Result<AlcState, MessageError>;
-
 /// Makes the position of `group` (its last member) the full first state at `position` that
-/// `first` builds: a client places a new entity only from such a state; from a lone `pos10` it
-/// stays at the grid origin (own-player-position note).
+/// `first` builds ([`AlcState::spawn`] for the client's own player, [`AlcState::remote_spawn`]
+/// for an entity it only sees): a client places a new entity only
+/// from such a state; from a lone `pos10` it stays at the grid origin (own-player-position
+/// note).
 ///
 /// # Errors
 ///
@@ -310,7 +376,7 @@ fn full_first_position(
     group: &mut BundleGroup,
     position: Position,
     stamp: AlcStamp,
-    first: FirstState,
+    first: impl FnOnce(CardPlace, AlcStamp) -> Result<AlcState, MessageError>,
 ) -> Result<(), MessageError> {
     if let Some(pos) = InputPosition::from_metres(position.x, position.y, position.z)
         && let Some(alc) = group.members.last_mut()
@@ -348,8 +414,8 @@ pub(super) fn remote_group(
             AlcState::remote_spawn(
                 place,
                 stamp,
-                SPAWN_MOVEMENT,
-                AlcPosture::Stand,
+                (SPAWN_MOVEMENT, AlcPosture::Stand),
+                FirstTurn::SPAWN,
                 RemoteMoveFlags::default(),
             )
         })?;
@@ -361,7 +427,7 @@ pub(super) fn remote_group(
 /// own. **Observed** (`opr_match_4`, team 0's bear on circle A_2, its card at unix
 /// 1782163744.356 s, the summon's first sighting at 724.6 s; findings
 /// `2026-11-13-outpost-rush-summons.md`): component 7 list version 2 `(1,4),(0,0)`; the prefabs'
-/// recorded team 1 list is `(0,4),(1,0)`. The players hold their own team first
+/// own team 1 list is `(0,4),(1,0)`. The players hold their own team first
 /// ([`super::game_mode_entity::team_affiliations`]).
 pub(super) fn summon_affiliations(team: u8) -> Vec<Affiliation> {
     let mut affiliations = super::game_mode_entity::team_affiliations(team);
@@ -369,8 +435,8 @@ pub(super) fn summon_affiliations(team: u8) -> Vec<Affiliation> {
     affiliations
 }
 
-/// Puts `affiliations` into the recorded temporary affiliation member of a summon's card
-/// `members`, keeping its list version. A prefab that records no such member gets none: the
+/// Puts `affiliations` into the temporary affiliation member of a summon's card
+/// `members`, keeping its list version. A prefab without such a member gets none: the
 /// client's prefab then has no component for it.
 fn put_summon_affiliations(members: &mut [BundleMember], affiliations: &[Affiliation]) {
     for member in members {
@@ -385,6 +451,30 @@ fn put_summon_affiliations(members: &mut [BundleMember], affiliations: &[Affilia
             }));
         }
     }
+}
+
+/// the movement state that goes with a card of the body whose state at rest is `rest`, as it is at
+/// `at` in `frame`; `None` for a place that no state holds
+pub(super) fn carded_alc(
+    rest: &AlcState,
+    at: Position,
+    frame: &MobFrame,
+) -> Result<Option<AlcState>, MessageError> {
+    let Some(at) = InputPosition::from_metres(at.x, at.y, at.z) else {
+        return Ok(None);
+    };
+    // A fresh spawn's card carries no state: its first state follows.
+    if frame.fresh {
+        return Ok(rest.mob_spawn_card(at, frame.facing));
+    }
+    let anchor = frame.anchor;
+    rest.mob_first(
+        frame.stamp,
+        CardPlace { anchor, at },
+        frame.facing,
+        frame.animation.as_ref(),
+        frame.fighting,
+    )
 }
 
 /// The group of the mob of `card` in slot `interest`. With its prefab `look`, a carded group
@@ -429,8 +519,8 @@ pub(super) fn mob_group(
         return Ok(None);
     };
     let position = if let PrefabPlace::Position(component) = look.place {
-        // A mob that stands sends its place with its card only, with its retail rotation and
-        // scale (the totems of `0716_0101_malevolentofferings`).
+        // A mob that stands sends its place with its card only (the totems of
+        // `0716_0101_malevolentofferings`).
         carded.then(|| BundleMember {
             component,
             state: MemberState::Position(PositionInTheWorldReplicatedState {
@@ -439,7 +529,8 @@ pub(super) fn mob_group(
                     card.position.y,
                     card.position.z,
                 ),
-                ..look.position.unwrap_or_default()
+                rotation: card.rotation.map(Rotation::of_quaternion),
+                ..PositionInTheWorldReplicatedState::default()
             }),
         })
     } else {
@@ -447,40 +538,17 @@ pub(super) fn mob_group(
             None => Some(plain),
             Some(frame) => {
                 let alc = if carded {
-                    let pos = InputPosition::from_metres(
-                        card.position.x,
-                        card.position.y,
-                        card.position.z,
-                    );
-                    match (&look.alc, pos) {
-                        // A fresh spawn's card carries no state: its first state follows.
-                        (Some(first), Some(at)) if frame.fresh => first.mob_spawn_card(at),
-                        (Some(first), Some(at)) => first.mob_first(
-                            frame.stamp,
-                            CardPlace {
-                                anchor: frame.anchor,
-                                at,
-                            },
-                            frame.facing,
-                            frame.animation.as_ref(),
-                        )?,
-                        _ => None,
+                    match &look.alc {
+                        Some(rest) => carded_alc(rest, card.position, frame)?,
+                        None => None,
                     }
                     .map(|card_alc| match card.guard_segments {
                         Some(segments) => card_alc.with_stamina_segments(segments),
                         None => card_alc,
                     })
                 } else {
-                    // A changed guard goes with the mob's next state (Observed: retail sent child 44
-                    // in the states after each blocked hit and each regen step).
-                    frame
-                        .step
-                        .map(|step| MobStep {
-                            stamina_segments: card
-                                .guard_segments
-                                .filter(|_| card.guard_segments_changed),
-                            ..step
-                        })
+                    card.new_step()
+                        .or(card.step_copy)
                         .as_ref()
                         .map(AlcState::mob_step)
                         .transpose()?
@@ -496,54 +564,60 @@ pub(super) fn mob_group(
         }
     };
     let mob = card.state;
-    let dead = mob.health == 0;
+    let dead = mob.health == 0 && !card.at_door;
     let vitals = if carded {
         group.members.extend(look.first.iter().cloned());
         if let Some(affiliations) = &card.affiliations {
             put_summon_affiliations(&mut group.members, affiliations);
         }
-        let mut vitals = match &look.vitals {
-            Some(recorded) => recorded.creature_as_recorded(
-                mob.health,
-                mob.max_health,
-                mob.vitals_id,
-                mob.category_id,
-                mob.level,
+        Some(first_vitals(
+            with_most_health(
+                VitalsState::creature(
+                    mob.health,
+                    mob.max_health,
+                    mob.vitals_id,
+                    mob.category_id,
+                    mob.level,
+                ),
+                &mob,
+                look,
             ),
-            None => VitalsState::creature(
-                mob.health,
-                mob.max_health,
-                mob.vitals_id,
-                mob.category_id,
-                mob.level,
-            ),
-        };
-        if let Some(slot) = vitals.slot_0.as_mut() {
-            slot.vitals_data = Some(VitalsData::creature_first(mob.health, card.server_ms));
-        }
-        // A recorded retail state holds its own stamina; a mob without one shows its guard's
-        // (later vitals carry no stamina; the ALC states carry the guard's segments:
-        // [`VitalsState::with_stamina`]).
-        let unrecorded = vitals
-            .slot_0
-            .as_ref()
-            .is_none_or(|slot| slot.stamina_max.is_none());
-        match card.guard.filter(|_| unrecorded) {
-            Some(guard) => Some(vitals.with_stamina(
-                guard.row_stamina_initial,
-                guard.row_stamina_max,
-                guard.tick_rate,
-            )),
-            None => Some(vitals),
-        }
+            if card.at_door {
+                VitalsData::CREATURE_AT_DOOR
+            } else {
+                VitalsData::creature_first(mob.health, card.server_ms)
+            },
+            card.row,
+        ))
     } else {
         // Retail sends the health once after each change (a vitals delta after each hit), with
         // its change flags at the first damage.
-        card.health_changed.then(|| {
-            if card.first_damage {
-                VitalsState::creature_first_damage(mob.health)
+        let told =
+            card.health_changed || card.health_multiplier_changed || card.door_step.is_some();
+        told.then(|| {
+            let health = card.health_changed.then_some(mob.health);
+            let change = match card.door_step {
+                Some(DoorStep::Reached) => {
+                    VitalsState::creature_life(health, VitalsData::CREATURE_AT_DOOR)
+                }
+                Some(DoorStep::StoodUp) => {
+                    VitalsState::creature_life(health, VitalsData::alive_since(card.server_ms))
+                }
+                Some(DoorStep::Died(door_ms)) => {
+                    let dead = VitalsData::creature_dead_after_door(door_ms);
+                    VitalsState::creature_life(health, dead)
+                }
+                // its new most health alone: it lies there still
+                None if card.at_door => {
+                    VitalsState::creature_life(Some(mob.health), VitalsData::CREATURE_AT_DOOR)
+                }
+                None if card.first_damage => VitalsState::creature_first_damage(mob.health),
+                None => VitalsState::creature_health(mob.health),
+            };
+            if card.health_multiplier_changed {
+                with_most_health(change, &mob, look)
             } else {
-                VitalsState::creature_health(mob.health)
+                change
             }
         })
     };
@@ -572,16 +646,12 @@ pub(super) fn mob_group(
             },
         });
     }
-    // The status effects others see go with the card (after the prefab's empty map) and after
-    // each change, on the component of the prefab's status effects state (status effects note:
-    // retail mob component 8).
-    let effects_component = look
-        .first
-        .iter()
-        .find(|member| member.state.type_index() == STATUS_EFFECTS_TYPE_INDEX)
-        .map(|member| member.component);
+    group.members.extend(card.beams.member(look, carded)?);
+    group.members.extend(card.links.member(look, carded)?);
+    // The status effects others see go with the card and after each change, on the component of
+    // the prefab's status effects state (status effects note: retail mob component 8).
     if let (Some((version, entries)), Some(component)) =
-        (card.remote_effects.as_ref(), effects_component)
+        (card.remote_effects.as_ref(), look.effects_component)
         && (carded || card.remote_effects_changed)
     {
         group.members.push(BundleMember {
@@ -592,22 +662,50 @@ pub(super) fn mob_group(
             }),
         });
     }
+    // What its effects make of its max health goes with the card and after each change
+    // (Observed: the eaten bag, 12,500 with the health 11,664.1 and `maxHealth` 12,223, then
+    // 10,000 with 9,778).
+    if let (Some((version, multiplier)), Some(component)) =
+        (card.health_multiplier, look.stats_component)
+        && (carded || card.health_multiplier_changed)
+    {
+        group.members.push(BundleMember {
+            component,
+            state: MemberState::StatMultiplierTable(StatMultiplierTableState::remote_max_health(
+                version, multiplier,
+            )),
+        });
+    }
+    let pull = card.pull.filter(|_| carded || card.pull_changed);
+    let emptied = pull.is_some_and(|(_, pull)| pull == Pull::Done);
     // A skinned corpse's gatherable controller is depleted, on the prefab's controller component
-    // (gather note: retail boar c6:12 `01 01 08` at the skinning's end).
+    // (gather note: retail boar c6:12 `01 01 08` at the skinning's end). so is that of a creature
+    // that was gathered while it stood, with its interact (retail, Isabella, 5 of 5 fights:
+    // c5:12 `01 01 08` and c29:2930 `01 03 00000000 00`)
     let controller = look
         .first
         .iter()
         .find(|member| member.state.type_index() == GATHERABLE_CONTROLLER_TYPE_INDEX)
         .map(|member| member.component);
     if let Some(component) = controller
-        && card.skinned
-        && (carded || card.skinned_changed)
+        && (emptied || (card.skinned && (carded || card.skinned_changed)))
     {
         group.members.push(BundleMember {
             component,
             state: MemberState::GatherableController(GatherableControllerState {
                 gatherable_state: Some(DEPLETED_GATHERABLE),
             }),
+        });
+    }
+    if let Some((component, pull)) = pull {
+        let state = match pull {
+            Pull::Runs => GATHERING_INTERACT,
+            Pull::Stopped => STOPPED_INTERACT,
+            Pull::Done => GATHERED_INTERACT,
+        };
+        group.members.push(BundleMember {
+            component,
+            state: MemberState::Interact(state),
         });
     }
     // A raised block goes with the card and each rise and fall after it, on the prefab's damage
@@ -631,17 +729,18 @@ pub(super) fn mob_group(
     }
     // The look target goes with the card and after each new target, as on retail (right after
     // each first 2415; never cleared at a 3916).
-    if let Some(target) = card.look_target
+    if let (Some(target), Some(component)) = (card.look_target, look.look_component)
         && (carded || card.look_target_changed)
     {
         group.members.push(BundleMember {
-            component: LOOK_TARGETING_COMPONENT,
+            component,
             state: MemberState::LookTargeting(LookTargetingState {
                 target: Some(target),
             }),
         });
     }
-    if dead && (carded || card.health_changed) {
+    let died = card.health_changed || matches!(card.door_step, Some(DoorStep::Died(_)));
+    if dead && (carded || died) {
         group.members.extend(look.death.iter().cloned());
     }
     // A fresh spawn draws its weapon with its first states (retail sailor 1: its paperdoll
@@ -652,6 +751,17 @@ pub(super) fn mob_group(
     // The position stays the last member.
     group.members.extend(position);
     Ok((!group.members.is_empty()).then_some(group))
+}
+
+/// The vitals state `vitals` of `mob` with its max health. The client multiplies `healthMax` by
+/// the stat multipliers (Inferred); without their component in `look` it gets the whole one.
+fn with_most_health(vitals: VitalsState, mob: &MobGhost, look: &MobLook) -> VitalsState {
+    let most = mob.most_health();
+    if look.stats_component.is_some() {
+        vitals.with_effects_max(most)
+    } else {
+        vitals.with_health_max(most)
+    }
 }
 
 /// The vitals state `vitals` of a mob's group with its invulnerability: a card of an
@@ -692,6 +802,36 @@ pub(super) fn log_mob_group(mob: u64, carded: bool, group: &BundleGroup) {
         carded,
         members = members_hex(group),
         "mob group"
+    );
+}
+
+/// Whether `group` carries a vitals state: a mob's card, or its health after a change
+/// ([`mob_group`]).
+fn carries_vitals(group: &BundleGroup) -> bool {
+    group
+        .members
+        .iter()
+        .any(|member| matches!(member.state, MemberState::Vitals(_)))
+}
+
+/// Logs at debug level the health that the group of the mob of `card` carries to player
+/// `viewer`, once per send (the card, then each change). A live run then sets each value the
+/// client took (the client trace's `VITALS` lines) against what the server sent: on the game VM
+/// (2026-12-11, a guarding pistoleer) the client's bar stopped after the mob's first block while
+/// the server's health went on down, and the log held no health send to compare.
+pub(super) fn log_mob_health(viewer: u64, card: &MobCard, carded: bool, group: &BundleGroup) {
+    if !carries_vitals(group) {
+        return;
+    }
+    tracing::debug!(
+        player = viewer,
+        mob = card.entity,
+        health = card.state.health,
+        max_health = card.state.most_health(),
+        carded,
+        first_damage = card.first_damage,
+        blocking = card.blocking,
+        "mob health sent"
     );
 }
 
@@ -741,10 +881,9 @@ fn members_hex(group: &BundleGroup) -> String {
     members.join(" ")
 }
 
-/// Milliseconds per own state number of a client that does not number its input records (the
-/// test client, the load-test bots): one per 33 ms, retail's pace (live capture 117010 to 117112
-/// ms).
-const OWN_STATE_MS: u64 = 33;
+/// Milliseconds per own state number of a client that has numbered no input record yet: one per
+/// 33 ms, retail's pace (live capture 117010 to 117112 ms).
+pub(super) const OWN_STATE_MS: u64 = 33;
 
 /// A move of the client's own player by the server (retail moves the player into the water so):
 /// the number and time of the state and the new teleport number.
@@ -772,19 +911,26 @@ const NO_CLOCK_STAMP: AlcStamp = AlcStamp {
     offset_ms: SPAWN_STATE_MS,
 };
 
-/// How far the own state numbers run ahead of the client's input counter, records (our choice:
-/// the middle of the 110 to 148 records our clock-numbered states ran ahead in run 12). Retail
-/// numbers each own state with the client's newest record, and its client corrects its own
-/// player to an own place so numbered and runs its newer records again from there: every gap
-/// between the server's movement and the client's own shows as a jump. Numbered with the
-/// counter (`f7c2ad6`), ours rubber banded (live 2026-09-24 and 26); numbered ahead, before
-/// `f7c2ad6` (live 2026-09-18) and with this lead (live 2026-09-26), the client moved freely. The
-/// slayer starts take the same numbers.
-pub(super) const OWN_STATE_LEAD: u16 = 128;
+/// How far the own state numbers run ahead of the client's input counter, records (our choice: the middle of the 110 to 148 records our
+/// clock-numbered states ran ahead in run 12). Retail numbers each own state with the client's
+/// newest record, and its client corrects its own player to an own place so numbered and runs
+/// its newer records again from there: every gap between the server's movement and the client's
+/// own shows as a jump. Numbered with the counter (`f7c2ad6`), ours rubber banded (live
+/// 2026-09-24 and 26, when the camera gave the body); numbered ahead, before `f7c2ad6` (live
+/// 2026-09-18) and with this lead (live 2026-09-26), the client moved freely: a client so
+/// numbered never takes the server's place. The slayer starts take the same numbers.
+pub const OWN_STATE_LEAD_FREE: u16 = 128;
+/// The lead of retail: none. The client then corrects its own player to the server's place
+/// (the rollback of a server that alone places the body). Live 2026-12-01 12:10 to 12:25 UTC
+/// with [`OWN_STATE_LEAD_FREE`] and the body not from the camera: the client stood up to 11 m
+/// from the server's body, and its swings missed the mobs it stood at.
+pub const OWN_STATE_LEAD_RETAIL: u16 = 0;
 
-/// The own state number of the client's input record `counter` ([`OWN_STATE_LEAD`]).
-pub(super) const fn own_state_counter(counter: u16) -> u16 {
-    counter.wrapping_add(OWN_STATE_LEAD)
+/// The own state number of the client's input record `counter` in a world whose own state
+/// numbers run `lead` records ahead of the input counter
+/// ([`super::WorldSettings::own_state_lead`]).
+pub(super) const fn own_state_counter(lead: u16, counter: u16) -> u16 {
+    counter.wrapping_add(lead)
 }
 
 /// The number of a player's ALC states while its client numbers its input records: the counter
@@ -881,11 +1027,14 @@ impl OwnClock {
 /// it got. Retail own states (movement study 2026-09-20, clean walking and running captures):
 /// every state of a moving own player carries its place, an offset from the own `pos10` while it
 /// is within reach and a new `pos10` when it is not; the state after a new `pos10` carries it again
-/// with the offset from it; the states of a player that does not move carry no place.
+/// with the offset from it; the states of a player that does not move carry no place. A state
+/// with a new half range starts a new `pos10`, and each state that carries the half range carries
+/// the `pos10` too (Observed, 10 retail changes of child 53, each at zero offset, 9 with a new
+/// `pos10`): such a state is read alike whether or not the client got the one before.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct OwnPlaces {
-    /// The own `pos10` the client has.
-    anchor: Option<InputPosition>,
+    /// The own `pos10` and half range the client has.
+    anchor: Option<Anchor>,
     /// The offset from `anchor` of the last place the client got.
     sent: Option<[u8; POS3_LEN]>,
     /// The last place was a new `pos10`: the next one carries it again.
@@ -893,35 +1042,55 @@ pub(super) struct OwnPlaces {
 }
 
 impl OwnPlaces {
-    /// The place `at` for the next own state; `None` when the client has that place already.
-    pub(super) fn next(&mut self, at: InputPosition) -> Option<StepPlace> {
-        match StepPlace::of(self.anchor, at) {
-            StepPlace::Offset(offset) if self.sent == Some(offset) => None,
-            StepPlace::Offset(offset) => {
-                self.sent = Some(offset);
-                Some(match self.anchor.filter(|_| self.anchor_again) {
-                    Some(anchor) => {
-                        self.anchor_again = false;
-                        StepPlace::AnchorAgain { anchor, offset }
-                    }
-                    None => StepPlace::Offset(offset),
-                })
-            }
-            place => {
-                if let StepPlace::Anchor(new) = place {
-                    self.placed(new);
-                    self.anchor_again = true;
-                }
-                Some(place)
-            }
+    /// The place `xyz` for the next own state, which carries `half_range` when it goes; `None`
+    /// when the client has that place already.
+    pub(super) fn next(&mut self, xyz: [f32; 3], half_range: Option<f32>) -> Option<StepPlace> {
+        let [x, y, z] = xyz;
+        if !z.is_finite() {
+            return None;
         }
+        // Keep the absolute height limits even when we can send an offset.
+        let z = z.clamp(nw_messages::INPUT_Z_MIN, nw_messages::INPUT_Z_MAX);
+        let Some((anchor, offset)) = self
+            .anchor
+            .filter(|a| half_range.is_none_or(|new| new == a.half_range))
+            .and_then(|a| Some((a, offset_from_metres(a, [x, y, z])?)))
+        else {
+            let pos10 = InputPosition::from_metres(x, y, z)?;
+            let kept = self.anchor.map(|a| a.half_range);
+            self.placed(Anchor {
+                pos10,
+                half_range: half_range.or(kept).unwrap_or(NORMAL_QUANTIZATION),
+            });
+            self.anchor_again = true;
+            return Some(StepPlace::Anchor(pos10));
+        };
+        if half_range.is_none() && self.sent == Some(offset) {
+            return None;
+        }
+        self.sent = Some(offset);
+        Some(
+            if std::mem::take(&mut self.anchor_again) || half_range.is_some() {
+                StepPlace::AnchorAgain {
+                    anchor: anchor.pos10,
+                    offset,
+                }
+            } else {
+                StepPlace::Offset(offset)
+            },
+        )
     }
 
-    /// The client took `pos10` as its place (a new anchor, a spawn, a server move).
-    pub(super) fn placed(&mut self, pos10: InputPosition) {
-        self.anchor = Some(pos10);
-        self.sent = offset_from(pos10, pos10);
+    /// The client took `anchor` as its place (a new anchor, a spawn, a server move).
+    pub(super) fn placed(&mut self, anchor: Anchor) {
+        self.anchor = Some(anchor);
+        self.sent = offset_from(anchor, anchor.pos10);
         self.anchor_again = false;
+    }
+
+    /// The last place the client got, m.
+    fn held(&self) -> Option<[f32; 3]> {
+        Some(self.anchor?.moved(self.sent?))
     }
 }
 
@@ -933,27 +1102,35 @@ pub(super) struct OwnTick {
     /// Send the place when the client does not have it yet (not while the server refuses the
     /// player's moves: that place is behind the client).
     pub(super) with_position: bool,
-    /// Send the movement flags without the throttle bit (the first state after the spawn).
-    pub(super) clear_throttle: bool,
+    /// The movement flags to send (`dataBits`): the input throttle bit when it changes or goes
+    /// again ([`super::input_throttle::OwnThrottle`]), and the floor bit when it changes and in
+    /// its echoes ([`super::own_floor::OwnFloorBit`]).
+    pub(super) data_bits: Option<u8>,
     /// The slayer state and sequence time that go with this state ([`super::slayer`]).
     pub(super) slayer: SlayerDue,
-    /// The facing and look direction of the client's newest input, when they changed since the
-    /// last own state (retail sends them back in the own state; lock-on note).
-    pub(super) view: Option<LookDir>,
+    /// The body's facing and the look direction of the client's newest input, each when it
+    /// changed since the last own state (retail sends them back in the own state; lock-on note).
+    pub(super) turn: OwnTurn,
     /// The `distGround` and `waterDepth` bytes of the ground and water under the player, each
     /// when it changed since its client got it ([`nw_sim_core::Footing::change_since`]).
     pub(super) footing: (Option<u8>, Option<u8>),
-    /// The body yaw (own `rotation`), when it changed since the last own state.
-    pub(super) facing: Option<f32>,
+    /// The state children that go only when they change that this state carries
+    /// ([`super::replica::ExtrasEcho`]).
+    pub(super) extras: PlayerExtras,
 }
 
 impl OwnTeleport {
-    /// The `count`-th server move on the own clock `clock`, with the teleport number on from the
-    /// first state's 1.
-    pub(super) fn of(count: u8, clock: OwnClock, facing: Option<f32>, step: TeleportStep) -> Self {
+    /// The `count`-th server move on the own clock `clock` after `migrations` sim changes
+    /// ([`teleport_and_migration_id`]).
+    pub(super) fn of(
+        (count, migrations): (u8, u8),
+        clock: OwnClock,
+        facing: Option<f32>,
+        step: TeleportStep,
+    ) -> Self {
         Self {
             stamp: clock.stamp(),
-            number: SPAWN_TELEPORT.wrapping_add(count),
+            number: teleport_and_migration_id(count, migrations),
             facing,
             step,
         }
@@ -961,13 +1138,24 @@ impl OwnTeleport {
 }
 
 /// Which card goes with the client's own player in one bundle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum OwnCard {
     /// No card: only the position.
     Without,
     /// The first card, with the full first state that sets the client's start position
     /// ([`AlcState::spawn`]).
-    Spawn,
+    Spawn(FirstTurn),
+    /// The first card of this sim for a player its client has in the world already (a take at
+    /// a border): the state of a sim change, on the own clock of the sim before
+    /// ([`AlcState::migration`]).
+    Migrated(OwnMigration),
+}
+
+impl OwnCard {
+    /// Whether the card goes: a first state, not only the position.
+    pub(super) const fn carded(self) -> bool {
+        !matches!(self, Self::Without)
+    }
 }
 
 /// The group of the client's own player with its `states`; `None` for a position that is not
@@ -999,46 +1187,45 @@ pub(super) fn own_group(
     ) else {
         return Ok(None);
     };
-    if card == OwnCard::Spawn {
-        full_first_position(&mut group, position, tick.clock.stamp(), AlcState::spawn)?;
+    if let OwnCard::Spawn(turn) = card {
+        full_first_position(&mut group, position, tick.clock.stamp(), |place, stamp| {
+            AlcState::spawn(place, stamp, turn)
+        })?;
+    } else if let (OwnCard::Migrated(migration), Some(pos), Some(alc)) = (
+        card,
+        InputPosition::from_metres(position.x, position.y, position.z),
+        group.members.last_mut(),
+    ) {
+        alc.state = MemberState::Alc(AlcState::migration(tick.clock.stamp(), pos, migration));
     } else if let (Some(teleport), Some(pos), Some(alc)) = (
         teleport,
         InputPosition::from_metres(position.x, position.y, position.z),
         group.members.last_mut(),
     ) {
-        alc.state = MemberState::Alc(AlcState::teleport(
-            teleport.stamp,
-            pos,
-            teleport.facing,
-            teleport.number,
-            teleport.step,
-            tick.slayer.time,
-        ));
-    } else if let Some(alc) = group.members.last_mut() {
-        let place = InputPosition::from_metres(position.x, position.y, position.z)
-            .filter(|_| tick.with_position)
-            .and_then(|at| places.next(at));
-        let (ground_distance, water_depth) = tick.footing;
+        // the tick takes the slayer change, so a move must send it or it never goes
+        // (live 2026-12-28 04:29:42, the travel kneel stayed on the client for 5 s)
         alc.state = MemberState::Alc(
-            AlcState::own_step(
-                tick.clock.stamp(),
-                place,
-                tick.clear_throttle.then_some(DATA_BITS_ACTIVE),
-                tick.clock.anchored(),
-                tick.slayer.state,
-                tick.view,
+            AlcState::teleport(
+                teleport.stamp,
+                pos,
+                teleport.facing,
+                teleport.number,
+                teleport.step,
                 tick.slayer.time,
-            )?
-            .with_rotation(tick.facing)?
+            )
+            .with_slayer_state(tick.slayer.state)?
             .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
-            .with_footing(ground_distance, water_depth),
+            .with_upper_times(tick.slayer.upper_times)?,
         );
+    } else if let Some(alc) = group.members.last_mut() {
+        alc.state = own_step_state(position, tick, places)?;
     }
     if let Some(MemberState::Alc(alc)) = group.members.last().map(|alc| &alc.state)
-        && let Some(pos10) = alc.pos10
-        && (card == OwnCard::Spawn || teleport.is_some())
+        && alc.pos10.is_some()
+        && (card.carded() || teleport.is_some())
+        && let Some(anchor) = alc.anchor(places.anchor)
     {
-        places.placed(pos10);
+        places.placed(anchor);
     }
     // Without the card, the changes (achievements, objectives, experience, gear, health) still
     // go out, before the position.
@@ -1050,6 +1237,61 @@ pub(super) fn own_group(
             .splice(before_position..before_position, changes);
     }
     Ok(Some(group))
+}
+
+/// The state `tick` of the client's own player at `position`, which neither spawns nor moves it.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the state cannot be encoded.
+fn own_step_state(
+    position: Position,
+    tick: OwnTick,
+    places: &mut OwnPlaces,
+) -> Result<MemberState, MessageError> {
+    let half_range = tick.extras.quantization;
+    let xyz = if tick.with_position {
+        Some([position.x, position.y, position.z])
+    } else {
+        // a half range alone would move the place the client has
+        half_range.and_then(|_| places.held())
+    };
+    let place = xyz.and_then(|xyz| places.next(xyz, half_range));
+    let (ground_distance, water_depth) = tick.footing;
+    Ok(MemberState::Alc(
+        AlcState::own_step(
+            tick.clock.stamp(),
+            place,
+            tick.data_bits,
+            tick.clock.anchored(),
+            tick.slayer.state,
+            tick.turn,
+            tick.slayer.time,
+        )?
+        .with_upper_slots(tick.slayer.slots.unwrap_or_default())?
+        .with_upper_times(tick.slayer.upper_times)?
+        .with_extras(tick.extras)?
+        .with_footing(ground_distance, water_depth),
+    ))
+}
+
+/// The group of the client's own player with only its state `tick` at `position`.
+///
+/// # Errors
+///
+/// Returns [`MessageError`] when the state cannot be encoded.
+pub(super) fn own_step_group(
+    position: Position,
+    tick: OwnTick,
+    places: &mut OwnPlaces,
+) -> Result<BundleGroup, MessageError> {
+    Ok(BundleGroup {
+        interest: u64::from(LOCAL_PLAYER_INTEREST),
+        members: vec![BundleMember {
+            component: PLAYER_ALC_COMPONENT,
+            state: own_step_state(position, tick, places)?,
+        }],
+    })
 }
 
 /// The bundle envelopes of `groups`, in order, split by bytes, with the pending stops of `slots`
@@ -1099,9 +1341,13 @@ fn group_bytes(group: &BundleGroup) -> Result<usize, MessageError> {
 
 #[cfg(test)]
 mod tests {
+    use nw_content::combat::CardStamina;
+    use nw_messages::stat_multipliers::PLAIN_STAT_MULTIPLIER;
+    use nw_messages::vitals::NO_CATEGORY_ID;
     use nw_messages::{
-        EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT, PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD,
-        PlayerLook, SlotRead, TemporaryAffiliationState,
+        ENCUMBERED_QUANTIZATION, EntitySlots, GDE_ID_LEN, LOGIN_CLIENT_CONTEXT,
+        PLAYER_COMPONENT_TYPE_INDEX, POS_REL_CHILD, PlayerLook, SPAWN_TELEPORT, SlayerState,
+        SlotRead, TemporaryAffiliationState,
     };
     use nw_reflect::Envelope;
     use uuid::Uuid;
@@ -1211,7 +1457,7 @@ mod tests {
             OWN,
             own_states(),
             at(),
-            OwnCard::Spawn,
+            OwnCard::Spawn(FirstTurn::SPAWN),
             None,
             STILL,
             &mut places,
@@ -1251,7 +1497,8 @@ mod tests {
         };
         assert_eq!(alc.pos10, InputPosition::from_metres(10.0, 20.0, 30.0));
         assert_eq!(
-            places.anchor, alc.pos10,
+            places.anchor,
+            alc.pos10.map(Anchor::normal),
             "the spawn's pos10 is the own anchor"
         );
         let later = own_group(
@@ -1278,7 +1525,7 @@ mod tests {
                 .any(|(child, _)| *child == POS_REL_CHILD),
             "the client has the place already: none goes"
         );
-        assert_eq!(places.anchor, alc.pos10);
+        assert_eq!(places.anchor, alc.pos10.map(Anchor::normal));
         let payload = BundlePayload {
             groups: vec![group.clone()],
         };
@@ -1287,18 +1534,64 @@ mod tests {
     }
 
     #[test]
+    fn own_offset_uses_the_physics_height_before_pos10_rounding() {
+        let anchor = InputPosition::from_metres(9584.184, 2293.7722, 42.867596).unwrap();
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor::normal(anchor));
+        let at = [anchor.x + 0.25, anchor.y, anchor.z() - 0.007];
+        // A second pos10 round would lose this negative residual.
+        assert_eq!(
+            InputPosition::from_metres(at[0], at[1], at[2])
+                .unwrap()
+                .z_raw,
+            anchor.z_raw
+        );
+        let Some(StepPlace::Offset(offset)) = places.next(at, None) else {
+            panic!("relative place")
+        };
+        assert_eq!(offset[2], 127);
+        let [dx, dy, dz] = nw_messages::relative_metres(offset, NORMAL_QUANTIZATION);
+        assert!((anchor.x + dx - at[0]).abs() < 0.008);
+        assert!(dy.abs() < 0.008);
+        assert!((anchor.z() + dz - at[2]).abs() < 0.001);
+        assert_eq!(places.next(at, None), None);
+        assert_eq!(
+            places.next([anchor.x, anchor.y, anchor.z()], None),
+            Some(StepPlace::Offset([255; 3]))
+        );
+        assert_eq!(
+            places.next([anchor.x, anchor.y, anchor.z() - 0.007], None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_clamped_height_does_not_trigger_idle_corrections() {
+        for z in [
+            nw_messages::INPUT_Z_MIN - 1.0,
+            nw_messages::INPUT_Z_MAX + 1.0,
+        ] {
+            let mut places = OwnPlaces::default();
+            let at = [0.0, 0.0, z];
+            assert!(matches!(places.next(at, None), Some(StepPlace::Anchor(_))));
+            assert_eq!(places.next(at, None), None);
+            let before = places;
+            assert_eq!(places.next([1.0, 0.0, f32::INFINITY], None), None);
+            assert_eq!(places, before);
+        }
+    }
+
+    #[test]
     fn a_moving_own_player_gets_its_place_in_every_state_as_retail() {
         // Retail clean walking capture: a new place in every state of the walk, offsets from the
-        // own pos10 while within its 1.99 m reach; a new pos10 at zero offset when out of it
+        // own pos10 while within its 2 m reach; a new pos10 at zero offset when out of it
         // (state 61), the same pos10 again with the next offset (state 62), then offsets.
         let start = InputPosition::from_metres(4232.0, 9452.5, 342.6).expect("finite");
-        let east = |metres: f32| {
-            InputPosition::from_metres(start.x + metres, start.y, start.z()).expect("finite")
-        };
+        let east = |metres: f32| [start.x + metres, start.y, start.z()];
         let mut places = OwnPlaces::default();
-        places.placed(start);
+        places.placed(Anchor::normal(start));
         assert_eq!(
-            places.next(start),
+            places.next(east(0.0), None),
             None,
             "standing: the client has its place"
         );
@@ -1306,20 +1599,107 @@ mod tests {
         const STEP_M: f32 = 0.183;
         let mut kinds = Vec::new();
         for state in 1..=14_u8 {
-            let place = places.next(east(f32::from(state) * STEP_M)).expect("moved");
+            let place = places
+                .next(east(f32::from(state) * STEP_M), None)
+                .expect("moved");
             kinds.push(match place {
                 StepPlace::Offset(_) => 'o',
                 StepPlace::Anchor(_) => 'A',
                 StepPlace::AnchorAgain { anchor, .. } => {
-                    assert_eq!(Some(anchor), places.anchor, "the same pos10 again");
+                    assert_eq!(
+                        Some(anchor),
+                        places.anchor.map(|kept| kept.pos10),
+                        "the same pos10 again"
+                    );
                     'a'
                 }
             });
         }
-        // 1.99 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
+        // 2 m reach / 0.183 m: the 11th state is out of reach of the spawn's pos10.
         assert_eq!(kinds.iter().collect::<String>(), "ooooooooooAaoo");
         let last = east(14.0 * STEP_M);
-        assert_eq!(places.next(last), None, "stopped: no place");
+        assert_eq!(places.next(last, None), None, "stopped: no place");
+    }
+
+    /// the own states of a walk whose half range goes to `now` in the state `CHANGE` and the two
+    /// after it, as a client that starts from `before` reads them
+    fn a_client_follows_a_half_range_change(before: f32, now: f32, refused: bool) {
+        const STATES: u8 = 12;
+        const CHANGE: u8 = 4;
+        const STEP_M: f32 = 0.07;
+        let start = InputPosition::from_metres(4232.0, 9452.5, 342.6).expect("finite");
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor {
+            pos10: start,
+            half_range: before,
+        });
+        let mut client = places.anchor;
+        let mut client_at = start;
+        for state in 1..=STATES {
+            let place = Position {
+                x: start.x + f32::from(state) * STEP_M,
+                y: start.y,
+                z: start.z(),
+            };
+            let carries = (CHANGE..CHANGE + 3).contains(&state);
+            let tick = OwnTick {
+                with_position: !(refused && carries),
+                extras: PlayerExtras {
+                    quantization: carries.then_some(now),
+                    ..PlayerExtras::NONE
+                },
+                ..STILL
+            };
+            let held = client_at;
+            let MemberState::Alc(alc) = own_step_state(place, tick, &mut places).expect("state")
+            else {
+                panic!("an own state");
+            };
+            if carries {
+                assert!(alc.pos10.is_some(), "state {state}: the pos10 goes too");
+            }
+            if state == CHANGE {
+                assert_eq!(alc.offset(), Some([u8::MAX; POS3_LEN]), "a new anchor");
+            }
+            client_at = alc.place(client).expect("a place");
+            client = alc.anchor(client);
+            assert_eq!(client, places.anchor, "state {state}");
+            let wanted = if tick.with_position { place.x } else { held.x };
+            assert!((client_at.x - wanted).abs() < 0.01, "state {state}");
+        }
+        assert_eq!(client.map(|anchor| anchor.half_range), Some(now));
+    }
+
+    #[test]
+    fn an_encumbered_own_player_is_placed_in_its_own_half_range() {
+        for (before, now) in [
+            (NORMAL_QUANTIZATION, ENCUMBERED_QUANTIZATION),
+            (ENCUMBERED_QUANTIZATION, NORMAL_QUANTIZATION),
+        ] {
+            for refused in [false, true] {
+                a_client_follows_a_half_range_change(before, now, refused);
+            }
+        }
+    }
+
+    #[test]
+    fn a_still_own_player_gets_its_pos10_with_the_half_range() {
+        let start = InputPosition::from_metres(10.0, 20.0, 30.0).expect("finite");
+        let mut places = OwnPlaces::default();
+        places.placed(Anchor::normal(start));
+        let at = [start.x, start.y, start.z()];
+        let encumbered = Some(ENCUMBERED_QUANTIZATION);
+        assert_eq!(places.next(at, encumbered), Some(StepPlace::Anchor(start)));
+        assert_eq!(
+            places.next(at, encumbered),
+            Some(StepPlace::AnchorAgain {
+                anchor: start,
+                offset: [u8::MAX; POS3_LEN]
+            })
+        );
+        assert_eq!(places.next(at, None), None);
+        let far = [start.x + 0.3, start.y, start.z()];
+        assert!(matches!(places.next(far, None), Some(StepPlace::Anchor(_))));
     }
 
     /// The server time of the first own state (retail 845730262408 ms since 2000-01-01).
@@ -1335,20 +1715,76 @@ mod tests {
     const STILL: OwnTick = OwnTick {
         clock: SPAWN_CLOCK,
         with_position: true,
-        clear_throttle: false,
+        data_bits: None,
         slayer: SlayerDue {
             state: None,
             time: None,
             slots: None,
+            upper_times: nw_messages::UpperSequenceTimes([None; nw_messages::UPPER_SLOTS]),
         },
-        view: None,
+        turn: OwnTurn {
+            facing: None,
+            look: None,
+        },
         footing: (None, None),
-        facing: None,
+        extras: PlayerExtras::NONE,
     };
     const REFUSED: OwnTick = OwnTick {
         with_position: false,
         ..STILL
     };
+
+    /// retail `unstuck-0fc7d2f4f5c14d81`: the stand `13=1f 14=0211 15=b910` went with the move
+    #[test]
+    fn a_move_of_the_own_player_carries_its_slayer_change() {
+        const STATE_CHILD: usize = 13;
+        const STARTED_CHILD: usize = 14;
+        const SEQUENCE_CHILD: usize = 15;
+        let stand = SlayerState {
+            state: Some(0x1f),
+            started: Some(0x0211),
+            sequence: 1081,
+            second: None,
+        };
+        let moved = OwnTick {
+            slayer: SlayerDue {
+                state: Some(stand),
+                ..REFUSED.slayer
+            },
+            ..REFUSED
+        };
+        for step in [
+            TeleportStep::Place,
+            TeleportStep::Confirm,
+            TeleportStep::Hold,
+        ] {
+            let group = own_group(
+                OWN,
+                own_states(),
+                at(),
+                OwnCard::Without,
+                Some(OwnTeleport::of((1, 0), SPAWN_CLOCK, None, step)),
+                moved,
+                &mut OwnPlaces::default(),
+            )
+            .expect("encode")
+            .expect("finite");
+            let Some(MemberState::Alc(state)) = group.members.last().map(|member| &member.state)
+            else {
+                panic!("an own state");
+            };
+            let children = state.slot0_children().expect("walks");
+            let sent = |child: usize| {
+                children
+                    .iter()
+                    .find(|(number, _)| *number == child)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            assert_eq!(sent(STATE_CHILD), Some(vec![0x1f]), "{step:?}");
+            assert_eq!(sent(STARTED_CHILD), Some(vec![0x02, 0x11]), "{step:?}");
+            assert_eq!(sent(SEQUENCE_CHILD), Some(vec![0xb9, 0x10]), "{step:?}");
+        }
+    }
 
     #[test]
     fn the_own_clock_runs_on_the_server_time_and_anchors_each_minute() {
@@ -1387,8 +1823,16 @@ mod tests {
             spawn_ms: SPAWN_MS,
             number: None,
         };
-        let teleport = OwnTeleport::of(1, clock, Some(FACING), TeleportStep::Confirm);
+        /// Sim changes before the move: the high half of the number.
+        const MIGRATIONS: u8 = 2;
+        let teleport = OwnTeleport::of((1, 0), clock, Some(FACING), TeleportStep::Confirm);
         assert_eq!(teleport.number, SPAWN_TELEPORT + 1, "retail: 1, then 2");
+        let migrated = OwnTeleport::of((1, MIGRATIONS), clock, Some(FACING), TeleportStep::Confirm);
+        assert_eq!(
+            migrated.number,
+            teleport_and_migration_id(1, MIGRATIONS),
+            "a move after sim changes keeps their number"
+        );
         assert_eq!(
             teleport.stamp.id,
             SPAWN_STATE_ID + (SINCE_SPAWN_MS / OWN_STATE_MS) as u16
@@ -1444,10 +1888,18 @@ mod tests {
         };
         assert_eq!(
             refused,
-            AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-                .expect("step")
+            AlcState::own_step(
+                SPAWN_CLOCK.stamp(),
+                None,
+                None,
+                true,
+                None,
+                OwnTurn::default(),
+                None
+            )
+            .expect("step")
         );
-        let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn, REFUSED) else {
+        let MemberState::Alc(spawn) = alc_of(OwnCard::Spawn(FirstTurn::SPAWN), REFUSED) else {
             panic!("an ALC");
         };
         assert!(
@@ -1455,7 +1907,7 @@ mod tests {
             "the spawn card sets the start position"
         );
         let first = OwnTick {
-            clear_throttle: true,
+            data_bits: Some(nw_messages::DATA_BITS_ACTIVE),
             ..REFUSED
         };
         assert_eq!(
@@ -1464,10 +1916,10 @@ mod tests {
                 AlcState::own_step(
                     SPAWN_CLOCK.stamp(),
                     None,
-                    Some(DATA_BITS_ACTIVE),
+                    Some(nw_messages::DATA_BITS_ACTIVE),
                     true,
                     None,
-                    None,
+                    OwnTurn::default(),
                     None
                 )
                 .expect("step")
@@ -1494,7 +1946,7 @@ mod tests {
             group.members.last().expect("alc").state.clone()
         };
         assert_eq!(
-            alc_of(OwnCard::Spawn),
+            alc_of(OwnCard::Spawn(FirstTurn::SPAWN)),
             MemberState::Alc(
                 AlcState::spawn(
                     CardPlace {
@@ -1502,6 +1954,7 @@ mod tests {
                         at: pos,
                     },
                     SPAWN_CLOCK.stamp(),
+                    FirstTurn::SPAWN,
                 )
                 .expect("spawn"),
             ),
@@ -1514,7 +1967,7 @@ mod tests {
                 None,
                 true,
                 None,
-                None,
+                OwnTurn::default(),
                 None,
             )
             .expect("step"),
@@ -1523,14 +1976,20 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_own_state_carries_the_changed_footing_and_a_teleport_does_not() {
+    fn a_plain_own_state_carries_the_changed_footing_and_extras_and_a_teleport_does_not() {
         // The fall into the tutorial sea: `distGround` 193 and `waterDepth` 2 (retail newchar
         // 2026-09-18, run-15 movement study).
         const SWIM_FOOTING: (Option<u8>, Option<u8>) = (Some(193), Some(2));
         /// The slot byte's bit of slot 1.
         const SLOT_1_BIT: u8 = 0b10;
+        // The four layers again after a sim change ([`super::super::replica::ExtrasEcho`]).
+        let extras = PlayerExtras {
+            slayer_layers: Some(nw_messages::CARRIED_SLAYER_LAYERS),
+            ..PlayerExtras::NONE
+        };
         let swimming = OwnTick {
             footing: SWIM_FOOTING,
+            extras,
             ..REFUSED
         };
         let alc = |teleport: Option<OwnTeleport>| {
@@ -1550,13 +2009,24 @@ mod tests {
             };
             alc
         };
-        let plain = AlcState::own_step(SPAWN_CLOCK.stamp(), None, None, true, None, None, None)
-            .expect("step");
+        let plain = AlcState::own_step(
+            SPAWN_CLOCK.stamp(),
+            None,
+            None,
+            true,
+            None,
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         assert_eq!(
             alc(None),
-            plain.with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)
+            plain
+                .with_extras(extras)
+                .expect("extras")
+                .with_footing(SWIM_FOOTING.0, SWIM_FOOTING.1)
         );
-        let teleport = OwnTeleport::of(1, SPAWN_CLOCK, None, TeleportStep::Place);
+        let teleport = OwnTeleport::of((1, 0), SPAWN_CLOCK, None, TeleportStep::Place);
         let moved = alc(Some(teleport));
         assert_eq!(
             moved.bytes.first().map(|mask| mask & SLOT_1_BIT),
@@ -1590,11 +2060,9 @@ mod tests {
     /// A mob that stands (retail `Lost_Totem_60`, position state in component 3, no ALC state)
     /// sends its place in its position state with its card, and no place after it.
     #[test]
-    fn a_standing_mob_sends_its_place_in_its_position_state_with_its_card_only() {
+    fn a_standing_mob_sends_its_place_with_its_card_only_and_its_health_on_change() {
         const POSITION_COMPONENT: u64 = 3;
         const MOB: u64 = (1 << 34) + 0x7c02;
-        /// A scale of 1.5 as binary16.
-        const SCALE_BITS: u16 = 0x3e00;
         let look = MobLook {
             asset: AssetId {
                 id: [0xdf; GDE_ID_LEN],
@@ -1602,24 +2070,28 @@ mod tests {
             },
             place: PrefabPlace::Position(POSITION_COMPONENT),
             vitals_component: 1,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: Some(PositionInTheWorldReplicatedState {
-                scale: Some(nw_messages::Scale::Uniform(SCALE_BITS)),
-                ..PositionInTheWorldReplicatedState::default()
-            }),
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 60,
+            asset: None,
+            target: None,
         };
         let card = card_of(MOB, at(), state, None);
         let carded = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
@@ -1646,17 +2118,99 @@ mod tests {
             place.position,
             WorldPosition::from_metres(here.x, here.y, here.z)
         );
-        assert_eq!(
-            place.scale,
-            Some(nw_messages::Scale::Uniform(SCALE_BITS)),
-            "retail scale"
-        );
-        let later = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
+        assert!(carries_vitals(&carded), "the card sends the health");
+        let hurt = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false)
             .expect("encode")
-            .into_iter()
-            .flat_map(|group| group.members)
+            .expect("group");
+        assert!(carries_vitals(&hurt), "a change sends the health");
+        let unchanged = MobCard {
+            health_changed: false,
+            ..card_of(MOB, at(), state, None)
+        };
+        assert!(
+            mob_group(FIRST_REMOTE_INTEREST, &unchanged, Some(&look), false)
+                .expect("encode")
+                .is_none_or(|group| !carries_vitals(&group)),
+            "no health send without a change"
+        );
+        let later = hurt
+            .members
+            .iter()
             .any(|member| member.component == POSITION_COMPONENT);
         assert!(!later, "no place after the card");
+        // A damageable structure sends its own slice's turn, not its prefab's.
+        const VEIL_TURN: [f32; 4] = [0.0, 0.0, 0.5, 0.866_025_4];
+        let turned = MobCard {
+            rotation: Some(VEIL_TURN),
+            ..card_of(MOB, at(), state, None)
+        };
+        let place = mob_group(FIRST_REMOTE_INTEREST, &turned, Some(&look), true)
+            .expect("encode")
+            .expect("group")
+            .members
+            .into_iter()
+            .find_map(|member| match member.state {
+                MemberState::Position(place) => Some(place),
+                _ => None,
+            })
+            .expect("its place");
+        assert_eq!(place.rotation, Some(Rotation::of_quaternion(VEIL_TURN)));
+    }
+
+    /// Retail leaves `vitalsCategoryId` out of the card of a creature with no category (the
+    /// `QuestGawain` boss `Lost_Monarch` at 139.905 s; none of 2,806 boss-fight creature cards
+    /// had 0) and sends a spawn's category when it has one.
+    #[test]
+    fn a_mob_with_no_category_sends_no_category_child() {
+        const MOB: u64 = (1 << 34) + 0x7c03;
+        const SPAWN_CATEGORY: u32 = 2;
+        let look = MobLook {
+            asset: AssetId {
+                id: [0xde; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: 1,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: Vec::new(),
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let category_sent = |category_id| {
+            let state = MobGhost {
+                health: 100,
+                max_health: 100,
+                health_multiplier: PLAIN_STAT_MULTIPLIER,
+                returning: false,
+                vitals_id: 1,
+                category_id,
+                level: 17,
+                asset: None,
+                target: None,
+            };
+            let card = card_of(MOB, at(), state, None);
+            let group = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), true)
+                .expect("encode")
+                .expect("group");
+            group
+                .members
+                .iter()
+                .find_map(|member| match &member.state {
+                    MemberState::Vitals(vitals) => vitals.slot_0,
+                    _ => None,
+                })
+                .expect("the card carries vitals")
+                .vitals_category_id
+        };
+        assert_eq!(category_sent(NO_CATEGORY_ID), None);
+        assert_eq!(category_sent(SPAWN_CATEGORY), Some(SPAWN_CATEGORY));
     }
 
     #[test]
@@ -1680,21 +2234,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 10,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 370,
             max_health: 370,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let group = mob_group(
             FIRST_REMOTE_INTEREST,
@@ -1732,6 +2293,71 @@ mod tests {
         assert_eq!(card.entity_number(), Some(MOB));
     }
 
+    /// Retail (440, Yonas): health 0 with head 2 as it falls, then head 1 alone with the time at the
+    /// door as it dies, and only then the states of its death.
+    #[test]
+    fn a_mob_at_the_door_is_not_dead_until_its_door_ends() {
+        const DOOR_MS: u64 = 27_836;
+        let death = nw_messages::interact_member(false);
+        let look = MobLook {
+            asset: AssetId {
+                id: [0x3c; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: Vec::new(),
+            death: vec![death.clone()],
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let state = MobGhost {
+            health: 0,
+            max_health: 353,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
+            returning: false,
+            vitals_id: 1,
+            category_id: 2,
+            level: 1,
+            asset: None,
+            target: None,
+        };
+        let told = |card: &MobCard, carded: bool| {
+            let group = mob_group(FIRST_REMOTE_INTEREST, card, Some(&look), carded)
+                .expect("encode")
+                .expect("group");
+            let vitals = group.members.iter().find_map(|member| match &member.state {
+                MemberState::Vitals(vitals) => vitals.slot_0.as_ref(),
+                _ => None,
+            });
+            let slot = vitals.expect("vitals");
+            let shows_death = group.members.contains(&death);
+            (slot.health_amount, slot.vitals_data, shows_death)
+        };
+        let fell = MobCard {
+            at_door: true,
+            door_step: Some(DoorStep::Reached),
+            ..card_of(ENTITY, at(), state, None)
+        };
+        let at_door = Some(VitalsData::CREATURE_AT_DOOR);
+        assert_eq!(told(&fell, false), (Some(0.0), at_door, false));
+        assert_eq!(told(&fell, true), (Some(0.0), at_door, false));
+        let died = MobCard {
+            health_changed: false,
+            door_step: Some(DoorStep::Died(DOOR_MS)),
+            ..card_of(ENTITY, at(), state, None)
+        };
+        let dead = Some(VitalsData::creature_dead_after_door(DOOR_MS));
+        assert_eq!(told(&died, false), (None, dead, true));
+    }
+
     #[test]
     fn a_first_damage_sends_the_change_flags_and_later_ones_do_not() {
         const VITALS_COMPONENT: u64 = 9;
@@ -1742,21 +2368,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 245,
             max_health: 353,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let flags_of = |first_damage| {
             let card = MobCard {
@@ -1777,6 +2410,75 @@ mod tests {
         assert_eq!(flags_of(false), Some(None));
     }
 
+    /// Isabella's end, retail (5 of 5 fights): c29:2930 `01 02 00000001` as a pull starts, and
+    /// c5:12 `01 01 08` with c29:2930 `01 03 00000000 00` as it is done
+    #[test]
+    fn a_creature_that_stands_shows_its_gather() {
+        const CONTROLLER: u64 = 5;
+        const INTERACT: u64 = 29;
+        let controller = |state: u8| BundleMember {
+            component: CONTROLLER,
+            state: MemberState::GatherableController(GatherableControllerState {
+                gatherable_state: Some(state),
+            }),
+        };
+        let interact = |enabled: Option<bool>, count: u32| BundleMember {
+            component: INTERACT,
+            state: MemberState::Interact(nw_messages::InteractState {
+                enabled,
+                has_interactors: Some(count),
+            }),
+        };
+        let look = MobLook {
+            asset: AssetId {
+                id: [0x29; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(4),
+            vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: vec![controller(nw_messages::HEALTHY_GATHERABLE)],
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let state = MobGhost {
+            health: 1,
+            max_health: 1,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
+            returning: false,
+            vitals_id: 1,
+            category_id: 2,
+            level: 1,
+            asset: None,
+            target: None,
+        };
+        let shown = |pull, pull_changed| {
+            let card = MobCard {
+                health_changed: false,
+                pull: Some((INTERACT, pull)),
+                pull_changed,
+                ..card_of(ENTITY, at(), state, None)
+            };
+            let group = mob_group(FIRST_REMOTE_INTEREST, &card, Some(&look), false);
+            let members = group.expect("encode").map(|group| group.members);
+            let mut members = members.unwrap_or_default();
+            members.retain(|member| [CONTROLLER, INTERACT].contains(&member.component));
+            members
+        };
+        assert_eq!(shown(Pull::Runs, true), [interact(None, 1)]);
+        assert_eq!(shown(Pull::Stopped, true), [interact(None, 0)]);
+        let emptied = [controller(DEPLETED_GATHERABLE), interact(Some(false), 0)];
+        assert_eq!(shown(Pull::Done, true), emptied);
+        assert_eq!(shown(Pull::Done, false), []);
+    }
+
     #[test]
     fn a_mob_sends_the_effects_others_see_after_each_change_on_its_prefab_component() {
         // Retail mob component 8 (status effects note 2026-10-31).
@@ -1789,24 +2491,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: Some(EFFECTS_COMPONENT),
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: None,
-            first: vec![BundleMember {
-                component: EFFECTS_COMPONENT,
-                state: MemberState::StatusEffects(StatusEffectsState::default()),
-            }],
+            first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let entries = vec![(HEX_KEY, RemoteEffect::of(3, 1.0))];
         let card = |changed: bool| MobCard {
@@ -1832,6 +2538,100 @@ mod tests {
         assert!(carries(&card(false), true), "a card carries them");
     }
 
+    /// The eaten bag of retail: 9,331.3 of 9,778 becomes 11,664.1 of 12,222.5. An older prefab
+    /// table has no component for the multipliers.
+    #[test]
+    fn a_mob_shows_the_max_health_that_its_effects_give() {
+        const PLAIN: u32 = 9_778;
+        const EATEN: u32 = 11_664;
+        const QUARTER_MORE: u32 = 12_500;
+        const VERSION: u64 = 1;
+        const VITALS_COMPONENT: u64 = 9;
+        const STATS_COMPONENT: u64 = 7;
+        let look = |stats_component| MobLook {
+            asset: AssetId {
+                id: [0x3c; GDE_ID_LEN],
+                sub_id: DYNAMIC_SLICE_SUB_ID,
+            },
+            place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
+            vitals_component: VITALS_COMPONENT,
+            effects_component: None,
+            stats_component,
+            look_component: None,
+            alc: None,
+            vitals: None,
+            first: Vec::new(),
+            death: Vec::new(),
+            drawn: Vec::new(),
+            object: false,
+            body_s: None,
+            skinned_body_s: None,
+        };
+        let card = |changed: bool| MobCard {
+            health_changed: changed,
+            health_multiplier: Some((VERSION, QUARTER_MORE)),
+            health_multiplier_changed: changed,
+            ..card_of(
+                ENTITY,
+                at(),
+                MobGhost {
+                    health: EATEN,
+                    max_health: PLAIN,
+                    health_multiplier: QUARTER_MORE,
+                    returning: false,
+                    vitals_id: 1,
+                    category_id: 2,
+                    level: 66,
+                    asset: None,
+                    target: None,
+                },
+                None,
+            )
+        };
+        // the health, `healthMax`, `maxHealth` and the multiplier table
+        let sent = |changed: bool, carded: bool, stats: Option<u64>| {
+            let members = mob_group(
+                FIRST_REMOTE_INTEREST,
+                &card(changed),
+                Some(&look(stats)),
+                carded,
+            )
+            .expect("encode")
+            .expect("group")
+            .members;
+            let slot = members.iter().find_map(|member| match &member.state {
+                MemberState::Vitals(vitals) => vitals.slot_0,
+                _ => None,
+            });
+            let table = members.iter().find_map(|member| match &member.state {
+                MemberState::StatMultiplierTable(table) => Some((member.component, table.clone())),
+                _ => None,
+            });
+            (
+                slot.map(|slot| (slot.health_amount, slot.health_max, slot.max_health)),
+                table,
+            )
+        };
+        let table = Some((
+            STATS_COMPONENT,
+            StatMultiplierTableState::remote_max_health(VERSION, QUARTER_MORE),
+        ));
+        let health = Some(11_664.0);
+        assert_eq!(
+            sent(true, false, Some(STATS_COMPONENT)),
+            (Some((health, None, Some(12_223))), table.clone())
+        );
+        assert_eq!(
+            sent(false, true, Some(STATS_COMPONENT)),
+            (Some((health, Some(9_778.0), Some(12_223))), table)
+        );
+        assert_eq!(sent(false, false, Some(STATS_COMPONENT)), (None, None));
+        assert_eq!(
+            sent(true, false, None),
+            (Some((health, Some(12_223.0), Some(12_223))), None)
+        );
+    }
+
     /// Retail `99g_msq_sm_destroyenemy`: Isabella's vitals carry `invulnerability` and
     /// `displayImmuneWhenInvulnerable` at each change (119.447 s on, 134.278 s off).
     #[test]
@@ -1844,21 +2644,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let flags = |card: &MobCard, carded: bool| {
             mob_group(FIRST_REMOTE_INTEREST, card, Some(&look), carded)
@@ -1916,21 +2723,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: None,
             vitals: None,
-            position: None,
             first: vec![card_phase.clone()],
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let changed = MobCard {
             health_changed: false,
@@ -1973,6 +2787,7 @@ mod tests {
 
     #[test]
     fn a_new_target_goes_out_as_the_look_target() {
+        const LOOK_COMPONENT: u64 = 6;
         const PLAYER_FACET: u64 = 0xbfa9_6f3e_a2e3_6a5a;
         const MOB_HEALTH: u32 = 353;
         let look = MobLook {
@@ -1982,16 +2797,20 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: Some(LOOK_COMPONENT),
             alc: None,
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let looking = BundleMember {
-            component: LOOK_TARGETING_COMPONENT,
+            component: LOOK_COMPONENT,
             state: MemberState::LookTargeting(LookTargetingState {
                 target: Some(PLAYER_FACET),
             }),
@@ -2006,10 +2825,13 @@ mod tests {
                 MobGhost {
                     health: MOB_HEALTH,
                     max_health: MOB_HEALTH,
+                    health_multiplier: PLAIN_STAT_MULTIPLIER,
                     returning: false,
                     vitals_id: 1,
                     category_id: 2,
                     level: 1,
+                    asset: None,
+                    target: None,
                 },
                 None,
             )
@@ -2060,22 +2882,29 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: VITALS_COMPONENT,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             // A recorded first position somewhere else: the group moves it to the mob.
             alc: InputPosition::from_metres(1.0, 2.0, 3.0).map(AlcState::at_position),
             vitals: None,
-            position: None,
             first: vec![gatherable.clone()],
             death: vec![death.clone()],
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let state = |health| MobGhost {
             health,
             max_health: HEALTH,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let stamp = nw_messages::AlcStamp {
             id: 7,
@@ -2090,6 +2919,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         const CARD_SERVER_MS: u64 = 845_730_278_206;
@@ -2119,14 +2949,21 @@ mod tests {
         assert_eq!(
             vitals.slot_0.and_then(|slot| slot.stamina_max),
             None,
-            "a mob without a guard shows no stamina"
+            "a mob whose row has no stamina shows none"
         );
-        // A shield mob's card carries its guard's stamina (retail damned pistoleer: 50 of 50,
-        // tick rate `0x4000`), and its later health changes carry none.
-        const GUARD_TICK_RATE_BITS: u16 = 0x4000;
-        let guard = MobGuard::of((50, 50, 2, 1), 1);
+        // A card carries its row's stamina and health tick rate, and its later health changes
+        // carry none.
+        const TWO_AS_BINARY16: u16 = 0x4000;
+        const ROW: CardVitals = CardVitals {
+            health_tick_rate: 2.0,
+            stamina: Some(CardStamina {
+                initial: 40.0,
+                max: 50.0,
+                tick_rate: 2.0,
+            }),
+        };
         let guarded = MobCard {
-            guard,
+            row: ROW,
             ..card.clone()
         };
         let shield = mob_group(FIRST_REMOTE_INTEREST, &guarded, Some(&look), true)
@@ -2140,32 +2977,18 @@ mod tests {
             (
                 slot.stamina_amount,
                 slot.stamina_max,
-                slot.stamina_tick_rate
+                slot.stamina_tick_rate,
+                slot.health_tick_rate
             ),
-            (Some(50.0), Some(50.0), Some(GUARD_TICK_RATE_BITS))
-        );
-        // A category's stamina mod stays off the card: retail
-        // `Evil_Knight_Heavy_Named_DG_GreatCleave_00` (250 x `Dungeon+` 6) sends 250 of 250.
-        const DUNGEON_PLUS_STAMINA_MOD: f64 = 6.0;
-        const KNIGHT_ROW_STAMINA: f32 = 250.0;
-        let knight = MobCard {
-            guard: MobGuard::of((250, 250, 2, 0), 1)
-                .map(|guard| guard.in_category(DUNGEON_PLUS_STAMINA_MOD)),
-            ..card.clone()
-        };
-        let knight = mob_group(FIRST_REMOTE_INTEREST, &knight, Some(&look), true)
-            .expect("encode")
-            .expect("group");
-        let MemberState::Vitals(vitals) = &knight.members[2].state else {
-            panic!("the vitals third: {knight:?}");
-        };
-        let slot = vitals.slot_0.expect("slot 0");
-        assert_eq!(
-            (slot.stamina_amount, slot.stamina_max),
-            (Some(KNIGHT_ROW_STAMINA), Some(KNIGHT_ROW_STAMINA))
+            (
+                Some(40.0),
+                Some(50.0),
+                Some(TWO_AS_BINARY16),
+                Some(TWO_AS_BINARY16)
+            )
         );
         let hurt_shield = MobCard {
-            guard,
+            row: ROW,
             ..card_of(ENTITY, at(), state(HEALTH / 2), None)
         };
         let hurt_shield = mob_group(FIRST_REMOTE_INTEREST, &hurt_shield, Some(&look), false)
@@ -2200,6 +3023,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let moving = MobCard {
@@ -2283,6 +3107,7 @@ mod tests {
                 at: at_pos,
             },
             stamp,
+            FirstTurn::SPAWN,
         )
         .expect("spawn");
         let look = MobLook {
@@ -2292,21 +3117,28 @@ mod tests {
             },
             place: PrefabPlace::Alc(MOB_ALC_COMPONENT),
             vitals_component: 9,
+            effects_component: None,
+            stats_component: None,
+            look_component: None,
             alc: Some(recorded),
             vitals: None,
-            position: None,
             first: Vec::new(),
             death: Vec::new(),
             drawn: Vec::new(),
             object: false,
+            body_s: None,
+            skinned_body_s: None,
         };
         let ghost = MobGhost {
             health: 100,
             max_health: 100,
+            health_multiplier: PLAIN_STAT_MULTIPLIER,
             returning: false,
             vitals_id: 1,
             category_id: 2,
             level: 1,
+            asset: None,
+            target: None,
         };
         let frame = |step| MobFrame {
             stamp,
@@ -2316,6 +3148,7 @@ mod tests {
             step,
             alert_started: false,
             fresh: false,
+            fighting: false,
             drawing: false,
         };
         let step = MobStep {
@@ -2325,6 +3158,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         };
         let guarded = |step, changed| MobCard {

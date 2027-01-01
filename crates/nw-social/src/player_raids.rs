@@ -65,20 +65,21 @@ use std::collections::HashMap;
 
 use nw_bus::RaidSpec;
 use nw_db::PlayerRaidRecord;
-use nw_messages::as_dynamic_raw_id;
 use nw_messages::social::groups::{
     CONVERT_TO_RAID_ALREADY_VOTED, CONVERT_TO_RAID_CONVERTED, CONVERT_TO_RAID_NOT_CONVERTED,
     CONVERT_TO_RAID_TOO_FREQUENT, CONVERT_TO_RAID_VOTE_IN_PROGRESS,
-    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, RAID_PERMISSION_ASSISTANT, RAID_PERMISSION_LEADER,
-    RAID_PERMISSION_NORMAL, REMOVED_KICKED,
+    CONVERT_TO_RAID_VOTE_NOT_IN_PROGRESS, INVITE_ENDED_ACCEPTED, RAID_PERMISSION_ASSISTANT,
+    RAID_PERMISSION_LEADER, RAID_PERMISSION_NORMAL, REMOVED_KICKED,
 };
 use nw_messages::social::raid_data::{PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER};
 use nw_messages::social::{CharacterRef, GroupPush, SocialPush};
+use nw_messages::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, new_dynamic_raw_id};
 use uuid::Uuid;
 
 use crate::effects::{Effect, StoreOp};
 use crate::groups::GROUP_MEMBER_LIMIT;
 use crate::raids::Raid;
+use crate::voice::new_group_channel;
 use crate::world::{GroupInvite, METRIC_CALLS, Person, REFUSED, RESULT_LABEL, SocialWorld};
 
 /// The groups state's `createSource` of a players' raid member (Observed in 8 of 8 ledgers,
@@ -95,10 +96,8 @@ pub(crate) const RAID_VOTE_COOLDOWN_MS: u64 = 60_000;
 pub(crate) const PLAYER_RAID_SIZE: usize = PLAYER_RAID_GROUPS * GROUP_MEMBER_LIMIT;
 /// The opposing raid of a players' raid: none.
 const NO_OPPOSING_RAID: u64 = 0;
-/// The raid group a converted group fills.
+/// The raid group a converted group fills, and the member of a raid of one.
 const CONVERTED_GROUP: u8 = 0;
-/// Nanoseconds in a millisecond: the vote's end goes out in Unix nanoseconds.
-const NANOS_PER_MS: u64 = 1_000_000;
 /// How long a players' raid leader may stand still before it loses the lead (Inferred, module
 /// doc): the `DisconnectSeconds` 300 of the `Expedition` AFK row (`javelindata_afkmodes`), the
 /// AFK time of retail group content.
@@ -118,6 +117,14 @@ pub(crate) struct RaidVote {
     pub(crate) votes: HashMap<Uuid, bool>,
 }
 
+/// Unix ms `unix_ms` as a client `TimePoint`: server nanoseconds since 2000-01-01 (the unit of
+/// a vote's end, [`GroupPush::ConvertToRaidVoteInitiated`]).
+pub(crate) const fn server_time_ns(unix_ms: u64) -> u64 {
+    unix_ms
+        .saturating_sub(SERVER_EPOCH_UNIX_MS)
+        .saturating_mul(NS_PER_MS)
+}
+
 /// The permission `member` has in `raid`.
 fn permission_of(raid: &Raid, member: Uuid) -> u8 {
     if raid.leader == Some(member) {
@@ -129,7 +136,7 @@ fn permission_of(raid: &Raid, member: Uuid) -> u8 {
     }
 }
 
-fn refused() {
+pub(crate) fn refused() {
     metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
 }
 
@@ -194,7 +201,7 @@ impl SocialWorld {
     }
 
     /// The group of `character` and its members, when it is in one.
-    fn group_members(&self, character: Uuid) -> Option<(Uuid, Vec<Uuid>)> {
+    pub(crate) fn group_members(&self, character: Uuid) -> Option<(Uuid, Vec<Uuid>)> {
         let group = self.people.get(&character)?.group?;
         let members = self.groups.get(&group)?.members.clone();
         members.contains(&character).then_some((group, members))
@@ -237,7 +244,7 @@ impl SocialWorld {
         );
         let push = GroupPush::ConvertToRaidVoteInitiated {
             initiator: CharacterRef(Some(*character.as_bytes())),
-            ends_ns: ends_ms.saturating_mul(NANOS_PER_MS),
+            ends_ns: server_time_ns(ends_ms),
         };
         self.push(&members, SocialPush::Group(push));
         self.settle_raid_vote(group, false);
@@ -269,9 +276,10 @@ impl SocialWorld {
         }
     }
 
-    /// Ends the votes whose time ran out at Unix ms `now_ms` (module doc: no deny converts);
-    /// the effects of the ends.
-    pub fn end_due_raid_votes(&mut self, now_ms: u64) -> Vec<Effect> {
+    /// Ends the convert-to-raid votes (module doc: no deny converts), the kick votes
+    /// ([`crate::kick_votes`]) and the votes to leave a match ([`crate::abandon_votes`]) whose
+    /// time ran out at Unix ms `now_ms`; the effects of the ends.
+    pub fn end_due_votes(&mut self, now_ms: u64) -> Vec<Effect> {
         let due: Vec<Uuid> = self
             .raid_votes
             .iter()
@@ -281,6 +289,8 @@ impl SocialWorld {
         for group in due {
             self.settle_raid_vote(group, true);
         }
+        self.end_due_kick_votes(now_ms);
+        self.end_due_abandon_votes(now_ms);
         self.refresh_views(now_ms);
         std::mem::take(&mut self.out)
     }
@@ -332,21 +342,50 @@ impl SocialWorld {
             known.leader
         };
         for member in &known.members {
-            self.drop_group_invites_of(*member);
+            // The group became a raid; no reason fits, and accepted shows no text.
+            self.drop_group_invites_of(*member, INVITE_ENDED_ACCEPTED);
             if let Some(person) = self.people.get_mut(member) {
                 person.group = None;
             }
         }
+        let spec = self.new_player_raid(leader, group, known.voice_channel);
+        for member in known.members {
+            self.join_raid(member, spec.clone(), CONVERTED_GROUP);
+        }
+    }
+
+    /// Makes a players' raid of `character` alone, led by it ([`nw_bus::SocialInput::SoloRaid`]);
+    /// a character in a group or a raid, or one the service does not know, is refused. The raid
+    /// goes on as every players' raid: its leader may invite others.
+    pub(crate) fn make_solo_raid(&mut self, character: Uuid) {
+        let free = self
+            .people
+            .get(&character)
+            .is_some_and(|person| person.group.is_none() && person.raid.is_none());
+        if !free {
+            refused();
+            return;
+        }
+        let spec = self.new_player_raid(
+            character,
+            Uuid::from_bytes(new_dynamic_raw_id()),
+            new_group_channel(),
+        );
+        self.join_raid(character, spec, CONVERTED_GROUP);
+    }
+
+    /// A new players' raid without members, led by `leader`, whose raid group 0 is `group`.
+    fn new_player_raid(&mut self, leader: Uuid, group: Uuid, voice_channel: String) -> RaidSpec {
         let raid = self.next_player_raid;
         self.next_player_raid = self.next_player_raid.saturating_add(1);
-        let entity = as_dynamic_raw_id(*Uuid::new_v4().as_bytes());
+        let entity = new_dynamic_raw_id();
         let spec = RaidSpec {
             raid,
             kind: RAID_TYPE_PLAYER,
             opposing: NO_OPPOSING_RAID,
             entity,
             groups: std::iter::once(group)
-                .chain((1..PLAYER_RAID_GROUPS).map(|_| Uuid::new_v4()))
+                .chain((1..PLAYER_RAID_GROUPS).map(|_| Uuid::from_bytes(new_dynamic_raw_id())))
                 .collect(),
         };
         self.raids.insert(
@@ -356,14 +395,12 @@ impl SocialWorld {
                 seats: Vec::new(),
                 leader: Some(leader),
                 assistants: Vec::new(),
-                voice_channel: known.voice_channel,
+                voice_channel,
                 shown_seats: Vec::new(),
                 leads: Vec::new(),
             },
         );
-        for member in known.members {
-            self.join_raid(member, spec.clone(), CONVERTED_GROUP);
-        }
+        spec
     }
 
     /// Invites `invitee` into the players' raid of `inviter`, to fill the raid group of id
@@ -644,7 +681,7 @@ impl SocialWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_bus::{GroupAnswer, SocialPlayer};
     use nw_bus::{LeaveReason, SocialInput, SocialStateKind};
     use nw_db::SocialRecords;
@@ -670,13 +707,18 @@ mod tests {
     use super::*;
     use crate::groups::tests::invite_args;
     use crate::raids::RAID_GROUP_LEAD_SHOWN_MS;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, text, world};
+    use crate::world::tests::{NOW_MS, call, character, join, pushes, sim, text, world};
 
     const ON: &str = "sim-a";
     /// Members of a raid of four full groups.
     const FULL_RAID: u128 = PLAYER_RAID_SIZE as u128;
 
-    fn send(world: &mut SocialWorld, from: u128, type_index: u64, args: &[u8]) -> Vec<Effect> {
+    pub(crate) fn send(
+        world: &mut SocialWorld,
+        from: u128,
+        type_index: u64,
+        args: &[u8],
+    ) -> Vec<Effect> {
         call(world, from, ON, type_index, args, NOW_MS)
     }
 
@@ -693,7 +735,7 @@ mod tests {
     }
 
     /// A world with characters 1 to `count` online and 1 to `grouped` in the group of 1.
-    fn grouped(count: u128, grouped: u128) -> SocialWorld {
+    pub(crate) fn grouped(count: u128, grouped: u128) -> SocialWorld {
         let mut world = world();
         for number in 1..=count {
             join(&mut world, number, &format!("P{number}"), ON);
@@ -739,6 +781,32 @@ mod tests {
         (world, entity)
     }
 
+    /// Players' raids made one after another.
+    const NEW_RAIDS: usize = 32;
+
+    /// A new players' raid's entity id and every one of its raid group ids have the dynamic
+    /// form: they go out as the `GdeRef` of the raid entity's and the group entities' cards.
+    /// Observed: the 21 distinct ids of the retail raid cards and the 377 distinct group entity
+    /// ids of the retail group cards all have bit 0 of the first byte clear, and
+    /// `FUN_146167060` takes an id with that bit set as a level (offline) object.
+    #[test]
+    fn every_new_players_raid_id_has_the_dynamic_form() {
+        for _ in 0..NEW_RAIDS {
+            let mut world = grouped(1, 1);
+            world.make_solo_raid(character(1));
+            let entity = world.player_raid_of(character(1)).expect("a raid");
+            assert!(nw_messages::is_dynamic_raw_id(&entity), "the raid entity");
+            let groups = &world.raids[&entity].spec.groups;
+            assert_eq!(groups.len(), PLAYER_RAID_GROUPS);
+            for group in groups {
+                assert!(
+                    nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                    "raid group {group} is no dynamic id"
+                );
+            }
+        }
+    }
+
     /// A raid trial (`RaidCutlassKeys00`: 10 players, at least 5) opens for a players' raid:
     /// the director's group query answers with the raid and all its members.
     #[test]
@@ -759,7 +827,7 @@ mod tests {
         assert_eq!(members.len(), usize::try_from(MEMBERS).expect("members"));
     }
 
-    fn groups_state(effects: &[Effect], to: Uuid) -> Option<GroupsState> {
+    pub(crate) fn groups_state(effects: &[Effect], to: Uuid) -> Option<GroupsState> {
         effects.iter().rev().find_map(|effect| match effect {
             Effect::OwnState { delivery, .. }
                 if delivery.character == to && delivery.kind == SocialStateKind::Groups =>
@@ -773,7 +841,7 @@ mod tests {
         })
     }
 
-    fn group_push(effects: &[Effect], type_index: u64) -> Vec<(Vec<Uuid>, GroupPush)> {
+    pub(crate) fn group_push(effects: &[Effect], type_index: u64) -> Vec<(Vec<Uuid>, GroupPush)> {
         pushes(effects, type_index)
             .into_iter()
             .filter_map(|(to, push)| match push {
@@ -788,6 +856,31 @@ mod tests {
     }
 
     #[test]
+    fn a_player_in_no_group_gets_a_raid_of_one_that_it_leads_and_leaves() {
+        let mut world = grouped(3, 2);
+        let solo = |world: &mut SocialWorld, number| {
+            let input = nw_bus::SocialInput::SoloRaid {
+                character: character(number),
+            };
+            world.input(&sim(ON), input, NOW_MS)
+        };
+        solo(&mut world, 1);
+        assert!(world.raids.is_empty(), "a group converts by its vote");
+        let effects = solo(&mut world, 3);
+        let state = groups_state(&effects, character(3)).expect("groups state");
+        assert_eq!(state.raid_type, Some(RAID_TYPE_PLAYER));
+        assert_eq!(state.raid_id, Some(PLAYER_RAID_ID_BASE));
+        let entity = world.player_raid_of(character(3)).expect("a players' raid");
+        assert_eq!(world.raids[&entity].leader, Some(character(3)));
+        let view = world.raid_view(character(3)).expect("raid entity");
+        assert_eq!(view.state.members, Some(1));
+        solo(&mut world, 3);
+        assert_eq!(world.player_raid_of(character(3)), Some(entity), "kept");
+        world.leave_raid(character(3), entity);
+        assert!(world.raids.is_empty());
+    }
+
+    #[test]
     fn a_vote_that_every_member_accepts_turns_the_group_into_a_players_raid() {
         let mut world = grouped(3, 3);
         let group = world.people[&character(1)].group.expect("a group");
@@ -799,7 +892,7 @@ mod tests {
             started[0].1,
             GroupPush::ConvertToRaidVoteInitiated {
                 initiator: CharacterRef(Some(*character(2).as_bytes())),
-                ends_ns: (NOW_MS + RAID_VOTE_MS) * NANOS_PER_MS,
+                ends_ns: (NOW_MS + RAID_VOTE_MS - SERVER_EPOCH_UNIX_MS) * NS_PER_MS,
             }
         );
         assert!(
@@ -945,9 +1038,9 @@ mod tests {
         );
         send(&mut world, 1, INITIATE_CONVERT_TO_RAID_TYPE_INDEX, &[]);
         vote(&mut world, 2, true);
-        let effects = world.end_due_raid_votes(NOW_MS + RAID_VOTE_MS - 1);
+        let effects = world.end_due_votes(NOW_MS + RAID_VOTE_MS - 1);
         assert!(group_push(&effects, CONVERT_TO_RAID_VOTE_ENDED_TYPE_INDEX).is_empty());
-        let effects = world.end_due_raid_votes(NOW_MS + RAID_VOTE_MS);
+        let effects = world.end_due_votes(NOW_MS + RAID_VOTE_MS);
         assert_eq!(
             group_push(&effects, CONVERT_TO_RAID_VOTE_ENDED_TYPE_INDEX)[0].1,
             GroupPush::ConvertToRaidVoteEnded {

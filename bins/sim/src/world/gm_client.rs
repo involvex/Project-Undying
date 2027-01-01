@@ -32,11 +32,6 @@ impl SimWorld {
                 call_type,
                 "GM call refused: no game master rank"
             );
-            // Undying (T270): the permission ask changes nothing and a GM client sends it at
-            // its start, also while its rank is not read yet: no flag.
-            if matches!(call, GmClientMsg::RequestGmPermissions { .. }) {
-                return;
-            }
             self.note_suspect(
                 entity,
                 Suspect::GmCall,
@@ -58,7 +53,11 @@ impl SimWorld {
 
     fn gm_reply(&mut self, number: u64, call: GmClientMsg, now_ms: u64) -> AdminReply {
         match call {
-            GmClientMsg::RequestGmPermissions { .. } => AdminReply::Done,
+            // The rank check above is the whole answer: no client facet message answers either
+            // one (the client tables have no `*ClientFacet*Gm*` answer).
+            GmClientMsg::RequestGmPermissions { .. } | GmClientMsg::SetChatGmPermissions { .. } => {
+                AdminReply::Done
+            }
             GmClientMsg::SetPlayerLevel { level, .. } => self.set_level(number, level),
             GmClientMsg::SetCurrency { amount, .. } => self.set_coins(number, amount),
             GmClientMsg::ModifyProgression {
@@ -223,18 +222,6 @@ mod tests {
             ]
         );
         assert_eq!(rows[1].detail["seen"]["call_type"], call.type_index());
-    }
-
-    /// Undying (T270): a player's permission ask is no flag.
-    #[test]
-    fn a_players_permission_ask_is_no_flag() {
-        let mut world = world();
-        world.gm_call(
-            &connection(PLAYER),
-            GmClientMsg::RequestGmPermissions { header: HEADER },
-            NOW,
-        );
-        assert!(world.take_audit_rows(NOW).is_empty());
     }
 
     #[test]

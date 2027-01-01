@@ -4,19 +4,16 @@
 
 use std::sync::LazyLock;
 
+use nw_bus::LayerWish;
 use nw_protocol::launcher_api::LauncherSession;
 use redis::aio::ConnectionManager;
+use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
-use crate::gateways::{GatewayEntry, gateways_key};
-use crate::layer_counts::{LAYER_PICK_PREFIX, LayerCount, layer_counts_key};
-use crate::layer_memory::{
-    LAST_LAYER_PREFIX, LAYER_SWITCH_PREFIX, LayerMemory, LayerMemoryStore, character_of_key,
-    layer_key,
-};
+use crate::layers::{LayerReport, LayerStore, WISH_SECONDS};
 use crate::queue::{
     ENTRY_TICKET_SECONDS, EntryRecord, QueueAction, QueueSettings, QueueStatus, QueueStore,
-    QueueTime, WorldListStatus,
+    QueueTime,
 };
 use crate::store::{DiscordAttempt, DiscordStateStore, GameSessionStore, RateLimiter, StoreError};
 
@@ -28,6 +25,9 @@ const RATE_LIMIT_PREFIX: &str = "nw:rl:";
 const DISCORD_VERIFIER_PREFIX: &str = "nw:dv:";
 /// Key prefix of finished Discord logins.
 const DISCORD_RESULT_PREFIX: &str = "nw:dr:";
+/// Key prefix of a Discord login that waits for its authenticator code; the value is the
+/// account id.
+const DISCORD_CODE_PREFIX: &str = "nw:dc:";
 /// Queue order of a world (`<prefix><world>`).
 const QUEUE_ORDER_PREFIX: &str = "nw:q:";
 /// Last refresh of waiting entries of a world.
@@ -40,6 +40,12 @@ const QUEUE_ENTRY_PREFIX: &str = "nw:qe:";
 pub const ENTRY_RECORD_PREFIX: &str = "nw:et:";
 /// Free player slots of a world (`<prefix><world>`), written by `world-director`.
 const QUEUE_FREE_SLOTS_PREFIX: &str = "nw:qs:";
+/// Live layers of a world (`<prefix><world>`), written by `world-director`.
+const LAYERS_PREFIX: &str = "nw:ls:";
+/// The measured times to the layers of an account (`<prefix><world>:<account>`).
+const LAYER_PINGS_PREFIX: &str = "nw:lp:";
+/// The layer an account asked for by hand (`<prefix><world>:<account>`).
+const LAYER_CHOICE_PREFIX: &str = "nw:lc:";
 /// Entry of an account (`<prefix><world>:<account>`).
 const QUEUE_ACCOUNT_PREFIX: &str = "nw:qa:";
 const QUEUE_SCRIPT: &str = include_str!("queue_script.lua");
@@ -76,8 +82,6 @@ static TAKE_ENTRY: LazyLock<redis::Script> =
 const REFRESH_ACTION: &str = "refresh";
 const STATUS_ADMITTED: &str = "admitted";
 const STATUS_WAITING: &str = "waiting";
-/// Undying (T060): keys asked per `SCAN` step of the layer memory.
-const LAYER_SCAN_COUNT: u64 = 500;
 
 /// A connection to Valkey, shared by every store.
 #[derive(Clone)]
@@ -217,6 +221,9 @@ impl DiscordStateStore for Valkey {
             let session = serde_json::from_str(&text).map_err(StoreError::unavailable)?;
             return Ok(DiscordAttempt::Ready(session));
         }
+        if self.code_account(state).await?.is_some() {
+            return Ok(DiscordAttempt::CodeNeeded);
+        }
         let started: bool = self
             .query(redis::cmd("EXISTS").arg(format!("{DISCORD_VERIFIER_PREFIX}{state}")))
             .await?;
@@ -225,6 +232,135 @@ impl DiscordStateStore for Valkey {
         } else {
             DiscordAttempt::Unknown
         })
+    }
+
+    async fn need_code(
+        &self,
+        state: &str,
+        account_id: Uuid,
+        ttl_seconds: u64,
+    ) -> Result<(), StoreError> {
+        self.query::<()>(
+            redis::cmd("SET")
+                .arg(format!("{DISCORD_CODE_PREFIX}{state}"))
+                .arg(account_id.to_string())
+                .arg("EX")
+                .arg(ttl_seconds),
+        )
+        .await
+    }
+
+    async fn code_account(&self, state: &str) -> Result<Option<Uuid>, StoreError> {
+        let account: Option<String> = self
+            .query(redis::cmd("GET").arg(format!("{DISCORD_CODE_PREFIX}{state}")))
+            .await?;
+        account
+            .map(|text| Uuid::parse_str(&text).map_err(StoreError::unavailable))
+            .transpose()
+    }
+
+    async fn end_attempt(&self, state: &str) -> Result<(), StoreError> {
+        self.query::<()>(
+            redis::cmd("DEL")
+                .arg(format!("{DISCORD_CODE_PREFIX}{state}"))
+                .arg(format!("{DISCORD_VERIFIER_PREFIX}{state}")),
+        )
+        .await
+    }
+}
+
+/// The key of an account in a world.
+fn account_key(prefix: &str, world: Uuid, account: Uuid) -> String {
+    format!("{prefix}{world}:{account}")
+}
+
+/// A stored JSON text; the default without one.
+fn from_json<T: DeserializeOwned + Default>(text: Option<String>) -> Result<T, StoreError> {
+    text.map_or_else(
+        || Ok(T::default()),
+        |text| serde_json::from_str(&text).map_err(StoreError::unavailable),
+    )
+}
+
+impl Valkey {
+    /// The wish of `account` for `world`; `read_choice` is the command that reads the layer asked
+    /// for by hand.
+    async fn read_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        read_choice: &str,
+    ) -> Result<LayerWish, StoreError> {
+        let choice: Option<String> = self
+            .query(redis::cmd(read_choice).arg(account_key(LAYER_CHOICE_PREFIX, world, account)))
+            .await?;
+        let pings: Option<String> = self
+            .query(redis::cmd("GET").arg(account_key(LAYER_PINGS_PREFIX, world, account)))
+            .await?;
+        Ok(LayerWish {
+            layer: from_json(choice)?,
+            pings: from_json(pings)?,
+        })
+    }
+}
+
+impl LayerStore for Valkey {
+    async fn set_layers(
+        &self,
+        world: Uuid,
+        layers: &[LayerReport],
+        ttl_ms: u64,
+    ) -> Result<(), StoreError> {
+        let text = serde_json::to_string(layers).map_err(StoreError::unavailable)?;
+        self.query(
+            redis::cmd("SET")
+                .arg(format!("{LAYERS_PREFIX}{world}"))
+                .arg(text)
+                .arg("PX")
+                .arg(ttl_ms),
+        )
+        .await
+    }
+
+    async fn layers(&self, world: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+        from_json(
+            self.query(redis::cmd("GET").arg(format!("{LAYERS_PREFIX}{world}")))
+                .await?,
+        )
+    }
+
+    async fn set_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        wish: &LayerWish,
+    ) -> Result<(), StoreError> {
+        let pings = serde_json::to_string(&wish.pings).map_err(StoreError::unavailable)?;
+        self.query::<()>(
+            redis::cmd("SET")
+                .arg(account_key(LAYER_PINGS_PREFIX, world, account))
+                .arg(pings)
+                .arg("EX")
+                .arg(WISH_SECONDS),
+        )
+        .await?;
+        let choice = serde_json::to_string(&wish.layer).map_err(StoreError::unavailable)?;
+        self.query(
+            redis::cmd("SET")
+                .arg(account_key(LAYER_CHOICE_PREFIX, world, account))
+                .arg(choice)
+                .arg("EX")
+                .arg(WISH_SECONDS),
+        )
+        .await
+    }
+
+    async fn wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        self.read_wish(world, account, "GET").await
+    }
+
+    async fn take_wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        self.read_wish(world, account, "GETDEL").await
     }
 }
 
@@ -317,15 +453,6 @@ impl QueueStore for Valkey {
         Ok(slots.unwrap_or_default())
     }
 
-    async fn peek_entry(&self, ticket_id: &str) -> Result<Option<EntryRecord>, StoreError> {
-        let record: Option<String> = self
-            .query(redis::cmd("GET").arg(format!("{ENTRY_RECORD_PREFIX}{ticket_id}")))
-            .await?;
-        record
-            .map(|record| serde_json::from_str(&record).map_err(StoreError::unavailable))
-            .transpose()
-    }
-
     async fn take_entry(&self, ticket_id: &str) -> Result<Option<EntryRecord>, StoreError> {
         let mut connection = self.connection.clone();
         let record: Option<String> = TAKE_ENTRY
@@ -339,202 +466,6 @@ impl QueueStore for Valkey {
         record
             .map(|record| serde_json::from_str(&record).map_err(StoreError::unavailable))
             .transpose()
-    }
-
-    async fn set_gateways(
-        &self,
-        world_id: Uuid,
-        gateways: &[GatewayEntry],
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        let list = serde_json::to_string(gateways).map_err(StoreError::unavailable)?;
-        self.query(
-            redis::cmd("SET")
-                .arg(gateways_key(world_id))
-                .arg(list)
-                .arg("PX")
-                .arg(ttl_ms.max(1)),
-        )
-        .await
-    }
-
-    async fn entry_gateways(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-    ) -> Result<(Vec<GatewayEntry>, Option<u16>), StoreError> {
-        let mut connection = self.connection.clone();
-        let (list, last, pick): (Option<String>, Option<u16>, Option<u16>) = redis::pipe()
-            .cmd("GET")
-            .arg(gateways_key(world_id))
-            .cmd("GET")
-            .arg(layer_key(LAST_LAYER_PREFIX, world_id, character))
-            .cmd("GET")
-            .arg(layer_key(LAYER_PICK_PREFIX, world_id, character))
-            .query_async(&mut connection)
-            .await
-            .map_err(StoreError::unavailable)?;
-        let gateways = match list {
-            Some(list) => serde_json::from_str(&list).map_err(StoreError::unavailable)?,
-            None => Vec::new(),
-        };
-        Ok((gateways, pick.or(last)))
-    }
-
-    async fn world_list_status(
-        &self,
-        world_id: Uuid,
-        stale_after_ms: u64,
-        now_ms: u64,
-    ) -> Result<WorldListStatus, StoreError> {
-        let mut connection = self.connection.clone();
-        let (slots, waiting, counts): (Option<u32>, u64, Option<String>) = redis::pipe()
-            .cmd("GET")
-            .arg(format!("{QUEUE_FREE_SLOTS_PREFIX}{world_id}"))
-            .cmd("ZCOUNT")
-            .arg(format!("{QUEUE_REFRESH_PREFIX}{world_id}"))
-            .arg(now_ms.saturating_sub(stale_after_ms))
-            .arg("+inf")
-            .cmd("GET")
-            .arg(layer_counts_key(world_id))
-            .query_async(&mut connection)
-            .await
-            .map_err(StoreError::unavailable)?;
-        let layers = match counts {
-            Some(counts) => serde_json::from_str(&counts).map_err(StoreError::unavailable)?,
-            None => Vec::new(),
-        };
-        Ok(WorldListStatus {
-            free_slots: slots.unwrap_or_default(),
-            waiting,
-            layers,
-        })
-    }
-
-    async fn set_layer_counts(
-        &self,
-        world_id: Uuid,
-        counts: &[LayerCount],
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        let counts = serde_json::to_string(counts).map_err(StoreError::unavailable)?;
-        self.query(
-            redis::cmd("SET")
-                .arg(layer_counts_key(world_id))
-                .arg(counts)
-                .arg("PX")
-                .arg(ttl_ms.max(1)),
-        )
-        .await
-    }
-
-    async fn note_layer_pick(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-        layer: u16,
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.query(
-            redis::cmd("SET")
-                .arg(layer_key(LAYER_PICK_PREFIX, world_id, character))
-                .arg(layer)
-                .arg("PX")
-                .arg(ttl_ms.max(1)),
-        )
-        .await
-    }
-
-    async fn take_layer_pick(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-    ) -> Result<Option<u16>, StoreError> {
-        self.query(redis::cmd("GETDEL").arg(layer_key(LAYER_PICK_PREFIX, world_id, character)))
-            .await
-    }
-}
-
-impl LayerMemoryStore for Valkey {
-    async fn note_last_layer(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-        layer: u16,
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.query(
-            redis::cmd("SET")
-                .arg(layer_key(LAST_LAYER_PREFIX, world_id, character))
-                .arg(layer)
-                .arg("PX")
-                .arg(ttl_ms.max(1)),
-        )
-        .await
-    }
-
-    async fn note_layer_switch(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        self.query(
-            redis::cmd("SET")
-                .arg(layer_key(LAYER_SWITCH_PREFIX, world_id, character))
-                .arg(1)
-                .arg("PX")
-                .arg(ttl_ms.max(1)),
-        )
-        .await
-    }
-
-    async fn layer_memory(&self, world_id: Uuid) -> Result<LayerMemory, StoreError> {
-        let mut memory = LayerMemory::default();
-        for prefix in [LAST_LAYER_PREFIX, LAYER_SWITCH_PREFIX] {
-            let pattern = format!("{prefix}{world_id}:*");
-            let mut cursor: u64 = 0;
-            loop {
-                let (next, keys): (u64, Vec<String>) = self
-                    .query(
-                        redis::cmd("SCAN")
-                            .arg(cursor)
-                            .arg("MATCH")
-                            .arg(&pattern)
-                            .arg("COUNT")
-                            .arg(LAYER_SCAN_COUNT),
-                    )
-                    .await?;
-                for key in keys {
-                    let Some(character) = character_of_key(prefix, world_id, &key) else {
-                        continue;
-                    };
-                    let mut connection = self.connection.clone();
-                    let (value, left): (Option<u16>, i64) = redis::pipe()
-                        .cmd("GET")
-                        .arg(&key)
-                        .cmd("PTTL")
-                        .arg(&key)
-                        .query_async(&mut connection)
-                        .await
-                        .map_err(StoreError::unavailable)?;
-                    // A key without an expiry (-1) or gone (-2) is skipped.
-                    let (Some(value), Ok(left)) = (value, u64::try_from(left)) else {
-                        continue;
-                    };
-                    if prefix == LAST_LAYER_PREFIX {
-                        memory.last.push((character, value, left));
-                    } else {
-                        memory.switched.push((character, left));
-                    }
-                }
-                if next == 0 {
-                    break;
-                }
-                cursor = next;
-            }
-        }
-        Ok(memory)
     }
 }
 
@@ -565,116 +496,13 @@ pub(crate) mod tests {
         contract::discord_states(valkey().await).await;
     }
 
-    /// Undying (T060): a new director reads back the kept layers and switches with their time.
-    #[tokio::test]
-    async fn valkey_keeps_the_layer_memory_with_its_time() {
-        let store = valkey().await;
-        let world = Uuid::new_v4();
-        let (ann, bob) = (Uuid::new_v4(), Uuid::new_v4());
-        store
-            .note_last_layer(world, ann, 2, 60_000)
-            .await
-            .expect("last");
-        store
-            .note_layer_switch(world, bob, 30_000)
-            .await
-            .expect("switch");
-        let memory = store.layer_memory(world).await.expect("memory");
-        assert!(matches!(
-            memory.last.as_slice(),
-            [(who, 2, left)] if *who == ann && *left <= 60_000
-        ));
-        assert!(matches!(
-            memory.switched.as_slice(),
-            [(who, left)] if *who == bob && *left <= 30_000
-        ));
-        let other = store.layer_memory(Uuid::new_v4()).await.expect("memory");
-        assert_eq!(other, LayerMemory::default());
-    }
-
-    /// Undying (gateway per box): the director's gateway list and the kept last layer come back
-    /// in one read; a world with neither gives an empty list.
-    #[tokio::test]
-    async fn valkey_keeps_the_gateway_list_for_the_tickets() {
-        let store = valkey().await;
-        let (world, character) = (Uuid::new_v4(), Uuid::new_v4());
-        assert_eq!(
-            store.entry_gateways(world, character).await.expect("read"),
-            (Vec::new(), None)
-        );
-        let list = vec![GatewayEntry {
-            id: "gw-w2".to_owned(),
-            address: "203.0.113.2:33435".to_owned(),
-            players: 3,
-            max_players: 2000,
-            layers: vec![2],
-            room: 40,
-        }];
-        store.set_gateways(world, &list, 60_000).await.expect("set");
-        store
-            .note_last_layer(world, character, 2, 60_000)
-            .await
-            .expect("last");
-        assert_eq!(
-            store.entry_gateways(world, character).await.expect("read"),
-            (list.clone(), Some(2))
-        );
-        store
-            .note_layer_pick(world, character, 3, 60_000)
-            .await
-            .expect("pick");
-        assert_eq!(
-            store.entry_gateways(world, character).await.expect("read"),
-            (list, Some(3)),
-            "a picked row wins over the last layer"
-        );
-    }
-
-    #[tokio::test]
-    async fn valkey_keeps_the_layer_counts_and_takes_a_pick_once() {
-        let store = valkey().await;
-        let (world, character) = (Uuid::new_v4(), Uuid::new_v4());
-        let status = store
-            .world_list_status(world, 60_000, 1_000_000)
-            .await
-            .expect("read");
-        assert_eq!(status, WorldListStatus::default());
-        let counts = vec![LayerCount {
-            layer: 2,
-            players: 7,
-            soft: 450,
-            hard: 900,
-            draining: false,
-        }];
-        store
-            .set_layer_counts(world, &counts, 60_000)
-            .await
-            .expect("set");
-        store.set_free_slots(world, 9, 60_000).await.expect("slots");
-        let status = store
-            .world_list_status(world, 60_000, 1_000_000)
-            .await
-            .expect("read");
-        assert_eq!(status.layers, counts);
-        assert_eq!(status.free_slots, 9);
-        assert_eq!(store.take_layer_pick(world, character).await.expect("take"), None);
-        store
-            .note_layer_pick(world, character, 2, 60_000)
-            .await
-            .expect("pick");
-        assert_eq!(
-            store.take_layer_pick(world, character).await.expect("take"),
-            Some(2)
-        );
-        assert_eq!(store.take_layer_pick(world, character).await.expect("take"), None);
-    }
-
     #[tokio::test]
     async fn valkey_queue_follows_the_contract() {
         contract::queue(valkey().await).await;
         contract::queue_store_clock(valkey().await).await;
         contract::take_entry(valkey().await).await;
         contract::free_slots(valkey().await).await;
+        contract::layers(valkey().await).await;
     }
 
     /// Parallel joins on one world.

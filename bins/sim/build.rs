@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Undying: the commit the sim is built from, for `!stats` (`SIM_GIT_HASH`; `unknown` without
-//! git). A build may also name its number in `UNDYING_BUILD`.
+//! The commit the sim is built from, for `!stats` (`SIM_GIT_HASH`; `unknown` without git).
 
 use std::path::Path;
 use std::process::Command;
+
+/// The name of the build variable.
+const HASH_VARIABLE: &str = "SIM_GIT_HASH";
+/// The value when git gives no commit.
+const NO_COMMIT: &str = "unknown";
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git").args(args).output().ok()?;
@@ -12,9 +16,9 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
-    println!("cargo:rustc-env=SIM_GIT_HASH={hash}");
-    // A commit moves HEAD's log; a checkout moves HEAD.
+    let hash = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| NO_COMMIT.to_owned());
+    println!("cargo:rustc-env={HASH_VARIABLE}={hash}");
+    // A commit moves the log of HEAD; a checkout moves HEAD.
     for file in ["HEAD", "logs/HEAD"] {
         if let Some(path) = git(&["rev-parse", "--git-path", file])
             && Path::new(&path).exists()
@@ -22,5 +26,4 @@ fn main() {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    println!("cargo:rerun-if-env-changed=UNDYING_BUILD");
 }

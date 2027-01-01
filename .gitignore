@@ -14,7 +14,7 @@
 /deploy/.env
 
 # Local Amazon game data, captures and decompiled client output (spec 10.2). Never commit
-# these; our own tools that read them live in tools/ and scripts/.
+# these; our own tools that read them live in scripts/ and bins/content-tool/.
 /local-data/
 
 # Game files and decoded client data. scripts/no-game-data.sh refuses these.
@@ -25,7 +25,7 @@
 *.DDS
 typeindex.json
 
-# Capture ledgers (`nw-testclient --ledger`, recorded sessions): other players' data, or the
+# Capture ledgers (`client-bot --ledger`, recorded sessions): other players' data, or the
 # login token of our own test session. scripts/no-game-data.sh refuses these too.
 ledger.bin
 

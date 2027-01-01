@@ -43,7 +43,7 @@
 //! `@12A_MSQ_20_Door_Interact`) at 337.881 s and again from the inside at 469.224 s; the server
 //! accepts each with 3743 status 1 and the name 24 ms later ([`super::travel`] answers the
 //! kind) and puts the player on the other side with its next own state
-//! ([`super::door_frames`]); the task `12A_MSQ_20_CollectCrown_UnlockDoor` (a `TaskTriggerArea`
+//! ([`nw_world::door_frames`]); the task `12A_MSQ_20_CollectCrown_UnlockDoor` (a `TaskTriggerArea`
 //! `12A_EnterSanctum`) counts the entry.
 //!
 //! Observed: the door's `GdeRef` was the same in the three Monarch's Bluffs ledgers of one world
@@ -63,20 +63,20 @@
 use nw_content::Tables;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
-use nw_messages::wire::Writer;
 use nw_messages::{
-    BundleGroup, BundleMember, DoorComponentState, DoorState, FullList, GatherableControllerState,
+    BundleGroup, BundleMember, DoorComponentState, DoorState, GatherableControllerState,
     GdeMetadataReplicatedState, HEALTHY_GATHERABLE, InteractState, MemberState,
 };
 use nw_sim_core::Position;
 use nw_world::capitals::capital_id;
 use nw_world::records::Capital;
 
-use super::crafting::{CARD_COMPONENT, dynamic_ref, gde_ref_of};
-use super::door_frames::DoorFrame;
-use super::encounter_roots::{card, recorded};
-use super::level_doors::SLAYER_SCRIPT_TYPE_INDEX;
+use super::crafting::{CARD_COMPONENT, dynamic_ref};
+use super::encounter_roots::card;
+use super::level_scripts::spawned_member;
 use super::slots::Slot;
+use nw_messages::entity_ids::gde_ref_of;
+use nw_world::door_frames::DoorFrame;
 
 /// The entity numbers of the locked plots start here: each plot has [`PLOT_ENTITIES`] numbers
 /// in a row, its door and then its capital. Keys are never sent; they stay above every other
@@ -96,17 +96,9 @@ const LOCKED_PLOT_SLICE: &str = "Master_Locked_Interact_Gatherable";
 /// The component of the plot capital's slayer script (Observed: retail member `03 a2 34`; the
 /// slice `master_locked_interact_gatherable` has its script component at index 3).
 const PLOT_SCRIPT_COMPONENT: u64 = 3;
-/// The slot byte and the child byte of a slayer script state that holds only
-/// `spawnedEntityIdsBySpawnerId` (Observed: `01 04`).
-const SCRIPT_SLOT: u8 = 0x01;
-const SPAWNED_CHILD: u8 = 0x04;
-/// The version of the plot's spawned list (Observed: 3 with the door in it, both worlds).
-const SPAWNED_VERSION: u64 = 3;
 /// The child entity of the plot slice that spawns the door: the key of the spawned list is the
 /// CRC-32 of its lowercase name (Observed: `f6bd5b30`).
 const DOOR_SPAWNER: &str = "InteractGatherable";
-/// The bytes of a `GdeRef` that are the entity id (little-endian).
-const ENTITY_ID_LEN: usize = size_of::<u64>();
 
 /// The retail spawn group layout of one door slice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,29 +233,12 @@ fn capital_members(
     capital: u64,
     door_ref: [u8; nw_messages::RAW_ID_LEN],
 ) -> Option<Vec<BundleMember>> {
-    let mut door_entity = [0; ENTITY_ID_LEN];
-    door_entity.copy_from_slice(&door_ref[..ENTITY_ID_LEN]);
-    let spawned = FullList {
-        version: Some(SPAWNED_VERSION),
-        elements: vec![(
-            lowercase_crc32(DOOR_SPAWNER),
-            u64::from_le_bytes(door_entity),
-        )],
-    };
-    let mut writer = Writer::new();
-    writer.u8(SCRIPT_SLOT).u8(SPAWNED_CHILD);
-    spawned
-        .write(&mut writer, |writer, (spawner, entity)| {
-            writer.u32(*spawner).u64(*entity);
-            Ok(())
-        })
-        .ok()?;
+    let door = (
+        lowercase_crc32(DOOR_SPAWNER),
+        nw_messages::facet_of_raw_id(&door_ref),
+    );
     Some(vec![
-        recorded(
-            PLOT_SCRIPT_COMPONENT,
-            SLAYER_SCRIPT_TYPE_INDEX,
-            writer.finish(),
-        ),
+        spawned_member(PLOT_SCRIPT_COMPONENT, vec![door])?,
         BundleMember {
             component: CARD_COMPONENT,
             state: MemberState::GdeMetadata(GdeMetadataReplicatedState {

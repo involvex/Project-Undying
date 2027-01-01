@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The trading post's rules and its wire form (economy note
-//! `local-data/scratch-work/run15/economy/REPORT.md`): the `[trading_post]` section of
-//! `config/sim.toml`, the trading post fields of every item (`MasterItemDefinitions`
-//! `TradingCategory`, `TradingFamily`, `TradingGroup`, `Tier`, `RequiredLevel`), the posting
-//! fee and tax of an order, and an order of the world database as the client's contract.
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`): the `[trading_post]`
+//! section of `config/sim.toml`, the trading post fields of every item (`MasterItemDefinitions`
+//! `TradingCategory`, `TradingFamily`, `TradingGroup`, `Tier`, `RequiredLevel`), the posting fee
+//! and tax of an order, and an order of the world database as the client's contract.
 //!
 //! Retail values (Observed): posting durations of 1, 3, 7 and 14 days (every captured order);
 //! a trading tax of 5 % at the settlements of three captured characters without a territory
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::config::SimConfigError;
 use nw_world::capitals::capital_id;
+use nw_world::settlements::{is_settlement_slice, settlement_wire_id};
 
 /// Nanoseconds per millisecond: contract times are Unix nanoseconds.
 const NS_PER_MS: u64 = 1_000_000;
@@ -296,53 +297,6 @@ impl TradingCatalog {
     }
 }
 
-/// The slice folder of the settlements' capitals.
-const SETTLEMENT_FOLDER: &str = "structures/settlements/v2_settlements/";
-/// The slice name end of a settlement's capital.
-const SETTLEMENT_SUFFIX: &str = "_complete";
-/// The slice file name start of an outpost's capital.
-const OUTPOST_PREFIX: &str = "outpost_";
-/// Outpost slices that hold no trading post or storage: watchtower camps and the Outpost Rush
-/// layouts.
-const NOT_SETTLEMENT_PREFIXES: [&str; 2] = ["outpost_watchtower", "outpostrush"];
-/// The separators of a slice path.
-const SLICE_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
-
-/// Whether `slice` (a capital's slice path) is a settlement's or an outpost's: the capitals whose
-/// entity ids the trading post and the storage name as their settlement (retail, 22 of 22 ids of
-/// the 5 trading post and storage captures: 13 `Structures/Settlements/V2_Settlements/*_Complete`,
-/// 7 `POI/Outpost/Outpost_*`, 2 generated `Outpost_FirstLight_*`).
-pub fn is_settlement_slice(slice: &str) -> bool {
-    let path = slice.to_ascii_lowercase();
-    let file = path
-        .rsplit(SLICE_PATH_SEPARATORS)
-        .next()
-        .unwrap_or_default();
-    let settlement = path.contains(SETTLEMENT_FOLDER) && path.ends_with(SETTLEMENT_SUFFIX);
-    let outpost = file.starts_with(OUTPOST_PREFIX)
-        && !NOT_SETTLEMENT_PREFIXES
-            .iter()
-            .any(|prefix| file.starts_with(prefix));
-    settlement || outpost
-}
-
-/// The wire form of a settlement id: the capital's entity id ([`capital_id`]) as the `u64` of
-/// its little-endian bytes read big-endian. Retail: contract `outpost` `b325909b3cc6434f` is the
-/// Ebonscale Reach capital `0x4f43c63c9b9025b3`, whose bytes the client also sends in its storage
-/// calls (387) and in a search's settlement filter (`B325909B3CC6434F0000000000000000`).
-pub const fn settlement_wire_id(capital: u64) -> u64 {
-    u64::from_be_bytes(capital.to_le_bytes())
-}
-
-/// The storage of the settlement of wire id `outpost`: the id's bytes and 8 zero bytes, as the
-/// client names the storage it uses (retail `storage_open_deposit_withdraw_transfer` 14.641 s:
-/// the storage interaction's target `6bbf90ec53d9f35f` and 8 zero bytes, the Brimstone outpost).
-pub fn settlement_storage(outpost: u64) -> [u8; nw_messages::wire::RAW_ID_LEN] {
-    let mut storage = [0; nw_messages::wire::RAW_ID_LEN];
-    storage[..size_of::<u64>()].copy_from_slice(&outpost.to_be_bytes());
-    storage
-}
-
 /// How far from a settlement's capital its trading post and storage may be used, metres
 /// (Inferred: retail uses lay 10 to 46 m from it, 4 of 4; a settlement's radius is Unknown).
 pub const SETTLEMENT_REACH_M: f32 = 100.0;
@@ -606,6 +560,7 @@ pub fn completion_cost(
 mod tests {
     use super::*;
     use nw_messages::wire::{Reader, Writer};
+    use nw_world::settlements::settlement_storage;
 
     const NOW_MS: u64 = 1_781_457_196_968;
     /// The trading tax of the retail `buy-sell-TP` character (a standing bonus).
@@ -871,6 +826,12 @@ mod tests {
         assert!(settlements.contains(EBONSCALE) && !settlements.contains(2));
         assert_eq!(Settlements::default().nearest(0.0, 0.0), None);
         assert_eq!(
+            settlements.closest(7292.633 - SETTLEMENT_REACH_M * 2.0, 5374.028),
+            Some((EBONSCALE, SETTLEMENT_REACH_M * 2.0)),
+            "the nearest capital at any distance"
+        );
+        assert_eq!(Settlements::default().closest(0.0, 0.0), None);
+        assert_eq!(
             settlements.nearest(7252.04 + SETTLEMENT_REACH_M * 2.0, 5396.73),
             None,
             "far from every settlement"
@@ -879,25 +840,6 @@ mod tests {
         let mut storage = [0; nw_messages::wire::RAW_ID_LEN];
         storage[..8].copy_from_slice(&[0x6b, 0xbf, 0x90, 0xec, 0x53, 0xd9, 0xf3, 0x5f]);
         assert_eq!(settlement_storage(BRIMSTONE_OUTPOST), storage);
-    }
-
-    #[test]
-    fn settlement_and_outpost_capitals_are_told_from_the_rest() {
-        for slice in [
-            "Structures/Settlements/V2_Settlements/Shanty_WeaversFen_Complete",
-            "POI/Outpost/Outpost_T3_B_Sanctuary_VLG",
-            "CoatGen\\1d6a7490\\Outpost_FirstLight_A_491652771.dynamicslice",
-        ] {
-            assert!(is_settlement_slice(slice), "{slice}");
-        }
-        for slice in [
-            "Structures/Settlements/V2_Settlements/Settlement_Station_Kiln_Master",
-            "CoatGen\\x\\Outpost_Watchtower_C_06_Windsward_1.dynamicslice",
-            "POIs/OutpostRush/OutpostRush_Layout_00",
-            "Zone_CapitalPlot_NoSettlement_Master",
-        ] {
-            assert!(!is_settlement_slice(slice), "{slice}");
-        }
     }
 
     #[test]

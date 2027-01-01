@@ -5,7 +5,11 @@
 
 use std::collections::HashMap;
 
-/// The smallest hit: a hit that lands always costs health.
+use nw_content::combat::CardVitals;
+use nw_messages::stat_multipliers::{PLAIN_STAT_MULTIPLIER, multiplied};
+use nw_messages::{VitalsData, VitalsState};
+
+/// The smallest hit of an attack that has damage.
 pub const MIN_HIT: u32 = 1;
 
 /// SplitMix64 increment.
@@ -89,20 +93,27 @@ pub enum Damage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Health {
     current: u32,
-    max: u32,
+    /// The max without effects.
+    plain: u32,
+    /// The max with effects, in ten-thousandths of the plain one.
+    multiplier: u32,
 }
 
 impl Health {
     /// Health at its `max`.
     pub const fn full(max: u32) -> Self {
-        Self { current: max, max }
+        Self {
+            current: max,
+            plain: max,
+            multiplier: PLAIN_STAT_MULTIPLIER,
+        }
     }
 
     /// Health at `current`, at most `max` (a player that arrives from another sim).
     pub fn at(current: u32, max: u32) -> Self {
         Self {
             current: current.min(max),
-            max,
+            ..Self::full(max)
         }
     }
 
@@ -125,29 +136,49 @@ impl Health {
     }
 
     /// Back to the max.
-    pub const fn refill(&mut self) {
-        self.current = self.max;
+    pub fn refill(&mut self) {
+        self.current = self.max();
     }
 
     /// Adds `amount`, at most to the max; the health after it.
     pub fn heal(&mut self, amount: u32) -> u32 {
-        self.current = self.current.saturating_add(amount).min(self.max);
+        self.current = self.current.saturating_add(amount).min(self.max());
         self.current
     }
 
-    /// A new max: a rise keeps the health's share of the max, rounded to the nearest; a fall
-    /// takes it down to the max at most. Observed, retail level ups (Playthrough_Part_01 to 09):
-    /// a full player stays full (46 of 46); a hurt one keeps its share (4 of 6, e.g. `Part_05`
-    /// 55 to 56: 8,144.27 of 8,355.86 to 8,344.28 of 8,561.07; in the other 2 the max had just
-    /// changed with the gear and the old one is not known).
+    /// A new max: a rise adds to the health too, a fall takes it down to the max at most
+    /// (Inferred: retail shows the player full after each level up of newchar 2026-09-18).
     pub fn set_max(&mut self, max: u32) {
-        if max > self.max && self.current > 0 && self.max > 0 {
-            let (current, old, new) =
-                (u64::from(self.current), u64::from(self.max), u64::from(max));
-            self.current = u32::try_from((current * new + old / 2) / old).unwrap_or(max);
+        let before = self.max();
+        if max > before && self.current > 0 {
+            self.current = self.current.saturating_add(max - before);
         }
-        self.max = max;
-        self.current = self.current.min(max);
+        *self = Self::at(self.current, max);
+    }
+
+    /// Effects make the max `multiplier` ten-thousandths of the plain one. The health keeps its
+    /// share of the max, and the living stay alive (Observed on eaten bags: 5,646.8 became
+    /// 7,058.5 and 9,778 of 9,778 became 12,222.5 of 12,222.5; at the end it was 9,778 again).
+    pub fn set_multiplier(&mut self, multiplier: u32) {
+        let before = *self;
+        self.multiplier = multiplier;
+        self.current = before.share_of(self.max());
+    }
+
+    /// The health that is the same share of `max` as this is of its own; at least 1 for the
+    /// living.
+    fn share_of(self, max: u32) -> u32 {
+        let own = u64::from(self.max());
+        if self.current == 0 || own == 0 {
+            return self.current;
+        }
+        let share = (u64::from(self.current) * u64::from(max) + own / 2) / own;
+        u32::try_from(share).unwrap_or(u32::MAX).max(1)
+    }
+
+    /// The health now, as a share of the max without effects.
+    pub fn of_plain_max(self) -> u32 {
+        self.share_of(self.plain)
     }
 
     /// The health now.
@@ -155,9 +186,19 @@ impl Health {
         self.current
     }
 
-    /// The max.
-    pub const fn max(&self) -> u32 {
-        self.max
+    /// The max, at least 1 for a thing that has health.
+    pub fn max(&self) -> u32 {
+        multiplied(self.plain, self.multiplier).max(self.plain.min(1))
+    }
+
+    /// The max without effects.
+    pub const fn plain_max(&self) -> u32 {
+        self.plain
+    }
+
+    /// The max in ten-thousandths of the plain one.
+    pub const fn multiplier(&self) -> u32 {
+        self.multiplier
     }
 }
 
@@ -184,8 +225,32 @@ pub fn player_max_health(base: u32, level: u32, constitution_health: u32) -> u32
 /// sailor (337.5, 1.05, 1.0: 353, where the plain product gives 354), the level-3 boar (412.5,
 /// 1.75, 0.6: 432) and the named level-4 sailor (466.55, 1.3, 2.5: 605 x 2.5 = 1512).
 pub fn mob_max_health(base_max_health: f64, health_mod: f64, category_mod: f64) -> u32 {
+    mob_start_health(base_max_health, health_mod, category_mod, 1.0)
+}
+
+/// the health a mob comes out with: its max health with the share `start_share` of its row
+/// (`HealthInitial`) taken before the creature type. Observed: the egg of the hive's broodmother,
+/// 59,860 of 119,725 in 3 fights, and the web trap of the spiders, 94 of 947
+pub fn mob_start_health(
+    base_max_health: f64,
+    health_mod: f64,
+    category_mod: f64,
+    start_share: f64,
+) -> u32 {
     let typed = (base_max_health.floor() * health_mod).floor();
-    to_whole((typed * category_mod).floor())
+    to_whole(((typed * start_share).floor() * category_mod).floor())
+}
+
+/// The first vitals state `state` of a creature with its live block `data` and the cells `row`
+/// of its vitals row.
+pub fn first_vitals(state: VitalsState, data: VitalsData, row: CardVitals) -> VitalsState {
+    let state = state
+        .with_life(data)
+        .with_health_tick_rate(row.health_tick_rate);
+    match row.stamina {
+        Some(stamina) => state.with_stamina(stamina.initial, stamina.max, stamina.tick_rate),
+        None => state,
+    }
 }
 
 /// The base hit of a mob, before its attack row and the target's armor: the level's base damage,
@@ -213,7 +278,7 @@ fn to_whole(value: f64) -> u32 {
 /// One hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit {
-    /// Health it takes, at least [`MIN_HIT`].
+    /// Health it takes, at least [`MIN_HIT`] for an attack that has damage.
     pub amount: u32,
     /// Whether it was a crit.
     pub crit: bool,
@@ -263,8 +328,8 @@ pub const ARMOR_SET_RATING_EXPONENT: f64 = 1.2;
 /// `Armor Mitigation Exponent` of `playerbaseattributes.pbadb`: the attacker's gear score enters
 /// the mitigation at this power ([`armor_share`]).
 pub const ARMOR_MITIGATION_EXPONENT: f64 = 1.2;
-/// The scale of the attacker's gear score in the mitigation ([`armor_share`]). Observed: the
-/// retail tutorial hits of gear score 60 and 75 weapons on level 1 mobs (armor 109.3362) kept
+/// The scale of the attacker's gear score in the mitigation of a player's hit ([`armor_share`]).
+/// Observed: the retail tutorial hits of gear score 60 and 75 weapons on level 1 mobs (armor 109.3362) kept
 /// 0.70114803 and 0.7540894 of their damage (newchar-retail-2026-09-18, 2071 scale); both give
 /// this value to 8 digits with the exponent 1.2. How it comes from the file's `Physical Armor
 /// Scale Factor` 1850 is Unknown.
@@ -288,13 +353,30 @@ pub fn armor_rating(gear_score: u32) -> f64 {
     f64::from(gear_score).powf(ARMOR_SET_RATING_EXPONENT)
 }
 
-/// The share of a hit that `armor` (a rating) takes off an attacker of gear score `gear_score`:
-/// `armor / (armor + scale × gear score ^ 1.2)` ([`ARMOR_MITIGATION_SCALE`],
+/// The share of a player's hit that `armor` (a rating) takes off an attacker of gear score
+/// `gear_score`: `armor / (armor + scale × gear score ^ 1.2)` ([`ARMOR_MITIGATION_SCALE`],
 /// [`ARMOR_MITIGATION_EXPONENT`]). The form is Inferred from the two retail points it fits; the
 /// file's `Min Armor Mitigation` 0 and `Max Armor Mitigation` 2 are not applied (their use is
-/// Unknown; 2 is no share).
+/// Unknown; 2 is no share). A mob's hit takes [`mob_hit_armor_share`].
 pub fn armor_share(armor: f64, gear_score: u32) -> f64 {
-    let against = ARMOR_MITIGATION_SCALE * f64::from(gear_score).powf(ARMOR_MITIGATION_EXPONENT);
+    share_against(armor, ARMOR_MITIGATION_SCALE * rated(gear_score))
+}
+
+/// The share of a mob's hit that `armor` takes off, for a mob of gear score `gear_score`: that of
+/// [`armor_share`] without its scale. Observed: the retail 3601 item scale of mob hits on players
+/// (levels 1 to 64 fit to 3 places in hundreds of hits of 55 recordings,
+/// `a_player_keeps_the_retail_share_of_a_mob_hit`) and the hits of six kinds of invasion mobs on
+/// siege weapons (`a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs`).
+pub fn mob_hit_armor_share(armor: f64, gear_score: u32) -> f64 {
+    share_against(armor, rated(gear_score))
+}
+
+/// an attacker's gear score as the armor meets it
+fn rated(gear_score: u32) -> f64 {
+    f64::from(gear_score).powf(ARMOR_MITIGATION_EXPONENT)
+}
+
+fn share_against(armor: f64, against: f64) -> f64 {
     if armor <= 0.0 || against <= 0.0 {
         return 0.0;
     }
@@ -325,7 +407,9 @@ pub fn weapon_damage_scale(gear_score: u32) -> f64 {
 /// `CritDamageMultiplier - 1` added to the modifier. Observed (damage study 2026-11-11): the
 /// retail crit adds into the same sum as the other modifiers (the equip load, perks, attribute
 /// thresholds), it does not multiply the hit; `crit` is the roll ([`PlayerAttack::rolls_crit`]).
-/// A sum below -1 leaves the least hit.
+/// A sum below -1 leaves the least hit. A row of coefficient 0 takes no health (Observed: 303
+/// retail hits of a mortar shell or a grenade, `Blunderbuss_ZeroDamage_*`, all 0; no hit of
+/// 232,399 is 1).
 pub fn player_hit(attack: &PlayerAttack, crit: bool, modifier: f64, armor_share: f64) -> Hit {
     let crit_share = if crit {
         attack.crit_multiplier - 1.0
@@ -337,8 +421,9 @@ pub fn player_hit(attack: &PlayerAttack, crit: bool, modifier: f64, armor_share:
         * attack.scaling
         * (1.0 + modifier + crit_share).max(0.0)
         * (1.0 - armor_share);
+    let least = if attack.coefficient > 0.0 { MIN_HIT } else { 0 };
     Hit {
-        amount: to_whole(raw).max(MIN_HIT),
+        amount: to_whole(raw).max(least),
         crit,
     }
 }
@@ -356,6 +441,8 @@ pub fn mob_hit(attack: &MobAttack, armor_share: f64) -> Hit {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Threat {
     by_attacker: HashMap<u64, u64>,
+    /// The attacker whose taunt holds, and when it ends.
+    taunt: Option<(u64, u64)>,
 }
 
 impl Threat {
@@ -365,28 +452,87 @@ impl Threat {
         *threat = threat.saturating_add(amount);
     }
 
+    /// `attacker`'s threat.
+    pub fn of(&self, attacker: u64) -> u64 {
+        self.by_attacker.get(&attacker).copied().unwrap_or_default()
+    }
+
     /// Removes `attacker`.
     pub fn forget(&mut self, attacker: u64) {
         self.by_attacker.remove(&attacker);
+        self.taunt = self.taunt.filter(|(taunter, _)| *taunter != attacker);
     }
 
-    /// The attacker with the most threat; a tie goes to the lower entity number.
-    pub fn top(&self) -> Option<u64> {
-        self.by_attacker
+    /// `attacker` taunts the target until `until_ms`: its threat is at least `least` and a share
+    /// `boost` above the highest of the others.
+    pub fn taunt(&mut self, attacker: u64, (least, boost): (u64, f64), until_ms: u64) {
+        let highest = self
+            .by_attacker
             .iter()
-            .max_by(|(one, a), (two, b)| a.cmp(b).then(two.cmp(one)))
-            .map(|(attacker, _)| *attacker)
+            .filter(|(other, _)| **other != attacker)
+            .map(|(_, threat)| *threat)
+            .max()
+            .unwrap_or_default();
+        // Threat of some thousand points.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_precision_loss,
+            clippy::cast_sign_loss
+        )]
+        let above = (highest as f64 * (1.0 + boost)).ceil() as u64;
+        let threat = self.by_attacker.entry(attacker).or_default();
+        *threat = (*threat).max(least).max(above);
+        self.taunt = Some((attacker, until_ms));
+    }
+
+    /// The attacker whose taunt holds at `now_ms`, else the one with the most threat; a tie goes
+    /// to the lower entity number.
+    pub fn top(&self, now_ms: u64) -> Option<u64> {
+        self.taunt
+            .filter(|(_, until_ms)| now_ms < *until_ms)
+            .map(|(taunter, _)| taunter)
+            .or_else(|| {
+                self.by_attacker
+                    .iter()
+                    .max_by(|(one, a), (two, b)| a.cmp(b).then(two.cmp(one)))
+                    .map(|(attacker, _)| *attacker)
+            })
     }
 
     /// Removes every attacker.
     pub fn clear(&mut self) {
         self.by_attacker.clear();
+        self.taunt = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weighted_pick_takes_the_item_whose_share_holds_the_roll() {
+        let items = [("a", 1), ("b", 3), ("c", 0)];
+        let pick = |roll| weighted(|_| roll, &items, |(_, weight)| *weight).map(|(name, _)| *name);
+        assert_eq!(pick(0), Some("a"));
+        assert_eq!(pick(1), Some("b"));
+        assert_eq!(pick(3), Some("b"));
+        assert_eq!(pick(4), None, "a roll past the sum picks nothing");
+        let total = std::cell::Cell::new(0);
+        weighted(
+            |sum| {
+                total.set(sum);
+                0
+            },
+            &items,
+            |(_, weight)| *weight,
+        );
+        assert_eq!(total.get(), 4, "the roll is below the sum of the weights");
+        assert_eq!(
+            weighted(|_| 0, &[] as &[(&str, u32)], |(_, weight)| *weight),
+            None
+        );
+    }
 
     const SEED: u64 = 7;
     const LEVEL_20_HEALTH: f64 = 1872.2;
@@ -420,6 +566,66 @@ mod tests {
             assert!((1.0 - share - kept).abs() < 1e-6, "{gear_score}: {share}");
         }
         assert_eq!(armor_share(0.0, 60), 0.0, "no armor");
+    }
+
+    /// retail: the share a player kept of mob hits (3601 item scale), by the armor rating of its
+    /// worn pieces and the mob's level gear score: four heavy (newchar-retail-2026-09-18) and four
+    /// medium (newchar-linux-2026-09-12) starter pieces of gear score 75 against a level 1 mob,
+    /// and two level 62 hits on tier 5 sets
+    #[test]
+    fn a_player_keeps_the_retail_share_of_a_mob_hit() {
+        // chest, hands, legs and feet of a set, times the set's physical scale
+        const HEAVY_STARTER: f64 = 0.85 * 0.874_996_5;
+        const MEDIUM_STARTER: f64 = 0.85 * 0.481_483_5;
+        const STARTER_GEAR_SCORE: u32 = 75;
+        const NEAR: f64 = 0.000_5;
+        let hits = [
+            (
+                HEAVY_STARTER * armor_rating(STARTER_GEAR_SCORE),
+                50,
+                0.452_7,
+            ),
+            (
+                MEDIUM_STARTER * armor_rating(STARTER_GEAR_SCORE),
+                50,
+                0.600_6,
+            ),
+            (911.059_77, 620, 0.711_18),
+            (917.842_38, 620, 0.709_65),
+        ];
+        for (armor, gear_score, kept) in hits {
+            let ours = 1.0 - mob_hit_armor_share(armor, gear_score);
+            assert!((ours - kept).abs() < NEAR, "{armor}: {ours} for {kept}");
+        }
+    }
+
+    /// retail: the health a siege weapon (armor 1162) lost to one hit in five recorded invasions;
+    /// the base damage of the mob's level, its own and its rank's damage and its row are the
+    /// game's data. The hit on the bomber's line is its blast, 1.8 to 2.1 s after the clip began
+    #[test]
+    fn a_fort_structure_takes_the_retail_hits_of_the_invasion_mobs() {
+        const ARMOR: f64 = 1_162.0;
+        const LEVEL_60: (f64, u32) = (4_045.443_75, 600);
+        const LEVEL_63: (f64, u32) = (5_648.977_784, 630);
+        const LEVEL_68: (f64, u32) = (6_948.331_918, 680);
+        const NEAR: f64 = 0.000_5;
+        let hits = [
+            ("bomber", LEVEL_60, 13.89 * 0.6, 1.0, 21_907.4),
+            ("grunt", LEVEL_60, 1.2, 1.0, 3_154.4),
+            ("brute", LEVEL_63, 2.1, 0.2, 1_572.8),
+            ("commander", LEVEL_68, 2.1, 1.05, 10_466.6),
+            ("spriggan", LEVEL_68, 1.2 * 2.1, 1.0, 11_961.2),
+        ];
+        for (mob, (base_damage, gear_score), damage_mod, factor, retail) in hits {
+            let attack = MobAttack {
+                base_damage,
+                damage_mod,
+                factor,
+            };
+            let hit = mob_hit(&attack, mob_hit_armor_share(ARMOR, gear_score));
+            let off = f64::from(hit.amount) / retail - 1.0;
+            assert!(off.abs() < NEAR, "{mob}: {} for {retail}", hit.amount);
+        }
     }
 
     #[test]
@@ -465,21 +671,38 @@ mod tests {
     }
 
     #[test]
+    fn effects_move_the_max_and_the_health_keeps_its_share() {
+        const QUARTER_MORE: u32 = 12_500;
+        let mut hurt = Health::at(5_647, 9_778);
+        hurt.set_multiplier(QUARTER_MORE);
+        assert_eq!((hurt.current(), hurt.max()), (7_059, 12_223));
+        assert_eq!((hurt.plain_max(), hurt.multiplier()), (9_778, QUARTER_MORE));
+        hurt.set_multiplier(QUARTER_MORE);
+        assert_eq!(hurt.current(), 7_059, "the same effects change nothing");
+        assert_eq!(hurt.of_plain_max(), 5_647);
+        hurt.refill();
+        assert_eq!(hurt.current(), 12_223);
+        hurt.set_multiplier(PLAIN_STAT_MULTIPLIER);
+        assert_eq!((hurt.current(), hurt.max()), (9_778, 9_778));
+        let mut last = Health::at(1, 9_778);
+        last.set_multiplier(QUARTER_MORE / 10);
+        assert_eq!(last.current(), 1, "the end of an effect kills nobody");
+        let mut dead = Health::at(0, 9_778);
+        dead.set_multiplier(QUARTER_MORE);
+        assert!(dead.is_dead());
+        let mut least = Health::full(3);
+        least.set_multiplier(0);
+        assert_eq!((least.current(), least.max()), (1, 1));
+    }
+
+    #[test]
     fn a_new_max_moves_the_health_with_a_rise_and_caps_it_on_a_fall() {
         let mut health = Health::full(856);
         health.set_max(863);
         assert_eq!((health.current(), health.max()), (863, 863));
-        // Retail `Playthrough_Part_05` level 55 to 56: 8,144 of 8,356 to 8,344 of 8,561.
-        let mut hurt = Health::at(8_144, 8_356);
-        hurt.set_max(8_561);
-        assert_eq!(
-            hurt.current(),
-            8_344,
-            "the share is kept, not the difference added"
-        );
         let mut hurt = Health::at(500, 856);
         hurt.set_max(1_056);
-        assert_eq!(hurt.current(), 617);
+        assert_eq!(hurt.current(), 700);
         hurt.set_max(600);
         assert_eq!((hurt.current(), hurt.max()), (600, 600));
         let mut dead = Health::at(0, 856);
@@ -522,6 +745,18 @@ mod tests {
         assert_eq!(mob_max_health(LEVEL_4, 1.3, 2.5), 1512);
     }
 
+    /// retail: the egg (1018 at 1782934675727, level 75, `Raid10-`), the web trap (1012 at
+    /// 1782065857010, level 65, `Solo-`)
+    #[test]
+    fn some_mobs_come_out_below_their_max() {
+        const LEVEL_65: f64 = 15_798.946_3;
+        const LEVEL_75: f64 = 21_737.351_6;
+        assert_eq!(mob_max_health(LEVEL_75, 1.53, 3.6), 119_725);
+        assert_eq!(mob_start_health(LEVEL_75, 1.53, 3.6, 0.5), 59_860);
+        assert_eq!(mob_max_health(LEVEL_65, 0.1, 0.6), 947);
+        assert_eq!(mob_start_health(LEVEL_65, 0.1, 0.6, 0.1), 94);
+    }
+
     /// The retail fight of 2026-11-30 (level 5 `BaseDamage` 230.888…; `DamageMod` and
     /// `CategoryDamageMod` of each row): Valoth 178, his swarmer 27, the grenadier 115.
     #[test]
@@ -562,6 +797,11 @@ mod tests {
             factor: 1.0,
         };
         assert_eq!(mob_hit(&mob, 0.0).amount, MIN_HIT);
+        let shell = PlayerAttack {
+            coefficient: 0.0,
+            ..sword(false, 0.0)
+        };
+        assert_eq!(player_hit(&shell, true, 0.0, 0.0).amount, 0, "a zero row");
     }
 
     #[test]
@@ -659,18 +899,43 @@ mod tests {
 
     #[test]
     fn threat_tops_the_largest_and_forgets() {
+        const NOW_MS: u64 = 1_000;
         let mut threat = Threat::default();
-        assert_eq!(threat.top(), None);
+        assert_eq!(threat.top(NOW_MS), None);
         threat.add(1, 10);
         threat.add(2, 15);
         threat.add(1, 10);
-        assert_eq!(threat.top(), Some(1));
+        assert_eq!(threat.top(NOW_MS), Some(1));
         threat.forget(1);
-        assert_eq!(threat.top(), Some(2));
+        assert_eq!(threat.top(NOW_MS), Some(2));
         threat.add(3, 15);
-        assert_eq!(threat.top(), Some(2), "a tie goes to the lower number");
+        assert_eq!(
+            threat.top(NOW_MS),
+            Some(2),
+            "a tie goes to the lower number"
+        );
         threat.clear();
-        assert_eq!(threat.top(), None);
+        assert_eq!(threat.top(NOW_MS), None);
+    }
+
+    /// Build 25810808 `DamageData` `1H_Sword_Attack_Light2` (`TauntDuration` 0.5,
+    /// `TauntMinimumThreatValue` 2000, `TauntThreatBoostPercentage` 0.2).
+    #[test]
+    fn a_taunt_holds_the_target_and_leaves_the_highest_threat() {
+        const TAUNT: (u64, f64) = (2_000, 0.2);
+        const UNTIL_MS: u64 = 500;
+        let mut threat = Threat::default();
+        threat.add(1, 10_000);
+        threat.taunt(2, TAUNT, UNTIL_MS);
+        assert_eq!(threat.top(0), Some(2));
+        threat.add(1, 1_999);
+        assert_eq!(threat.top(UNTIL_MS), Some(2), "a fifth above the other");
+        threat.add(1, 2);
+        assert_eq!(threat.top(UNTIL_MS - 1), Some(2), "the taunt holds");
+        assert_eq!(threat.top(UNTIL_MS), Some(1), "it ended");
+        threat.taunt(2, TAUNT, UNTIL_MS);
+        threat.forget(2);
+        assert_eq!(threat.top(0), Some(1), "a taunter that left");
     }
 
     #[test]

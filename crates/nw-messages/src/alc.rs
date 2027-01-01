@@ -10,9 +10,10 @@
 //! Only `pos10` (slot 0, child 27) is kept as a value. The rest is skipped, and the body keeps
 //! its exact bytes, so a read and write gives the same bytes.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::client_input::{InputPosition, SlayerInput};
+use crate::client_input::InputPosition;
 use crate::wire::{MessageError, Reader, Writer};
 
 /// Type index of the class.
@@ -77,9 +78,6 @@ pub const SEQUENCE_TIME_REL_ZERO: u8 = 0x7f;
 /// absolute part (Observed: each new absolute part of a running sequence came when the steps
 /// would have been 128 to 133, every 2.0 to 2.1 s).
 const SEQUENCE_TIME_MAX_STEPS: f32 = 127.0;
-/// Child 16 carries the client's second state plus one, so "none" (`0xffff`) is 0 (Observed:
-/// row 1 `0x0024` came back as `25`, in all 7 retail rows with a second sequence).
-const SECOND_STATE_WIRE_OFFSET: u16 = 1;
 /// Slot 0 children of the FullBody scope time in 1/30 s ticks, low byte first
 /// (`scopeTimeBlob0Data0` to `Data3`; mob-animation note, section 3.3).
 const SCOPE_TIME_CHILDREN: [usize; 4] = [28, 38, 49, 50];
@@ -123,9 +121,121 @@ const DATA_BITS_CHILD: usize = 41;
 /// Slot 0 child after `dataBits`: the high byte of the client's state flag word (`+0x450`), whose
 /// low byte is `dataBits`.
 const DATA_BITS_HIGH_CHILD: usize = 42;
+/// Slot 0 child of the weapon accuracy of the stance (`wpnaccrystance`, a big-endian `half`): the
+/// `StanceBonus` of the character's running `SetWeaponAccuracyBonus` activity (Observed: the
+/// field table of the ALC constructor `FUN_142a36d50`; the values of the player action lists).
+const STANCE_ACCURACY_CHILD: usize = 36;
+/// The stance accuracy of the first own and remote states: `4a20`, 12.25, the `<Default>` of
+/// the idle, nav and sprint actions (Observed, 1,267 retail ledgers: 9,542 own and 41,642 remote
+/// first states with layers).
+pub const SPAWN_STANCE_ACCURACY: f32 = 12.25;
+/// [`SPAWN_STANCE_ACCURACY`] as a big-endian `half`.
+const SPAWN_STANCE_ACCURACY_BITS: u16 = 0x4a20;
+/// Slot 0 child of the count of the grit breaks (`gritBrokenCounter`, a `u8`). The own client
+/// compares it to the count it has (`FUN_14486e790`: state `+0x10` against client `+0xaf0`) and
+/// posts a grit event on a change. Observed (1,267 retail ledgers): one more in the state of a
+/// reaction's start (`13=04`), sent again in 3 to 5 states; 32 own and 61 remote changes.
+const GRIT_BREAKS_CHILD: usize = 45;
+/// Slot 0 child of the count of the slayer script layers the state carries
+/// (`slayerScriptLayers`, a `u8`; the field table of `FUN_142a36d50`). Observed (1,267 retail
+/// ledgers): 0 in every first state without the layers (994 remote, 3,527 own), 4 in every first
+/// state with them (41,642 remote, 9,542 own), no other value; after a sim change the own client
+/// gets 0, then 4 with every layer again 72 ms later (`Playthrough_Part_21`, 695,389 and
+/// 695,461 ms).
+const SLAYER_LAYERS_CHILD: usize = 47;
+/// The slayer layers a state with the layers carries ([`SLAYER_LAYERS_CHILD`]).
+pub const CARRIED_SLAYER_LAYERS: u8 = 4;
+/// Slot 0 child of the movement quantization of the client's interpolation (`quantization`, a
+/// big-endian `float`: the half range of `worldPosRel` in metres, [`Anchor::half_range`]; client
+/// settings `javelin.alc-interpolation.normal-movement-quantization` `FUN_1400ec870` and
+/// `...encumbered-movement-quantization` `FUN_1400ec7d0`).
+const QUANTIZATION_CHILD: usize = 53;
+/// The quantization of a character that is not encumbered: 2.0 in every first state but 82 of
+/// 13,069 own and 42,636 remote (Observed, 1,267 retail ledgers).
+pub const NORMAL_QUANTIZATION: f32 = 2.0;
+/// The quantization of an encumbered character: 0.25. Observed (1,267 retail ledgers): 846
+/// remote and 209 own changes between the two values; `03-brightwood` remote 18 went to 0.25
+/// after a gather (246,149 ms) and back to 2.0 after an item drop from the inventory (262,085
+/// ms).
+pub const ENCUMBERED_QUANTIZATION: f32 = 0.25;
+
+/// The slot-0 children of a player's state that go only when they change, each `None` when the
+/// state leaves it out: they go in the state of the change and the next states
+/// (`REMOTE_ACTION_ECHO_STATES` of the sim; Observed, 1,267 retail ledgers: a new value of 31,
+/// 36, 45, 47 or 53 in a run of states 16 to 50 ms apart, median 2 to 4 states).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PlayerExtras {
+    /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
+    pub teleport_id: Option<u8>,
+    /// The stance accuracy ([`STANCE_ACCURACY_CHILD`]).
+    pub stance_accuracy: Option<f32>,
+    /// The grit breaks ([`GRIT_BREAKS_CHILD`]).
+    pub grit_breaks: Option<u8>,
+    /// The slayer layers carried ([`SLAYER_LAYERS_CHILD`]).
+    pub slayer_layers: Option<u8>,
+    /// The quantization ([`QUANTIZATION_CHILD`]).
+    pub quantization: Option<f32>,
+}
+
+/// What the client's own first state says of [`PlayerExtras`] ([`AlcState::spawn`]); its own
+/// teleport number goes by its own teleport states.
+pub const OWN_SPAWN_EXTRAS: PlayerExtras = PlayerExtras {
+    teleport_id: None,
+    stance_accuracy: Some(SPAWN_STANCE_ACCURACY),
+    grit_breaks: Some(0),
+    slayer_layers: Some(CARRIED_SLAYER_LAYERS),
+    quantization: Some(NORMAL_QUANTIZATION),
+};
+
+/// What the own state at a sim change says of [`PlayerExtras`] ([`AlcState::migration`]).
+pub const OWN_MIGRATION_EXTRAS: PlayerExtras = PlayerExtras {
+    teleport_id: None,
+    stance_accuracy: Some(0.0),
+    grit_breaks: Some(0),
+    slayer_layers: Some(0),
+    quantization: Some(NORMAL_QUANTIZATION),
+};
+
+impl PlayerExtras {
+    /// None of them.
+    pub const NONE: Self = Self {
+        teleport_id: None,
+        stance_accuracy: None,
+        grit_breaks: None,
+        slayer_layers: None,
+        quantization: None,
+    };
+
+    /// The children of the values it holds.
+    fn children(self) -> Vec<(usize, Vec<u8>)> {
+        [
+            self.teleport_id.map(|id| (TELEPORT_CHILD, vec![id])),
+            self.stance_accuracy.map(|accuracy| {
+                (
+                    STANCE_ACCURACY_CHILD,
+                    half_bits(accuracy).to_be_bytes().to_vec(),
+                )
+            }),
+            self.grit_breaks
+                .map(|count| (GRIT_BREAKS_CHILD, vec![count])),
+            self.slayer_layers
+                .map(|count| (SLAYER_LAYERS_CHILD, vec![count])),
+            self.quantization
+                .map(|value| (QUANTIZATION_CHILD, value.to_be_bytes().to_vec())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
 /// The high flag byte of a retail mob after its card (newchar-retail-2026-09-18: `13` in 373 mob
 /// states, `33` in 94; a fresh card sends `10`).
 const MOB_DATA_BITS_HIGH: u8 = 0x13;
+/// Bit 5 of the high flag byte: the mob has a target (retail: the same as the target messages 2415
+/// and 3916 at 105,319 of 105,611 moments). When it goes on, the client drops the time it draws
+/// the mob behind its states from about 350 ms to 100 ms (`FUN_144872440`, config
+/// `javelin.alc-interpolation.delay-reduction.*`).
+const MOB_FIGHTS_BIT: u8 = 0x20;
 /// The high flag byte (child 42) of the client's own first state: `0x53` (own player flag word
 /// `0x53d3`, client-lock note section 3).
 const OWN_DATA_BITS_HIGH: u8 = 0x53;
@@ -133,12 +243,6 @@ const OWN_DATA_BITS_HIGH: u8 = 0x53;
 /// cards of other players in the own retail captures (general-other-01, newchar-retail,
 /// newchar-linux); the own value `0x53` on the other 2.
 const REMOTE_DATA_BITS_HIGH: u8 = 0x03;
-/// Undying: the high flag byte of a player in a fast travel's move (retail: `42=53` on the
-/// traveller's last state where it left and on its card where it arrived, `03` again after its
-/// client loaded; fast travel study, 1,196 ledgers).
-pub const TRAVEL_DATA_BITS_HIGH: u8 = OWN_DATA_BITS_HIGH;
-/// Undying: the high flag byte of a player in the world ([`REMOTE_DATA_BITS_HIGH`]).
-pub const PLAYER_DATA_BITS_HIGH: u8 = REMOTE_DATA_BITS_HIGH;
 /// Slot 1 children of the height of the feet over the floor (`distGround`, a byte over 0 to
 /// 10 m) and of the depth of the water at them (`waterDepth`) (ALC constructor `FUN_142a36d50`:
 /// the first two names of the slot-1 list; run-15 movement study).
@@ -147,35 +251,45 @@ const WATER_DEPTH_CHILD: usize = 1;
 /// `dataBits` of a retail own state without the throttle bit (40583 ms, then 998 `00`), and of a
 /// retail mob after its card (1,023 of 1,733 mob states that send it; the rest `c3`, `db`, `cb`).
 pub const DATA_BITS_ACTIVE: u8 = 211;
+/// Bit 5 of `dataBits`: the own client's input throttle (set: 20 Hz, clear: 30 Hz).
+const INPUT_THROTTLE_BIT: u8 = 0x20;
+/// `dataBits` of an own state that throttles the client's input to 20 Hz: [`DATA_BITS_ACTIVE`]
+/// with the throttle bit, as the retail own spawn state's `f3`.
+pub const DATA_BITS_THROTTLED: u8 = DATA_BITS_ACTIVE | INPUT_THROTTLE_BIT;
 /// The flag bytes of a mob past its spawn card (children 41 and 42): bit 0 of `dataBits` makes it
 /// targetable (see [`MobStep::awake`]). Retail sends them in the first state after a fresh card
 /// and in the card of a mob that is already alive (newchar-retail-2026-09-18: `d3` in 196 cards,
 /// `10` only in the 167 fresh cards). 980 of the 2,808 recorded first states are fresh cards
 /// (`10 10`, among them the tutorial `Boar_StarterBeach`), so [`AlcState::mob_first`] writes these
 /// over them.
-fn awake_data_bits() -> [(usize, Vec<u8>); 2] {
+fn awake_data_bits(fighting: bool) -> [(usize, Vec<u8>); 2] {
     [
         (DATA_BITS_CHILD, vec![DATA_BITS_ACTIVE]),
-        (DATA_BITS_HIGH_CHILD, vec![MOB_DATA_BITS_HIGH]),
+        fighting_child(fighting),
     ]
+}
+/// The high flag byte of a mob past its card that fights or not.
+fn fighting_child(fighting: bool) -> (usize, Vec<u8>) {
+    let fights = if fighting { MOB_FIGHTS_BIT } else { 0 };
+    (DATA_BITS_HIGH_CHILD, vec![MOB_DATA_BITS_HIGH | fights])
 }
 /// A `worldPosRel` that puts the entity at its `pos10`.
 const AT_ANCHOR: [u8; POS3_LEN] = [0xff; POS3_LEN];
-/// The `worldPosRel` byte of no step on an axis.
-const POS_REL_ZERO: u8 = 0x7f;
-/// The most `worldPosRel` steps from `pos10` on one axis, either way.
-const POS_REL_MAX_STEPS: f32 = 127.0;
-/// The span of the `worldPosRel` steps of one axis, in metres: 255 steps over 4 m.
-const POS_REL_SPAN_M: f32 = 4.0;
-/// The `worldPosRel` steps of [`POS_REL_SPAN_M`].
-const POS_REL_SPAN_STEPS: f32 = 255.0;
-/// One `worldPosRel` step, in metres: 4/255 m (Observed fit, movement study 2026-09-20: at each
+/// The `worldPosRel` steps of one axis, over twice the half range.
+const POS_REL_STEPS: f32 = 255.0;
+/// One `worldPosRel` step of an entity that is not encumbered, in metres: 4/255 m
+/// (Observed fit, movement study 2026-09-20: at each
 /// new `pos10` after a steady walk, the old `pos10` plus the last offset plus one state's step
 /// lands on the new `pos10` with a step of median 0.015695 m over 889 anchor changes of the
 /// newchar capture and 0.01566 to 0.01572 m in each of the ten clean run and walk captures; with
 /// the 2.1/127 m read before, every offset overshot and each new `pos10` pulled the own player
 /// back by 0.08 to 0.14 m).
-pub const POS_REL_STEP_M: f32 = POS_REL_SPAN_M / POS_REL_SPAN_STEPS;
+pub const POS_REL_STEP_M: f32 = pos_rel_step_m(NORMAL_QUANTIZATION);
+
+/// One `worldPosRel` step at `half_range`, m.
+const fn pos_rel_step_m(half_range: f32) -> f32 {
+    half_range * (2.0 / POS_REL_STEPS)
+}
 /// `scopeData` with only the FullBody scope (bit 0).
 const FULL_BODY_SCOPE: u64 = 1;
 /// The playback speed of a scope entry that plays at its own speed ([`ScopeEntry::speed`]).
@@ -439,6 +553,34 @@ pub enum StepScope {
     Changed(MobAnimation),
 }
 
+/// What the offsets of an entity's states start from, as a client keeps it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Anchor {
+    /// The last `pos10` it got.
+    pub pos10: InputPosition,
+    /// The half range of `worldPosRel`, m: the last [`QUANTIZATION_CHILD`] it got. The client reads
+    /// a whole state before it places it (`FUN_14485b680`, `FUN_142a2bc70`), so a new one counts
+    /// for the offset of its own state.
+    pub half_range: f32,
+}
+
+impl Anchor {
+    /// The anchor of an entity that is not encumbered: every mob, and most players.
+    pub const fn normal(pos10: InputPosition) -> Self {
+        Self {
+            pos10,
+            half_range: NORMAL_QUANTIZATION,
+        }
+    }
+
+    /// The place `offset` puts the entity at, m.
+    pub fn moved(self, offset: [u8; POS3_LEN]) -> [f32; POS3_LEN] {
+        let [dx, dy, dz] = relative_metres(offset, self.half_range);
+        let from = self.pos10;
+        [from.x + dx, from.y + dy, from.z() + dz]
+    }
+}
+
 /// Where a state puts an entity that moved: the client keeps the last `pos10` it got for the
 /// entity and puts it at that place plus the state's `worldPosRel` offset ("Absolute portion in
 /// delta compression"; own-player-position note). Retail moves a walking mob by offsets and sends
@@ -464,9 +606,9 @@ pub enum StepPlace {
 }
 
 impl StepPlace {
-    /// The place `at` for a client whose `pos10` for the entity is `anchor`: an offset when it is
-    /// within reach of the anchor on every axis, else a new anchor.
-    pub fn of(anchor: Option<InputPosition>, at: InputPosition) -> Self {
+    /// The place `at` for a client that has `anchor` for the entity: an offset when it is within
+    /// reach of the anchor on every axis, else a new anchor.
+    pub fn of(anchor: Option<Anchor>, at: InputPosition) -> Self {
         anchor
             .and_then(|anchor| offset_from(anchor, at))
             .map_or(Self::Anchor(at), Self::Offset)
@@ -495,8 +637,8 @@ impl StepPlace {
 /// on keeps the same anchor as the others; a new `pos10` at `at` when it is out of reach.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CardPlace {
-    /// The `pos10` of the entity's later states, when it has one.
-    pub anchor: Option<InputPosition>,
+    /// The anchor of the entity's later states, when it has one.
+    pub anchor: Option<Anchor>,
     /// Where it is.
     pub at: InputPosition,
 }
@@ -506,7 +648,7 @@ impl CardPlace {
     /// else `at` with no offset (the entity stands at its `pos10`).
     fn resolved(self) -> (InputPosition, Option<[u8; POS3_LEN]>) {
         self.anchor
-            .and_then(|anchor| Some((anchor, Some(offset_from(anchor, self.at)?))))
+            .and_then(|anchor| Some((anchor.pos10, Some(offset_from(anchor, self.at)?))))
             .unwrap_or((self.at, None))
     }
 
@@ -519,34 +661,62 @@ impl CardPlace {
     }
 }
 
-/// The metres of one `worldPosRel` byte from the `pos10`: 0 for the byte that puts the axis at
-/// the `pos10`.
-pub fn offset_metres(byte: u8) -> f32 {
-    if byte == AT_ANCHOR[0] {
-        0.0
+/// One axis of a non-sentinel ALC offset at the half range `half_range`
+/// (slot 0 child 53). Only the *whole* ff ff ff vector is special.
+pub fn offset_metres(byte: u8, half_range: f32) -> f32 {
+    pos_rel_step_m(half_range) * f32::from(byte) - half_range
+}
+
+/// Client 25810808, 0x142a28350 -> 0x1417171d0. Decode before adding to
+/// pos10, keeping Z in metres until the next absolute position.
+pub fn relative_metres(offset: [u8; POS3_LEN], half_range: f32) -> [f32; POS3_LEN] {
+    if offset == AT_ANCHOR {
+        [0.; POS3_LEN]
     } else {
-        (f32::from(byte) - f32::from(POS_REL_ZERO)) * POS_REL_STEP_M
+        offset.map(|byte| offset_metres(byte, half_range))
     }
 }
 
-/// The `worldPosRel` that puts an entity at `at` from the `pos10` `anchor`; `None` when an axis
-/// is more than [`POS_REL_MAX_STEPS`] steps away.
-pub fn offset_from(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3_LEN]> {
-    let step = |from: f32, to: f32| {
-        let steps = ((to - from) / POS_REL_STEP_M).round();
-        // Within ±127 steps, so the byte is 0 to 254 and never 255 (the anchor marker).
+/// The offset to a position already stored as a pos10.
+pub fn offset_from(anchor: Anchor, at: InputPosition) -> Option<[u8; POS3_LEN]> {
+    offset_from_metres(anchor, [at.x, at.y, at.z()])
+}
+
+/// Choose the nearest representable offset from the client's decoded anchor.
+/// The server still has full precision XYZ here. Rounding Z to another
+/// pos10 before taking the difference introduces a second quantization.
+/// Nearest rounding is a server choice, only the decoder is known exactly.
+pub fn offset_from_metres(anchor: Anchor, [x, y, z]: [f32; POS3_LEN]) -> Option<[u8; POS3_LEN]> {
+    let Anchor { pos10, half_range } = anchor;
+    let step = |d: f32| {
         #[allow(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "checked to ±127 steps"
+            reason = "bounded to the 256 representation levels"
         )]
-        (steps.abs() <= POS_REL_MAX_STEPS).then(|| (f32::from(POS_REL_ZERO) + steps) as u8)
+        (d.abs() <= half_range)
+            .then(|| ((d + half_range) * (POS_REL_STEPS / (2.0 * half_range))).round() as u8)
     };
-    Some([
-        step(anchor.x, at.x)?,
-        step(anchor.y, at.y)?,
-        step(anchor.z(), at.z())?,
-    ])
+    let delta = [x - pos10.x, y - pos10.y, z - pos10.z()];
+    let offset = [step(delta[0])?, step(delta[1])?, step(delta[2])?];
+    if offset == AT_ANCHOR {
+        // The positive corner would be read as no displacement.
+        return None;
+    }
+    // Standing at the same XY after a pos10 update can still leave a
+    // sub-centimetre residual in Z. Prefer the anchor when it is closer.
+    let err = |v: [f32; POS3_LEN]| {
+        (0..POS3_LEN)
+            .map(|i| (v[i] - delta[i]).powi(2))
+            .sum::<f32>()
+    };
+    Some(
+        if err([0.; POS3_LEN]) <= err(relative_metres(offset, half_range)) {
+            AT_ANCHOR
+        } else {
+            offset
+        },
+    )
 }
 
 /// One later state of a mob (sailor-movement note, section 5; mob-animation note, section 5).
@@ -568,6 +738,8 @@ pub struct MobStep {
     /// the card's `10` kept every mob out of the lock). Retail sends `c3` or `d3` about 100 ms
     /// after the card (16,319 ms card, 16,421 ms state).
     pub awake: bool,
+    /// Whether it fights ([`MOB_FIGHTS_BIT`]), in the first state and in each state that changes it.
+    pub fighting: Option<bool>,
     /// Its guard stamina in whole segments ([`stamina_segments`]), when it changed since the
     /// last state that carried it: the client draws the mob's guard bar from it.
     pub stamina_segments: Option<u8>,
@@ -661,6 +833,19 @@ impl AlcPosture {
         bits << POSTURE_SHIFT
     }
 
+    /// The posture in the byte of child 43; `None` for top bits that no capture shows.
+    const fn of_byte(byte: u8) -> Option<Self> {
+        if byte & POSTURE_RIDING != 0 {
+            return Some(Self::Riding);
+        }
+        match byte >> POSTURE_SHIFT {
+            0 => Some(Self::Stand),
+            1 => Some(Self::Crouch),
+            2 => Some(Self::Prone),
+            _ => None,
+        }
+    }
+
     /// Child 43 with this posture.
     fn child(self) -> (usize, Vec<u8>) {
         (POSTURE_CHILD, vec![self.byte()])
@@ -675,8 +860,24 @@ impl AlcPosture {
 /// the jump (`13=0e`, 13,586 of 19,012 clears 167 to 333 ms after the jump started) and at the
 /// fall (`13=0d`, 884 of 996 in the fall's first state), and on at the landing (`13=0c`, 9,299
 /// of 14,991 sets in the landing's first state); it is on in 99.8 % of the states that stand
-/// still (`13=1f`), 4 % of the falls and 9 % of the swims (`13=06`).
+/// still (`13=1f`), 4 % of the falls and 9 % of the swims (`13=06`). Retail own states (1,193
+/// streams, `remote-flags-2026-11-19/anaO.txt`): 121,520 clears and 122,055 sets; on in 2.2 % of
+/// the own states in a fall (wire state 13), 27.7 % in a jump, 99.8 % standing still. The client
+/// builds the server's own state record with this byte (`FUN_142a2bc70`: `+0x450` from children
+/// 41 and 42) and a take-over copies it into its own record (`FUN_142a25ba0`); its
+/// `HeightToGround` test (`FUN_142be5b80`) holds only while the record's slot `0xe0`
+/// (`0x142a28ae0`, this bit) is clear.
 const DATA_BITS_GROUNDED: u8 = 0x10;
+
+/// `bits` with the floor bit ([`DATA_BITS_GROUNDED`]) set for a body on a floor, clear for one
+/// off it.
+pub const fn with_floor_bit(bits: u8, on_floor: bool) -> u8 {
+    if on_floor {
+        bits | DATA_BITS_GROUNDED
+    } else {
+        bits & !DATA_BITS_GROUNDED
+    }
+}
 /// The `dataBits` bit that another player's dodge clears (Observed,
 /// `retail-2026-11-19-towns-duels`: 292 of the 300 clears of another player's bit `0x02` came in
 /// a dodge's start state, `d3` to `d1`, and 251 set it again in the same dodge 384/400/415 ms
@@ -687,8 +888,9 @@ const DATA_BITS_DODGE: u8 = 0x02;
 /// states of other players that carry it (`d3` on 4,432; 1,195 ledgers). Bit 5 (`0x20`) is the
 /// own client's input throttle; for another player its meaning is Unknown, so ours keeps it.
 const REMOTE_DATA_BITS: u8 = 0xf3;
-/// `dataBits` of the client's own first state (the most common retail first own ALC).
-const OWN_SPAWN_DATA_BITS: u8 = 0xf3;
+/// `dataBits` of the client's own first state (the most common retail first own ALC): the input
+/// throttled.
+const OWN_SPAWN_DATA_BITS: u8 = DATA_BITS_THROTTLED;
 
 /// The movement flags of another player in `dataBits` (child 41) that the server knows: whether
 /// it stands on a floor ([`DATA_BITS_GROUNDED`]). Retail sends child 41 in another player's
@@ -696,8 +898,7 @@ const OWN_SPAWN_DATA_BITS: u8 = 0xf3;
 /// a change or first value went on in 1 to 3 more states in 658,929 runs and alone in 52,382);
 /// ours sent it in the first state only,
 /// so the viewer's client kept every jump, fall and swim of another player on the floor. The
-/// other bits keep the first state's values: their rules are Unknown (findings
-/// `local-data/scratch-work/remote-flags-2026-11-19/findings.md`).
+/// other bits keep the first state's values: their rules are Unknown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoteMoveFlags {
     /// The body stands on a floor: not in a jump or a fall, and not swimming.
@@ -718,10 +919,7 @@ impl Default for RemoteMoveFlags {
 impl RemoteMoveFlags {
     /// The `dataBits` byte of these flags.
     pub const fn data_bits(self) -> u8 {
-        let mut bits = REMOTE_DATA_BITS;
-        if !self.grounded {
-            bits &= !DATA_BITS_GROUNDED;
-        }
+        let mut bits = with_floor_bit(REMOTE_DATA_BITS, self.grounded);
         if self.dodging {
             bits &= !DATA_BITS_DODGE;
         }
@@ -764,43 +962,9 @@ pub struct SecondSlayerState {
     pub stopped: bool,
 }
 
-/// Undying: the [`SlayerState::sequence`] of a state that goes out without its sequence (child
-/// 15). Retail's performance state `13=1c` at the creation of a musical performance carried none
-/// (`1520777389297369088_Music` and 4 more ledgers: 9 of 9 creates); the performer's client
-/// plays the performance itself.
-pub const NO_SLAYER_SEQUENCE: u64 = u64::MAX;
-
 impl SlayerState {
-    /// The slayer state of the action `input` the client started, in ALC state `started`. The
-    /// state (child 13) goes only with an action of the second slot: in the retail newchar capture
-    /// all 7 actions with a second sequence carried 13, 16 and 18, and none of the 78 without one
-    /// carried 13, even when the client's state changed (206408 ms: state 10 after 27). An echoed
-    /// 13 = 10 left the client in its attack state, and it then refused to start the Thorpe
-    /// cutscene (live 2026-09-18, Inferred).
-    pub fn of_input(input: SlayerInput, started: u16) -> Self {
-        let second_plays = input.second_sequence != 0;
-        Self {
-            state: second_plays.then_some(u64::from(input.state)),
-            started: Some(started),
-            sequence: input.sequence,
-            second: Some(SecondSlayerState {
-                started,
-                playing: second_plays.then(|| {
-                    (
-                        u64::from(input.second_state.wrapping_add(SECOND_STATE_WIRE_OFFSET)),
-                        input.second_sequence,
-                    )
-                }),
-                stopped: false,
-            }),
-        }
-    }
-
     fn children(self) -> Result<Vec<(usize, Vec<u8>)>, MessageError> {
-        let mut children = Vec::new();
-        if self.sequence != NO_SLAYER_SEQUENCE {
-            children.push((SLAYER_SEQUENCE_CHILD, prefixed_bytes(self.sequence)?));
-        }
+        let mut children = vec![(SLAYER_SEQUENCE_CHILD, prefixed_bytes(self.sequence)?)];
         if let Some(started) = self.started {
             children.push((SLAYER_STARTED_CHILD, started.to_be_bytes().to_vec()));
         }
@@ -1199,6 +1363,8 @@ pub struct RemoteStep {
     /// The weapon accuracy of its movement ([`MOVEMENT_ACCURACY_CHILD`]), when it goes with the
     /// state.
     pub movement_accuracy: Option<f32>,
+    /// The children that go only when they change ([`PlayerExtras`]).
+    pub extras: PlayerExtras,
 }
 
 /// What a viewer's client has of another player's clock: its anchor and the high bytes of its
@@ -1317,6 +1483,21 @@ impl LookDir {
     }
 }
 
+/// The turn children of an own state ([`AlcState::own_step`]): the body's facing (`rotation`)
+/// and the camera's look (`lookDir`), apart. Observed (retail
+/// `arvaysa_running_back_freedom_movement`, freeform movement on): with the camera at -45 to
+/// -48 degrees and the back key held, the own `rotation` turned from -9 to 131 degrees (the
+/// way the body ran) while `lookDir` stayed on the camera; after the stop no `rotation` came,
+/// so the body kept that facing. With freeform off (`arvaysa_running_back_no_freedom`) the
+/// `rotation` stayed on the camera's 147 degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct OwnTurn {
+    /// The yaw the body faces ([`rotation_bytes`]).
+    pub facing: Option<f32>,
+    /// Where the camera looks.
+    pub look: Option<LookDir>,
+}
+
 /// The smallest-three form of the unit quat or direction `parts` (x, y, z, w;
 /// `FUN_14087a8d0`): a tag with the index of the largest part in bits 5 and 6 (derived from
 /// the others), its sign in bit 0 and a flag per part that is 0 in bits 1 to 4, then one byte
@@ -1385,6 +1566,30 @@ pub fn rotation_bytes(yaw: f32) -> Vec<u8> {
         let tag = QUAT_TAG_Z_DERIVED | if z < 0.0 { QUAT_TAG_NEGATIVE } else { 0 };
         vec![tag, byte(w)]
     }
+}
+
+/// The yaw (radians, as [`rotation_bytes`] takes it) of a `rotation` in the client's smallest-three
+/// form: a tag with the index of the derived part in bits 5 and 6, its sign in bit 0 and a zero
+/// flag per part in bits 1 to 4, then one byte per other part that is not zero. `None` for bytes
+/// that end too early.
+pub fn rotation_yaw(bytes: &[u8]) -> Option<f32> {
+    let (&tag, mut rest) = bytes.split_first()?;
+    let derived = usize::from(tag >> QUAT_DERIVED_SHIFT) % QUAT_PARTS;
+    let mut parts = [0.0_f32; QUAT_PARTS];
+    for (index, part) in parts.iter_mut().enumerate() {
+        if index == derived || tag & (QUAT_BIT_1 << index) != 0 {
+            continue;
+        }
+        let (&byte, more) = rest.split_first()?;
+        *part = f32::from(byte) * QUAT_STEP - QUAT_OFFSET;
+        rest = more;
+    }
+    let others: f32 = parts.iter().map(|part| part * part).sum();
+    let size = (1.0 - others).max(0.0).sqrt();
+    let negative = tag & QUAT_TAG_NEGATIVE != 0;
+    parts[derived] = if negative { -size } else { size };
+    let [x, y, z, w] = parts;
+    Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
 }
 
 /// Child 37 with the weapon accuracy `accuracy`.
@@ -1509,6 +1714,76 @@ const fn quat_extra(tag: u8) -> usize {
     count
 }
 
+/// The slayer layers of a state: four slots, each a state, the state number in which it
+/// started and a sequence.
+pub const SLAYER_LAYERS: usize = 4;
+/// The state, started and sequence children of each slayer layer, in layer order (the state and
+/// the sequence prefix-coded, the started number a big-endian `u16`).
+const SLAYER_LAYER_CHILDREN: [[usize; 3]; SLAYER_LAYERS] = [
+    [
+        SLAYER_STATE_CHILD,
+        SLAYER_STARTED_CHILD,
+        SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        SECOND_SLAYER_STATE_CHILD,
+        SECOND_SLAYER_STARTED_CHILD,
+        SECOND_SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        THIRD_SLAYER_STATE_CHILD,
+        THIRD_SLAYER_STARTED_CHILD,
+        THIRD_SLAYER_SEQUENCE_CHILD,
+    ],
+    [
+        FOURTH_SLAYER_STATE_CHILD,
+        FOURTH_SLAYER_STARTED_CHILD,
+        FOURTH_SLAYER_SEQUENCE_CHILD,
+    ],
+];
+
+/// The children of one slayer layer that one state sends, as wire values: a child the state
+/// does not send is `None`. Child 16 carries the client's second state plus one; this keeps
+/// it as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerChange {
+    /// The slayer state (prefix-coded).
+    pub state: Option<u64>,
+    /// The state number in which it started (big-endian `u16`).
+    pub started: Option<u16>,
+    /// The slayer sequence (prefix-coded).
+    pub sequence: Option<u64>,
+}
+
+impl LayerChange {
+    /// Whether the state sends any child of the layer.
+    pub const fn is_sent(&self) -> bool {
+        self.state.is_some() || self.started.is_some() || self.sequence.is_some()
+    }
+}
+
+/// What one state's slot-0 children say, as wire values ([`AlcState::slot0_fields`]): the slot
+/// select byte, the children sent, the state number's low byte (`idRel`, child 0) and high byte
+/// (`idAbs`, child 25), the teleport number (child 31), the four slayer layers (children 13 to
+/// 24) and the facing bytes (child 11).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Slot0Fields {
+    /// The first body byte: bit 0 selects slot 0, bit 1 slot 1.
+    pub slot_select: u8,
+    /// The slot-0 children the state sends, in child order.
+    pub sent: Vec<usize>,
+    /// The low byte of the state number.
+    pub number_low: Option<u8>,
+    /// The high byte of the state number, sent on its change.
+    pub number_high: Option<u8>,
+    /// The teleport number: the client puts its player at the server's place when it changes.
+    pub teleport: Option<u8>,
+    /// The slayer layers, in layer order.
+    pub layers: [Option<LayerChange>; SLAYER_LAYERS],
+    /// The facing (`rotation`, a quat: tag byte and its extra bytes).
+    pub rotation: Option<Vec<u8>>,
+}
+
 /// One type 11 member body: its bytes and its position.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlcState {
@@ -1534,34 +1809,65 @@ impl AlcState {
         })
     }
 
-    /// The slot-0 `worldPosRel` offset of the body, when it sends one.
-    pub fn offset(&self) -> Option<[u8; POS3_LEN]> {
+    /// The bytes of the slot-0 child `wanted` of `N` bytes, when the body sends it.
+    fn slot0_child<const N: usize>(&self, wanted: usize) -> Option<[u8; N]> {
         let walked = walk(&mut Reader::new(&self.bytes)).ok()?;
         let (_, range) = walked
             .slot0_ranges
             .into_iter()
-            .find(|(child, _)| *child == POS_REL_CHILD)?;
+            .find(|(child, _)| *child == wanted)?;
         self.bytes.get(range)?.try_into().ok()
     }
 
-    /// Where the body puts its entity for a client whose `pos10` of the entity is `anchor`, as
-    /// the client does: the body's own `pos10`, else `anchor`, plus the body's offset. `None` when
-    /// the body sends no place, or only an offset and the client has no `pos10`.
-    pub fn place(&self, anchor: Option<InputPosition>) -> Option<InputPosition> {
-        let offset = self.offset();
-        let base = match (self.pos10, offset) {
-            (Some(pos10), _) => pos10,
-            (None, Some(_)) => anchor?,
-            (None, None) => return None,
+    /// The slot-0 `worldPosRel` offset of the body, when it sends one.
+    pub fn offset(&self) -> Option<[u8; POS3_LEN]> {
+        self.slot0_child(POS_REL_CHILD)
+    }
+
+    /// What a client that had `before` for the entity has after the body: the body's own `pos10`
+    /// and half range, each else the one before. `None` while it has no `pos10`.
+    pub fn anchor(&self, before: Option<Anchor>) -> Option<Anchor> {
+        let sent = self.slot0_child(QUANTIZATION_CHILD).map(f32::from_be_bytes);
+        Some(Anchor {
+            pos10: self.pos10.or(before.map(|before| before.pos10))?,
+            half_range: sent
+                .or(before.map(|before| before.half_range))
+                .unwrap_or(NORMAL_QUANTIZATION),
+        })
+    }
+
+    /// Where the body puts its entity for a client that had `before` for it, as the client does:
+    /// its [`Self::anchor`] plus the body's offset. `None` when the body sends no place, or only an
+    /// offset and the client has no `pos10`.
+    pub fn place(&self, before: Option<Anchor>) -> Option<InputPosition> {
+        let Some(offset) = self.offset() else {
+            return self.pos10;
         };
-        let Some([dx, dy, dz]) = offset else {
-            return Some(base);
-        };
-        InputPosition::from_metres(
-            base.x + offset_metres(dx),
-            base.y + offset_metres(dy),
-            base.z() + offset_metres(dz),
-        )
+        let [x, y, z] = self.anchor(before)?.moved(offset);
+        InputPosition::from_metres(x, y, z)
+    }
+
+    /// The state of an awake mob at rest at the origin with `stamina_segments` of its guard
+    /// ([`stamina_segments`]; `None` for a thing of a spell, whose retail cards send none): the body [`Self::mob_first`] and [`Self::mob_spawn_card`] write a
+    /// mob's place, time and animation over. The children of a fresh card
+    /// ([`FRESH_CARD_VALUES`]), the scope time in its four parts, the flags of a mob past its
+    /// card ([`awake_data_bits`]) and the shape cast filter of one.
+    pub fn mob_at_rest(stamina_segments: Option<u8>) -> Self {
+        let origin = InputPosition::ORIGIN;
+        let mut children: BTreeMap<usize, Vec<u8>> = FRESH_CARD_VALUES
+            .iter()
+            .map(|(child, bytes)| (*child, bytes.to_vec()))
+            .collect();
+        children.extend(position_children(origin));
+        children.extend(scope_time_children(0, true));
+        children.extend(awake_data_bits(false));
+        children.extend([
+            (ROTATION_CHILD, rotation_bytes(NORTH)),
+            (SHAPE_CAST_FILTER_CHILD, MOB_SHAPE_CAST_FILTER.to_vec()),
+            (QUANTIZATION_CHILD, NORMAL_QUANTIZATION_BYTES.to_vec()),
+        ]);
+        children.extend(stamina_segments.map(|segments| (STAMINA_SEGMENTS_CHILD, vec![segments])));
+        Self::of_slot0(children.into_iter().collect(), Some(origin))
     }
 
     /// The same body as the first state of a mob at `pos`, with the number and clock of `stamp`
@@ -1578,6 +1884,7 @@ impl AlcState {
         place: CardPlace,
         facing: Option<f32>,
         animation: Option<&MobAnimation>,
+        fighting: bool,
     ) -> Result<Option<Self>, MessageError> {
         let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
             return Ok(None);
@@ -1595,19 +1902,21 @@ impl AlcState {
         if let Some(animation) = animation {
             values.extend(animation.children()?);
         }
-        values.extend(awake_data_bits());
+        values.extend(awake_data_bits(fighting));
         Ok(Some(Self {
             bytes: self.with_children(walked, &values),
             pos10: Some(pos10),
         }))
     }
 
-    /// The same body as the spawn card of a mob that has just spawned, at `at`: no state number,
+    /// The same body as the spawn card of a mob that has just spawned, at `at`, facing `facing`
+    /// (yaw, radians) when it is known (retail: 28,362 cards of fresh spawns carry the facing of
+    /// their spawner): no state number,
     /// no clock, no time anchor and no scope, at its `pos10` (retail: 119 of 119 cards of fresh
     /// mob spawns in newchar-retail-2026-09-18; the mob's first state, about 100 ms later,
     /// starts its spawn fragment). A child that the body does not send stays unsent. `None`
     /// when the body sends no `pos10`.
-    pub fn mob_spawn_card(&self, at: InputPosition) -> Option<Self> {
+    pub fn mob_spawn_card(&self, at: InputPosition, facing: Option<f32>) -> Option<Self> {
         let walked = walk(&mut Reader::new(&self.bytes)).ok()?;
         walked.pos10?;
         let mut values: Vec<(usize, Vec<u8>)> = position_children(at).into();
@@ -1616,6 +1925,7 @@ impl AlcState {
                 .iter()
                 .map(|(child, bytes)| (*child, bytes.to_vec())),
         );
+        values.extend(facing.map(|yaw| (ROTATION_CHILD, rotation_bytes(yaw))));
         Some(Self {
             bytes: self.with_children(walked, &values),
             pos10: Some(at),
@@ -1627,18 +1937,26 @@ impl AlcState {
     /// is (Observed: every retail mob card of a blocking mob sends it).
     #[must_use]
     pub fn with_stamina_segments(&self, segments: u8) -> Self {
+        self.replacing(&[(STAMINA_SEGMENTS_CHILD, vec![segments])])
+    }
+
+    /// The same body with each of `values` in the place of the same slot-0 child; a child the
+    /// body does not send stays out, and a body that does not walk stays as it is.
+    #[must_use]
+    pub fn replacing(&self, values: &[(usize, Vec<u8>)]) -> Self {
         let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
             return self.clone();
         };
         Self {
-            bytes: self.with_children(walked, &[(STAMINA_SEGMENTS_CHILD, vec![segments])]),
+            bytes: self.with_children(walked, values),
             pos10: self.pos10,
         }
     }
 
     /// Whether the body is the card of a fresh spawn: state number 0 and a time anchor of 0, as
     /// [`Self::mob_spawn_card`] writes (a card of a mob already alive carries its newest state).
-    pub fn is_fresh_card(&self) -> bool {
+    #[cfg(test)]
+    fn is_fresh_card(&self) -> bool {
         let Ok(children) = self.slot0_children() else {
             return false;
         };
@@ -1702,7 +2020,10 @@ impl AlcState {
             ));
         }
         if step.awake {
-            children.extend(awake_data_bits());
+            children.push((DATA_BITS_CHILD, vec![DATA_BITS_ACTIVE]));
+        }
+        if let Some(fighting) = step.fighting {
+            children.push(fighting_child(fighting));
         }
         if let Some(segments) = step.stamina_segments {
             children.push((STAMINA_SEGMENTS_CHILD, vec![segments]));
@@ -1770,6 +2091,7 @@ impl AlcState {
         if let Some(accuracy) = step.movement_accuracy {
             children.push(accuracy_child(accuracy));
         }
+        children.extend(step.extras.children());
         Ok(Self::of_slot0(
             children,
             step.position.and_then(StepPlace::pos10),
@@ -1780,37 +2102,30 @@ impl AlcState {
     /// ([`MOVEMENT_ACCURACY_CHILD`]): a card of another player that moves.
     #[must_use]
     pub fn with_movement_accuracy(&self, accuracy: f32) -> Self {
-        let Ok(walked) = walk(&mut Reader::new(&self.bytes)) else {
-            return self.clone();
-        };
-        Self {
-            bytes: self.with_children(walked, &[accuracy_child(accuracy)]),
-            pos10: self.pos10,
-        }
+        self.replacing(&[accuracy_child(accuracy)])
     }
 
-    /// The same state of slot 0 alone with `rotation` (child 11) at the body yaw `facing`, or
-    /// without it for `None`: retail's own `rotation` is the body, not the camera (ledger
-    /// 1516426369221791866: a camera spin changed the own `lookDir` alone).
+    /// The same first state with the values of `extras` in place of its own ([`PlayerExtras`]): a
+    /// card of another player carries its teleport number, stance accuracy, grit breaks and
+    /// quantization as they are now (Observed, 1,267 retail ledgers: the first remote states
+    /// carried 31 of every teleport count, 36 of every stance, 45 from 0 to `0x1c` and 53 at
+    /// 0.25 in 77).
+    #[must_use]
+    pub fn with_card_extras(&self, extras: PlayerExtras) -> Self {
+        self.replacing(&extras.children())
+    }
+
+    /// The same own state of slot 0 alone with the children of `extras` added ([`PlayerExtras`]).
+    /// Call it before [`AlcState::with_footing`]: a body that sends slot 1 stays as it is.
     ///
     /// # Errors
     ///
     /// Returns [`MessageError`] when the body does not walk.
-    pub fn with_rotation(self, facing: Option<f32>) -> Result<Self, MessageError> {
-        let has_slot1 = self
-            .bytes
-            .first()
-            .is_none_or(|mask| mask & SLOT_BITS[1] != 0);
-        if has_slot1 {
+    pub fn with_extras(self, extras: PlayerExtras) -> Result<Self, MessageError> {
+        if extras == PlayerExtras::NONE {
             return Ok(self);
         }
-        let mut children: Vec<(usize, Vec<u8>)> = self
-            .slot0_children()?
-            .into_iter()
-            .filter(|(child, _)| *child != ROTATION_CHILD)
-            .collect();
-        children.extend(facing.map(|yaw| (ROTATION_CHILD, rotation_bytes(yaw))));
-        Ok(Self::of_slot0(children, self.pos10))
+        self.with_slot0_children(extras.children())
     }
 
     /// A state of the client's own player on its clock `stamp`: the client takes an own state
@@ -1823,11 +2138,12 @@ impl AlcState {
     /// cause, as for the moving mob). With `data_bits`, the movement flags; when
     /// `anchored`, the clock's anchor (the client's 'now' for its cooldowns is the anchor plus
     /// the offset; clock note). With `slayer`, the slayer state the client started or the
-    /// server's follow-up (slayer note). With `view`, the facing and the look direction of the
-    /// client's newest input (lock-on note: retail sent the own `rotation` in 938 and the own
-    /// `lookDir` in 408 of 1,193 own states around the first lock; ours sent neither, and the
-    /// client's locks broke within 0.35 to 1.1 s). With `sequence_time`, the time into the
-    /// slayer state's sequence (retail sends it in 86,132 of 86,677 own states).
+    /// server's follow-up (slayer note). With `turn`, the body's facing and the look direction
+    /// of the client's newest input, each that changed ([`OwnTurn`]; lock-on note: retail sent
+    /// the own `rotation` in 938 and the own `lookDir` in 408 of 1,193 own states around the
+    /// first lock; ours sent neither, and the client's locks broke within 0.35 to 1.1 s). With
+    /// `sequence_time`, the time into the slayer state's sequence (retail sends it in 86,132 of
+    /// 86,677 own states).
     ///
     /// # Errors
     ///
@@ -1838,16 +2154,18 @@ impl AlcState {
         data_bits: Option<u8>,
         anchored: bool,
         slayer: Option<SlayerState>,
-        view: Option<LookDir>,
+        turn: OwnTurn,
         sequence_time: Option<SequenceTime>,
     ) -> Result<Self, MessageError> {
         let mut children: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
         if let Some(time) = sequence_time {
             children.extend(time.children());
         }
-        if let Some(view) = view {
-            children.push((ROTATION_CHILD, rotation_bytes(view.yaw)));
-            children.push((LOOK_DIR_CHILD, view.bytes()));
+        if let Some(yaw) = turn.facing {
+            children.push((ROTATION_CHILD, rotation_bytes(yaw)));
+        }
+        if let Some(look) = turn.look {
+            children.push((LOOK_DIR_CHILD, look.bytes()));
         }
         if let Some(slayer) = slayer {
             children.extend(slayer.children()?);
@@ -1862,6 +2180,19 @@ impl AlcState {
             children.push((DATA_BITS_CHILD, vec![bits]));
         }
         Ok(Self::of_slot0(children, place.and_then(StepPlace::pos10)))
+    }
+
+    /// slot 0 with the slayer change too, for a move of the own player (retail `unstuck-0fc7d2f4f5c14d81`)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a slayer value does not fit the prefix code or the body does
+    /// not walk.
+    pub fn with_slayer_state(self, slayer: Option<SlayerState>) -> Result<Self, MessageError> {
+        match slayer {
+            Some(slayer) => self.with_slot0_children(slayer.children()?),
+            None => Ok(self),
+        }
     }
 
     /// The same own state with the ground and water under the player in slot 1: `distGround`
@@ -1905,14 +2236,46 @@ impl AlcState {
     /// Returns [`MessageError`] when the body does not walk or a value does not fit the prefix
     /// code.
     pub fn with_upper_slots(self, slots: UpperSlots) -> Result<Self, MessageError> {
+        if slots == UpperSlots::default() {
+            return Ok(self);
+        }
+        self.with_slot0_children(slots.children()?)
+    }
+
+    /// The same own state of slot 0 alone with the time into the sequence of each slayer slot
+    /// past the first that plays (`times`): each time child takes the place of the same child of
+    /// the state. Call it after [`AlcState::with_upper_slots`] and before
+    /// [`AlcState::with_footing`]: a body that sends slot 1 stays as it is.
+    ///
+    /// Observed (own states of `retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`):
+    /// child 4 went in 6,494 of its 61,222 own states: in the state of a second-slot start
+    /// (`4=7f 16=23 17=410a 18=962b`), then in every state with a new time while the slot played
+    /// (`82`, `85`, `89`, in step with the first slot's child 2), with a new absolute part about
+    /// every 2 s (`4=7f 5=441a`, `461a`, `480d`), and in the state of the slot's end
+    /// (`4=7c 16=2d`); none after it. Ours sent the byte only with a slot change and its
+    /// echoes: the client knew a cast, a draw or an aim had started but not how far it had
+    /// played.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn with_upper_times(self, times: UpperSequenceTimes) -> Result<Self, MessageError> {
+        if times == UpperSequenceTimes::default() {
+            return Ok(self);
+        }
+        self.with_slot0_children(times.children())
+    }
+
+    /// This state of slot 0 alone with the children `added`, each in the place of the same child
+    /// of the state; a body that sends slot 1 stays as it is.
+    fn with_slot0_children(self, added: Vec<(usize, Vec<u8>)>) -> Result<Self, MessageError> {
         let has_slot1 = self
             .bytes
             .first()
             .is_none_or(|mask| mask & SLOT_BITS[1] != 0);
-        if has_slot1 || slots == UpperSlots::default() {
+        if has_slot1 {
             return Ok(self);
         }
-        let added = slots.children()?;
         let mut children: Vec<(usize, Vec<u8>)> = self
             .slot0_children()?
             .into_iter()
@@ -1920,29 +2283,6 @@ impl AlcState {
             .collect();
         children.extend(added);
         Ok(Self::of_slot0(children, self.pos10))
-    }
-
-    /// Undying: the same state of slot 0 alone with `dataBitsHigh` (child 42) at `bits`;
-    /// `None` when it carries slot 1.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MessageError`] when the body does not walk.
-    pub fn with_data_bits_high(&self, bits: u8) -> Result<Option<Self>, MessageError> {
-        if self
-            .bytes
-            .first()
-            .is_none_or(|mask| mask & SLOT_BITS[1] != 0)
-        {
-            return Ok(None);
-        }
-        let mut children: Vec<(usize, Vec<u8>)> = self
-            .slot0_children()?
-            .into_iter()
-            .filter(|(child, _)| *child != DATA_BITS_HIGH_CHILD)
-            .collect();
-        children.push((DATA_BITS_HIGH_CHILD, vec![bits]));
-        Ok(Some(Self::of_slot0(children, self.pos10)))
     }
 
     /// One of the three states that move the client's own player to `pos`, facing `facing`
@@ -1977,15 +2317,36 @@ impl AlcState {
     }
 
     /// A body of slot 0 alone with `children` (child index and bytes, in any order).
-    fn of_slot0(mut children: Vec<(usize, Vec<u8>)>, pos10: Option<InputPosition>) -> Self {
-        children.sort_unstable_by_key(|(child, _)| *child);
-        let present = children
-            .iter()
-            .fold(0_u64, |mask, (child, _)| mask | 1 << child);
+    fn of_slot0(children: Vec<(usize, Vec<u8>)>, pos10: Option<InputPosition>) -> Self {
+        Self::of_slots(children, Vec::new(), pos10)
+    }
+
+    /// A body with the children `slot0` and, when there are any, `slot1` (child index and
+    /// bytes, in any order).
+    fn of_slots(
+        slot0: Vec<(usize, Vec<u8>)>,
+        slot1: Vec<(usize, Vec<u8>)>,
+        pos10: Option<InputPosition>,
+    ) -> Self {
         let mut writer = Writer::new();
-        writer.u8(SLOT_BITS[0]).wide_prefixed(present);
-        for (_, value) in &children {
-            writer.bytes(value);
+        let slots = if slot1.is_empty() {
+            SLOT_BITS[0]
+        } else {
+            SLOT_BITS[0] | SLOT_BITS[1]
+        };
+        writer.u8(slots);
+        for mut children in [slot0, slot1]
+            .into_iter()
+            .filter(|children| !children.is_empty())
+        {
+            children.sort_unstable_by_key(|(child, _)| *child);
+            let present = children
+                .iter()
+                .fold(0_u64, |mask, (child, _)| mask | 1 << child);
+            writer.wide_prefixed(present);
+            for (_, value) in &children {
+                writer.bytes(value);
+            }
         }
         Self {
             bytes: writer.finish(),
@@ -2012,6 +2373,84 @@ impl AlcState {
             .collect())
     }
 
+    /// What the slot-1 children of the body say of the ground and the water under the own player
+    /// ([`Slot1Footing`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn slot1_footing(&self) -> Result<Slot1Footing, MessageError> {
+        let walked = walk(&mut Reader::new(&self.bytes))?;
+        let byte = |number: usize| {
+            walked
+                .slot1_ranges
+                .iter()
+                .find(|(child, _)| *child == number)
+                .and_then(|(_, range)| self.bytes.get(range.start).copied())
+        };
+        Ok(Slot1Footing {
+            ground_distance: byte(DIST_GROUND_CHILD),
+            water_depth: byte(WATER_DEPTH_CHILD),
+        })
+    }
+
+    /// The posture this body sends, if it sends one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn posture(&self) -> Result<Option<AlcPosture>, MessageError> {
+        let children = self.slot0_children()?;
+        Ok(children
+            .iter()
+            .find(|(child, _)| *child == POSTURE_CHILD)
+            .and_then(|(_, bytes)| bytes.first().copied())
+            .and_then(AlcPosture::of_byte))
+    }
+
+    /// What the slot-0 children of the body say of the state's number, its teleport number,
+    /// its four slayer layers and its facing ([`Slot0Fields`]); the wire values as sent, with
+    /// no meaning added.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body does not walk.
+    pub fn slot0_fields(&self) -> Result<Slot0Fields, MessageError> {
+        let slot_select = Reader::new(&self.bytes).u8()?;
+        let children = self.slot0_children()?;
+        let child = |number: usize| {
+            children
+                .iter()
+                .find(|(child, _)| *child == number)
+                .map(|(_, bytes)| bytes.as_slice())
+        };
+        let first_byte = |number: usize| child(number).and_then(|bytes| bytes.first().copied());
+        let prefixed =
+            |number: usize| child(number).and_then(|bytes| Reader::new(bytes).prefixed().ok());
+        let started = |number: usize| {
+            child(number)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u16::from_be_bytes)
+        };
+        let layers = SLAYER_LAYER_CHILDREN.map(|[state, started_at, sequence]| {
+            let change = LayerChange {
+                state: prefixed(state),
+                started: started(started_at),
+                sequence: prefixed(sequence),
+            };
+            change.is_sent().then_some(change)
+        });
+        Ok(Slot0Fields {
+            slot_select,
+            sent: children.iter().map(|(child, _)| *child).collect(),
+            number_low: first_byte(ID_REL_CHILD),
+            number_high: first_byte(ID_ABS_CHILD),
+            teleport: first_byte(TELEPORT_CHILD),
+            layers,
+            rotation: child(ROTATION_CHILD).map(<[u8]>::to_vec),
+        })
+    }
+
     /// The first state of a player at `place`: both slots with the children and values of the
     /// most common retail first own ALC (own-player-position note: 315 logins). The client takes
     /// its start position only from such a full state (with the absolute `idAbs`,
@@ -2025,15 +2464,55 @@ impl AlcState {
     /// # Errors
     ///
     /// Returns [`MessageError`] when a prefix value cannot be encoded.
-    pub fn spawn(place: CardPlace, stamp: AlcStamp) -> Result<Self, MessageError> {
+    pub fn spawn(place: CardPlace, stamp: AlcStamp, turn: FirstTurn) -> Result<Self, MessageError> {
         Self::first_state(
             place,
             stamp,
             FirstStateSlots::OwnerAndPublic,
-            SPAWN_MOVEMENT,
-            AlcPosture::Stand,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            turn,
             OWN_SPAWN_DATA_BITS,
         )
+    }
+
+    /// The first own state of a sim that took the player at a border, at `pos`, with the number
+    /// and time of `stamp` (the own clock of the sim before, on) and the anchor. Observed
+    /// (`Playthrough_Part_21`, 695,389 ms, the state at a sim change while the player ran on):
+    /// both slots; the next state number and the same time; `teleportAndMigrationId` with the
+    /// migration number one on and the teleport number kept; a new `pos10` with the relative
+    /// place at it; the `rotation` and `lookDir` of the states before; no slayer slot and no
+    /// sequence time (the next state sent them all again, each with the record it started in);
+    /// `dataBits` `d3`; the ground byte in slot 1. The client re-times its records at a new
+    /// migration number and keeps them (`FUN_14486e790`); the full spawn state with teleport
+    /// number 1 that this server sent before reset them, pulled the client 0.7 m back and
+    /// turned it (live 2026-12-11, sim-2 to sim-3 at 21:36:40.54).
+    pub fn migration(stamp: AlcStamp, pos: InputPosition, migration: OwnMigration) -> Self {
+        let mut slot0: Vec<(usize, Vec<u8>)> = stamp_children(stamp).into();
+        slot0.extend(position_children(pos));
+        if let Some(yaw) = migration.turn.facing {
+            slot0.push((ROTATION_CHILD, rotation_bytes(yaw)));
+        }
+        if let Some(look) = migration.turn.look {
+            slot0.push((LOOK_DIR_CHILD, look.bytes()));
+        }
+        slot0.push((TELEPORT_CHILD, vec![migration.teleport_id]));
+        slot0.push((TIME_ANCHOR_CHILD, stamp.anchor_us.to_be_bytes().to_vec()));
+        slot0.push((POSTURE_CHILD, vec![migration.posture.byte()]));
+        slot0.extend(
+            MIGRATION_SLOT0
+                .iter()
+                .map(|(child, value)| (*child, value.to_vec())),
+        );
+        let mut slot1 = vec![
+            (DIST_GROUND_CHILD, vec![migration.ground_distance]),
+            (WATER_DEPTH_CHILD, vec![migration.water_depth]),
+        ];
+        slot1.extend(
+            MIGRATION_SLOT1_REST
+                .iter()
+                .map(|(child, value)| (*child, value.to_vec())),
+        );
+        Self::of_slots(slot0, slot1, Some(pos))
     }
 
     /// The first state of an entity at `place` that a client sees but does not control (another
@@ -2056,16 +2535,16 @@ impl AlcState {
     pub fn remote_spawn(
         place: CardPlace,
         stamp: AlcStamp,
-        movement: (u64, u64),
-        posture: AlcPosture,
+        (movement, posture): ((u64, u64), AlcPosture),
+        turn: FirstTurn,
         flags: RemoteMoveFlags,
     ) -> Result<Self, MessageError> {
         Self::first_state(
             place,
             stamp,
             FirstStateSlots::Public,
-            movement,
-            posture,
+            (movement, posture),
+            turn,
             flags.data_bits(),
         )
     }
@@ -2074,8 +2553,8 @@ impl AlcState {
         place: CardPlace,
         stamp: AlcStamp,
         slots: FirstStateSlots,
-        (slayer_state, slayer_sequence): (u64, u64),
-        posture: AlcPosture,
+        ((slayer_state, slayer_sequence), posture): ((u64, u64), AlcPosture),
+        turn: FirstTurn,
         data_bits: u8,
     ) -> Result<Self, MessageError> {
         let (pos10, offset) = place.resolved();
@@ -2093,6 +2572,7 @@ impl AlcState {
                     slayer_state,
                     slayer_sequence,
                     posture,
+                    turn,
                 };
                 write_children(&mut writer, &SPAWN_SLOT0, at, stamp, values)?;
                 write_children(&mut writer, &SPAWN_SLOT1, at, stamp, values)?;
@@ -2105,6 +2585,7 @@ impl AlcState {
                     slayer_state,
                     slayer_sequence,
                     posture,
+                    turn,
                 };
                 write_children(&mut writer, &SPAWN_SLOT0, at, stamp, values)?;
             }
@@ -2131,6 +2612,16 @@ impl AlcState {
     }
 }
 
+/// The ground and the water under the own player in one state; `None` for a value it does not
+/// send, which stays as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Slot1Footing {
+    /// `distGround`: the height of the feet over the floor, a byte over 0 to 10 m.
+    pub ground_distance: Option<u8>,
+    /// `waterDepth`: the client's `WaterDepth` (0 none, 1 very shallow, 2 shallow or deeper).
+    pub water_depth: Option<u8>,
+}
+
 /// What a walk of one body found.
 struct Walked {
     /// Bytes of the body.
@@ -2139,6 +2630,8 @@ struct Walked {
     pos10: Option<InputPosition>,
     /// The body bytes of each slot-0 child it sends.
     slot0_ranges: Vec<(usize, Range<usize>)>,
+    /// The same of each slot-1 child.
+    slot1_ranges: Vec<(usize, Range<usize>)>,
 }
 
 /// Walks one body.
@@ -2146,7 +2639,7 @@ fn walk(reader: &mut Reader<'_>) -> Result<Walked, MessageError> {
     let length = reader.remaining();
     let mask = reader.u8()?;
     let mut pos10 = None;
-    let mut slot0_ranges = Vec::new();
+    let mut ranges = [Vec::new(), Vec::new()];
     for (slot, (slot_bit, children)) in SLOT_BITS
         .iter()
         .zip([&SLOT0_CHILDREN[..], &SLOT1_CHILDREN])
@@ -2166,15 +2659,15 @@ fn walk(reader: &mut Reader<'_>) -> Result<Walked, MessageError> {
             } else {
                 skip_child(*kind, reader)?;
             }
-            if slot == 0 {
-                slot0_ranges.push((index, start..length - reader.remaining()));
-            }
+            ranges[slot].push((index, start..length - reader.remaining()));
         }
     }
+    let [slot0_ranges, slot1_ranges] = ranges;
     Ok(Walked {
         used: length - reader.remaining(),
         pos10,
         slot0_ranges,
+        slot1_ranges,
     })
 }
 
@@ -2216,6 +2709,9 @@ enum SpawnValue {
     FirstSlayerSequence,
     /// The posture byte of the entity ([`FirstValues`]).
     FirstPosture,
+    /// Where the body faces and the camera looks ([`FirstValues`]).
+    FirstFacing,
+    FirstLook,
 }
 
 /// The values of a first state that differ by the entity it is for.
@@ -2226,6 +2722,43 @@ struct FirstValues {
     slayer_state: u64,
     slayer_sequence: u64,
     posture: AlcPosture,
+    turn: FirstTurn,
+}
+
+/// Where the body faces and the camera looks in a first state. Observed (60 retail logins,
+/// 2026-12-22): each carried the player's own `rotation` (0, 54, 89, 123, 180, 227 degrees, ...)
+/// and in most of them the `lookDir` along it, and the body turned from there: a login at 89
+/// degrees with the camera at 74 went to 84 in the first state after the forward key, one at
+/// 227 with the camera at 10 to 291.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FirstTurn {
+    /// The yaw the body faces ([`rotation_bytes`]).
+    pub facing: f32,
+    /// Where the camera looks.
+    pub look: LookDir,
+}
+
+impl FirstTurn {
+    /// The turn of a spawn with no known facing: the most common retail first own state
+    /// (`11=66fe 12=197f`).
+    pub const SPAWN: Self = Self {
+        facing: 1.555_1,
+        look: LookDir {
+            yaw: 1.573_6,
+            pitch: 0.0,
+        },
+    };
+
+    /// The turn of a player that faces `facing`: its camera looks the same way.
+    pub fn facing(facing: Option<f32>) -> Self {
+        facing.map_or(Self::SPAWN, |facing| Self {
+            facing,
+            look: LookDir {
+                yaw: facing,
+                pitch: 0.0,
+            },
+        })
+    }
 }
 
 /// The slayer state and sequence of a spawn: standing still, the weapon away (`13=1f 15=b910`,
@@ -2233,9 +2766,9 @@ struct FirstValues {
 pub const SPAWN_MOVEMENT: (u64, u64) = (31, 1081);
 
 use SpawnValue::{
-    Anchor, Byte, DataBits, DataBitsHigh, FirstPosture, FirstSlayerSequence, FirstSlayerState,
-    Float, IdHigh, IdLow, Position as SpawnPosition, PositionOffset, Prefixed, Raw, StartedBefore,
-    TimeHigh, TimeLow, Word,
+    Anchor as SpawnAnchor, Byte, DataBits, DataBitsHigh, FirstFacing, FirstLook, FirstPosture,
+    FirstSlayerSequence, FirstSlayerState, Float, IdHigh, IdLow, Position as SpawnPosition,
+    PositionOffset, Prefixed, Raw, StartedBefore, TimeHigh, TimeLow, Word,
 };
 
 /// The slots of a first state: both for the client's own player, slot 0 alone for an entity it
@@ -2253,7 +2786,7 @@ struct SpawnPlace {
     offset: [u8; POS3_LEN],
 }
 
-/// `worldPosRel` 0 on each axis (the relative part of the position; `0x7f` is the zero step).
+/// Recorded spawn and teleport confirmation bytes, one half-step below zero.
 const ZERO_POS3: [u8; POS3_LEN] = [0x7f; POS3_LEN];
 /// An empty blob: count 0.
 const EMPTY_BLOB: [u8; 1] = [0];
@@ -2284,11 +2817,18 @@ const FRESH_CARD_VALUES: [(usize, &[u8]); 21] = [
     (42, &[0x10]),
     (43, &[0]),
     (45, &[0]),
-    (46, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
+    (SHAPE_CAST_FILTER_CHILD, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
     (47, &[0]),
 ];
 /// A `frag` of zeros.
 const ZERO_FRAG: [u8; FRAG_LEN] = [0; FRAG_LEN];
+/// `shapeCastFilter` (child 46; [`PLAYER_SHAPE_CAST_FILTER`]).
+const SHAPE_CAST_FILTER_CHILD: usize = 46;
+/// The shape cast filter of a mob past its spawn card, 400,634,847 prefix-coded (Observed on
+/// every retail card of a mob already alive; a fresh card has the player's).
+const MOB_SHAPE_CAST_FILTER: [u8; 5] = [0xf7, 0x7b, 0x26, 0xfc, 0x02];
+/// The facing of a mob at rest: north.
+const NORTH: f32 = 0.0;
 /// The retail child 46 (`shapeCastFilter`: entry 46 of the slot-0 field table of the ALC
 /// constructor `FUN_142a36d50`, where entry 44 is `segmentedStamina`) of every first own ALC
 /// (315 of 315 logins).
@@ -2305,6 +2845,71 @@ const SPAWN_STARTED_BEFORE: u16 = 1;
 pub const SPAWN_STATE_MS: u16 = 9;
 /// The teleport number of the first own state.
 pub const SPAWN_TELEPORT: u8 = 1;
+/// `teleportAndMigrationId` (child 31) holds two 4-bit numbers: the teleport number in the low
+/// half and the migration number in the high half. Observed: `FUN_14486e790` reads them as two
+/// bytes (`+0xb` and `+0xc` of the client's state); retail's own states counted the high half on
+/// at each sim change with the low half kept (`raid_group_influence_race`: `41`, `51`, `52`,
+/// `53`, `63`), and from `f` back to `0` (`e8`, `f8`, `08`).
+const TELEPORT_NUMBER_BITS: u8 = 4;
+/// The bits of one number of `teleportAndMigrationId`.
+const TELEPORT_NUMBER_MASK: u8 = 0x0f;
+
+/// The `teleportAndMigrationId` byte of a client's own player after `teleports` moves by the
+/// server and `migrations` sim changes since its first own state.
+pub const fn teleport_and_migration_id(teleports: u8, migrations: u8) -> u8 {
+    (migrations & TELEPORT_NUMBER_MASK) << TELEPORT_NUMBER_BITS
+        | (SPAWN_TELEPORT.wrapping_add(teleports) & TELEPORT_NUMBER_MASK)
+}
+
+/// `dataBits` high byte (child 42) of the own state at a sim change (Observed: `03` in it).
+const MIGRATION_DATA_BITS_HIGH: u8 = 0x03;
+/// Child 53 (`quantization`, a big-endian `float`) in every first own state and every state at
+/// a sim change ([`NORMAL_QUANTIZATION`]).
+const NORMAL_QUANTIZATION_BYTES: [u8; 4] = NORMAL_QUANTIZATION.to_be_bytes();
+/// The fixed slot-0 children of the own state at a sim change, as retail sent them
+/// (`Playthrough_Part_21`, 695,389 ms: `29=00 32=00 33=00 34=<12 zero bytes> 35=00000000
+/// 36=0000 37=0000 41=d3 42=03 44=14 45=00 46=f3dfc6f61d 47=00 53=40000000`).
+const MIGRATION_SLOT0: [(usize, &[u8]); 14] = [
+    (SCOPE_TIME_EX_CHILD, &EMPTY_BLOB),
+    (SCOPE_DATA_CHILD, &[0]),
+    (SCOPE_INFO_CHILD, &EMPTY_BLOB),
+    (FRAG_TAGS_CHILD, &ZERO_FRAG),
+    (FACING_GAP_CHILD, &[0; 4]),
+    (FRESH_CARD_HALVES[0], &[0; 2]),
+    (FRESH_CARD_HALVES[1], &[0; 2]),
+    (DATA_BITS_CHILD, &[DATA_BITS_ACTIVE]),
+    (DATA_BITS_HIGH_CHILD, &[MIGRATION_DATA_BITS_HIGH]),
+    (STAMINA_SEGMENTS_CHILD, &[PLAYER_STAMINA_SEGMENTS]),
+    (GRIT_BREAKS_CHILD, &[0]),
+    (SHAPE_CAST_FILTER_CHILD, &[0xf3, 0xdf, 0xc6, 0xf6, 0x1d]),
+    (SLAYER_LAYERS_CHILD, &[0]),
+    (QUANTIZATION_CHILD, &NORMAL_QUANTIZATION_BYTES),
+];
+/// The slot-1 children of the own state at a sim change after the ground and water bytes: the
+/// two empty blobs and three zero bytes (Observed: `7f 01 00 00 00 00 00 00`).
+const MIGRATION_SLOT1_REST: [(usize, &[u8]); 5] = [
+    (2, &EMPTY_BLOB),
+    (3, &EMPTY_BLOB),
+    (4, &[0]),
+    (5, &[0]),
+    (6, &[0]),
+];
+
+/// What the own state at a sim change says of the player ([`AlcState::migration`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OwnMigration {
+    /// `teleportAndMigrationId` ([`teleport_and_migration_id`]).
+    pub teleport_id: u8,
+    /// The body's facing and the camera's look: the `rotation` and `lookDir` the own states
+    /// sent.
+    pub turn: OwnTurn,
+    /// How the body holds itself (child 43).
+    pub posture: AlcPosture,
+    /// The `distGround` byte (slot 1 child 0).
+    pub ground_distance: u8,
+    /// The `waterDepth` byte (slot 1 child 1).
+    pub water_depth: u8,
+}
 
 /// Slot-0 children of the first own state (child index and value), from the most common retail
 /// first own ALC: id and time parts, the four slayer slots, zero relative position, a facing,
@@ -2322,8 +2927,8 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (8, Byte(127)),
     (9, Word(SPAWN_UPPER_SEQUENCE_ABS)),
     (POS_REL_CHILD, PositionOffset),
-    (11, Raw(&[0x66, 0xfe])),
-    (12, Raw(&[0x19, 0x7f])),
+    (ROTATION_CHILD, FirstFacing),
+    (LOOK_DIR_CHILD, FirstLook),
     (SLAYER_STATE_CHILD, FirstSlayerState),
     (14, StartedBefore),
     (SLAYER_SEQUENCE_CHILD, FirstSlayerSequence),
@@ -2345,18 +2950,18 @@ const SPAWN_SLOT0: [(usize, SpawnValue); 46] = [
     (33, Raw(&EMPTY_BLOB)),
     (34, Raw(&ZERO_FRAG)),
     (35, Float(0.0)),
-    (36, Word(0x4a20)),
+    (STANCE_ACCURACY_CHILD, Word(SPAWN_STANCE_ACCURACY_BITS)),
     (37, Word(0)),
-    (TIME_ANCHOR_CHILD, Anchor),
+    (TIME_ANCHOR_CHILD, SpawnAnchor),
     (DATA_BITS_CHILD, DataBits),
     (DATA_BITS_HIGH_CHILD, DataBitsHigh),
     (POSTURE_CHILD, FirstPosture),
     (STAMINA_SEGMENTS_CHILD, Byte(PLAYER_STAMINA_SEGMENTS)),
-    (45, Byte(0)),
-    (46, Prefixed(PLAYER_SHAPE_CAST_FILTER)),
-    (47, Byte(4)),
+    (GRIT_BREAKS_CHILD, Byte(0)),
+    (SHAPE_CAST_FILTER_CHILD, Prefixed(PLAYER_SHAPE_CAST_FILTER)),
+    (SLAYER_LAYERS_CHILD, Byte(CARRIED_SLAYER_LAYERS)),
     (48, Prefixed(0)),
-    (53, Float(2.0)),
+    (QUANTIZATION_CHILD, Float(NORMAL_QUANTIZATION)),
 ];
 
 /// Slot-1 children of the first own state: all 0 or empty.
@@ -2403,7 +3008,7 @@ fn write_children(
             PositionOffset => {
                 writer.bytes(&place.offset);
             }
-            Anchor => {
+            SpawnAnchor => {
                 writer.u64(stamp.anchor_us);
             }
             IdLow => {
@@ -2417,6 +3022,12 @@ fn write_children(
             }
             TimeHigh => {
                 writer.u8(AlcStamp::high(stamp.offset_ms));
+            }
+            FirstFacing => {
+                writer.bytes(&rotation_bytes(values.turn.facing));
+            }
+            FirstLook => {
+                writer.bytes(&values.turn.look.bytes());
             }
             StartedBefore => {
                 writer.u16(stamp.id.wrapping_sub(SPAWN_STARTED_BEFORE));
@@ -2502,6 +3113,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::client_input::SlayerInput;
     use crate::payload::{BundlePayload, MemberState};
     use crate::position::{
         POSITION_IN_THE_WORLD_TYPE_INDEX, PositionInTheWorldReplicatedState, WorldPosition,
@@ -2608,6 +3220,19 @@ mod tests {
     }
 
     #[test]
+    fn rotation_yaw_reads_every_rotation_the_server_writes() {
+        const TOLERANCE: f32 = 0.01;
+        const TURN_DEGREES: std::ops::Range<i16> = -179..181;
+        for degrees in TURN_DEGREES {
+            let yaw = f32::from(degrees).to_radians();
+            let found = rotation_yaw(&rotation_bytes(yaw)).expect("rotation");
+            let (sin, cos) = (found - yaw).sin_cos();
+            assert!(sin.abs() < TOLERANCE && cos > 0.0, "{degrees}: {found}");
+        }
+        assert_eq!(rotation_yaw(&[]), None);
+    }
+
+    #[test]
     fn the_tables_have_the_note_widths() {
         assert_eq!(SLOT0_CHILDREN.len(), 54);
         assert_eq!(SLOT1_CHILDREN.len(), 9);
@@ -2630,8 +3255,10 @@ mod tests {
             anchor_us: 0,
             offset_ms: 0x0304,
         };
-        let plain =
-            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
         let both = plain().with_footing(Some(SWIM_DISTANCE), Some(SHALLOW));
         assert_eq!(both.bytes[0], SLOT_BITS[0] | SLOT_BITS[1]);
         assert!(both.bytes.ends_with(&RETAIL_SLOT1), "{:02x?}", both.bytes);
@@ -2641,8 +3268,96 @@ mod tests {
         let water = plain().with_footing(None, Some(VERY_SHALLOW));
         assert!(water.bytes.ends_with(&[WATER_ONLY, VERY_SHALLOW]));
         assert_eq!(plain().with_footing(None, None), plain(), "no change");
+        let footing = |ground_distance, water_depth| Slot1Footing {
+            ground_distance,
+            water_depth,
+        };
+        let read_back = |state: &AlcState| state.slot1_footing().expect("walks");
+        assert_eq!(
+            read_back(&both),
+            footing(Some(SWIM_DISTANCE), Some(SHALLOW))
+        );
+        assert_eq!(read_back(&water), footing(None, Some(VERY_SHALLOW)));
+        assert_eq!(read_back(&plain()), Slot1Footing::default());
         let spawn = both.clone().with_footing(Some(0), Some(0));
         assert_eq!(spawn, both, "a body with slot 1 keeps it");
+    }
+
+    #[test]
+    fn an_own_step_carries_the_time_into_its_second_slot_as_retail() {
+        // Retail (`retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`, own states): a
+        // second-slot start `4=7f 16=23 17=410a 18=962b`, then `4=82` alone, and a new absolute
+        // part `4=7f 5=441a`.
+        const CAST_STATE: u64 = 0x23;
+        const CAST_RECORD: u16 = 0x410a;
+        const CAST_SEQUENCE: u64 = 2859;
+        const ECHO_REL: u8 = 0x81;
+        const PLAYING_REL: u8 = 0x82;
+        const NEW_ABS: u16 = 0x441a;
+        let stamp = AlcStamp {
+            id: 0x0102,
+            anchor_us: 0,
+            offset_ms: 0x0304,
+        };
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
+        let second = |rel, abs| UpperSequenceTimes([Some(SequenceTime { rel, abs }), None, None]);
+        let child = |state: &AlcState, index: usize| {
+            state
+                .slot0_children()
+                .expect("walks")
+                .into_iter()
+                .find(|(child, _)| *child == index)
+                .map(|(_, bytes)| bytes)
+        };
+        let [rel, abs] = [
+            UPPER_SEQUENCE_TIME_REL_CHILDREN[0],
+            UPPER_SEQUENCE_TIME_ABS_CHILDREN[0],
+        ];
+        let start = UpperSlots {
+            second: SlotChange {
+                state: Some(CAST_STATE),
+                started: Some(CAST_RECORD),
+                sequence: Some(CAST_SEQUENCE),
+            },
+            ..UpperSlots::default()
+        };
+        let started = plain()
+            .with_upper_slots(UpperSlots {
+                time: Some(ECHO_REL),
+                ..start
+            })
+            .expect("slots")
+            .with_upper_times(second(SEQUENCE_TIME_REL_ZERO, None))
+            .expect("times");
+        assert_eq!(
+            child(&started, rel),
+            Some(vec![SEQUENCE_TIME_REL_ZERO]),
+            "the clock's byte takes the place of the change's own"
+        );
+        assert_eq!(
+            child(&started, SECOND_SLAYER_STARTED_CHILD),
+            Some(vec![0x41, 0x0a])
+        );
+        assert_eq!(child(&started, abs), None);
+        let playing = plain()
+            .with_upper_times(second(PLAYING_REL, None))
+            .expect("times");
+        assert_eq!(child(&playing, rel), Some(vec![PLAYING_REL]));
+        let renewed = plain()
+            .with_upper_times(second(SEQUENCE_TIME_REL_ZERO, Some(NEW_ABS)))
+            .expect("times");
+        assert_eq!(child(&renewed, rel), Some(vec![SEQUENCE_TIME_REL_ZERO]));
+        assert_eq!(child(&renewed, abs), Some(vec![0x44, 0x1a]));
+        assert_eq!(
+            plain()
+                .with_upper_times(UpperSequenceTimes::default())
+                .expect("none"),
+            plain(),
+            "no slot plays: no change"
+        );
     }
 
     #[test]
@@ -2658,8 +3373,10 @@ mod tests {
             anchor_us: 0,
             offset_ms: 0x0304,
         };
-        let plain =
-            || AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+        let plain = || {
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step")
+        };
         let aim = UpperSlots {
             third: SlotChange {
                 state: Some(AIM_STATE),
@@ -2802,6 +3519,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let child_of = |state: &AlcState, index: usize| {
             state
@@ -2851,7 +3569,8 @@ mod tests {
                 .collect()
         };
         let clock_only =
-            AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
+            AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+                .expect("step");
         assert_eq!(
             children_of(&clock_only),
             [ID_REL_CHILD, TIME_REL_CHILD, ID_ABS_CHILD, TIME_ABS_CHILD]
@@ -2864,7 +3583,7 @@ mod tests {
             Some(DATA_BITS_ACTIVE),
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -2886,7 +3605,11 @@ mod tests {
             Some(&DATA_BITS_ACTIVE),
             "throttle bit 5 clear"
         );
-        assert_eq!(DATA_BITS_ACTIVE & 0x20, 0);
+        assert_eq!(DATA_BITS_ACTIVE & INPUT_THROTTLE_BIT, 0);
+        assert_eq!(
+            DATA_BITS_THROTTLED, 0xf3,
+            "the retail own spawn state's bits"
+        );
         // Retail re-anchor (clock note): `00 03 01 2f ef 71 ce 55` after the time children.
         const RETAIL_ANCHOR_US: u64 = 0x0003_012f_ef71_ce55;
         let anchored = AlcState::own_step(
@@ -2898,7 +3621,7 @@ mod tests {
             None,
             true,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -2928,17 +3651,24 @@ mod tests {
             offset_ms: 0x0304,
         };
         let anchor = InputPosition::from_metres(480.0, 210.0, 22.0).expect("finite");
-        let steps = |byte: u8| (f32::from(byte) - f32::from(POS_REL_ZERO)) * POS_REL_STEP_M;
         let at = InputPosition::from_metres(
-            anchor.x + steps(RETAIL_OFFSET[0]),
-            anchor.y + steps(RETAIL_OFFSET[1]),
-            anchor.z() + steps(RETAIL_OFFSET[2]),
+            anchor.x + offset_metres(RETAIL_OFFSET[0], NORMAL_QUANTIZATION),
+            anchor.y + offset_metres(RETAIL_OFFSET[1], NORMAL_QUANTIZATION),
+            anchor.z() + offset_metres(RETAIL_OFFSET[2], NORMAL_QUANTIZATION),
         )
         .expect("finite");
-        let place = StepPlace::of(Some(anchor), at);
+        let place = StepPlace::of(Some(Anchor::normal(anchor)), at);
         assert_eq!(place, StepPlace::Offset(RETAIL_OFFSET));
-        let state =
-            AlcState::own_step(stamp, Some(place), None, false, None, None, None).expect("step");
+        let state = AlcState::own_step(
+            stamp,
+            Some(place),
+            None,
+            false,
+            None,
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         assert_eq!(state.pos10, None, "the client keeps its pos10");
         let children = state.slot0_children().expect("walk");
         assert_eq!(
@@ -2955,11 +3685,11 @@ mod tests {
         let far = InputPosition::from_metres(anchor.x + 3.0, anchor.y, anchor.z()).expect("finite");
         let moved = AlcState::own_step(
             stamp,
-            Some(StepPlace::of(Some(anchor), far)),
+            Some(StepPlace::of(Some(Anchor::normal(anchor)), far)),
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -3141,6 +3871,7 @@ mod tests {
                 anchor_us: RETAIL_ANCHOR_US,
                 offset_ms: SPAWN_STATE_MS,
             },
+            FirstTurn::SPAWN,
         )
         .expect("spawn");
         // The retail first own state's number, time, slayer starts and sequence time.
@@ -3178,6 +3909,105 @@ mod tests {
         assert_eq!(slot1.wide_prefixed().expect("slot 1"), RETAIL_FIRST_SLOT1);
     }
 
+    /// The extras ([`PlayerExtras`]): a remote state carries each one it holds, a card takes the
+    /// values of now in place of its own, and an own state adds them; the own first state and the
+    /// own state at a sim change carry what [`OWN_SPAWN_EXTRAS`] and [`OWN_MIGRATION_EXTRAS`] say.
+    #[test]
+    fn a_state_carries_the_extras_it_holds_and_the_cards_say_the_own_extras() {
+        const TELEPORT_ID: u8 = 0x12;
+        const STANCE: f32 = 25.0;
+        const STANCE_BITS: [u8; 2] = [0x4e, 0x40];
+        const GRIT_BREAKS: u8 = 3;
+        let extras = PlayerExtras {
+            teleport_id: Some(TELEPORT_ID),
+            stance_accuracy: Some(STANCE),
+            grit_breaks: Some(GRIT_BREAKS),
+            slayer_layers: Some(CARRIED_SLAYER_LAYERS),
+            quantization: Some(ENCUMBERED_QUANTIZATION),
+        };
+        let wanted = [
+            (TELEPORT_CHILD, vec![TELEPORT_ID]),
+            (STANCE_ACCURACY_CHILD, STANCE_BITS.to_vec()),
+            (GRIT_BREAKS_CHILD, vec![GRIT_BREAKS]),
+            (SLAYER_LAYERS_CHILD, vec![CARRIED_SLAYER_LAYERS]),
+            (
+                QUANTIZATION_CHILD,
+                ENCUMBERED_QUANTIZATION.to_be_bytes().to_vec(),
+            ),
+        ];
+        let stamp = AlcStamp {
+            id: SPAWN_STATE_ID,
+            anchor_us: 0x0003_01af_d01e_e5a5,
+            offset_ms: SPAWN_STATE_MS,
+        };
+        let step = AlcState::remote_step(&RemoteStep {
+            stamp,
+            known: KnownStamp::of(stamp),
+            position: None,
+            facing: None,
+            look: None,
+            slayer: None,
+            sequence_time: None,
+            upper: None,
+            upper_times: UpperSequenceTimes::default(),
+            posture: None,
+            flags: None,
+            stamina_segments: None,
+            movement_accuracy: None,
+            extras,
+        })
+        .expect("step");
+        let own = AlcState::own_step(stamp, None, None, false, None, OwnTurn::default(), None)
+            .expect("own")
+            .with_extras(extras)
+            .expect("extras");
+        let place = CardPlace {
+            anchor: None,
+            at: InputPosition {
+                x: POS10_X,
+                y: POS10_Y,
+                z_raw: POS10_Z_RAW,
+            },
+        };
+        let card = AlcState::remote_spawn(
+            place,
+            stamp,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            FirstTurn::SPAWN,
+            RemoteMoveFlags::default(),
+        )
+        .expect("card")
+        .with_card_extras(extras);
+        for state in [&step, &own, &card] {
+            for (index, value) in &wanted {
+                assert_eq!(child(state, *index).as_ref(), Some(value), "child {index}");
+            }
+        }
+        let extras_of = |state: &AlcState| PlayerExtras {
+            teleport_id: None,
+            stance_accuracy: child(state, STANCE_ACCURACY_CHILD)
+                .map(|bytes| half_value(u16::from_be_bytes([bytes[0], bytes[1]]))),
+            grit_breaks: child(state, GRIT_BREAKS_CHILD).map(|bytes| bytes[0]),
+            slayer_layers: child(state, SLAYER_LAYERS_CHILD).map(|bytes| bytes[0]),
+            quantization: child(state, QUANTIZATION_CHILD)
+                .map(|bytes| f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        };
+        let spawn = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
+        assert_eq!(extras_of(&spawn), OWN_SPAWN_EXTRAS);
+        let migration = AlcState::migration(
+            stamp,
+            place.at,
+            OwnMigration {
+                teleport_id: SPAWN_TELEPORT,
+                turn: OwnTurn::default(),
+                posture: AlcPosture::Stand,
+                ground_distance: 0,
+                water_depth: 0,
+            },
+        );
+        assert_eq!(extras_of(&migration), OWN_MIGRATION_EXTRAS);
+    }
+
     #[test]
     fn the_first_state_of_a_seen_entity_is_the_spawn_state_without_slot_1() {
         let place = CardPlace {
@@ -3193,12 +4023,12 @@ mod tests {
             anchor_us: 0x0003_01af_d01e_e5a5,
             offset_ms: SPAWN_STATE_MS,
         };
-        let own = AlcState::spawn(place, stamp).expect("spawn");
+        let own = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         let seen = AlcState::remote_spawn(
             place,
             stamp,
-            SPAWN_MOVEMENT,
-            AlcPosture::Stand,
+            (SPAWN_MOVEMENT, AlcPosture::Stand),
+            FirstTurn::SPAWN,
             RemoteMoveFlags::default(),
         )
         .expect("remote spawn");
@@ -3284,6 +4114,14 @@ mod tests {
             [AlcPosture::Stand, AlcPosture::Crouch, AlcPosture::Prone].map(AlcPosture::byte),
             [0x00, 0x40, 0x80]
         );
+        for posture in [
+            AlcPosture::Stand,
+            AlcPosture::Crouch,
+            AlcPosture::Prone,
+            AlcPosture::Riding,
+        ] {
+            assert_eq!(AlcPosture::of_byte(posture.byte()), Some(posture));
+        }
     }
 
     /// Retail other players (1,195 ledgers): `f3` in 5,230 first states on a floor, `e3` in 133
@@ -3349,10 +4187,16 @@ mod tests {
             offset_ms: SPAWN_STATE_MS,
         };
         let card = |flags| {
-            AlcState::remote_spawn(place, stamp, SPAWN_MOVEMENT, AlcPosture::Stand, flags)
-                .expect("remote spawn")
+            AlcState::remote_spawn(
+                place,
+                stamp,
+                (SPAWN_MOVEMENT, AlcPosture::Stand),
+                FirstTurn::SPAWN,
+                flags,
+            )
+            .expect("remote spawn")
         };
-        let own = AlcState::spawn(place, stamp).expect("spawn");
+        let own = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         assert_eq!(
             child(&card(RemoteMoveFlags::default()), DATA_BITS_CHILD),
             child(&own, DATA_BITS_CHILD),
@@ -3391,8 +4235,8 @@ mod tests {
         let seen = AlcState::remote_spawn(
             place,
             stamp,
-            MOVING,
-            AlcPosture::Crouch,
+            (MOVING, AlcPosture::Crouch),
+            FirstTurn::SPAWN,
             RemoteMoveFlags::default(),
         )
         .expect("remote spawn");
@@ -3420,18 +4264,15 @@ mod tests {
     const SAILOR_RAW_Z: u16 = 11329;
     #[test]
     fn a_move_within_reach_is_an_offset_from_the_anchor() {
-        let anchor = InputPosition::from_metres(477.096_92, 847.669_86, 89.417_86).expect("anchor");
+        let pos10 = InputPosition::from_metres(477.096_92, 847.669_86, 89.417_86).expect("anchor");
+        let anchor = Anchor::normal(pos10);
         let at = |dx: f32, dy: f32| {
-            InputPosition::from_metres(anchor.x + dx, anchor.y + dy, anchor.z()).expect("at")
+            InputPosition::from_metres(pos10.x + dx, pos10.y + dy, pos10.z()).expect("at")
         };
-        assert_eq!(
-            offset_from(anchor, anchor),
-            Some([POS_REL_ZERO; POS3_LEN]),
-            "no step"
-        );
-        // The reach is 127 steps of 4/255 m: 1.992 m either way.
-        assert_eq!(offset_from(anchor, at(-1.99, 0.0)).map(|o| o[0]), Some(0));
-        assert_eq!(offset_from(anchor, at(1.99, 0.0)).map(|o| o[0]), Some(0xfe));
+        assert_eq!(offset_from(anchor, pos10), Some(AT_ANCHOR), "no step");
+        assert_eq!(offset_from(anchor, at(-2., 0.)).map(|o| o[0]), Some(0));
+        assert_eq!(offset_from(anchor, at(2., 0.)).map(|o| o[0]), Some(255));
+        assert_eq!(offset_from(anchor, at(1.99, 0.)).map(|o| o[0]), Some(254));
         assert_eq!(offset_from(anchor, at(2.01, 0.0)), None, "out of reach");
         assert_eq!(
             StepPlace::of(Some(anchor), at(3.0, 0.0)),
@@ -3454,17 +4295,86 @@ mod tests {
             at: at(0.5, -0.5),
         }
         .children();
-        assert_eq!(pos10, anchor);
+        assert_eq!(pos10, anchor.pos10);
         assert_eq!(children[0], near.children()[0]);
         assert_eq!(children[1].0, POS10_CHILD);
     }
 
     #[test]
-    fn an_offset_byte_is_its_steps_of_four_255ths_of_a_metre() {
-        assert_eq!(offset_metres(AT_ANCHOR[0]), 0.0, "at the pos10");
-        assert_eq!(offset_metres(POS_REL_ZERO), 0.0, "no step");
-        assert!((offset_metres(0) + 127.0 * 4.0 / 255.0).abs() < 1e-6);
-        assert!((offset_metres(0xfe) - 127.0 * 4.0 / 255.0).abs() < 1e-6);
+    fn only_a_complete_ff_vector_is_at_the_anchor() {
+        const NORMAL: f32 = NORMAL_QUANTIZATION;
+        assert_eq!(relative_metres([255; 3], NORMAL), [0.; 3]);
+        assert_eq!(
+            relative_metres([255, 0, 127], NORMAL),
+            [2., -2., -0.007843018]
+        );
+        assert!((offset_metres(128, NORMAL) - 2. / 255.).abs() < 1e-6);
+        let pos10 = InputPosition::from_metres(0., 0., 100.).unwrap();
+        for half_range in [NORMAL, ENCUMBERED_QUANTIZATION] {
+            let anchor = Anchor { pos10, half_range };
+            let corner = [half_range, half_range, pos10.z() + half_range];
+            assert_eq!(offset_from_metres(anchor, corner), None);
+            assert_eq!(offset_from_metres(anchor, [f32::NAN, 0., 0.]), None);
+            let beyond = [half_range * 1.01, 0., pos10.z()];
+            assert_eq!(offset_from_metres(anchor, beyond), None);
+            for b in 0..=255 {
+                let xyz = anchor.moved([b, 0, 128]);
+                assert_eq!(offset_from_metres(anchor, xyz), Some([b, 0, 128]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_half_range_counts_for_the_offset_of_its_own_state() {
+        let pos10 = InputPosition::from_metres(500., 800., 90.).expect("finite");
+        let state = |place, quantization| {
+            let extras = PlayerExtras {
+                quantization,
+                ..PlayerExtras::NONE
+            };
+            AlcState::own_step(
+                STAMP,
+                Some(place),
+                None,
+                false,
+                None,
+                OwnTurn::default(),
+                None,
+            )
+            .and_then(|step| step.with_extras(extras))
+            .expect("state")
+        };
+        let offset = [0, 128, 128];
+        let east = |anchor: Option<Anchor>, state: &AlcState| {
+            let at = state.place(anchor).expect("a place");
+            at.x - pos10.x
+        };
+        for (before, now) in [
+            (NORMAL_QUANTIZATION, ENCUMBERED_QUANTIZATION),
+            (ENCUMBERED_QUANTIZATION, NORMAL_QUANTIZATION),
+        ] {
+            let kept = Some(Anchor {
+                pos10,
+                half_range: before,
+            });
+            let plain = state(StepPlace::Offset(offset), None);
+            assert!((east(kept, &plain) + before).abs() < 1e-3);
+            assert_eq!(plain.anchor(kept), kept);
+            let changed = state(StepPlace::Offset(offset), Some(now));
+            assert!((east(kept, &changed) + now).abs() < 1e-3);
+            let after = changed.anchor(kept);
+            assert_eq!(
+                after,
+                Some(Anchor {
+                    pos10,
+                    half_range: now
+                })
+            );
+            assert!((east(after, &plain) + now).abs() < 1e-3);
+        }
+        let unknown = state(StepPlace::Anchor(pos10), None).anchor(None);
+        assert_eq!(unknown, Some(Anchor::normal(pos10)));
+        assert_eq!(state(StepPlace::Offset(offset), None).place(None), None);
     }
 
     #[test]
@@ -3475,15 +4385,21 @@ mod tests {
         const STATE_59: [u8; POS3_LEN] = [0xdb, 0xf8, 0x81];
         const STATE_60: [u8; POS3_LEN] = [0xdf, 0xfd, 0x81];
         const NEXT_ANCHOR: [f32; 3] = [4233.588, 9454.587, 342.686];
-        /// The new anchor is within this of the last offset plus one state's step.
-        const WITHIN_M: f32 = 0.025;
-        let steps = |byte: u8| f32::from(byte) - f32::from(POS_REL_ZERO);
-        for axis in 0..POS3_LEN {
-            let last = steps(STATE_60[axis]);
-            let step = last - steps(STATE_59[axis]);
-            let predicted = FIRST_ANCHOR[axis] + (last + step) * POS_REL_STEP_M;
+        // The recorded horizontal step predicts the new anchor to 25 mm.
+        // Z stays in bin 0x81 for both offsets. Its decoded displacement
+        // is 23.53 mm. The following absolute height is itself quantized
+        // at 1100/65535 m, so a constant-height extrapolation misses by
+        // 27.46 mm. Check these captured bytes and that residual explicitly.
+        assert_eq!(STATE_59[2], STATE_60[2]);
+        let last_z = FIRST_ANCHOR[2] + offset_metres(STATE_60[2], NORMAL_QUANTIZATION);
+        assert!((last_z - 342.65854).abs() < 0.0001);
+        assert!((NEXT_ANCHOR[2] - last_z - 0.02746).abs() < 0.0001);
+        for axis in 0..2 {
+            let last = offset_metres(STATE_60[axis], NORMAL_QUANTIZATION);
+            let step = last - offset_metres(STATE_59[axis], NORMAL_QUANTIZATION);
+            let predicted = FIRST_ANCHOR[axis] + last + step;
             assert!(
-                (predicted - NEXT_ANCHOR[axis]).abs() < WITHIN_M,
+                (predicted - NEXT_ANCHOR[axis]).abs() < 0.025,
                 "axis {axis}: {predicted} vs {}",
                 NEXT_ANCHOR[axis]
             );
@@ -3506,7 +4422,7 @@ mod tests {
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             None,
         )
         .expect("step");
@@ -3603,6 +4519,7 @@ mod tests {
                 },
                 None,
                 None,
+                false,
             )
             .expect("encode")
             .expect("moved");
@@ -3639,7 +4556,8 @@ mod tests {
                         at: to
                     },
                     None,
-                    None
+                    None,
+                    false,
                 )
                 .expect("encode")
                 .map(|alc| alc.pos10),
@@ -3670,6 +4588,7 @@ mod tests {
                 },
                 None,
                 None,
+                false,
             )
             .expect("encode")
             .expect("card");
@@ -3687,11 +4606,84 @@ mod tests {
     }
 
     #[test]
+    fn a_mob_that_fights_says_so_in_its_card_and_in_one_later_state() {
+        // Retail: `33` from the alert to the reset, `13` else.
+        const FIGHTS: u8 = 0x33;
+        let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
+        let place = CardPlace {
+            anchor: None,
+            at: InputPosition::from_metres(468.734, 847.221, 89.99).expect("position"),
+        };
+        let card = fresh
+            .mob_first(STAMP, place, None, None, true)
+            .expect("encode")
+            .expect("card");
+        assert_eq!(child(&card, DATA_BITS_HIGH_CHILD), Some(vec![FIGHTS]));
+        let step = |fighting| {
+            AlcState::mob_step(&MobStep {
+                stamp: STAMP,
+                anchored: false,
+                position: None,
+                facing: None,
+                scope: None,
+                awake: false,
+                fighting,
+                stamina_segments: None,
+            })
+            .expect("step")
+        };
+        let high = |fighting| child(&step(fighting), DATA_BITS_HIGH_CHILD);
+        assert_eq!(high(Some(true)), Some(vec![FIGHTS]));
+        assert_eq!(high(Some(false)), Some(vec![MOB_DATA_BITS_HIGH]));
+        assert_eq!(high(None), None);
+        assert_eq!(child(&step(Some(true)), DATA_BITS_CHILD), None);
+    }
+
+    #[test]
+    fn a_mob_at_rest_gives_a_whole_card_and_keeps_its_stamina() {
+        const SEGMENTS: u8 = 10;
+        let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
+        let rest = AlcState::mob_at_rest(Some(SEGMENTS));
+        assert_eq!(
+            AlcState::read(&mut Reader::new(&rest.bytes)).expect("read"),
+            rest
+        );
+        let at = InputPosition::from_metres(467.617, 846.008, 89.42).expect("position");
+        let card = rest.mob_spawn_card(at, None).expect("a card");
+        for index in 0..=QUANTIZATION_CHILD {
+            let sent = child(&card, index);
+            if index != ROTATION_CHILD
+                && index != POS10_CHILD
+                && index != STAMINA_SEGMENTS_CHILD
+                && child(&fresh, index).is_some()
+            {
+                assert_eq!(sent, child(&fresh, index), "child {index}");
+            }
+        }
+        assert_eq!(child(&card, STAMINA_SEGMENTS_CHILD), Some(vec![SEGMENTS]));
+    }
+
+    /// Retail: the card of a fresh spawn carries the facing of its spawner.
+    #[test]
+    fn a_spawn_card_carries_the_facing_of_the_mob() {
+        const WEST_RAD: f32 = std::f32::consts::FRAC_PI_2;
+        let rest = AlcState::mob_at_rest(Some(0));
+        let card = rest
+            .mob_spawn_card(InputPosition::ORIGIN, Some(WEST_RAD))
+            .expect("a card");
+        let yaw = child(&card, ROTATION_CHILD).and_then(|bytes| rotation_yaw(&bytes));
+        assert!(
+            yaw.is_some_and(|yaw| (yaw - WEST_RAD).abs() < 0.01),
+            "{yaw:?}"
+        );
+    }
+
+    #[test]
     fn a_fresh_spawn_card_has_no_number_clock_or_scope() {
         let template = AlcState::read(&mut Reader::new(&hex(RETAIL_SAILOR))).expect("read");
         let fresh = AlcState::read(&mut Reader::new(&hex(RETAIL_FRESH_SAILOR_CARD))).expect("read");
         let at = InputPosition::from_metres(467.617, 846.008, 89.42).expect("position");
-        let card = template.mob_spawn_card(at).expect("a card");
+        let card = template.mob_spawn_card(at, None).expect("a card");
         assert_eq!(
             AlcState::read(&mut Reader::new(&card.bytes)).expect("read"),
             card
@@ -3729,7 +4721,7 @@ mod tests {
         assert!(!template.is_fresh_card(), "a state of a mob already alive");
         assert_eq!(
             AlcState::at_position(at)
-                .mob_spawn_card(at)
+                .mob_spawn_card(at, None)
                 .map(|card| card.pos10),
             Some(Some(at))
         );
@@ -3755,6 +4747,7 @@ mod tests {
                 },
                 None,
                 Some(&animation),
+                false,
             )
             .expect("encode")
             .expect("first");
@@ -3809,6 +4802,7 @@ mod tests {
             facing: None,
             scope: Some(StepScope::Changed(alert)),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -3830,6 +4824,7 @@ mod tests {
                 look_pose_seconds: Some(0.367),
             }),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -3849,26 +4844,6 @@ mod tests {
         // 1 + 2^-11 is half-way between two halves: ties go to the even one.
         assert_eq!(half_bits(1.0 + 2.0_f32.powi(-11)), 0x3c00);
         assert_eq!(half_bits(1.0 + 3.0 * 2.0_f32.powi(-11)), 0x3c02);
-    }
-
-    #[test]
-    fn a_state_without_a_sequence_leaves_child_15_out() {
-        // Retail `Music` 20574 ms, the performance created: `13=1c 14=015f`, no 15.
-        let performance = SlayerState {
-            state: Some(0x1c),
-            started: Some(0x015f),
-            sequence: NO_SLAYER_SEQUENCE,
-            second: None,
-        };
-        let mut children = performance.children().expect("children");
-        children.sort();
-        assert_eq!(
-            children,
-            [
-                (SLAYER_STATE_CHILD, vec![0x1c]),
-                (SLAYER_STARTED_CHILD, vec![0x01, 0x5f]),
-            ]
-        );
     }
 
     #[test]
@@ -3952,6 +4927,7 @@ mod tests {
                 look_pose_seconds: None,
             }),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -3974,6 +4950,7 @@ mod tests {
                 facing_gap: None,
             })),
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -3987,6 +4964,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: None,
         })
         .expect("step");
@@ -4005,6 +4983,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: true,
+            fighting: Some(false),
             stamina_segments: None,
         })
         .expect("step");
@@ -4099,6 +5078,7 @@ mod tests {
             facing: None,
             scope: None,
             awake: false,
+            fighting: None,
             stamina_segments: Some(SEGMENTS),
         };
         let state = AlcState::mob_step(&step).expect("step");
@@ -4131,7 +5111,7 @@ mod tests {
             anchor_us: 0,
             offset_ms: SPAWN_STATE_MS,
         };
-        let recorded = AlcState::spawn(place, stamp).expect("spawn");
+        let recorded = AlcState::spawn(place, stamp, FirstTurn::SPAWN).expect("spawn");
         assert_eq!(
             child(&recorded, STAMINA_SEGMENTS_CHILD),
             Some(vec![PLAYER_STAMINA_SEGMENTS])
@@ -4154,37 +5134,58 @@ mod tests {
     }
 
     #[test]
-    fn an_own_state_carries_back_the_view_of_the_input() {
-        // Retail own state of the duel capture with its input's view (yaw, pitch); the own
-        // states around the first lock of the newchar capture sent `rotation` and `lookDir`.
-        let view = LookDir {
+    fn an_own_state_carries_the_body_facing_and_the_look_apart() {
+        // Retail own state of the duel capture with its input's view (yaw, pitch); with
+        // freeform movement on, the own `rotation` followed the body, half a turn off the
+        // camera's `lookDir` (`arvaysa_running_back_freedom_movement`, [`OwnTurn`]).
+        let look = LookDir {
             yaw: -1.549_167_8,
             pitch: 0.269_884_56,
         };
+        let facing = look.yaw + std::f32::consts::PI;
         let stamp = AlcStamp {
             id: 0x0102,
             offset_ms: 0x0304,
             anchor_us: 0,
         };
-        let with_view =
-            AlcState::own_step(stamp, None, None, false, None, Some(view), None).expect("step");
-        let children = with_view.slot0_children().expect("walk");
-        let child = |index: usize| {
-            children
-                .iter()
-                .find(|(child, _)| *child == index)
-                .map(|(_, bytes)| bytes.clone())
+        let turn_children = |turn: OwnTurn| {
+            let state =
+                AlcState::own_step(stamp, None, None, false, None, turn, None).expect("step");
+            let children = state.slot0_children().expect("walk");
+            let child = |index: usize| {
+                children
+                    .iter()
+                    .find(|(child, _)| *child == index)
+                    .map(|(_, bytes)| bytes.clone())
+            };
+            (child(ROTATION_CHILD), child(LOOK_DIR_CHILD))
         };
-        assert_eq!(child(ROTATION_CHILD), Some(rotation_bytes(view.yaw)));
-        assert_eq!(child(LOOK_DIR_CHILD), Some(view.bytes()));
-        let without = AlcState::own_step(stamp, None, None, false, None, None, None).expect("step");
-        assert!(
-            without
-                .slot0_children()
-                .expect("walk")
-                .iter()
-                .all(|(child, _)| *child != ROTATION_CHILD && *child != LOOK_DIR_CHILD),
-            "no view, no facing or look"
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: Some(facing),
+                look: Some(look),
+            }),
+            (Some(rotation_bytes(facing)), Some(look.bytes()))
+        );
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: None,
+                look: Some(look),
+            }),
+            (None, Some(look.bytes())),
+            "a new look alone keeps the body's facing"
+        );
+        assert_eq!(
+            turn_children(OwnTurn {
+                facing: Some(facing),
+                look: None,
+            }),
+            (Some(rotation_bytes(facing)), None)
+        );
+        assert_eq!(
+            turn_children(OwnTurn::default()),
+            (None, None),
+            "no turn, no facing or look"
         );
     }
 
@@ -4233,6 +5234,37 @@ mod tests {
         assert_eq!(south.bytes()[0] & QUAT_TAG_NEGATIVE, QUAT_TAG_NEGATIVE);
     }
 
+    /// Child 16 carries the client's second state plus one, so "none" (`0xffff`) is 0 (Observed:
+    /// row 1 `0x0024` came back as `25`, in all 7 retail rows with a second sequence).
+    const SECOND_STATE_WIRE_OFFSET: u16 = 1;
+
+    impl SlayerState {
+        /// The slayer state of the action `input` the client started, in ALC state `started`. The
+        /// state (child 13) goes only with an action of the second slot: in the retail newchar
+        /// capture all 7 actions with a second sequence carried 13, 16 and 18, and none of the 78
+        /// without one carried 13. The sender adds the state of an action that plays in another
+        /// state than the one it sent last (Observed, 1,214 retail ledgers, 2026-12-02: 44,440 of
+        /// 44,869 such own starts carried 13, 33,058 of 33,845 in the same state none).
+        fn of_input(input: SlayerInput, started: u16) -> Self {
+            let second_plays = input.second_sequence != 0;
+            Self {
+                state: second_plays.then_some(u64::from(input.state)),
+                started: Some(started),
+                sequence: input.sequence,
+                second: Some(SecondSlayerState {
+                    started,
+                    playing: second_plays.then(|| {
+                        (
+                            u64::from(input.second_state.wrapping_add(SECOND_STATE_WIRE_OFFSET)),
+                            input.second_sequence,
+                        )
+                    }),
+                    stopped: false,
+                }),
+            }
+        }
+    }
+
     #[test]
     fn the_own_state_echoes_the_action_the_client_started() {
         // Retail newchar capture, 93314 ms: input record 2286 (`0x08ee`) row 1
@@ -4251,8 +5283,16 @@ mod tests {
             offset_ms: 0,
         };
         let slayer = SlayerState::of_input(input, STARTED);
-        let state =
-            AlcState::own_step(stamp, None, None, false, Some(slayer), None, None).expect("step");
+        let state = AlcState::own_step(
+            stamp,
+            None,
+            None,
+            false,
+            Some(slayer),
+            OwnTurn::default(),
+            None,
+        )
+        .expect("step");
         let slayer_children: Vec<(usize, Vec<u8>)> = state
             .slot0_children()
             .expect("walk")
@@ -4302,7 +5342,7 @@ mod tests {
                 None,
                 false,
                 Some(SlayerState::of_input(plain, started)),
-                None,
+                OwnTurn::default(),
                 None,
             )
             .expect("step");
@@ -4402,6 +5442,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let state = AlcState::remote_step(&step).expect("step");
         assert_eq!(
@@ -4462,6 +5503,7 @@ mod tests {
             flags: None,
             stamina_segments: None,
             movement_accuracy: None,
+            extras: PlayerExtras::default(),
         };
         let ours = AlcState::remote_step(&step).expect("step");
         assert_eq!(child(&ours, POSTURE_CHILD), None, "no posture change");
@@ -4745,8 +5787,16 @@ mod tests {
             rel: 0x85,
             abs: Some(RETAIL_ABS_0X2AA),
         };
-        let own =
-            AlcState::own_step(STAMP, None, None, false, None, None, Some(time)).expect("step");
+        let own = AlcState::own_step(
+            STAMP,
+            None,
+            None,
+            false,
+            None,
+            OwnTurn::default(),
+            Some(time),
+        )
+        .expect("step");
         assert_eq!(child(&own, SEQUENCE_TIME_REL_CHILD), Some(vec![0x85]));
         assert_eq!(child(&own, SEQUENCE_TIME_ABS_CHILD), Some(vec![0x2a, 0x66]));
         let without_abs = AlcState::own_step(
@@ -4755,7 +5805,7 @@ mod tests {
             None,
             false,
             None,
-            None,
+            OwnTurn::default(),
             Some(SequenceTime { abs: None, ..time }),
         )
         .expect("step");
@@ -4769,5 +5819,175 @@ mod tests {
             Some(time),
         );
         assert_eq!(child(&teleport, SEQUENCE_TIME_REL_CHILD), Some(vec![0x85]));
+    }
+
+    #[test]
+    fn the_slot0_fields_of_a_spawn_are_its_wire_values() {
+        let at = InputPosition::from_metres(10.0, 20.0, 30.0).expect("finite");
+        let stamp = AlcStamp {
+            id: 0x0102,
+            anchor_us: 0,
+            offset_ms: 9,
+        };
+        let started = stamp.id - SPAWN_STARTED_BEFORE;
+        let spawn = AlcState::spawn(CardPlace { anchor: None, at }, stamp, FirstTurn::SPAWN)
+            .expect("spawn");
+        let fields = spawn.slot0_fields().expect("walks");
+        assert_eq!(fields.slot_select, SLOT_BITS[0] | SLOT_BITS[1]);
+        assert_eq!(
+            fields.sent,
+            SPAWN_SLOT0.map(|(child, _)| child).to_vec(),
+            "every child of the spawn table, in child order"
+        );
+        assert_eq!(
+            (fields.number_low, fields.number_high),
+            (Some(0x02), Some(0x01))
+        );
+        assert_eq!(fields.teleport, Some(SPAWN_TELEPORT));
+        assert_eq!(fields.rotation, Some(vec![0x66, 0xfe]));
+        let layer = |state, sequence| {
+            Some(LayerChange {
+                state: Some(state),
+                started: Some(started),
+                sequence: Some(sequence),
+            })
+        };
+        assert_eq!(
+            fields.layers,
+            [
+                layer(SPAWN_MOVEMENT.0, SPAWN_MOVEMENT.1),
+                layer(45, 0),
+                Some(LayerChange {
+                    state: Some(0),
+                    started: Some(0),
+                    sequence: Some(0),
+                }),
+                Some(LayerChange {
+                    state: Some(0),
+                    started: Some(0),
+                    sequence: Some(0),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_state_without_slayer_children_sends_no_layer() {
+        let state =
+            AlcState::at_position(InputPosition::from_metres(1.0, 2.0, 3.0).expect("finite"));
+        let fields = state.slot0_fields().expect("walks");
+        assert_eq!(fields.sent, vec![POS10_CHILD]);
+        assert_eq!(fields.layers, [None; SLAYER_LAYERS]);
+        assert_eq!(
+            (fields.number_low, fields.teleport, fields.rotation),
+            (None, None, None)
+        );
+        assert!(
+            AlcState {
+                bytes: Vec::new(),
+                pos10: None
+            }
+            .slot0_fields()
+            .is_err()
+        );
+    }
+
+    /// The own state at a sim change of a rider who rode on (`Playthrough_Part_21`, 695,389 ms).
+    const RETAIL_MIGRATION: &str = concat!(
+        "03fe031c00ae3fff20ab3cffffff46021077594262461002d0458c05c036ef0044000000000000000000",
+        "00000000000000000000000000000302759f45230bd303201400f3dfc6f61d00400000007f0100000000",
+        "0000",
+    );
+
+    #[test]
+    fn the_state_at_a_sim_change_has_the_retail_children() {
+        const RETAIL_ID: u16 = 0x42ab;
+        const RETAIL_OFFSET_MS: u16 = 0x623c;
+        const RETAIL_ANCHOR_US: u64 = 0x0003_0275_9f45_230b;
+        /// Four teleports and four sim changes before.
+        const RETAIL_TELEPORT_ID: u8 = 0x44;
+        const RETAIL_GROUND: u8 = 1;
+        const RETAIL_WATER: u8 = 0;
+        /// Slot 1 of the retail state: all seven children, the ground byte 1.
+        const RETAIL_SLOT1: &str = "7f01000000000000";
+        const LOOK: LookDir = LookDir {
+            yaw: -1.5,
+            pitch: 0.2,
+        };
+        /// The body faces away from the camera (freeform movement, [`OwnTurn`]).
+        const FACING: f32 = 1.6;
+        let bytes = hex(RETAIL_MIGRATION);
+        let retail = AlcState::read(&mut Reader::new(&bytes)).expect("read");
+        assert_eq!(retail.bytes, bytes, "the retail state walks whole");
+        let pos = retail.pos10.expect("the retail pos10");
+        let migration = OwnMigration {
+            teleport_id: RETAIL_TELEPORT_ID,
+            turn: OwnTurn::default(),
+            posture: AlcPosture::Riding,
+            ground_distance: RETAIL_GROUND,
+            water_depth: RETAIL_WATER,
+        };
+        let stamp = AlcStamp {
+            id: RETAIL_ID,
+            anchor_us: RETAIL_ANCHOR_US,
+            offset_ms: RETAIL_OFFSET_MS,
+        };
+        let ours = AlcState::migration(stamp, pos, migration);
+        let viewless: Vec<(usize, Vec<u8>)> = children_of(&retail)
+            .into_iter()
+            .filter(|(child, _)| ![ROTATION_CHILD, LOOK_DIR_CHILD].contains(child))
+            .collect();
+        assert_eq!(children_of(&ours), viewless, "every child but the view");
+        assert!(ours.bytes.ends_with(&hex(RETAIL_SLOT1)), "slot 1");
+        assert!(bytes.ends_with(&hex(RETAIL_SLOT1)), "retail's slot 1");
+        assert_eq!(ours.pos10, Some(pos));
+        let viewed = AlcState::migration(
+            stamp,
+            pos,
+            OwnMigration {
+                turn: OwnTurn {
+                    facing: Some(FACING),
+                    look: Some(LOOK),
+                },
+                ..migration
+            },
+        );
+        assert_eq!(
+            child(&viewed, ROTATION_CHILD),
+            Some(rotation_bytes(FACING)),
+            "the body's facing, not the camera's"
+        );
+        assert_eq!(child(&viewed, LOOK_DIR_CHILD), Some(LOOK.bytes()));
+        assert_eq!(
+            children_of(&viewed).len(),
+            children_of(&retail).len(),
+            "the retail children"
+        );
+    }
+
+    #[test]
+    fn the_teleport_and_migration_numbers_are_four_bits_each() {
+        assert_eq!(
+            teleport_and_migration_id(0, 0),
+            SPAWN_TELEPORT,
+            "the first state's"
+        );
+        assert_eq!(teleport_and_migration_id(3, 4), 0x44);
+        assert_eq!(
+            teleport_and_migration_id(3, 5),
+            0x54,
+            "a sim change keeps the teleports"
+        );
+        assert_eq!(teleport_and_migration_id(14, 0), 0x0f);
+        assert_eq!(
+            teleport_and_migration_id(15, 0),
+            0x00,
+            "the teleport half wraps alone"
+        );
+        assert_eq!(
+            teleport_and_migration_id(0, 16),
+            SPAWN_TELEPORT,
+            "so does the migration half"
+        );
     }
 }

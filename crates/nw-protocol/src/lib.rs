@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Shared protocol types for the Blighted New World emulator.
+//! Shared protocol types for the Cursed Mists.
 //!
 //! `launcher_api` is the JSON between our launcher and `edge-http`. `game_api` is the JSON the
 //! game client reads and writes before character select. `stats_api` is the stats service the
 //! client reads leaderboards from, and `analytics_api` the analytics stream it writes.
 //! `aws_mirror` names the Amazon hosts a server answers for its own game clients. `store_api` is
-//! the store table of the store's catalog and its free mounts.
+//! the store table of the store's catalog and its free mounts. `gm_text` holds the words of the
+//! sim's answers to GM chat commands, and `names` the username, password and character name
+//! rules that the login checks and a client keeps to.
 //!
 //! The login-queue body is the JSON object `LoginQueueResponse`.
 //! `RepAddress` and `Signature` are strings on the nested `Token` object.
@@ -15,10 +17,11 @@
 
 pub mod analytics_api;
 pub mod aws_mirror;
-pub mod cosmetics;
 pub mod game_api;
+pub mod gm_text;
 pub mod launcher_api;
 pub mod login_queue;
+pub mod names;
 pub mod stats_api;
 pub mod store_api;
 

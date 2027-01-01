@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nw_messages::social::SocialFacet;
 use nw_messages::social::guilds::GuildCall;
-use sim::control_point_rules::{ControlPointRules, TowerPoint};
+use nw_world::control_point_rules::{ControlPointRules, TowerPoint};
 
 use crate::activity::{
     Act, BotSight, Proof, STATE_LEVEL, STATE_PVP, STEP_WAIT, Step, faction_and_company, gm_done,

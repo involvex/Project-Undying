@@ -13,7 +13,6 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::position::SaveOutcome;
 
@@ -43,17 +42,17 @@ const SELECT_STORAGE_ITEMS: &str = concat!(
     roll_columns!(),
     " FROM character_storage_item WHERE character_id = $1 ORDER BY storage_id, slot"
 );
-/// Worn and bag items; the rows follow ([`insert_rows`]).
-const INSERT_CHARACTER_ITEMS: &str = concat!(
+/// One worn or bag item.
+const INSERT_CHARACTER_ITEM: &str = concat!(
     "INSERT INTO character_item (character_id, place, slot, item_id, quantity, instance_id, locked, ",
     roll_columns!(),
-    ") "
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
 );
-/// Storage items; the rows follow.
-const INSERT_STORAGE_ITEMS: &str = concat!(
+/// One storage item.
+const INSERT_STORAGE_ITEM: &str = concat!(
     "INSERT INTO character_storage_item (character_id, storage_id, slot, item_id, quantity, instance_id, locked, ",
     roll_columns!(),
-    ") "
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
 );
 
 /// What an item keeps of its own (world migration 0017). A `None` keeps the item's data value.
@@ -210,30 +209,12 @@ impl SavedPlace {
     }
 }
 
-/// A `character_item` row's first columns: place, slot, item id, quantity, instance id, locked.
-type ItemRow = (i16, i32, String, i32, Option<Uuid>, bool);
-/// A `character_storage_item` row's first columns: storage, slot, item id, quantity, instance
-/// id, locked.
-type StoredRow = (Uuid, i32, String, i32, Option<Uuid>, bool);
-/// A whole `character_item` row as read: [`ItemRow`] and [`RollColumns`].
-type ItemRowWithRolls = (
-    i16,
-    i32,
-    String,
-    i32,
-    Option<Uuid>,
-    bool,
-    Option<i32>,
-    Option<i32>,
-    Option<Vec<String>>,
-    Option<bool>,
-    Vec<i16>,
-    i64,
-    Vec<i16>,
-);
-/// A whole `character_storage_item` row as read: [`StoredRow`] and [`RollColumns`].
-type StoredRowWithRolls = (
-    Uuid,
+/// An item row's first columns: its place (`character_item`) or its storage
+/// (`character_storage_item`), slot, item id, quantity, instance id, locked.
+type ItemRow<P> = (P, i32, String, i32, Option<Uuid>, bool);
+/// A whole item row as read: [`ItemRow`] and [`RollColumns`].
+type ItemRowWithRolls<P> = (
+    P,
     i32,
     String,
     i32,
@@ -249,15 +230,7 @@ type StoredRowWithRolls = (
 );
 
 /// A whole item row as its first columns and its rolls.
-fn split_item_row(row: ItemRowWithRolls) -> (ItemRow, RollColumns) {
-    (
-        (row.0, row.1, row.2, row.3, row.4, row.5),
-        (row.6, row.7, row.8, row.9, row.10, row.11, row.12),
-    )
-}
-
-/// A whole storage row as its first columns and its rolls.
-fn split_stored_row(row: StoredRowWithRolls) -> (StoredRow, RollColumns) {
+fn split_item_row<P>(row: ItemRowWithRolls<P>) -> (ItemRow<P>, RollColumns) {
     (
         (row.0, row.1, row.2, row.3, row.4, row.5),
         (row.6, row.7, row.8, row.9, row.10, row.11, row.12),
@@ -289,8 +262,8 @@ pub async fn character_items(
     if !ever_saved {
         return Ok(None);
     }
-    let rows: Vec<(ItemRow, RollColumns)> =
-        sqlx::query_as::<_, ItemRowWithRolls>(SELECT_CHARACTER_ITEMS)
+    let rows: Vec<(ItemRow<i16>, RollColumns)> =
+        sqlx::query_as::<_, ItemRowWithRolls<i16>>(SELECT_CHARACTER_ITEMS)
             .bind(character_id)
             .fetch_all(world)
             .await?
@@ -325,13 +298,13 @@ pub async fn character_inventory(
     world: &PgPool,
     character_id: Uuid,
 ) -> Result<SavedInventory, DbError> {
-    let stored: Vec<(StoredRow, RollColumns)> =
-        sqlx::query_as::<_, StoredRowWithRolls>(SELECT_STORAGE_ITEMS)
+    let stored: Vec<(ItemRow<Uuid>, RollColumns)> =
+        sqlx::query_as::<_, ItemRowWithRolls<Uuid>>(SELECT_STORAGE_ITEMS)
             .bind(character_id)
             .fetch_all(world)
             .await?
             .into_iter()
-            .map(split_stored_row)
+            .map(split_item_row)
             .collect();
     let loadouts: Vec<LoadoutRow> = sqlx::query_as(
         "SELECT loadout_index, name, attributes FROM character_loadout WHERE character_id = $1 \
@@ -382,6 +355,68 @@ pub async fn character_inventory(
             })
             .collect(),
     })
+}
+
+/// Takes `quantity` of the saved stack of item `item_id` (any case) at `place` of a character
+/// that no sim holds, all or nothing; a stack used up is gone. The item list counts as saved at
+/// `taken_at_ms` (Unix ms), so a late save of a `sim` with an older list does not put the items
+/// back. False, with nothing changed, when that place holds another item or fewer of it, or
+/// when `quantity` is 0.
+///
+/// # Errors
+///
+/// Returns [`DbError::OutOfRange`] for a count the columns cannot hold and
+/// [`DbError::Database`] when a query fails; then nothing changed.
+pub async fn take_saved_stack(
+    world: &PgPool,
+    character_id: Uuid,
+    place: SavedPlace,
+    item_id: &str,
+    quantity: u32,
+    taken_at_ms: u64,
+) -> Result<bool, DbError> {
+    let (place, slot) = place.columns();
+    let mut transaction = world.begin().await?;
+    let held: Option<(i64,)> = sqlx::query_as(
+        "SELECT quantity::bigint FROM character_item WHERE character_id = $1 AND place = $2 \
+         AND slot = $3 AND lower(item_id) = lower($4) FOR UPDATE",
+    )
+    .bind(character_id)
+    .bind(place)
+    .bind(slot)
+    .bind(item_id)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let left = held.and_then(|(held,)| u64::try_from(held).ok()?.checked_sub(quantity.into()));
+    let Some(left) = left.filter(|_| quantity > 0) else {
+        return Ok(false);
+    };
+    let change = if left == 0 {
+        sqlx::query(
+            "DELETE FROM character_item WHERE character_id = $1 AND place = $2 AND slot = $3",
+        )
+    } else {
+        sqlx::query(
+            "UPDATE character_item SET quantity = $4 \
+             WHERE character_id = $1 AND place = $2 AND slot = $3",
+        )
+    };
+    let change = change.bind(character_id).bind(place).bind(slot);
+    let change = if left == 0 {
+        change
+    } else {
+        change.bind(i64::try_from(left).map_err(|_| DbError::OutOfRange { field: "quantity" })?)
+    };
+    change.execute(&mut *transaction).await?;
+    sqlx::query(
+        "UPDATE player_character SET items_saved_at = to_timestamp($2) WHERE character_id = $1",
+    )
+    .bind(character_id)
+    .bind(taken_at_ms as f64 / MILLIS_PER_SECOND)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(true)
 }
 
 /// Saves `items` as the whole item list of a character and `inventory` as its storage chests
@@ -451,30 +486,27 @@ pub(crate) async fn save_items_in(
             .execute(&mut **transaction)
             .await?;
     }
-    insert_rows(
-        transaction,
-        INSERT_CHARACTER_ITEMS,
-        items,
-        |row, item: &SavedItem| {
-            let (place, slot) = item.place.columns();
-            let (gear_score, durability) = item.rolls.numbers();
-            row.push_bind(character_id)
-                .push_bind(place)
-                .push_bind(slot)
-                .push_bind(&item.item_id)
-                .push_bind(i64::from(item.quantity))
-                .push_bind(item.instance)
-                .push_bind(item.locked)
-                .push_bind(gear_score)
-                .push_bind(durability)
-                .push_bind(&item.rolls.perks)
-                .push_bind(item.rolls.bound)
-                .push_bind(dye_column(item.rolls.dye))
-                .push_bind(i64::from(item.rolls.appearance))
-                .push_bind(dye_column(item.rolls.skin_dye));
-        },
-    )
-    .await?;
+    for item in items {
+        let (place, slot) = item.place.columns();
+        let (gear_score, durability) = item.rolls.numbers();
+        sqlx::query(INSERT_CHARACTER_ITEM)
+            .bind(character_id)
+            .bind(place)
+            .bind(slot)
+            .bind(&item.item_id)
+            .bind(i64::from(item.quantity))
+            .bind(item.instance)
+            .bind(item.locked)
+            .bind(gear_score)
+            .bind(durability)
+            .bind(&item.rolls.perks)
+            .bind(item.rolls.bound)
+            .bind(dye_column(item.rolls.dye))
+            .bind(i64::from(item.rolls.appearance))
+            .bind(dye_column(item.rolls.skin_dye))
+            .execute(&mut **transaction)
+            .await?;
+    }
     save_inventory(transaction, character_id, inventory).await?;
     Ok(SaveOutcome::Saved)
 }
@@ -485,65 +517,51 @@ async fn save_inventory(
     character_id: Uuid,
     inventory: &SavedInventory,
 ) -> Result<(), DbError> {
-    insert_rows(
-        transaction,
-        INSERT_STORAGE_ITEMS,
-        &inventory.stored,
-        |row, item: &SavedStoredItem| {
-            let (gear_score, durability) = item.rolls.numbers();
-            row.push_bind(character_id)
-                .push_bind(item.storage)
-                .push_bind(i64::from(item.slot))
-                .push_bind(&item.item_id)
-                .push_bind(i64::from(item.quantity))
-                .push_bind(item.instance)
-                .push_bind(item.locked)
-                .push_bind(gear_score)
-                .push_bind(durability)
-                .push_bind(&item.rolls.perks)
-                .push_bind(item.rolls.bound)
-                .push_bind(dye_column(item.rolls.dye))
-                .push_bind(i64::from(item.rolls.appearance))
-                .push_bind(dye_column(item.rolls.skin_dye));
-        },
-    )
-    .await?;
-    // Every loadout before the items that reference it.
-    insert_rows(
-        transaction,
-        "INSERT INTO character_loadout (character_id, loadout_index, name, attributes) ",
-        &inventory.loadouts,
-        |row, loadout: &SavedLoadout| {
-            row.push_bind(character_id)
-                .push_bind(i16::from(loadout.index))
-                .push_bind(&loadout.name)
-                .push_bind(Json(&loadout.attributes));
-        },
-    )
-    .await?;
-    let loadout_items: Vec<(u8, u32, Uuid)> = inventory
-        .loadouts
-        .iter()
-        .flat_map(|loadout| {
-            loadout
-                .items
-                .iter()
-                .map(|(slot, instance)| (loadout.index, *slot, *instance))
-        })
-        .collect();
-    insert_rows(
-        transaction,
-        "INSERT INTO character_loadout_item \
-         (character_id, loadout_index, paperdoll_slot, instance_id) ",
-        &loadout_items,
-        |row, (index, slot, instance)| {
-            row.push_bind(character_id)
-                .push_bind(i16::from(*index))
-                .push_bind(i64::from(*slot))
-                .push_bind(*instance);
-        },
-    )
-    .await?;
+    for item in &inventory.stored {
+        let (gear_score, durability) = item.rolls.numbers();
+        sqlx::query(INSERT_STORAGE_ITEM)
+            .bind(character_id)
+            .bind(item.storage)
+            .bind(i64::from(item.slot))
+            .bind(&item.item_id)
+            .bind(i64::from(item.quantity))
+            .bind(item.instance)
+            .bind(item.locked)
+            .bind(gear_score)
+            .bind(durability)
+            .bind(&item.rolls.perks)
+            .bind(item.rolls.bound)
+            .bind(dye_column(item.rolls.dye))
+            .bind(i64::from(item.rolls.appearance))
+            .bind(dye_column(item.rolls.skin_dye))
+            .execute(&mut **transaction)
+            .await?;
+    }
+    for loadout in &inventory.loadouts {
+        sqlx::query(
+            "INSERT INTO character_loadout (character_id, loadout_index, name, attributes) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(character_id)
+        .bind(i16::from(loadout.index))
+        .bind(&loadout.name)
+        .bind(Json(&loadout.attributes))
+        .execute(&mut **transaction)
+        .await?;
+        for (slot, instance) in &loadout.items {
+            sqlx::query(
+                "INSERT INTO character_loadout_item \
+                 (character_id, loadout_index, paperdoll_slot, instance_id) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(character_id)
+            .bind(i16::from(loadout.index))
+            .bind(i64::from(*slot))
+            .bind(*instance)
+            .execute(&mut **transaction)
+            .await?;
+        }
+    }
     Ok(())
 }
 
@@ -714,143 +732,40 @@ mod tests {
         assert!(matches!(missing, Err(DbError::NoSuchCharacter)));
     }
 
-    /// A full bag: 60 worn and bag items, 25 storage items in two chests, three loadouts.
-    fn big_kit() -> (Vec<SavedItem>, SavedInventory) {
-        let rolls = |n: u32| SavedItemRolls {
-            gear_score: (!n.is_multiple_of(3)).then_some(500 + n),
-            durability: (!n.is_multiple_of(4)).then_some(n * 10),
-            perks: match n % 3 {
-                0 => None,
-                1 => Some(Vec::new()),
-                _ => Some(vec![format!("Perk{n}"), "PerkID_Gem_Empty".to_owned()]),
-            },
-            bound: [None, Some(false), Some(true)][(n % 3) as usize],
-            dye: [(n % 200) as u8, 0, 7, 255],
-            appearance: if n.is_multiple_of(5) { 0 } else { u32::MAX - n },
-            skin_dye: [0, (n % 9) as u8, 0, 1],
-        };
-        let items = (0..60_u32)
-            .map(|n| SavedItem {
-                item_id: format!("Item'{n}\"x"),
-                quantity: 1 + n * 7,
-                place: if n < 12 {
-                    SavedPlace::Worn(n)
-                } else {
-                    SavedPlace::Bag(u16::try_from(n).expect("slot"))
-                },
-                instance: (n % 6 != 0).then(|| Uuid::from_u128(u128::from(n) + 1)),
-                locked: n % 2 == 0,
-                rolls: rolls(n),
-            })
-            .collect();
-        let stored = (0..25_u32)
-            .map(|n| SavedStoredItem {
-                storage: Uuid::from_u128(u128::from(n % 2) + 100),
-                slot: u16::try_from(n).expect("slot"),
-                item_id: format!("Stored{n}"),
-                quantity: 1 + n,
-                instance: (n % 2 == 0).then(|| Uuid::from_u128(u128::from(n) + 1_000)),
-                locked: n % 3 == 0,
-                rolls: rolls(n + 1),
-            })
-            .collect();
-        let loadouts = (1..=3_u8)
-            .map(|index| SavedLoadout {
-                index,
-                name: format!("Set {index}"),
-                items: (0..u32::from(index) * 4)
-                    .map(|slot| (slot, Uuid::from_u128(u128::from(slot) + 7)))
-                    .collect(),
-                attributes: if index == 2 {
-                    Vec::new()
-                } else {
-                    ATTRIBUTES.to_vec()
-                },
-            })
-            .collect();
-        (items, SavedInventory { stored, loadouts })
-    }
-
-    const ITEM_TABLES: [&str; 4] = [
-        "character_item",
-        "character_storage_item",
-        "character_loadout",
-        "character_loadout_item",
-    ];
-
-    /// t-10: the multi-row save stores the same rows as one INSERT per row, also across
-    /// statement boundaries.
     #[tokio::test]
-    async fn the_batched_save_stores_the_rows_of_the_per_row_save() {
-        use crate::batch::compare::character_rows;
-        use crate::batch::with_rows_per_statement;
-        let (items, inventory) = big_kit();
-        let (per_row, batched, chunked, loaded, stored) = with_test_schema(async |pool| {
-            WORLD_MIGRATOR.run(pool).await.expect("migrate");
-            let mut rows = Vec::new();
-            let mut last = None;
-            for size in [1, crate::batch::ROWS_PER_STATEMENT, 7] {
-                let character = new_character(pool).await;
-                with_rows_per_statement(size, async || {
-                    save_character_items(pool, character, &items, &inventory, TAKEN_AT_MS)
-                        .await
-                        .expect("save")
-                })
-                .await;
-                let mut tables = Vec::new();
-                for table in ITEM_TABLES {
-                    tables.push(character_rows(pool, table, character).await);
-                }
-                rows.push(tables);
-                last = Some(character);
-            }
-            let last = last.expect("a character");
-            let loaded = character_items(pool, last).await.expect("load");
-            let stored = character_inventory(pool, last).await.expect("load");
-            let chunked = rows.pop().expect("rows");
-            let batched = rows.pop().expect("rows");
-            let per_row = rows.pop().expect("rows");
-            (per_row, batched, chunked, loaded, stored)
-        })
-        .await;
-        assert_eq!(per_row[0].len(), 60);
-        assert_eq!(per_row[1].len(), 25);
-        assert_eq!(per_row[2].len(), 3);
-        assert_eq!(per_row[3].len(), 24);
-        assert_eq!(batched, per_row);
-        assert_eq!(chunked, per_row);
-        let mut sorted = items.clone();
-        sorted.sort_by_key(|item| item.place.columns());
-        assert_eq!(loaded, Some(sorted));
-        assert_eq!(stored.loadouts, inventory.loadouts);
-        assert_eq!(stored.stored.len(), inventory.stored.len());
-    }
-
-    /// t-10: a refused row still refuses the whole save, and the stored list stays as it was.
-    #[tokio::test]
-    async fn a_refused_row_in_a_batch_keeps_the_old_list() {
-        let (refused, after) = with_test_schema(async |pool| {
+    async fn a_saved_stack_loses_only_what_it_holds() {
+        const SOME: u32 = 2;
+        let (too_many, wrong_place, some, rest, after) = with_test_schema(async |pool| {
             WORLD_MIGRATOR.run(pool).await.expect("migrate");
             let character = new_character(pool).await;
             save_character_items(pool, character, &kit(), &inventory(), TAKEN_AT_MS)
                 .await
                 .expect("save");
-            let mut twice = kit();
-            twice.push(twice[1].clone());
-            let refused = save_character_items(
-                pool,
-                character,
-                &twice,
-                &inventory(),
-                TAKEN_AT_MS + LATER_MS,
-            )
-            .await;
+            let take = async |place, quantity| {
+                take_saved_stack(
+                    pool,
+                    character,
+                    place,
+                    &POTION.to_ascii_lowercase(),
+                    quantity,
+                    TAKEN_AT_MS + LATER_MS,
+                )
+                .await
+                .expect("take")
+            };
+            let too_many = take(SavedPlace::Bag(0), POTIONS + 1).await;
+            let wrong_place = take(SavedPlace::Bag(1), SOME).await;
+            let some = take(SavedPlace::Bag(0), SOME).await;
+            let rest = take(SavedPlace::Bag(0), POTIONS - SOME).await;
             let after = character_items(pool, character).await.expect("load");
-            (refused, after)
+            (too_many, wrong_place, some, rest, after)
         })
         .await;
-        assert!(matches!(refused, Err(DbError::Database(_))));
-        assert_eq!(after, Some(kit()));
+        assert!(!too_many);
+        assert!(!wrong_place);
+        assert!(some);
+        assert!(rest);
+        assert_eq!(after, Some(kit()[..1].to_vec()));
     }
 
     #[tokio::test]

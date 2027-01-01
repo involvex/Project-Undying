@@ -209,7 +209,9 @@ pub fn check(data: &CombatData, spawns: &[VitalsSpawn], nwdb: &[NwdbCreature]) -
 
 #[cfg(test)]
 mod tests {
-    use nw_content::combat::{CombatRows, CombatSource, LevelRow, MobType, PLAIN_SCALE, WeaponRow};
+    use nw_content::combat::{
+        CardVitals, CombatRows, CombatSource, LevelRow, MobType, PLAIN_SCALE, WeaponRow,
+    };
     use nw_formats::objectstream::lowercase_crc32;
 
     use super::*;
@@ -234,10 +236,11 @@ mod tests {
                     category_damage_mod: 1.0,
                     creature_type: None,
                     guard: None,
+                    card_vitals: CardVitals::default(),
                     scale: PLAIN_SCALE,
                     difficulty_tier: None,
                     taken_by_type: Vec::new(),
-                    named: false,
+                    door_ms: 0,
                 },
             )],
             levels: vec![(
@@ -265,6 +268,7 @@ mod tests {
                     block_stability: 0.0,
                     ranged_block: None,
                     stagger_damage: 0.0,
+                    shot_damage: 1.0,
                 },
             )],
             player_health: vec![(rows.player_vitals_id.clone(), 1)],

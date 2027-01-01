@@ -14,11 +14,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use nw_content::buff_buckets::SpawnerBuckets;
 use nw_content::layout::{ContentLayout, DUNGEON_SCRIPTS, write_atomic};
 use nw_formats::objectstream::lowercase_crc32;
 
-use crate::collision::{Affine, Geometry, shape_contains};
-use crate::level_script::{BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnerRules};
+use crate::collision::{Affine, Geometry, invert, shape_contains, transform_point};
+use crate::effect_areas::mesh_contains;
+use crate::level_script::{
+    BossPhaseConfig, DifficultyRewards, ParticipantTracker, SpawnLuck, SpawnerRules,
+};
 use crate::records::PatrolPath;
 use crate::slice_data::GUID_LEN;
 
@@ -39,6 +43,9 @@ pub struct TargetMob {
     pub category_id: String,
     /// The creature level (the spawner's, else the vitals row's).
     pub level: u32,
+    /// The buff buckets its spawner gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<SpawnerBuckets>,
 }
 
 /// A mob that a slice's own delayed event spawns: the event triggers a spawner of the slice
@@ -130,13 +137,6 @@ pub struct TargetSlice {
     /// without one, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gatherable: Option<String>,
-    /// The variation table and the variant its `VariationDataComponent` selects
-    /// ([`crate::level_script::SliceScript::selected_variant`]). A start object's card names its
-    /// variant by the variant's row in that table of the client build. Observed:
-    /// `io_worldevent_syndicate01_wolflure` selects `98_Syndicate_01_WolfLure` of
-    /// `Gatherable_Quest`. `None` without one, or in an older table.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub variant: Option<SliceVariant>,
     /// The `Family` of its mob's vitals row (`VitalsBaseData`); empty when it has no mob or the
     /// row names none. An encounter keeps one family ([`Encounter`] runs in the sim).
     /// Observed: each catacomb room's mobs were of one family, though the rooms' aliases
@@ -149,6 +149,14 @@ pub struct TargetSlice {
     /// The mobs its own delayed events spawn ([`TimedMob`]); empty for most slices.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timed_mobs: Vec<TimedMob>,
+    /// Seconds after the slice's spawn when each mob of a spawn comes ([`Self::mobs_per_spawn`],
+    /// in the order of its spawner entities): a delayed event of its spawner slice triggers that
+    /// spawner. Observed (own capture of 2026-11-30, all four portals of the storm priest): the
+    /// two swarmers of `worldevent_ai_cultist_chaplain_minion` came 1,533 to 1,535 ms and 2,798
+    /// to 2,800 ms after its card, its delayed events 1.5 s and 2.8 s. Empty when all come with
+    /// the slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mob_delays_s: Vec<f32>,
     /// Seconds after its spawn when its own delayed event removes it and what it spawned (a
     /// `DestroyGDEComponent`, [`crate::level_script::DESTROY_GDE_TYPE`]); `None` for a slice that
     /// stays.
@@ -201,15 +209,6 @@ impl TargetSlice {
             .iter()
             .chain(self.members.iter().map(|member| &member.mob))
     }
-}
-
-/// The variation table and the variant a slice selects ([`TargetSlice::variant`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SliceVariant {
-    /// The variation table's id (`Gatherable_Quest`).
-    pub table: String,
-    /// The variant's id (`98_Syndicate_01_WolfLure`).
-    pub id: String,
 }
 
 /// One point spawner of a spawner slice with mixed mobs ([`TargetSlice::members`]).
@@ -405,6 +404,8 @@ pub enum ObjectiveSpec {
     WaitForParent,
     /// Every spawn of the stage's timeline spawned and died.
     InvasionWave,
+    /// Every fighter of the key arena is dead or out of its bounds ([`Arena`]).
+    TeamWipe,
     /// `required` slices spawned by the spawners of the target's spawns (`None`: of the stage's
     /// own spawns) since the stage started. Observed: the stronghold siren's `Wave_02 -
     /// Objective: Stop Cannons` tracks its own three `rw_siren_cannonball_complete_gatherable`
@@ -433,7 +434,7 @@ pub struct StageObjective {
 }
 
 /// One start or end action of a stage.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StageAction {
     /// An entity event (`EventType`: 0 trigger, 1 untrigger, 2 activate, 3 deactivate).
     EntityEvent {
@@ -453,6 +454,13 @@ pub enum StageAction {
     },
     /// Every spawn of the stage dies.
     KillSpawns,
+    /// The fighters of the key arena go to a place ([`Arena`]).
+    Teleport {
+        /// The place (world metres).
+        at: [f32; 3],
+        /// The way they face, degrees.
+        yaw_deg: f32,
+    },
 }
 
 /// One stage of an encounter.
@@ -490,10 +498,127 @@ pub struct Detector {
 }
 
 impl Detector {
-    /// Whether the world point `point` is inside it.
-    pub fn contains(&self, point: [f32; 3]) -> bool {
-        shape_contains(&self.shape, &self.place, point)
+    /// The world place of its shape's origin.
+    pub const fn place_m(&self) -> [f32; 3] {
+        [self.place[0][3], self.place[1][3], self.place[2][3]]
     }
+
+    /// Whether the world point `point` is inside it: a closed mesh (a polygon prism,
+    /// [`crate::effect_areas::prism_mesh`]) by [`mesh_contains`].
+    pub fn contains(&self, point: [f32; 3]) -> bool {
+        match &self.shape {
+            Geometry::Mesh { points, triangles } => invert(&self.place).is_some_and(|inverse| {
+                mesh_contains(points, triangles, transform_point(&inverse, point))
+            }),
+            _ => shape_contains(&self.shape, &self.place, point),
+        }
+    }
+}
+
+/// The key arena part of an encounter ([`crate::level_script::ArenaParts`]), with its root's
+/// component numbers. Its root is a capital of the level: the client has the level's slice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Arena {
+    /// The entity id of its capital.
+    pub capital: u64,
+    /// The id of its slice's main entity.
+    pub main_entity: u64,
+    /// The id of the arena component.
+    pub component_id: u64,
+    /// The component number of its arena state.
+    pub component: u64,
+    /// The component number of its manager state.
+    pub manager: u64,
+    /// The component number of each stage of [`Encounter::stages`].
+    pub stages: Vec<u64>,
+    /// The entity that is on while the arena waits for a key: its end starts the fight.
+    pub key_wait: u64,
+    /// Where a player opens the arena menu (world metres).
+    pub interact: [f32; 3],
+    /// The component number of the interact state there.
+    pub interact_component: u64,
+    /// The volume the fight is in.
+    pub bounds: Detector,
+    /// The volume the whole group must be in to start.
+    pub activation: Detector,
+    /// Where the fighters leave to (world metres).
+    pub exit: [f32; 3],
+    /// The way they face there, degrees.
+    pub exit_yaw_deg: f32,
+}
+
+impl Arena {
+    /// The client's id of the slice's entity `entity`: the capital XOR the slice's main entity
+    /// XOR the entity (Observed for the parts of war turrets, `nw_content::war_forts::FacetRule`;
+    /// Inferred for a capital).
+    pub const fn entity_id(&self, entity: u64) -> u64 {
+        self.capital ^ self.main_entity ^ entity
+    }
+
+    /// The facet target of its arena component, which its main entity holds.
+    pub const fn facet_target(&self) -> u64 {
+        self.capital.wrapping_add(self.component_id)
+    }
+}
+
+/// The difficulty of a corrupted breach by the level of its territory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelDifficulty {
+    /// The territory.
+    pub territory: u16,
+    /// The difficulty at each territory level, from level 0.
+    pub steps: Vec<u32>,
+}
+
+impl LevelDifficulty {
+    /// The difficulty at territory level `level`; a level past the last step has the last one's.
+    pub fn at(&self, level: u32) -> Option<u32> {
+        usize::try_from(level)
+            .ok()
+            .and_then(|level| self.steps.get(level))
+            .or(self.steps.last())
+            .copied()
+    }
+}
+
+/// One choice of an area spawner: an encounter of its alias at one of its locations. The spawner
+/// ([`Encounter::spawner`]) keeps `m_liveCount` of its choices, each at a location of its own, and
+/// a choice stands only while a player is near its location.
+///
+/// Observed (data, build 25810808): the two Weaver's Fen groups
+/// (`DynamicEvent_SpawnGroup_RandomeEncounters_WeaversFen`, live counts 4 and 1) and the 14 hunts of
+/// First Light (`alias_randomencounter_darknesshunt_09fl`, `alias_randomencounter_09fl_hunt_the_hunter`,
+/// live count 1). Observed (retail captures): each of their encounters stood on a location to the
+/// centimetre, 5.0 s before the end of its 5 s `Wave_00 - Setup` (`20261202-153729-574`, the
+/// lightning mammoth at 9408.82 1646.36, 1369.494 s and 1374.478 s): it starts as it comes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AreaChoice {
+    /// The area spawner (`<master slice path>#<entity id>`).
+    pub spawner: String,
+    /// The index of its location in `m_locations`.
+    pub location: usize,
+    /// The share of the location in the pick ([`crate::level_script::POINT_LOCATION_TYPE`]).
+    pub location_share: f32,
+    /// The weight of the encounter in the alias (`Percent`).
+    pub percent: u32,
+    /// How near a player must be to the location, metres.
+    pub radius_m: f32,
+    /// The seconds it stays with no player that near.
+    pub empty_s: u32,
+}
+
+/// a tagged thing that the slice of an encounter sets up as it comes and keeps while it is there: a
+/// place that the trees of its mobs look for. Observed (retail, recordings 341, 895 and 1028): the 8
+/// `doe_teleport_loc`, the 4 `reforgetarget` and the 18 `ritual_target`s stood within 0.04 m of the
+/// place that the slice gives them
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StandingMark {
+    /// its slice's pak path
+    pub slice: String,
+    /// its place, world metres
+    pub position: [f32; 3],
+    /// its yaw, degrees
+    pub yaw_deg: f32,
 }
 
 /// One encounter of a level.
@@ -537,11 +662,19 @@ pub struct Encounter {
     /// four breach slices at one of seven points, `m_liveCount` 1).
     #[serde(default)]
     pub spawn_group: Option<String>,
+    /// Its part of an area spawner that stands encounters only near players; `None` for another
+    /// encounter, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_choice: Option<AreaChoice>,
     /// Its difficulty (from 1): its spawns of a slice per difficulty spawn that difficulty's
     /// slice, and its success fires that difficulty's reward; `None` for an encounter of one
     /// difficulty.
     #[serde(default)]
     pub difficulty: Option<u32>,
+    /// Its difficulty at each level of its territory, for a corrupted breach: the sim sets
+    /// [`Self::difficulty`] from it when the breach comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_difficulty: Option<LevelDifficulty>,
     /// Its rewards by difficulty (a corrupted breach's root).
     #[serde(default)]
     pub rewards: Option<DifficultyRewards>,
@@ -564,6 +697,32 @@ pub struct Encounter {
     /// schedule (`WorldBoss_SpawnGroup_BRIGHTWOOD_Admiral2` `Admiral2`).
     #[serde(default)]
     pub schedule: Option<crate::level_script::ScheduleConstraint>,
+    /// The time of day its spawner spawns in (the spawner's time of day constraint); `None` when
+    /// it spawns at any time, or in an older table. Observed (data, build 25810808):
+    /// `WorldEvent_Stinky_Spawner` and `WorldEvent_Stinky_Spawner_Night` spawn one slice, the one
+    /// by day and the other by night.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<crate::time_of_day::TimeOfDay>,
+    /// The luck of its spawner; `None` when it always spawns, or in an older table. Observed
+    /// (data, build 25810808): the masters of the 125 ghost scares of Brightwood and Weaver's Fen
+    /// (`WorldEvent_SpawnGroup_Single_Master_JumpScareGhost_00`) have 1 %, and 300 s to the next
+    /// throw. Observed (retail captures): no ghost in 41 passes within 4 m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub luck: Option<SpawnLuck>,
+    /// Its key arena part; `None` for another encounter, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arena: Option<Arena>,
+    /// The id of its slice, when the level's script gives its spawner a slice: it is there only
+    /// after the script gave this one. `None` for a spawner with a slice of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<[u8; GUID_LEN]>,
+    /// the marks that stand while it is there; empty in an older table
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<StandingMark>,
+    /// The exit teleporter of its slice, placed where it stands; `None` for a slice without one,
+    /// or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<crate::travel_slices::EncounterExit>,
 }
 
 /// The name of the root task container (`ConsecutiveTaskContainer`, lower-case CRC-32
@@ -627,7 +786,8 @@ const fn task_class(kind: &ObjectiveSpec, time_limit_s: u32) -> Option<&'static 
         ObjectiveSpec::BossPhase { target: None, .. }
         | ObjectiveSpec::EncounterEvent { .. }
         | ObjectiveSpec::CutsceneFinished { .. }
-        | ObjectiveSpec::WaitForParent => None,
+        | ObjectiveSpec::WaitForParent
+        | ObjectiveSpec::TeamWipe => None,
     }
 }
 
@@ -717,10 +877,10 @@ pub struct LevelScript {
     pub encounters: Vec<Encounter>,
     /// Its loot containers.
     pub chests: Vec<Chest>,
-    /// Its trigger areas: each entity with a `TriggerAreaComponent` and an engine shape, in
-    /// the world. An expedition's script reads them by name (findings
+    /// Its trigger areas: each entity with a `TriggerAreaComponent` or a detection component,
+    /// in the world. An expedition's script reads them by name (findings
     /// `2026-11-13-catacomb-erosion.md` section C16): the first player in
-    /// [`START_AREA_ENTITY`] starts the run's clock, and a player in a task's area ends it.
+    /// [`START_AREA_ENTITY`] starts the run's clock.
     #[serde(default)]
     pub trigger_areas: Vec<TriggerArea>,
 }
@@ -730,8 +890,24 @@ pub struct LevelScript {
 pub struct TriggerArea {
     /// The entity's name.
     pub name: String,
-    /// Its volume in the world: the entity's engine shape at the entity's place.
+    /// Its volume in the world: the entity's detection shape, else its engine shape, at the
+    /// entity's place.
     pub volume: Detector,
+    /// It is off at the start, and only the level's script switches it on.
+    #[serde(default)]
+    pub off: bool,
+    /// The script whose volume it is, by its place in the level's scripts
+    /// ([`nw_content::dungeon_gates::GateLevel::scripts`]): 0 for the main one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub script: usize,
+    /// The players' attacks are in it, never the players themselves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub struck: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref, reason = "the form serde calls")]
+const fn is_zero(script: &usize) -> bool {
+    *script == 0
 }
 
 impl LevelScript {
@@ -739,7 +915,7 @@ impl LevelScript {
     pub fn trigger_area(&self, name: &str) -> Option<&Detector> {
         self.trigger_areas
             .iter()
-            .find(|area| area.name == name)
+            .find(|area| area.script == 0 && area.name == name)
             .map(|area| &area.volume)
     }
 }
@@ -842,18 +1018,6 @@ impl DungeonScripts {
             .find_map(|slice| slice.gatherable.as_deref())
     }
 
-    /// The variant that spawned slice `path` selects ([`TargetSlice::variant`]), in any game
-    /// mode's script.
-    pub fn slice_variant(&self, path: &str) -> Option<&SliceVariant> {
-        self.game_modes
-            .values()
-            .flat_map(|script| &script.encounters)
-            .flat_map(|encounter| &encounter.targets)
-            .flat_map(|target| &target.slices)
-            .filter(|slice| slice.path == path)
-            .find_map(|slice| slice.variant.as_ref())
-    }
-
     /// Whether a game mode on level `folder` has a script.
     pub fn has_level(&self, folder: &str) -> bool {
         self.game_modes
@@ -870,8 +1034,24 @@ mod tests {
     const LEVEL: &str = "nw_dungeon_windsward_00";
     const MODE: &str = "DungeonAmrine";
     const BOSS_GATHERABLE: &str = "Boss_Start";
-    const BOSS_VARIATION_TABLE: &str = "Gatherable_Quest";
     const BOSS_MAP_TYPE: u16 = 8005;
+
+    /// the arena of the stronghold siren is a polygon that is not convex
+    #[test]
+    fn a_detector_of_a_prism_holds_what_is_inside_its_outline() {
+        let outline = [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [4.0, 2.0], [0.0, 8.0]];
+        let arena = Detector {
+            shape: crate::effect_areas::prism_mesh(&outline, 5.0).expect("a prism"),
+            place: [
+                [1.0, 0.0, 0.0, 100.0],
+                [0.0, 1.0, 0.0, 200.0],
+                [0.0, 0.0, 1.0, 50.0],
+            ],
+        };
+        assert!(arena.contains([101.0, 201.0, 51.0]));
+        assert!(!arena.contains([104.0, 206.0, 51.0]), "in the notch");
+        assert!(!arena.contains([101.0, 201.0, 56.0]), "over it");
+    }
 
     fn scripts() -> DungeonScripts {
         let encounter = Encounter {
@@ -912,6 +1092,7 @@ mod tests {
                         vitals_id: "Undead_Brute_Boss".to_owned(),
                         category_id: String::new(),
                         level: 25,
+                        buckets: None,
                     }),
                     mobs_per_spawn: 1,
                     waypoints: None,
@@ -919,13 +1100,10 @@ mod tests {
                     difficulty: None,
                     difficulty_mobs: BTreeMap::new(),
                     refill: None,
+                    mob_delays_s: Vec::new(),
                     alias_mobs: Vec::new(),
                     spawned_slices: vec!["slices/characters/undead_brute.dynamicslice".to_owned()],
                     gatherable: Some(BOSS_GATHERABLE.to_owned()),
-                    variant: Some(SliceVariant {
-                        table: BOSS_VARIATION_TABLE.to_owned(),
-                        id: BOSS_GATHERABLE.to_owned(),
-                    }),
                     family: "Lost".to_owned(),
                     timed_mobs: vec![TimedMob {
                         delay_s: 2.0,
@@ -934,6 +1112,7 @@ mod tests {
                             vitals_id: "AngryEarth_Dryad_Siren_Tornado_Catacombs".to_owned(),
                             category_id: String::new(),
                             level: 25,
+                            buckets: None,
                         },
                     }],
                     lifetime_s: Some(33.0),
@@ -954,6 +1133,7 @@ mod tests {
                                 vitals_id: "Skeleton_Crawler_DG_Reekwater_00_Spawn".to_owned(),
                                 category_id: "Skeleton_Crawler_DG_Reekwater_00".to_owned(),
                                 level: 60,
+                                buckets: None,
                             },
                             offset: [0.5, 0.0, 0.0],
                             respawn_s: Some(8.0),
@@ -968,6 +1148,7 @@ mod tests {
                             vitals_id: "Sulfur_Elemental_Entity_Spawn".to_owned(),
                             category_id: String::new(),
                             level: 60,
+                            buckets: None,
                         },
                     }],
                     members: vec![SpawnerMember {
@@ -975,6 +1156,7 @@ mod tests {
                             vitals_id: "Dynasty_Summoner_Named_DG_Ebonscale_00".to_owned(),
                             category_id: String::new(),
                             level: 55,
+                            buckets: None,
                         },
                         offset: [-1.0, 9.0, 0.0],
                         slices: vec![
@@ -1013,6 +1195,7 @@ mod tests {
             vitals_id: vitals.to_owned(),
             category_id: String::new(),
             level: 55,
+            buckets: None,
         };
         let slice = TargetSlice {
             mob: Some(mob("Corruption_Swarmer_DG_Ebonscale_00")),
@@ -1050,14 +1233,6 @@ mod tests {
         assert!(read.game_mode("QuestCaerDun").is_none());
         assert!(read.has_level(LEVEL) && !read.has_level("newworld_vitaeeterna"));
         assert_eq!(read.slice_gatherable("boss"), Some(BOSS_GATHERABLE));
-        assert_eq!(
-            read.slice_variant("boss"),
-            Some(&SliceVariant {
-                table: BOSS_VARIATION_TABLE.to_owned(),
-                id: BOSS_GATHERABLE.to_owned(),
-            })
-        );
-        assert_eq!(read.slice_variant("no_such_slice"), None);
         assert_eq!(read.slice_gatherable("no_such_slice"), None);
         assert_eq!(
             read.game_mode(MODE)

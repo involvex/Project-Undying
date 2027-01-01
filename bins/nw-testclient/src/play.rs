@@ -31,7 +31,7 @@ use nw_carrier::MESSAGE_CHANNEL;
 use nw_content::character_points::{CONSTITUTION, CharacterPoints, DEXTERITY, STRENGTH};
 use nw_content::poi_tags::PoiTags;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::client_input::{TALK_KIND, TRIGGER_KIND};
+use nw_messages::client_input::{CRAFTING_STATION_KIND, TALK_KIND, TRIGGER_KIND};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
 use nw_messages::fishing::{FISHING_FACET, FishingClientMsg};
 use nw_messages::item_calls::ItemCallMsg;
@@ -41,9 +41,8 @@ use nw_messages::travel::{
     FAST_TRAVEL_LANDMARK_TYPE_INDEX, TravelClientMsg, component as travel_component,
 };
 use nw_messages::{
-    AfkWarningMsg, Bit8, BodyCodec, ClientFacetMsg, ConversationClientMsg, FacetHeader, FrameKey,
-    InteractionRequest, PersistentAttributes, PointsClientMsg, REQUEST_RESPAWN_TYPE_INDEX,
-    RequestRespawnMsg, ServerMessage,
+    AfkWarningMsg, Bit8, ClientFacetMsg, ClientKey, ConversationClientMsg, FacetHeader,
+    InputDevice, InteractionRequest, PersistentAttributes, PointsClientMsg, ServerMessage,
 };
 use nw_reflect::LoginToken;
 use nw_sim_core::{CameraView, Position, yaw_toward};
@@ -61,6 +60,7 @@ use crate::activity::{
 use crate::arena::{
     ArenaSeat, BETWEEN_ROUNDS_STATE, OVERTIME_STATE, PREGAME_STATE, READY_BIT, ROUND_STATE,
 };
+use crate::bot_error::BotError;
 use crate::chat::{chat_lines, is_system};
 use crate::findings::{Finding, Landing, Watch, findings_table};
 use crate::fishing::{Angler, FishAct, FishEnd};
@@ -70,19 +70,20 @@ use crate::group::{GroupSeat, accept_call, convert_to_raid_call, invite_call};
 use crate::hunt::{ATTACK_FRAMES, MAX_SWINGS_WITHOUT_HIT, planar, send_input};
 use crate::pair::{INPUT_CHANNEL, PairError, session_with};
 use crate::record_walk::{
-    ARRIVED_M, CAMERA_BOOM_M, InputDevice, InteractionEnd, LevelGrounds, Mover,
+    ARRIVED_M, CAMERA_BOOM_M, InteractionEnd, LevelGrounds, Mover, is_server_put,
 };
 use crate::rep::{Received, RepClient, RepError};
+use crate::respawn::respawn_request;
 use crate::retail_compare::{ActionKind, Compare, OWN_MOVE, RetailCards};
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer, WorldView};
 use crate::walk::{WalkSettings, login_token, walk};
 use nw_messages::GameModeClientMsg;
+use nw_messages::facet::SET_CRAFTING_DETAILS_TYPE_INDEX;
 use nw_messages::facet::component::GAME_MODE_PARTICIPANT;
 use nw_messages::game_mode::MATCHMAKING_LOGIN_REQUESTED_TYPE_INDEX;
 use nw_messages::social::groups::SIEGE_WARFARE_ENDED_TYPE_INDEX;
-use sim::world::GATHER_REACH_M;
-use sim::world::door_frames::DOOR_PASS_KIND;
+use nw_world::door_frames::DOOR_PASS_KIND;
 
 /// The game master lines after the tutorial's exit, before the first quest: the bot does not
 /// die, lives again when a mob killed it before (a dead player wakes no mob), is at the top
@@ -123,6 +124,19 @@ fn setup_lines(gm_start: &[String], game_master: bool) -> Vec<String> {
             }
         }))
         .collect()
+}
+
+/// The server's answer to an item line (`!give`, `!gearup`) for a character with no bag.
+const NO_BAG_ANSWER: &str = "the player has no bag (its character has no starter kit)";
+
+/// A character with no bag stops the run ([`BotError::NoBag`]): live 2026-12-09, every setup
+/// item line answered [`NO_BAG_ANSWER`], and the bot walked on with no weapon and no armour and
+/// died to two mobs.
+fn refuse_no_bag(lines: &[String]) -> Result<(), BotError> {
+    if lines.iter().any(|line| line == NO_BAG_ANSWER) {
+        return Err(BotError::NoBag);
+    }
+    Ok(())
 }
 
 /// Whether `received` is the server's AFK warning (2139 with its flag set), not the message that
@@ -210,67 +224,10 @@ const SWING_INTERVAL: Duration = Duration::from_millis(600);
 const REACH_M: f32 = 2.5;
 /// How near the bot walks up to a mob before it swings, metres.
 const STAND_OFF_M: f32 = REACH_M / 2.0;
-/// Undying (T390): the place `side_m` metres round `target` from `own` (to the left looking at
-/// the target when above 0), as far from it as `own` is: a strafing bot stays in reach; none
-/// when the two stand on one spot.
-fn strafe_place(own: Position, target: Position, side_m: f32) -> Option<Position> {
-    let (dx, dy) = (own.x - target.x, own.y - target.y);
-    let distance = dx.hypot(dy);
-    (distance > f32::EPSILON).then(|| {
-        // Turning own about the target by the arc's angle; positive turns toward the left of
-        // a bot looking at its target (counterclockwise from the target, seen from above).
-        let (sin, cos) = (-side_m / distance).sin_cos();
-        Position {
-            x: target.x + dx * cos - dy * sin,
-            y: target.y + dx * sin + dy * cos,
-            z: own.z,
-        }
-    })
-}
-
-/// Undying (T390): a duel in turns ([`crate::combat_ledger::duel_run`]): each bot swings for
-/// this long, then runs for as long.
-const DUEL_TURN: Duration = Duration::from_secs(20);
-/// Undying (T390): the swinging bot of a duel in turns swings when its foe is this near: inside
-/// the 1H sword light's shape (its path reaches about 1.06 m ahead and 1.07 m to the side, its
-/// capsule 0.3 m, a player's 0.4 m).
-const DUEL_SWING_REACH_M: f32 = 1.5;
-/// Undying (T390): the running bot of a duel in turns runs across the front of the swinging
-/// one, this far ahead of it and this far to each side.
-const DUEL_RUN_AHEAD_M: f32 = 1.0;
-const DUEL_RUN_SIDE_M: f32 = 3.0;
-/// Undying (T390): the running bot turns at its end point this near, metres, or after this long.
-const DUEL_RUN_TURN_M: f32 = 0.6;
-const DUEL_RUN_LONGEST: Duration = Duration::from_secs(3);
-
-/// Undying (T390): whether the bot of seat `seat` swings (else runs) at `since` in a duel in
-/// turns: seat 0 swings first.
-fn duel_swings(seat: usize, since: Duration) -> bool {
-    (since.as_secs() / DUEL_TURN.as_secs()) % 2 == (seat % 2) as u64
-}
-
-/// Undying (T390): the direction from the bot at `swinger` to the one at `runner` (a unit
-/// vector, east and north), which a running turn keeps; none when the two stand on one spot.
-fn run_axis(swinger: Position, runner: Position) -> Option<[f32; 2]> {
-    let (dx, dy) = (runner.x - swinger.x, runner.y - swinger.y);
-    let distance = dx.hypot(dy);
-    (distance > f32::EPSILON).then(|| [dx / distance, dy / distance])
-}
-
-/// Undying (T390): where the running bot runs next, across the front of the bot at `swinger`:
-/// [`DUEL_RUN_AHEAD_M`] along `axis` ([`run_axis`]) and [`DUEL_RUN_SIDE_M`] to side `side` (1 or
-/// -1) of it, so that its way from one side to the other passes the swinger that near.
-fn run_past_place(swinger: Position, [ux, uy]: [f32; 2], side: f32) -> Position {
-    Position {
-        x: swinger.x + ux * DUEL_RUN_AHEAD_M - uy * DUEL_RUN_SIDE_M * side,
-        y: swinger.y + uy * DUEL_RUN_AHEAD_M + ux * DUEL_RUN_SIDE_M * side,
-        z: swinger.z,
-    }
-}
-
-/// Undying (T390): how far a moving bot ([`crate::combat_ledger::moving`]) steps sideways
-/// across its target at each swing, metres; it swings while it steps.
-const STRAFE_STEP_M: f32 = 1.5;
+/// A walking bot fights a mob that hit it while the mob stays this near, metres; a mob farther
+/// away is left, and the walk goes on (our choice: a player on its way fights what attacks it
+/// and does not chase it far).
+const DEFEND_LEASH_M: f32 = 30.0;
 /// How far inside the edge of its fight area the bot stays at the least, metres.
 const AREA_EDGE_M: f32 = 0.1;
 /// The level of the mobs the bot spawns for a kill step.
@@ -335,8 +292,8 @@ pub(crate) const SALVAGE_ONE: u32 = 1;
 ///
 /// # Errors
 ///
-/// Returns [`RepError`] when the call cannot be encoded or sent.
-pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Result<(), RepError> {
+/// Returns [`BotError`] when the call cannot be encoded or sent.
+pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Result<(), BotError> {
     let call = ChatCall::Send {
         channel: ChatChannel::Area.wire(),
         body: line.to_owned(),
@@ -344,7 +301,7 @@ pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Resul
         links: Vec::new(),
     };
     let body = call.encode(SocialFacet::Chat.header(own))?;
-    client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)
+    Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?)
 }
 
 /// Sends the first time sync request of the own player `own`, as the client does when it is in
@@ -352,8 +309,8 @@ pub(crate) fn say_in_area(client: &mut RepClient, own: u64, line: &str) -> Resul
 ///
 /// # Errors
 ///
-/// Returns [`RepError`] when the call cannot be encoded or sent.
-pub(crate) fn send_time_sync(client: &mut RepClient, own: u64) -> Result<(), RepError> {
+/// Returns [`BotError`] when the call cannot be encoded or sent.
+pub(crate) fn send_time_sync(client: &mut RepClient, own: u64) -> Result<(), BotError> {
     Player::call(
         client,
         &ClientFacetMsg::TimeSyncRequest {
@@ -396,6 +353,14 @@ const SIEGE_POINT_STAY: Duration = Duration::from_secs(110);
 /// How far from the claim position an invasion's defender goes back onto it (a teleport), and
 /// the time between two such teleports.
 const CLAIM_STAND_M: f32 = 3.0;
+/// How far from the claim position a defender fights the mobs, m (our choice for the bot: it
+/// holds the point from its centre and fights what comes within this; the bot reads no server
+/// value).
+const DEFEND_RADIUS_M: f32 = 10.0;
+/// A walk stuck within this of its node (a station, an NPC, a gather node) is there, m: the bot
+/// stops and presses interact from where it stands, as the body cannot stand inside the object
+/// (our steering choice; the bot reads no server reach).
+const STUCK_AT_NODE_M: f32 = 15.0;
 const CLAIM_RETURN_INTERVAL: Duration = Duration::from_secs(5);
 /// The time between two takes of a flag (a take in the pregame or within the flag's interact
 /// timer is not taken).
@@ -405,7 +370,7 @@ const TAKE_INTERVAL: Duration = Duration::from_secs(2);
 /// the go-to and kill plans of `withered_mines_30112` do).
 const AREA_LEFT_M: f32 = 300.0;
 /// The status of a taken interaction (3743).
-const ACCEPTED: u8 = 1;
+pub(crate) const ACCEPTED: u8 = 1;
 /// The name mark before an NPC id in a talk (`@12_JeongIseul`).
 const NPC_MARK: &str = "@";
 
@@ -607,7 +572,7 @@ impl PlayReport {
                 .count()
         };
         let mut text = String::new();
-        let _ = writeln!(text, "# Quest play of the test bot\n");
+        let _ = writeln!(text, "# Quest play of the client bot\n");
         let help = if self.game_master {
             "Game master lines moved it, kept it alive, spawned a step's other mobs where the \
              step's spawn is and gave it the items no gather gives."
@@ -1476,7 +1441,7 @@ impl RunningSteps {
 /// The number of leading steps of `steps` that only set the bot up: game master lines, teleports
 /// and pauses before the activity's first call, walk or fight (an arena's `!god off` and the
 /// duelists' meeting, a trade's coins and mastery). A game master line after them is help.
-fn setup_steps(steps: &[Step]) -> usize {
+pub(crate) fn setup_steps(steps: &[Step]) -> usize {
     steps
         .iter()
         .take_while(|step| {
@@ -1601,17 +1566,6 @@ struct Player {
     actions: Vec<String>,
     plays: Vec<QuestPlay>,
     last_swing: Option<Duration>,
-    /// Undying (T390): the side of a moving bot's next sideways step, 1 or -1.
-    strafe_side: f32,
-    /// Undying (T390): its 2071 count already in the combat ledger, and whether its own number
-    /// is there.
-    dealt_noted: u64,
-    me_noted: bool,
-    /// Undying (T390): a duel in turns: the 3601 count it healed after, the axis of its running
-    /// turn ([`run_axis`]) and where it runs to, since when.
-    healed_taken: u64,
-    run_axis: Option<[f32; 2]>,
-    run_to: Option<(Position, Duration)>,
     /// When the bot last teleported to a fleeing mob of its kill.
     last_chase: Option<Duration>,
     interaction: u64,
@@ -1674,7 +1628,8 @@ struct Player {
     /// The place of the game master teleport the server has not done yet: the bot stands
     /// still until its own state shows it there.
     teleported_to: Option<Position>,
-    /// The bot's own body: every input record it sends ([`Mover`]).
+    /// The bot's walk: every input record it sends ([`Mover`]), from the server's places of its
+    /// body.
     mover: Mover,
     /// The grounds of the levels it comes into ([`PlayData::walking`]).
     grounds: Arc<LevelGrounds>,
@@ -1696,6 +1651,10 @@ struct Player {
     ground_level: Option<String>,
     /// It asked for an unstuck on its walk instead of a teleport ([`Self::traveling`]).
     unstuck_asked: bool,
+    /// The mob a walking bot fights because it hit the bot ([`Self::defend_on_walk`]).
+    defending: Option<u64>,
+    /// The hits the bot took that its walk saw ([`crate::view::CombatView::hits_taken`]).
+    hits_taken_seen: u64,
     /// Its last walk instead of a teleport ended stuck, in words: the step that needed the walk
     /// fails, and the bot does not act from where it stands (runs8 2026-11-29: a gather sent
     /// from 1204 m short of its vine was refused nine times).
@@ -1839,10 +1798,10 @@ fn objective_places(goal: &MatchGoal, team: Option<u8>, own: Position) -> Vec<Po
         | MatchGoal::Clear { .. } => {
             return Vec::new();
         }
-        MatchGoal::Outposts => sim::world::outpost_places()
+        MatchGoal::Outposts => nw_world::outpost_rush_maps::outpost_places()
             .map(|outposts| outposts.to_vec())
             .collect(),
-        MatchGoal::Flags => sim::world::flag_bases()
+        MatchGoal::Flags => nw_world::ctf_maps::flag_bases()
             .map(|bases| vec![bases[FLAG_TEAM], bases[usize::from(OBJECTIVE_TEAM)]])
             .collect(),
     };
@@ -2019,6 +1978,29 @@ fn fight_target(
         .or_else(|| in_fight.iter().copied().min_by(nearest))
 }
 
+/// Why activity `kind` is not played after the run's quest plays `plays`: the quest it needs
+/// ([`ActivityKind::needed_quest`]) was played in this run and did not end (live 2026-12-09: the
+/// mount ran after its quest broke at `9401_Torch` and failed on "quest not done").
+fn needed_quest_not_done(kind: ActivityKind, plays: &[QuestPlay]) -> Option<String> {
+    let quest = kind.needed_quest()?;
+    plays
+        .iter()
+        .any(|play| play.quest == quest && play.verdict != Verdict::Completed)
+        .then(|| format!("its quest {quest} did not end in this run"))
+}
+
+/// The place of mob `attacker` that hit a walking bot at `own`, while the bot fights it: the mob
+/// is in view (`mobs`; a dead mob leaves the view) and within [`DEFEND_LEASH_M`].
+fn defended_mob(
+    attacker: u64,
+    mut mobs: impl Iterator<Item = (u64, nw_messages::WorldPosition)>,
+    own: Position,
+) -> Option<nw_messages::WorldPosition> {
+    mobs.find(|(entity, _)| *entity == attacker)
+        .map(|(_, mob)| mob)
+        .filter(|mob| planar([own.x, own.y, own.z], [mob.x, mob.y]) <= DEFEND_LEASH_M)
+}
+
 /// Whether a mob (or a foe) at `at` is one the bot at `from` does not reach on foot: farther
 /// than [`CHASE_TELEPORT_M`] or on another floor ([`CHASE_HEIGHT_M`]).
 fn out_of_reach(from: [f32; 3], at: &nw_messages::WorldPosition) -> bool {
@@ -2191,18 +2173,15 @@ impl Player {
         client: &mut RepClient,
         outcome: &RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.now = since;
         let played = self.play_tick(client, outcome, since);
-        self.note_combat();
         self.follow_server(since);
         if self.teleported_to.is_some() {
             // The client stands at its loading screen until the server moved it.
             self.mover.halt();
         }
         if let Some(input) = self.mover.frame(since) {
-            // Undying (T390): the attack key records it sends, in the combat ledger.
-            crate::combat_ledger::note_input(self.ledger_number(), &input);
             send_input(client, &input)?;
         }
         if let Some(body) = self.mover.place() {
@@ -2214,98 +2193,14 @@ impl Player {
         played
     }
 
-    /// Undying (T390): one tick of a duel in turns ([`crate::combat_ledger::duel_run`]): a hit
-    /// taken is healed at once (`!heal`, the bots are game masters), so the duel goes on; the
-    /// swinging bot stands, faces its foe at `target` and swings each [`SWING_INTERVAL`] while
-    /// the foe is within [`DUEL_SWING_REACH_M`]; the running bot runs across its front from side
-    /// to side ([`run_past_place`]).
-    fn duel_turn(
-        &mut self,
-        client: &mut RepClient,
-        own: Position,
-        target: nw_messages::WorldPosition,
-        since: Duration,
-    ) -> Result<(), RepError> {
-        let taken = self.combat.hits_taken();
-        if taken > self.healed_taken
-            && let Some(number) = self.combat.own_number()
-        {
-            self.healed_taken = taken;
-            say_in_area(client, number, "!heal")?;
-        }
-        let foe = Position {
-            x: target.x,
-            y: target.y,
-            z: target.z(),
-        };
-        let distance = planar([own.x, own.y, own.z], [foe.x, foe.y]);
-        if duel_swings(self.ledger_number(), since) {
-            self.run_axis = None;
-            self.run_to = None;
-            if distance > DUEL_RUN_SIDE_M + DUEL_SWING_REACH_M {
-                self.walk_toward(foe, DUEL_RUN_AHEAD_M);
-                return Ok(());
-            }
-            let look = look_at_mob(own, foe);
-            if distance <= DUEL_SWING_REACH_M
-                && self
-                    .last_swing
-                    .is_none_or(|last| since.saturating_sub(last) >= SWING_INTERVAL)
-            {
-                self.last_swing = Some(since);
-                self.swing([look.yaw, look.pitch]);
-            } else {
-                self.mover.halt();
-                self.mover.look([look.yaw, look.pitch]);
-            }
-            return Ok(());
-        }
-        // The runner turns at its end point, or when it got no nearer for a while (a wall).
-        if self.run_axis.is_none() {
-            self.run_axis = run_axis(foe, own);
-        }
-        let Some(axis) = self.run_axis else {
-            return Ok(());
-        };
-        let turn = self.run_to.is_none_or(|(to, at)| {
-            planar([own.x, own.y, own.z], [to.x, to.y]) <= DUEL_RUN_TURN_M
-                || since.saturating_sub(at) >= DUEL_RUN_LONGEST
-        });
-        if turn {
-            self.strafe_side = -self.strafe_side;
-            self.run_to = Some((run_past_place(foe, axis, self.strafe_side), since));
-        }
-        if let Some((to, _)) = self.run_to {
-            self.mover.go_to(to, 0.0);
-        }
-        Ok(())
-    }
-
-    /// Undying (T390): its number in the combat ledger: its arena seat's, else 0.
-    fn ledger_number(&self) -> usize {
-        self.arena.as_ref().map_or(0, ArenaSeat::number)
-    }
-
-    /// Undying (T390): writes its own number once and what it saw since the last tick to the
-    /// combat ledger ([`crate::combat_ledger::note_view`]), as a hunt bot does.
-    fn note_combat(&mut self) {
-        let n = self.ledger_number();
-        if !self.me_noted
-            && let Some(number) = self.combat.own_number()
-        {
-            self.me_noted = true;
-            crate::combat_ledger::note(n, format_args!("me\t{number}"));
-        }
-        crate::combat_ledger::note_view(n, &mut self.combat, &mut self.dealt_noted);
-    }
-
     /// Retail mode: a dead bot asks to respawn after [`RESPAWN_WAIT`], as a player at its
     /// death screen does, and the server puts it at a respawn point ([`Mover::server_place`]).
     fn respawn_when_dead(
         &mut self,
         client: &mut RepClient,
+        own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.game_master || !self.combat.own_dead() {
             self.dead_since = None;
             return Ok(());
@@ -2316,13 +2211,10 @@ impl Player {
         }
         self.dead_since = Some(since);
         self.traveling = None;
+        self.defending = None;
         self.mover.halt();
-        client.send_message(
-            INPUT_CHANNEL,
-            true,
-            REQUEST_RESPAWN_TYPE_INDEX,
-            RequestRespawnMsg::default().encode()?,
-        )
+        let (type_index, body) = respawn_request(own)?;
+        Ok(client.send_message(INPUT_CHANNEL, true, type_index, body)?)
     }
 
     /// The bot's body takes what the server said of it: each new own state (a far one moves
@@ -2339,7 +2231,16 @@ impl Player {
                 };
                 self.watch
                     .server_place(at, since, self.mover.ground(), self.mover.sea_level_m());
-                self.compare.got(OWN_MOVE, since);
+                // Only a state that moved the body is the move retail's answers name: the own
+                // states before it hold the place before it (live 2026-12-09: the first own state
+                // after an unstuck request came before its accept and read as an early move).
+                if self
+                    .mover
+                    .place()
+                    .is_none_or(|before| is_server_put(before, at))
+                {
+                    self.compare.got(OWN_MOVE, since);
+                }
                 if self
                     .teleported_to
                     .is_some_and(|target| target.horizontal_distance(at) <= TELEPORT_SETTLED_M)
@@ -2364,7 +2265,7 @@ impl Player {
         client: &mut RepClient,
         outcome: &RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         for received in &outcome.messages[self.read..] {
             // A message that does not decode fails nothing here: the plays read the answers.
             let _ = self.world.read(received);
@@ -2394,7 +2295,9 @@ impl Player {
         let (system, heard): (Vec<_>, Vec<_>) = chat_lines(&outcome.messages[self.read..])
             .into_iter()
             .partition(is_system);
+        let lines_before = self.lines.len();
         self.lines.extend(system.into_iter().map(|line| line.body));
+        refuse_no_bag(&self.lines[lines_before..])?;
         self.heard.extend(heard.into_iter().map(|line| line.body));
         self.read = outcome.messages.len();
         self.answers.extend(self.combat.take_interactions());
@@ -2432,14 +2335,18 @@ impl Player {
         ) {
             self.spend_attribute_points(client, own)?;
         }
-        self.respawn_when_dead(client, since)?;
+        self.respawn_when_dead(client, own, since)?;
         if plays_no_step_while_down(self.game_master, self.combat.own_dead(), &self.phase) {
             self.down_since_plan = true;
+            self.drop_gather_when_down(since);
             return Ok(());
         }
         if let Some(goal) = self.traveling {
             // Retail mode walks where the game master mode teleports: the play waits until the
             // body is there, or its walk is stuck (a finding).
+            if self.defend_on_walk(goal, since)? {
+                return Ok(());
+            }
             if self.mover.stuck() && !self.unstuck_asked {
                 // A player stuck on the way asks the game to free it (the unstuck, 1615), once
                 // for each walk, and walks on from where it lands: runs9 2026-11-30, a body at
@@ -2452,12 +2359,12 @@ impl Player {
                 // move puts the body there and its walk starts again.
                 return Ok(());
             } else if self.mover.stuck() {
-                // Stuck within the server's reach of a node (a station, an NPC) is there: the
+                // Stuck within [`STUCK_AT_NODE_M`] of a node (a station, an NPC) is there: the
                 // body cannot stand inside the object it walks to.
                 self.stuck_on_way = self
                     .mover
                     .place()
-                    .filter(|at| at.horizontal_distance(goal) > GATHER_REACH_M)
+                    .filter(|at| at.horizontal_distance(goal) > STUCK_AT_NODE_M)
                     .map(|at| stuck_words(at, goal));
                 self.mover.halt();
                 self.traveling = None;
@@ -2590,7 +2497,7 @@ impl Player {
         own: u64,
         ask: Ask,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.current.is_none() {
             if self.activities.is_empty() && self.leave_trial_at_end() {
                 return Ok(());
@@ -2621,7 +2528,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let track = self.mover.track();
         let recent = track[track.len().saturating_sub(UNSTUCK_TRACK_PLACES)..].to_vec();
         self.watch.expect(Landing::Unstuck(recent), since);
@@ -2629,12 +2536,12 @@ impl Player {
         let call = TravelClientMsg::Unstuck {
             header: FacetHeader::of(travel_component::UNSTUCK, own),
         };
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())?)
     }
 
     /// Sends game master line `line`. In retail mode a help line after the setup is not sent:
     /// what needed it stops ([`Self::refused_help`], [`crate::gm_help`]).
-    fn say(&mut self, client: &mut RepClient, own: u64, line: &str) -> Result<(), RepError> {
+    fn say(&mut self, client: &mut RepClient, own: u64, line: &str) -> Result<(), BotError> {
         if self.note_gm_line(line) {
             say_in_area(client, own, line)?;
         }
@@ -2682,7 +2589,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(line) = self.refused_help.take() else {
             return Ok(());
         };
@@ -2696,8 +2603,8 @@ impl Player {
     }
 
     /// Sends client call `call`.
-    fn call(client: &mut RepClient, call: &ClientFacetMsg) -> Result<(), RepError> {
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)
+    fn call(client: &mut RepClient, call: &ClientFacetMsg) -> Result<(), BotError> {
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode()?)?)
     }
 
     fn pause(&mut self, since: Duration, wait: Duration, then: Ask) {
@@ -2714,7 +2621,7 @@ impl Player {
         header: FacetHeader,
         answer: &[String],
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let objective = lowercase_crc32(&self.current().to_lowercase());
         // Answers to earlier lines (a setup line's `Done.`) may come in the same batch.
         let line = answer
@@ -2830,7 +2737,7 @@ impl Player {
         header: FacetHeader,
         answer: &[String],
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if answer.iter().any(|line| line.starts_with(PLAN_NOT_RUNNING)) {
             return self.ask(client, own, Ask::State, since);
         }
@@ -3125,7 +3032,14 @@ impl Player {
                     )));
                     return self.next_quest(client, own, since);
                 };
-                let steps = gather_steps(&gatherable, self.nodes[index], index);
+                let node = self.nodes[index];
+                let steps = if let Some(target) = self.combat.gatherable_at(node.at) {
+                    let [x, y, z] = node.at;
+                    self.teleport(client, own, Position { x, y, z })?;
+                    start_object_steps(target, crc)
+                } else {
+                    gather_steps(&gatherable, node, index)
+                };
                 self.gather = Some((
                     format!("{task}: turned {gatherable} node {index} ({count} to go)"),
                     RunningSteps::of(steps),
@@ -3517,12 +3431,20 @@ impl Player {
         outcome: &RepOutcome,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self.running.is_none() {
             let Some(activity) = self.activities.pop_front() else {
                 // The quests after activities that came first (none left: the play is done).
                 return self.ask(client, own, Ask::State, since);
             };
+            if let Some(why) = needed_quest_not_done(activity.kind, &self.plays) {
+                self.activity_plays.push(QuestPlay {
+                    quest: format!("{:?}", activity.kind),
+                    verdict: Verdict::NotPlayed(why),
+                    actions: Vec::new(),
+                });
+                return Ok(());
+            }
             match activity.steps {
                 Ok(steps) => {
                     self.running = Some((activity.kind, RunningSteps::of_activity(steps)));
@@ -3564,7 +3486,7 @@ impl Player {
         outcome: &RepOutcome,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some((what, mut running)) = self.gather.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -3679,6 +3601,55 @@ impl Player {
         }
     }
 
+    /// A walking bot that a mob hits fights it, as a player on its way does (live 2026-12-09: two
+    /// mobs near 5017 5460 hit the walking bot four times, 4,031 health at most, and it walked on
+    /// and died). It fights the mob while the mob is in view and within [`DEFEND_LEASH_M`], then
+    /// walks on to `goal`; whether it fights this tick.
+    fn defend_on_walk(&mut self, goal: Position, since: Duration) -> Result<bool, BotError> {
+        let taken = self.combat.hits_taken();
+        if taken > self.hits_taken_seen {
+            self.hits_taken_seen = taken;
+            if let Some(attacker) = self.combat.last_attacker() {
+                self.defending = Some(attacker);
+            }
+        }
+        let Some(attacker) = self.defending else {
+            return Ok(false);
+        };
+        let own = self.own_place();
+        match own
+            .and_then(|own| defended_mob(attacker, self.combat.mobs(), own).map(|mob| (own, mob)))
+        {
+            Some((own, mob)) => {
+                self.close_and_swing(own, mob, since)?;
+                Ok(true)
+            }
+            None => {
+                self.defending = None;
+                self.mover.go_to(goal, 0.0);
+                Ok(false)
+            }
+        }
+    }
+
+    /// A gather the bot was on its way to when it went down is not played: the death ended its
+    /// walk, and the respawn puts the body far from the node (live 2026-12-09: the bot sent the
+    /// torch gather of `9401_Torch` 1 s after each respawn, and the server refused it as out of
+    /// reach). Once up, the bot asks for its state and walks to a node again from where it is.
+    fn drop_gather_when_down(&mut self, since: Duration) {
+        if self.phase != Phase::Gather {
+            return;
+        }
+        self.gather = None;
+        if let Some(index) = self.node_gather.take() {
+            self.tried_nodes.remove(&index);
+        }
+        self.phase = Phase::Pause {
+            until: since,
+            then: Ask::State,
+        };
+    }
+
     /// Whether the refused gather `why` of the running item step's node is one to play again:
     /// another player holds the node (a shared chest of a group: `busy`), as a player who comes
     /// second sees; the bot opens the same node once that gather ended, and the wait is no new
@@ -3700,7 +3671,7 @@ impl Player {
     /// player does after a level up (1502); once for each unspent number the server shows.
     /// Live 2026-11-25: the bots at level 65 had spent no point, and their hits on Commander
     /// Loth were 382-540 where the retail player's were 2,400-4,800 (`Glacial-964a...` 872.7 s).
-    fn spend_attribute_points(&mut self, client: &mut RepClient, own: u64) -> Result<(), RepError> {
+    fn spend_attribute_points(&mut self, client: &mut RepClient, own: u64) -> Result<(), BotError> {
         let Some(points) = self.combat.attribute_points() else {
             return Ok(());
         };
@@ -3717,7 +3688,7 @@ impl Player {
             attributes,
             points: spent,
         };
-        client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())
+        Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), call.encode())?)
     }
 
     /// Whether the failed step `why` is an instance entry the server answered with a busy
@@ -3740,7 +3711,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(mut fishing) = self.fishing.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -3779,7 +3750,7 @@ impl Player {
         own: u64,
         fishing: &mut Fishing,
         act: FishAct,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         match act {
             FishAct::Turn(radians) => fishing.yaw += radians,
             FishAct::Acknowledge(next_sequence) => {
@@ -3791,9 +3762,9 @@ impl Player {
             }
             FishAct::FishingKey => {
                 self.mover.look([fishing.yaw, LEVEL_PITCH]);
-                self.mover.press(&[&[FrameKey::FishingToggle], &[]]);
+                self.mover.press(&[&[ClientKey::Fishing], &[]]);
             }
-            FishAct::Hold { .. } | FishAct::LetGo => {
+            FishAct::Hold | FishAct::LetGo => {
                 self.mover.look([fishing.yaw, LEVEL_PITCH]);
                 crate::fishing::attack_key(&mut self.mover, act);
             }
@@ -3852,13 +3823,14 @@ impl Player {
 
     /// Sends interaction `request` with the name `name` in the bot's input, with a fresh
     /// interaction id (and the bot's own entity as its target entity when it names none);
-    /// returns the id, whose answer the step waits for.
+    /// returns the id, whose answer the step waits for. A crafting station's records stay in
+    /// the interaction until the bot closes the station ([`Mover::open_station`]).
     fn interact(
         &mut self,
         own: u64,
         request: InteractionRequest,
         name: &[u8],
-    ) -> Result<u64, RepError> {
+    ) -> Result<u64, BotError> {
         self.interaction += 1;
         let request = InteractionRequest {
             interaction: self.interaction,
@@ -3879,6 +3851,9 @@ impl Player {
         };
         self.mover
             .interact(Bit8::of_interaction(request, name)?, end);
+        if request.kind == CRAFTING_STATION_KIND {
+            self.mover.open_station();
+        }
         Ok(self.interaction)
     }
 
@@ -3890,7 +3865,7 @@ impl Player {
         own: u64,
         since: Duration,
         running: &mut RunningSteps,
-    ) -> Result<Option<Verdict>, RepError> {
+    ) -> Result<Option<Verdict>, BotError> {
         let Some(step) = running.steps.get(running.step) else {
             return Ok(Some(Verdict::Completed));
         };
@@ -3937,7 +3912,7 @@ impl Player {
                         )?;
                     }
                 }
-                Act::SummonKey => self.mover.press(&[&[FrameKey::SummonMount], &[]]),
+                Act::SummonKey => self.mover.press(&[&[ClientKey::SummonMount], &[]]),
                 Act::OpenBagItem(item_index) => {
                     if let Some((bag_slot, instance)) = self.combat.bag_slot_of(*item_index) {
                         Self::call(
@@ -3977,6 +3952,9 @@ impl Player {
                     let (type_index, body) = make(own)?;
                     if type_index == FAST_TRAVEL_LANDMARK_TYPE_INDEX {
                         self.compare.did(ActionKind::FastTravel, since);
+                    }
+                    if type_index == SET_CRAFTING_DETAILS_TYPE_INDEX {
+                        self.mover.craft();
                     }
                     client.send_message(MESSAGE_CHANNEL, true, type_index, body)?;
                 }
@@ -4183,6 +4161,7 @@ impl Player {
                     }
                 }
                 Act::EndInteraction { target_entity } => {
+                    self.mover.close_station();
                     if let Some(interaction) = running.interaction {
                         Self::call(
                             client,
@@ -4371,7 +4350,7 @@ impl Player {
     /// farther than [`AREA_LEFT_M`] from `at`: a client tells the server the areas it leaves.
     /// In retail mode after the setup the bot walks there instead ([`Self::traveling`]): a
     /// player has no teleport.
-    fn teleport(&mut self, client: &mut RepClient, own: u64, at: Position) -> Result<(), RepError> {
+    fn teleport(&mut self, client: &mut RepClient, own: u64, at: Position) -> Result<(), BotError> {
         if self.walks_instead_of_teleport(at) {
             return Ok(());
         }
@@ -4397,7 +4376,7 @@ impl Player {
         header: FacetHeader,
         territory: u16,
         at: Position,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         Self::call(client, &entered(header, territory))?;
         self.entered_areas.retain(|(known, _)| *known != territory);
         self.entered_areas.push((territory, at));
@@ -4416,7 +4395,7 @@ impl Player {
     }
 
     /// Talks to NPC `npc` with a talk interaction in the bot's input.
-    fn talk(&mut self, own: u64, npc: &str) -> Result<(), RepError> {
+    fn talk(&mut self, own: u64, npc: &str) -> Result<(), BotError> {
         self.interaction += 1;
         let request = InteractionRequest {
             target: [0; nw_messages::wire::RAW_ID_LEN],
@@ -4460,7 +4439,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(fight) = self.fight.take() else {
             return self.ask(client, own, Ask::State, since);
         };
@@ -4504,7 +4483,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         if self
             .last_swing
             .is_some_and(|last| since.saturating_sub(last) < SWING_INTERVAL)
@@ -4547,7 +4526,7 @@ impl Player {
         client: &mut RepClient,
         own_entity: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(own) = self.own_place() else {
             return Ok(());
         };
@@ -4642,21 +4621,15 @@ impl Player {
         own: Position,
         target: nw_messages::WorldPosition,
         since: Duration,
-    ) -> Result<bool, RepError> {
+    ) -> Result<bool, BotError> {
         let place = Position {
             x: target.x,
             y: target.y,
             z: target.z(),
         };
         let distance = planar([own.x, own.y, own.z], [target.x, target.y]);
-        // Undying (T390): a strafing bot swings only inside the sword light's reach.
-        let reach_m = if crate::combat_ledger::moving() {
-            DUEL_SWING_REACH_M
-        } else {
-            REACH_M
-        };
-        if distance > reach_m {
-            self.walk_toward(place, STAND_OFF_M.min(reach_m / 2.0));
+        if distance > REACH_M {
+            self.walk_toward(place, STAND_OFF_M);
             return Ok(false);
         }
         if self
@@ -4667,17 +4640,6 @@ impl Player {
         }
         self.last_swing = Some(since);
         let look = look_at_mob(own, place);
-        // Undying (T390): a moving bot swings while it steps across its target, each swing to
-        // the other side (a duel's foe then is not where it stood when the swing started).
-        if crate::combat_ledger::moving()
-            && let Some(to) = strafe_place(own, place, self.strafe_side * STRAFE_STEP_M)
-        {
-            self.strafe_side = -self.strafe_side;
-            self.mover.go_to(to, 0.0);
-            self.mover.look([look.yaw, look.pitch]);
-            self.mover.press(&ATTACK_FRAMES);
-            return Ok(true);
-        }
         self.swing([look.yaw, look.pitch]);
         Ok(true)
     }
@@ -4691,7 +4653,7 @@ impl Player {
         goal: &MatchGoal,
         mode: Option<u32>,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let Some(own) = self.own_place() else {
             return Ok(());
         };
@@ -4707,7 +4669,7 @@ impl Player {
                 own_entity,
                 own,
                 *claim,
-                (sim::world::WAR_CAPTURE_RADIUS_M, None),
+                (DEFEND_RADIUS_M, None),
                 since,
             ),
             MatchGoal::Clear { claim, vitals } => self.defend_claim(
@@ -4739,7 +4701,7 @@ impl Player {
         claim: [f32; 3],
         (radius_m, vitals): (f32, Option<&[u32]>),
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let [x, y, z] = claim;
         let claim = Position { x, y, z };
         let hits = self.combat.hits_dealt();
@@ -4833,7 +4795,7 @@ impl Player {
         own: Position,
         (mode, ready_up): (Option<u32>, bool),
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let hits = self.combat.hits_dealt();
         let mobs: HashSet<u64> = self.combat.mobs().map(|(number, _)| number).collect();
         let character = self.character.clone().unwrap_or_default();
@@ -4898,9 +4860,6 @@ impl Player {
             play.target = None;
             return Ok(());
         };
-        if crate::combat_ledger::duel_run() {
-            return self.duel_turn(client, own, at, since);
-        }
         let target = play.target.get_or_insert(MatchTarget {
             number,
             swings: 0,
@@ -4938,11 +4897,11 @@ impl Player {
         own: Position,
         goal: &MatchGoal,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let team = self.world.matchmaking().team;
         let flag = self
             .combat
-            .card_of(&[sim::world::FLAG_PICKUP_ASSETS[FLAG_TEAM]]);
+            .card_of(&[nw_world::ctf_maps::FLAG_PICKUP_ASSETS[FLAG_TEAM]]);
         let Some(play) = self.match_play.as_mut() else {
             return Ok(());
         };
@@ -5023,7 +4982,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.current = None;
         self.advance(client, own, since)
     }
@@ -5034,7 +4993,7 @@ impl Player {
         client: &mut RepClient,
         own: u64,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.take_next_quest();
         self.ask(client, own, Ask::State, since)
     }
@@ -5159,8 +5118,8 @@ pub struct Walking {
 
 impl Walking {
     /// The mover of a bot at its login, over the ground of its first level
-    /// ([`nw_sim_core::NoGround`] when it does not load: the server's corrections then
-    /// hold the body).
+    /// ([`nw_sim_core::NoGround`] when it does not load: the walk then reads no floors and goes
+    /// straight).
     fn mover(&self) -> Mover {
         Mover::new(self.device, self.grounds.or_none(&self.level))
     }
@@ -5270,12 +5229,6 @@ impl Player {
             actions: Vec::new(),
             plays: Vec::new(),
             last_swing: None,
-            strafe_side: 1.0,
-            dealt_noted: 0,
-            me_noted: false,
-            healed_taken: 0,
-            run_axis: None,
-            run_to: None,
             last_chase: None,
             interaction: 0,
             activities: activities.into(),
@@ -5312,6 +5265,8 @@ impl Player {
             activity_setup: false,
             ground_level: None,
             unstuck_asked: false,
+            defending: None,
+            hits_taken_seen: 0,
             stuck_on_way: None,
             traveling: None,
             dead_since: None,
@@ -5379,7 +5334,7 @@ pub async fn run_play(
         settings.registration_timeout,
         |client, outcome, since| {
             if player.phase == Phase::Done {
-                return client.close();
+                return Ok(client.close()?);
             }
             let ticked = player.tick(client, outcome, since);
             // Each quest's end goes to the run's lines at once: a long run shows where it is,
@@ -5640,83 +5595,6 @@ mod tests {
         );
     }
 
-    /// Undying (T390): in a duel in turns the runner's end points lie across the swinger's
-    /// front, one on each side, and the two seats swap each turn.
-    #[test]
-    fn a_duel_runner_runs_across_the_swinger_s_front_and_the_seats_take_turns() {
-        let swinger = Position {
-            x: 100.0,
-            y: 200.0,
-            z: 30.0,
-        };
-        let runner = Position {
-            x: swinger.x + 2.0,
-            ..swinger
-        };
-        let axis = run_axis(swinger, runner).expect("an axis");
-        let left = run_past_place(swinger, axis, 1.0);
-        let right = run_past_place(swinger, axis, -1.0);
-        for (end, side) in [(left, 1.0), (right, -1.0)] {
-            assert!(
-                (end.x - swinger.x - DUEL_RUN_AHEAD_M).abs() < 1e-3,
-                "{end:?}"
-            );
-            assert!(
-                (end.y - swinger.y - side * DUEL_RUN_SIDE_M).abs() < 1e-3,
-                "{end:?}"
-            );
-        }
-        assert!(run_axis(swinger, swinger).is_none(), "one spot");
-        let first = Duration::from_secs(1);
-        let second = first + DUEL_TURN;
-        assert!(duel_swings(0, first) && !duel_swings(1, first));
-        assert!(!duel_swings(0, second) && duel_swings(1, second));
-    }
-
-    /// Undying (T390): a moving bot's step goes across the line to its foe, not toward it.
-    #[test]
-    fn a_strafe_step_goes_across_the_line_to_the_target() {
-        let own = Position {
-            x: 100.0,
-            y: 200.0,
-            z: 30.0,
-        };
-        let target = Position {
-            x: own.x + 2.0,
-            ..own
-        };
-        let left = strafe_place(own, target, STRAFE_STEP_M).expect("a step");
-        let right = strafe_place(own, target, -STRAFE_STEP_M).expect("a step");
-        assert!(left.y > own.y && right.y < own.y, "{left:?} {right:?}");
-        assert_eq!(left.z, own.z);
-        assert!(strafe_place(own, own, STRAFE_STEP_M).is_none(), "one spot");
-    }
-
-    /// Undying (T390): a strafing bot goes round its foe, so a step keeps it in reach (duel
-    /// 1203-103602: steps straight across from 1.5 m left it 1.75 to 2.47 m away at the swing's
-    /// window, past the sword light's reach, and 7 of its 12 swings missed).
-    #[test]
-    fn a_strafe_step_keeps_the_distance_to_the_target() {
-        let target = Position {
-            x: 100.0,
-            y: 200.0,
-            z: 30.0,
-        };
-        let own = Position {
-            x: target.x - DUEL_SWING_REACH_M,
-            ..target
-        };
-        for side in [STRAFE_STEP_M, -STRAFE_STEP_M] {
-            let to = strafe_place(own, target, side).expect("a step");
-            let distance = to.horizontal_distance(target);
-            assert!((distance - DUEL_SWING_REACH_M).abs() < 1e-3, "{distance}");
-            assert!(
-                (to.horizontal_distance(own) - side.abs()).abs() < 0.2,
-                "{to:?}"
-            );
-        }
-    }
-
     /// A bot that plays `quests`, with no level data.
     fn bare_player(quests: &[&str]) -> Player {
         let settings = PlaySettings {
@@ -5827,7 +5705,7 @@ mod tests {
         }
     }
 
-    /// The test bots' instance level and its game mode.
+    /// The client bots' instance level and its game mode.
     const LOGIN_LEVEL: &str = "nw_dungeon_everfall_00";
     const LOGIN_MODE: &str = "dungeonshatteredobelisk";
 
@@ -5952,6 +5830,92 @@ mod tests {
     }
 
     #[test]
+    fn a_walking_bot_fights_the_mob_that_hit_it_while_it_is_near_and_alive() {
+        const ATTACKER: u64 = 9;
+        const OTHER: u64 = 10;
+        let own = Position {
+            x: 5000.0,
+            y: 5000.0,
+            z: FLAT_GROUND_M,
+        };
+        let mob_at = |east_m: f32| {
+            nw_messages::WorldPosition::from_metres(own.x + east_m, own.y, own.z)
+                .expect("a place in the world")
+        };
+        let near = [(OTHER, mob_at(1.0)), (ATTACKER, mob_at(5.0))];
+        assert_eq!(
+            defended_mob(ATTACKER, near.into_iter(), own).map(|mob| mob.x),
+            Some(own.x + 5.0),
+            "the mob that hit it, not the nearest"
+        );
+        let far = [(ATTACKER, mob_at(DEFEND_LEASH_M + 1.0))];
+        assert!(
+            defended_mob(ATTACKER, far.into_iter(), own).is_none(),
+            "too far"
+        );
+        let dead = [(OTHER, mob_at(1.0))];
+        assert!(
+            defended_mob(ATTACKER, dead.into_iter(), own).is_none(),
+            "gone"
+        );
+    }
+
+    #[test]
+    fn an_activity_whose_quest_broke_in_the_run_is_not_played() {
+        let play = |verdict| QuestPlay {
+            quest: "9401_BefriendHorse".to_owned(),
+            verdict,
+            actions: Vec::new(),
+        };
+        let broke = [play(Verdict::Broken("stuck".to_owned()))];
+        assert!(
+            needed_quest_not_done(ActivityKind::Mount, &broke)
+                .is_some_and(|why| why.contains("9401_BefriendHorse"))
+        );
+        assert!(needed_quest_not_done(ActivityKind::Mount, &[play(Verdict::Completed)]).is_none());
+        assert!(
+            needed_quest_not_done(ActivityKind::Mount, &[]).is_none(),
+            "done before the run"
+        );
+        assert!(needed_quest_not_done(ActivityKind::Harvest, &broke).is_none());
+    }
+
+    #[test]
+    fn a_character_with_no_bag_stops_the_run() {
+        assert!(refuse_no_bag(&["Done.".to_owned()]).is_ok());
+        assert!(matches!(
+            refuse_no_bag(&["Done.".to_owned(), NO_BAG_ANSWER.to_owned()]),
+            Err(BotError::NoBag)
+        ));
+    }
+
+    #[test]
+    fn a_gather_the_bot_went_down_on_is_played_again_from_where_it_gets_up() {
+        const NODE: usize = 3;
+        let since = Duration::from_secs(417);
+        let mut player = retail_player();
+        player.phase = Phase::Gather;
+        player.gather = Some(("a torch".to_owned(), RunningSteps::of(Vec::new())));
+        player.node_gather = Some(NODE);
+        player.tried_nodes.insert(NODE);
+        player.drop_gather_when_down(since);
+        assert!(player.gather.is_none());
+        assert!(player.node_gather.is_none());
+        assert!(!player.tried_nodes.contains(&NODE), "the node is not tried");
+        assert_eq!(
+            player.phase,
+            Phase::Pause {
+                until: since,
+                then: Ask::State
+            }
+        );
+        let fishing = Phase::Fish;
+        player.phase = fishing.clone();
+        player.drop_gather_when_down(since);
+        assert_eq!(player.phase, fishing, "only a gather is dropped");
+    }
+
+    #[test]
     fn the_next_quest_tries_every_node_again() {
         // Live 2026-11-22 19:00-19:02: one run played `C10A_Q3_Revelation`, then
         // `C10A_Q3R_Revelation`, whose pylon step names the same three nodes.
@@ -5972,7 +5936,7 @@ mod tests {
     #[test]
     fn the_objective_team_goes_round_the_places_of_its_map_and_the_other_stays() {
         let at = |[x, y, z]: [f32; 3]| Position { x, y, z };
-        let vertical = sim::world::outpost_places()
+        let vertical = nw_world::outpost_rush_maps::outpost_places()
             .nth(1)
             .expect("the Vertical map");
         let near_vertical = at([vertical[1][0] + 5.0, vertical[1][1], vertical[1][2]]);
@@ -5986,7 +5950,9 @@ mod tests {
             "the other team stays"
         );
         assert!(objective_places(&MatchGoal::Outposts, None, near_vertical).is_empty());
-        let long = sim::world::flag_bases().next().expect("the Long map");
+        let long = nw_world::ctf_maps::flag_bases()
+            .next()
+            .expect("the Long map");
         assert_eq!(
             objective_places(&MatchGoal::Flags, Some(OBJECTIVE_TEAM), at(long[0])),
             vec![at(long[FLAG_TEAM]), at(long[0])],
@@ -7572,11 +7538,7 @@ mod tests {
 
     #[test]
     fn a_run_whose_connection_fails_keeps_its_report_once_the_bot_played() {
-        let lost = || {
-            Err(PairError::Rep(RepError::Route(
-                crate::route::RouteError::TooShort,
-            )))
-        };
+        let lost = || Err(PairError::Run(crate::udp::RunError::ServerSilent));
         let (outcome, ended) = run_end(lost(), true).expect("a report");
         assert_eq!(outcome, RepOutcome::default());
         assert!(ended.starts_with("the connection ended: "), "{ended}");

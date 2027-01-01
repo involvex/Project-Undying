@@ -697,9 +697,10 @@ mod tests {
             loot_container: false,
             tradeskill: Some(MINING.to_owned()),
             tool_required: false,
-            by_hand: false,
+            gathering_type: Some("Mining".to_owned()),
             game_event: game_event.map(str::to_owned),
-            animation: None,
+            action: None,
+            fragment: None,
         }
     }
 

@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use nw_carrier::{Inbound, ReceiveLimits, Receiver, decode_datagram};
+use nw_carrier::{Inbound, Message, ReceiveLimits, Receiver, decode_datagram};
 use nw_messages::{
     BodyCodec, BundlePayload, ClientInputMsg, MemberState, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
     REPLICATED_STATE_BUNDLE_TYPE_INDEX, ReplicatedStateBundle,
@@ -44,6 +44,19 @@ pub struct RecordOutput {
     pub new_connection: bool,
 }
 
+/// What one record delivered on the carrier, before the messages are read: the payloads as the
+/// carrier joined them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawRecordOutput {
+    /// The carrier messages, in order.
+    pub messages: Vec<Message>,
+    /// The carrier failure that stopped this stream.
+    pub error: Option<String>,
+    /// Whether this record started new streams in its context (a client connect request after
+    /// the server delivered messages).
+    pub new_connection: bool,
+}
+
 /// The carrier streams of one ledger.
 #[derive(Debug, Default)]
 pub struct Decoder {
@@ -59,9 +72,42 @@ impl Decoder {
         Self::default()
     }
 
-    /// Decodes one record.
+    /// Decodes one record down to its envelopes. A message that does not frame or whose
+    /// envelope does not read stops the stream after the envelopes before it.
     pub fn record(&mut self, record: &LedgerRecord<'_>) -> RecordOutput {
-        let mut output = RecordOutput::default();
+        let carried = self.carrier_step(record);
+        let mut output = RecordOutput {
+            envelopes: Vec::new(),
+            error: carried.error,
+            new_connection: carried.new_connection,
+        };
+        if let Err(reason) = envelopes_of(record.direction, carried.messages, &mut output.envelopes)
+        {
+            output.error = Some(reason);
+            self.stop(record.context, record.direction);
+        }
+        self.note_delivery(record, !output.envelopes.is_empty());
+        output
+    }
+
+    /// Decodes one record down to its carrier messages, with each payload as the carrier
+    /// delivered it: the same streams and connection split as [`Decoder::record`], without
+    /// reading the messages.
+    pub fn record_raw(&mut self, record: &LedgerRecord<'_>) -> RawRecordOutput {
+        let output = self.carrier_step(record);
+        self.note_delivery(record, !output.messages.is_empty());
+        output
+    }
+
+    /// Stops the stream of `context` and `direction`: its later records deliver nothing.
+    pub fn stop(&mut self, context: u64, direction: u32) {
+        self.streams.insert((context, direction), None);
+    }
+
+    /// The carrier step both reads share: the connection split, then the datagram through the
+    /// stream of its context and direction. A carrier failure stops that stream.
+    fn carrier_step(&mut self, record: &LedgerRecord<'_>) -> RawRecordOutput {
+        let mut output = RawRecordOutput::default();
         if record.direction == CLIENT_TO_SERVER
             && is_connect_request(record.datagram)
             && self.established.remove(&record.context)
@@ -78,36 +124,51 @@ impl Decoder {
         let Some(receiver) = stream else {
             return output;
         };
-        if let Err(reason) = deliver(receiver, record, &mut output.envelopes) {
-            output.error = Some(reason);
-            *stream = None;
-        }
-        if record.direction == SERVER_TO_CLIENT && !output.envelopes.is_empty() {
-            self.established.insert(record.context);
+        match carrier_messages(receiver, record) {
+            Ok(messages) => output.messages = messages,
+            Err(reason) => {
+                output.error = Some(reason);
+                *stream = None;
+            }
         }
         output
     }
 
-    /// Stops the stream of `context` and `direction`: its later records deliver nothing.
-    pub fn stop(&mut self, context: u64, direction: u32) {
-        self.streams.insert((context, direction), None);
+    /// Marks the context of a server record that delivered something as established: a later
+    /// client connect request in it starts a new connection.
+    fn note_delivery(&mut self, record: &LedgerRecord<'_>, delivered: bool) {
+        if record.direction == SERVER_TO_CLIENT && delivered {
+            self.established.insert(record.context);
+        }
     }
 }
 
-fn deliver(
+/// The carrier messages of one datagram, in order.
+fn carrier_messages(
     receiver: &mut Receiver,
     record: &LedgerRecord<'_>,
-    out: &mut Vec<DeliveredEnvelope>,
-) -> Result<(), String> {
+) -> Result<Vec<Message>, String> {
     let datagram = decode_datagram(record.datagram).map_err(|error| error.to_string())?;
     let delivered = receiver
         .receive(&datagram)
         .map_err(|error| error.to_string())?;
-    for item in delivered {
-        let Inbound::Message(message) = item else {
-            continue;
-        };
-        let envelopes = if record.direction == CLIENT_TO_SERVER {
+    Ok(delivered
+        .into_iter()
+        .filter_map(|item| match item {
+            Inbound::Message(message) => Some(message),
+            Inbound::System(_) => None,
+        })
+        .collect())
+}
+
+/// The envelopes of `messages`, in order, into `out`; on a failure, those before it.
+fn envelopes_of(
+    direction: u32,
+    messages: Vec<Message>,
+    out: &mut Vec<DeliveredEnvelope>,
+) -> Result<(), String> {
+    for message in messages {
+        let envelopes = if direction == CLIENT_TO_SERVER {
             vec![
                 decode_client_message(&message.payload)
                     .map_err(|error| error.to_string())?
@@ -310,6 +371,7 @@ fn member_position(state: &MemberState) -> Option<[f32; 3]> {
         | MemberState::Abilities(_)
         | MemberState::ObjectiveInteractor(_)
         | MemberState::GameEvents(_)
+        | MemberState::StatMultiplierTable(_)
         | MemberState::TemporaryAffiliation(_)
         | MemberState::Cooldowns(_)
         | MemberState::Entitlements(_)

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
+use nw_bus::LayerId;
 use nw_common::config::{ConfigError, load_config};
 pub use nw_db::DatabaseConfig;
 use nw_protocol::aws_mirror::{
@@ -12,18 +13,16 @@ use nw_protocol::aws_mirror::{
     is_aws_mirror_host, remote_config_host,
 };
 use nw_protocol::launcher_api::{AuthMode, SESSION_PLACEHOLDER, is_forbidden_host};
-use nw_protocol::store_api::{OfferCategory, StoreOffer};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::analytics::AnalyticsConfig;
 use crate::discord::is_discord_id;
 use crate::experience::ExperienceConfig;
-use crate::expeditions::ExpeditionConfig;
 use crate::fast_travel::FastTravelConfig;
 use crate::game::API_REGION;
-use crate::layer_counts::{FIRST_ROW_LAYER, layer_row_id};
 use crate::secrets::SECRET_ENV_PREFIX;
+use crate::solo_dungeons::SoloDungeonsConfig;
 use crate::voice::VoiceConfig;
 
 /// Environment variable prefix for overrides of `config/edge.toml`.
@@ -114,9 +113,9 @@ pub struct EdgeConfig {
     /// Whether fast travel costs azoth; the retail cost when left out.
     #[serde(default)]
     pub fast_travel: FastTravelConfig,
-    /// Whether small groups may open expeditions; on when left out.
+    /// Whether a player may enter a dungeon alone; the retail group size when left out.
     #[serde(default)]
-    pub expeditions: ExpeditionConfig,
+    pub solo_dungeons: SoloDungeonsConfig,
     /// The store; an empty store when left out.
     #[serde(default)]
     pub shop: ShopConfig,
@@ -131,50 +130,17 @@ pub struct EdgeConfig {
     /// the day stays the `[cms]` file.
     #[serde(default)]
     pub website: Option<WebsiteConfig>,
-    /// Undying: launcher sign-in options (`[launcher]`); left out: no second step.
+    /// NATS, internal only: the queue answer asks the world director for the layer of a character
+    /// there. Needed only for a world with `[[world.layers]]`.
     #[serde(default)]
-    pub launcher: LauncherConfig,
+    pub nats_url: Option<String>,
+    /// Signed client-interface bundle served at `GET /launcher/client-patch`. Left out, the
+    /// route answers 404 and the launcher skips the update.
+    #[serde(default)]
+    pub client_patch_bundle: Option<PathBuf>,
     /// Worlds, one `[[world]]` block each.
     #[serde(rename = "world")]
     pub worlds: Vec<WorldConfig>,
-}
-
-/// Undying: whether password logins need the authenticator step.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SecondFactorMode {
-    /// No second step; the old launcher paths work.
-    #[default]
-    Off,
-    /// Every login needs an authenticator code; the old paths answer `update_launcher`.
-    Required,
-}
-
-/// Undying: `[launcher]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct LauncherConfig {
-    /// `off` (default) or `required`.
-    pub second_factor: SecondFactorMode,
-    /// Wrong codes in a row before the account is locked.
-    pub second_factor_max_failures: u32,
-    /// Length of that lock.
-    pub second_factor_lockout_seconds: u64,
-}
-
-/// Default wrong codes before a lock.
-pub const DEFAULT_SECOND_FACTOR_MAX_FAILURES: u32 = 5;
-/// Default lock length: 15 minutes.
-pub const DEFAULT_SECOND_FACTOR_LOCKOUT_SECONDS: u64 = 900;
-
-impl Default for LauncherConfig {
-    fn default() -> Self {
-        Self {
-            second_factor: SecondFactorMode::Off,
-            second_factor_max_failures: DEFAULT_SECOND_FACTOR_MAX_FAILURES,
-            second_factor_lockout_seconds: DEFAULT_SECOND_FACTOR_LOCKOUT_SECONDS,
-        }
-    }
 }
 
 const fn default_public_https_port() -> u16 {
@@ -193,6 +159,12 @@ pub struct TlsConfig {
     pub certificate_pem_path: PathBuf,
     /// Private key.
     pub private_key_pem_path: PathBuf,
+    /// Directory for the Let's Encrypt HTTP-01 challenge files. When set, edge-http serves
+    /// `/.well-known/acme-challenge/` from it on the plain HTTP listener, so `certbot
+    /// --webroot` can issue and renew the certificate with zero downtime. Leave it unset for a
+    /// self-signed certificate (`make-dev-certificate`).
+    #[serde(default)]
+    pub acme_webroot: Option<PathBuf>,
 }
 
 /// `[auth]`.
@@ -211,6 +183,15 @@ pub struct AuthConfig {
     pub login_fail_window_seconds: u64,
     /// Lifetime of a game session after each use.
     pub game_session_ttl_seconds: u64,
+    /// The machine's contact key file ([`crate::contact_keys`]): it seals the stored emails,
+    /// addresses and authenticator secrets. Each machine makes its own with `edge-http
+    /// make-contact-key`; the admin site of the machine reads the same file.
+    pub contact_key_file: PathBuf,
+    /// Authenticator logins (RFC 6238 codes) for accounts that turn them on in the launcher.
+    /// Off by default: no account is asked for a code and the authenticator routes answer
+    /// `totp_off`.
+    #[serde(default)]
+    pub totp_enabled: bool,
 }
 
 /// `[discord]`.
@@ -305,110 +286,6 @@ pub struct ShopConfig {
     /// (`Ent_Mount_MTX_1_wolf`); the others cost [`ShopConfig::mount_price`].
     #[serde(default)]
     pub mount_prices: BTreeMap<String, u32>,
-    /// Whether every account owns every retail cosmetic of the store table
-    /// ([`nw_protocol::cosmetics`], T075): skins, mounts, attachments, emotes, titles, camp skins,
-    /// crests and dye packs. On by default (owner decision 2026-12-05).
-    #[serde(default = "switched_on")]
-    pub all_cosmetics_free: bool,
-    /// Undying earn store: the flat price of each offer group, in Marks of Fortune.
-    #[serde(default)]
-    pub prices: StorePrices,
-    /// Undying earn store: prices of single offers, by offer id, store product or entitlement;
-    /// they win over [`ShopConfig::prices`].
-    #[serde(default)]
-    pub item_prices: BTreeMap<String, u32>,
-    /// Undying: how players earn Marks of Fortune by playing.
-    #[serde(default)]
-    pub earn: EarnConfig,
-}
-
-/// `[shop.prices]`: the flat price of each offer group (owner decision 2026-12-06).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct StorePrices {
-    /// Armor, weapon, tool, instrument and camp skins, mount attachments and their bundles.
-    pub skin: u32,
-    /// A mount.
-    pub mount: u32,
-    /// One transmog token (a pack costs this per token).
-    pub transmog_token: u32,
-    /// One additional gear set slot.
-    pub gear_set: u32,
-    /// One booster token pack.
-    pub booster: u32,
-    /// Every other offer (emotes, crests, dye packs, barbershop token, season pass).
-    pub other: u32,
-}
-
-impl Default for StorePrices {
-    fn default() -> Self {
-        Self {
-            skin: 200,
-            mount: 200,
-            transmog_token: 200,
-            gear_set: 50,
-            booster: 100,
-            other: 200,
-        }
-    }
-}
-
-impl StorePrices {
-    /// The price of offer group `category`.
-    pub const fn of(&self, category: OfferCategory) -> u32 {
-        match category {
-            OfferCategory::Skin => self.skin,
-            OfferCategory::Mount => self.mount,
-            OfferCategory::TransmogToken => self.transmog_token,
-            OfferCategory::GearSet => self.gear_set,
-            OfferCategory::Booster => self.booster,
-            OfferCategory::Other => self.other,
-        }
-    }
-}
-
-/// `[shop.earn]`: Marks of Fortune players earn by playing. The sims grant them into the
-/// account's wallet.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct EarnConfig {
-    /// Master switch: off, nothing is earned.
-    pub enabled: bool,
-    /// Marks for each full period of active play.
-    pub active_marks: u32,
-    /// Minutes of active play per payout.
-    pub active_minutes: u32,
-    /// A player with no real input or move for this many minutes earns nothing.
-    pub idle_minutes: u32,
-    /// How often a sim writes the active time it counted, in minutes (and when a player leaves).
-    pub save_minutes: u32,
-    /// Marks to each player present at an expedition's final boss kill.
-    pub dungeon_marks: u32,
-    /// Marks to each player still in an Outpost Rush or arena match at its end.
-    pub pvp_marks: u32,
-    /// Marks to each player still in a war at its end.
-    pub war_marks: u32,
-    /// Marks per level milestone, once per account.
-    pub level_marks: u32,
-    /// The level milestones (shown levels); the top one is the level cap.
-    pub level_milestones: Vec<u32>,
-}
-
-impl Default for EarnConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            active_marks: 5,
-            active_minutes: 60,
-            idle_minutes: 5,
-            save_minutes: 5,
-            dungeon_marks: 5,
-            pvp_marks: 5,
-            war_marks: 5,
-            level_marks: 100,
-            level_milestones: vec![10, 20, 30, 40, 50, 60, 70],
-        }
-    }
 }
 
 /// The retail price of most store mounts, in Marks of Fortune.
@@ -436,10 +313,6 @@ impl Default for ShopConfig {
             free: false,
             mount_price: DEFAULT_MOUNT_PRICE,
             mount_prices: BTreeMap::new(),
-            all_cosmetics_free: switched_on(),
-            prices: StorePrices::default(),
-            item_prices: BTreeMap::new(),
-            earn: EarnConfig::default(),
         }
     }
 }
@@ -462,25 +335,6 @@ impl ShopConfig {
     /// pack's listed price is the store table's, [`nw_protocol::store_api::StoreToken`]).
     pub const fn cost(&self, list_price: u32) -> u32 {
         if self.free { 0 } else { list_price }
-    }
-
-    /// The listed price of `offer` in Marks of Fortune: its `[shop.item_prices]` entry (offer
-    /// id, product or one of its entitlements), else its group's price times its units.
-    pub fn offer_list_price(&self, offer: &StoreOffer) -> u32 {
-        std::iter::once(offer.offer.as_str())
-            .chain(std::iter::once(offer.product.as_str()))
-            .chain(offer.grants.iter().map(|grant| grant.unlock.entitlement.as_str()))
-            .find_map(|id| self.item_prices.get(id).copied())
-            .unwrap_or_else(|| {
-                self.prices
-                    .of(offer.category)
-                    .saturating_mul(offer.units.max(1))
-            })
-    }
-
-    /// What `offer` costs: 0 in a free store, else its listed price.
-    pub fn offer_price(&self, offer: &StoreOffer) -> u32 {
-        self.cost(self.offer_list_price(offer))
     }
 }
 
@@ -575,83 +429,61 @@ pub struct WorldConfig {
     pub refresh_interval_seconds: u64,
     /// Queue joins and refreshes allowed per account per minute.
     pub queue_requests_per_minute: u32,
-    /// Undying (world list layers): rows of this world in the world list, one per layer from 1
-    /// ([`crate::layer_counts`]); 0 (default): one row named `name`. Every row is this world.
+    /// The layers that run on machines of their own, one `[[world.layers]]` block each. A layer
+    /// that is not named here uses the world's gateway.
     #[serde(default)]
-    pub layer_rows: u16,
-    /// Name of a layer row; `{layer}` is its layer, `{players}` its players.
-    #[serde(default = "default_layer_row_name")]
-    pub layer_row_name: String,
-    /// Population MED from this share of the soft capacity, percent.
-    #[serde(default = "default_population_medium_percent")]
-    pub population_medium_percent: u32,
-    /// Population HIGH from this share of the soft capacity, percent.
-    #[serde(default = "default_population_high_percent")]
-    pub population_high_percent: u32,
-    /// How long a picked layer row waits for the join, seconds (it covers the queue wait).
-    #[serde(default = "default_layer_pick_seconds")]
-    pub layer_pick_seconds: u64,
-    /// Name of the one row when `layer_rows` is 0; `{players}` is the players on every layer.
-    /// Empty (default): `name`.
-    #[serde(default)]
-    pub list_name: String,
+    pub layers: Vec<LayerConfig>,
 }
 
-/// Default [`WorldConfig::layer_row_name`].
-pub const DEFAULT_LAYER_ROW_NAME: &str = "Undying Layer {layer}";
-/// Default [`WorldConfig::population_medium_percent`].
-pub const DEFAULT_POPULATION_MEDIUM_PERCENT: u32 = 40;
-/// Default [`WorldConfig::population_high_percent`].
-pub const DEFAULT_POPULATION_HIGH_PERCENT: u32 = 80;
-/// Default [`WorldConfig::layer_pick_seconds`].
-pub const DEFAULT_LAYER_PICK_SECONDS: u64 = 1_800;
-/// Most layer rows of one world.
-pub const MAX_LAYER_ROWS: u16 = 32;
-
-fn default_layer_row_name() -> String {
-    DEFAULT_LAYER_ROW_NAME.to_owned()
+/// A layer on a machine of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerConfig {
+    /// The layer's number.
+    pub number: LayerId,
+    /// `IPv4:port` of the `rep-gateway` on that machine: the players of the layer connect to it.
+    pub rep_address: String,
+    /// `IPv4:port` of the `ping_listen` of that `rep-gateway`: the launcher measures the way to
+    /// the layer there.
+    pub ping_address: String,
 }
 
-const fn default_population_medium_percent() -> u32 {
-    DEFAULT_POPULATION_MEDIUM_PERCENT
-}
-
-const fn default_population_high_percent() -> u32 {
-    DEFAULT_POPULATION_HIGH_PERCENT
-}
-
-const fn default_layer_pick_seconds() -> u64 {
-    DEFAULT_LAYER_PICK_SECONDS
+/// `text` as a socket address with a port, the value of config key `key`.
+fn socket_address(key: &'static str, text: &str) -> Result<SocketAddrV4, EdgeConfigError> {
+    let invalid = |reason: &str| EdgeConfigError::Invalid {
+        key,
+        reason: reason.to_owned(),
+    };
+    let address: SocketAddrV4 = text.parse().map_err(|_| invalid("must be IPv4:port"))?;
+    if address.port() == 0 {
+        return Err(invalid("port must not be 0"));
+    }
+    Ok(address)
 }
 
 impl WorldConfig {
-    /// Undying (world list layers): the rows of this world: id and layer (`None`: the one row
-    /// without layers).
-    pub fn rows(&self) -> Vec<(Uuid, Option<u16>)> {
-        if self.layer_rows == 0 {
-            return vec![(self.id, None)];
-        }
-        (FIRST_ROW_LAYER..=self.layer_rows)
-            .map(|layer| (layer_row_id(self.id, layer), Some(layer)))
-            .collect()
-    }
-
     /// `rep_address` as a socket address.
     pub fn rep_socket_address(&self) -> Result<SocketAddrV4, EdgeConfigError> {
-        let address: SocketAddrV4 =
-            self.rep_address
-                .parse()
-                .map_err(|_| EdgeConfigError::Invalid {
-                    key: "world.rep_address",
-                    reason: "must be IPv4:port".to_owned(),
-                })?;
-        if address.port() == 0 {
-            return Err(EdgeConfigError::Invalid {
-                key: "world.rep_address",
-                reason: "port must not be 0".to_owned(),
-            });
+        socket_address("world.rep_address", &self.rep_address)
+    }
+
+    /// The machine of `layer`, when it has one of its own.
+    #[must_use]
+    pub fn layer(&self, layer: LayerId) -> Option<&LayerConfig> {
+        self.layers.iter().find(|of| of.number == layer)
+    }
+
+    /// Every gateway of the world: its own and those of its layers.
+    fn gateways(&self) -> Result<HashSet<SocketAddrV4>, EdgeConfigError> {
+        let mut gateways = HashSet::from([self.rep_socket_address()?]);
+        for layer in &self.layers {
+            socket_address("world.layers.ping_address", &layer.ping_address)?;
+            gateways.insert(socket_address(
+                "world.layers.rep_address",
+                &layer.rep_address,
+            )?);
         }
-        Ok(address)
+        Ok(gateways)
     }
 }
 
@@ -725,18 +557,6 @@ impl EdgeConfig {
     /// The world with this id.
     pub fn world(&self, id: Uuid) -> Option<&WorldConfig> {
         self.worlds.iter().find(|world| world.id == id)
-    }
-
-    /// Undying (world list layers): the world and layer of a world list row id; a world's own
-    /// id is its first row (layer 1 with layer rows, else no layer).
-    pub fn world_row(&self, id: Uuid) -> Option<(&WorldConfig, Option<u16>)> {
-        self.worlds.iter().find_map(|world| {
-            world
-                .rows()
-                .into_iter()
-                .find(|(row, _)| *row == id)
-                .map(|(_, layer)| (world, layer))
-        })
     }
 
     fn validate_aws_mirror(&self) -> Result<(), EdgeConfigError> {
@@ -892,8 +712,20 @@ impl EdgeConfig {
                 return invalid("world.id", "world ids must be unique");
             }
             // One rep-gateway serves one world, so worlds cannot share its address.
-            if !rep_addresses.insert(world.rep_socket_address()?) {
-                return invalid("world.rep_address", "each world needs its own rep-gateway");
+            for gateway in world.gateways()? {
+                if !rep_addresses.insert(gateway) {
+                    return invalid("world.rep_address", "each world needs its own rep-gateway");
+                }
+            }
+            let mut layers = HashSet::new();
+            if !world.layers.iter().all(|layer| layers.insert(layer.number)) {
+                return invalid("world.layers.number", "layer numbers must be unique");
+            }
+            if !world.layers.is_empty() && self.nats_url.is_none() {
+                return invalid(
+                    "nats_url",
+                    "is required for [[world.layers]]: the world director names the layer there",
+                );
             }
             if world.capacity == 0 || world.refresh_interval_seconds == 0 {
                 return invalid(
@@ -921,39 +753,6 @@ impl EdgeConfig {
                     "world.database_password_env",
                     &format!("must start with {SECRET_ENV_PREFIX}"),
                 );
-            }
-            if world.layer_rows > MAX_LAYER_ROWS {
-                return invalid(
-                    "world.layer_rows",
-                    &format!("must be at most {MAX_LAYER_ROWS}"),
-                );
-            }
-            // One layer row would send every login to layer 1; use list_name for one row.
-            if world.layer_rows == 1 {
-                return invalid("world.layer_rows", "must be 0 or at least 2");
-            }
-            if world.layer_row_name.trim().is_empty() {
-                return invalid("world.layer_row_name", "must not be empty");
-            }
-            if world.population_medium_percent == 0
-                || world.population_medium_percent >= world.population_high_percent
-            {
-                return invalid(
-                    "world.population_medium_percent",
-                    "must be above 0 and below population_high_percent",
-                );
-            }
-            if world.layer_pick_seconds == 0 {
-                return invalid("world.layer_pick_seconds", "must be above 0");
-            }
-        }
-        // Undying (world list layers): a row id names one world only.
-        let mut rows = HashSet::new();
-        for world in &self.worlds {
-            for (row, _) in world.rows() {
-                if !rows.insert(row) {
-                    return invalid("world.layer_rows", "a layer row id is used twice");
-                }
             }
         }
         Ok(())
@@ -993,6 +792,7 @@ argon2_parallel = 0
 login_fail_limit = 10
 login_fail_window_seconds = 600
 game_session_ttl_seconds = 7200
+contact_key_file = "local-data/secrets/contact.key"
 
 [global_database]
 url = "postgres://nw@127.0.0.1:5432/nw_global"
@@ -1055,6 +855,43 @@ max_connections = 5
         format!("{VALID}{second}")
     }
 
+    /// [`VALID`] with a second layer on a machine of its own.
+    fn layered() -> String {
+        let nats = VALID.replace(
+            "log_filter = \"info\"\n",
+            "log_filter = \"info\"\nnats_url = \"nats://127.0.0.1:4222\"\n",
+        );
+        format!(
+            "{nats}\n[[world.layers]]\nnumber = 2\nrep_address = \"127.0.0.2:33435\"\n\
+             ping_address = \"127.0.0.2:80\"\n"
+        )
+    }
+
+    /// The world of [`layered`].
+    pub(crate) fn layered_world() -> WorldConfig {
+        load(&layered())
+            .expect("valid layered config")
+            .worlds
+            .remove(0)
+    }
+
+    #[test]
+    fn a_layer_on_its_own_machine_names_its_gateway() {
+        let world = layered_world();
+        let layer = |number: u16| world.layer(LayerId::try_from(number).expect("a layer"));
+        assert_eq!(layer(1), None, "the world's gateway serves it");
+        assert_eq!(layer(2).expect("named").rep_address, "127.0.0.2:33435");
+        refused(
+            &layered().replace("nats_url = \"nats://127.0.0.1:4222\"\n", ""),
+            "nats_url",
+        );
+        refused(
+            &layered().replace("127.0.0.2:80", "layer-2:80"),
+            "world.layers.ping_address",
+        );
+        assert!(load(&layered().replace("number = 2", "number = 0")).is_err());
+    }
+
     /// The valid two-world configuration as a value.
     pub(crate) fn valid_two_worlds() -> EdgeConfig {
         load(&two_worlds()).expect("valid two-world config")
@@ -1104,6 +941,31 @@ max_connections = 5
         assert_eq!(config.game_authority(), "game.example.org");
         assert_eq!(config.worlds.len(), 1);
         assert_eq!(config.auth.mode, AuthMode::Password);
+        assert!(
+            !config.auth.totp_enabled,
+            "authenticator logins are off by default"
+        );
+        assert_eq!(
+            config.auth.contact_key_file,
+            PathBuf::from("local-data/secrets/contact.key")
+        );
+        assert!(
+            load(&VALID.replace(
+                "[global_database]",
+                "totp_enabled = true\n\n[global_database]"
+            ))
+            .expect("on")
+            .auth
+            .totp_enabled
+        );
+        assert!(
+            load(&VALID.replace(
+                "contact_key_file = \"local-data/secrets/contact.key\"\n",
+                ""
+            ))
+            .is_err(),
+            "the contact key file is required"
+        );
         assert_eq!(
             config.launch_arguments(),
             [
@@ -1160,7 +1022,6 @@ max_connections = 5
         .expect("config")
         .shop;
         assert!(shop.enabled);
-        assert!(shop.all_cosmetics_free, "every cosmetic is free by default");
         assert_eq!(shop.price(WOLF), WOLF_PRICE);
         assert_eq!(shop.price(BEAR), MOUNT_PRICE);
         let free = ShopConfig {
@@ -1175,65 +1036,6 @@ max_connections = 5
             "a free store charges no token pack"
         );
         assert_eq!(shop.cost(WOLF_PRICE), WOLF_PRICE);
-        let paid_cosmetics = load(&VALID.replace(
-            "[cms]",
-            "[shop]\nenabled = false\nall_cosmetics_free = false\n\n[cms]",
-        ))
-        .expect("config")
-        .shop;
-        assert!(!paid_cosmetics.enabled && !paid_cosmetics.all_cosmetics_free);
-    }
-
-    #[test]
-    fn an_offer_costs_its_group_s_flat_price_or_its_own_and_the_earn_rules_load() {
-        use nw_protocol::store_api::{OfferGrant, StoreEntitlement};
-        let offer = |id: &str, category: OfferCategory, units: u32| StoreOffer {
-            offer: id.to_owned(),
-            product: format!("{id}_product"),
-            name: id.to_owned(),
-            kind: String::new(),
-            category,
-            grants: vec![OfferGrant {
-                unlock: StoreEntitlement {
-                    entitlement: format!("{id}_ent"),
-                    name: id.to_owned(),
-                },
-                consumable: false,
-                amount: 1,
-            }],
-            max_acquisitions: 1,
-            units,
-        };
-        let shop = load(&VALID.replace(
-            "[cms]",
-            "[shop]\nenabled = true\nall_cosmetics_free = false\n\
-             [shop.prices]\nskin = 300\n\
-             [shop.item_prices]\nBear_product = 7\nWolf_ent = 9\n\
-             [shop.earn]\nactive_marks = 6\nlevel_milestones = [10, 65]\n\n[cms]",
-        ))
-        .expect("config")
-        .shop;
-        assert_eq!(shop.offer_price(&offer("Skin", OfferCategory::Skin, 1)), 300);
-        assert_eq!(shop.offer_price(&offer("Mount", OfferCategory::Mount, 1)), 200);
-        assert_eq!(shop.offer_price(&offer("Gear", OfferCategory::GearSet, 1)), 50);
-        assert_eq!(shop.offer_price(&offer("Boost", OfferCategory::Booster, 1)), 100);
-        assert_eq!(
-            shop.offer_price(&offer("Tokens", OfferCategory::TransmogToken, 5)),
-            1_000,
-            "a pack of five tokens"
-        );
-        assert_eq!(shop.offer_price(&offer("Bear", OfferCategory::Mount, 1)), 7);
-        assert_eq!(shop.offer_price(&offer("Wolf", OfferCategory::Mount, 1)), 9);
-        let free = ShopConfig {
-            free: true,
-            ..shop.clone()
-        };
-        assert_eq!(free.offer_price(&offer("Wolf", OfferCategory::Mount, 1)), 0);
-        assert_eq!(shop.earn.active_marks, 6);
-        assert_eq!(shop.earn.level_milestones, [10, 65]);
-        assert_eq!(shop.earn.pvp_marks, 5, "a default");
-        assert!(shop.earn.enabled);
-        assert_eq!(ShopConfig::default().prices, StorePrices::default());
     }
 
     #[test]
@@ -1358,6 +1160,14 @@ max_connections = 5
     }
 
     #[test]
+    fn solo_dungeons_are_allowed_only_when_set() {
+        assert!(!valid().solo_dungeons.allowed);
+        let solo = load(&VALID.replace("[cms]", "[solo_dungeons]\nallowed = true\n\n[cms]"))
+            .expect("solo dungeons");
+        assert!(solo.solo_dungeons.allowed);
+    }
+
+    #[test]
     fn remote_config_and_mirror_values_are_checked() {
         refused(
             &VALID.replace(
@@ -1459,53 +1269,6 @@ max_connections = 5
         let start = VALID.find("[[world]]").expect("world block");
         let second = VALID[start..].replace(FIRST_WORLD_ID, SECOND_WORLD_ID);
         refused(&format!("{VALID}{second}"), "world.rep_address");
-    }
-
-    /// [`VALID`] with `lines` added to its world.
-    pub(crate) fn with_world_lines(lines: &str) -> String {
-        VALID.replace(
-            "queue_requests_per_minute = 30\n",
-            &format!("queue_requests_per_minute = 30\n{lines}\n"),
-        )
-    }
-
-    #[test]
-    fn layer_rows_default_to_one_row_and_map_back_to_the_world() {
-        let config = valid();
-        let world = &config.worlds[0];
-        assert_eq!(world.layer_rows, 0);
-        assert_eq!(world.layer_row_name, DEFAULT_LAYER_ROW_NAME);
-        assert_eq!(world.rows(), [(world.id, None)]);
-        assert_eq!(config.world_row(world.id).map(|(_, layer)| layer), Some(None));
-
-        let config = load(&with_world_lines("layer_rows = 3")).expect("layer rows");
-        let world = &config.worlds[0];
-        let rows = world.rows();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], (world.id, Some(1)), "layer 1 keeps the world id");
-        for (row, layer) in rows {
-            let (found, found_layer) = config.world_row(row).expect("row");
-            assert_eq!(found.id, world.id);
-            assert_eq!(found_layer, layer);
-        }
-        assert!(config.world_row(Uuid::new_v4()).is_none());
-    }
-
-    #[test]
-    fn layer_row_settings_are_checked() {
-        refused(&with_world_lines("layer_rows = 33"), "world.layer_rows");
-        refused(&with_world_lines("layer_row_name = \" \""), "world.layer_row_name");
-        refused(
-            &with_world_lines("population_medium_percent = 80"),
-            "world.population_medium_percent",
-        );
-        refused(
-            &with_world_lines("population_medium_percent = 0"),
-            "world.population_medium_percent",
-        );
-        refused(&with_world_lines("layer_pick_seconds = 0"), "world.layer_pick_seconds");
-        refused(&with_world_lines("layer_rows = 1"), "world.layer_rows");
-        assert!(load(&with_world_lines("layer_rows = 32")).is_ok());
     }
 
     #[test]

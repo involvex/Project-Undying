@@ -35,8 +35,10 @@ use clap::ValueEnum;
 use data_encoding::HEXLOWER;
 use nw_content::character_points::{CharacterPoints, STRENGTH, territory_pool_crc};
 use nw_content::progression::{MasteryKind, Progression};
+use nw_content::shop::{ShopCatalog, ShopOffer};
 use nw_content::starter::StarterKits;
 use nw_formats::objectstream::lowercase_crc32;
+use nw_messages::WarSignupClientMsg;
 use nw_messages::buildables::GuildCrest;
 use nw_messages::client_input::REVIVE_PLAYER_KIND;
 use nw_messages::contracts::{
@@ -54,13 +56,11 @@ use nw_messages::social::players::{ONLINE_STATE_CHANGE_TYPE_INDEX, PlayerCall};
 use nw_messages::social::{SocialFacet, SocialPush};
 use nw_messages::war_signup::{SIDE_ATTACKER, SIDE_DEFENDER};
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{BodyCodec, WarSignupClientMsg};
 use nw_messages::{ClientFacetMsg, FacetHeader, InteractionRequest, MessageError, PointsClientMsg};
+use nw_protocol::gm_text::{SHEET_ATTRIBUTES, SHEET_LINE, SHEET_POINTS, SHEET_STORAGE};
 use nw_world::capitals::capital_id;
 use nw_world::records::Capital;
-use sim::shop::{ShopCatalog, ShopOffer};
-use sim::trading_post::{is_settlement_slice, settlement_storage, settlement_wire_id};
-use sim::world::{SHEET_ATTRIBUTES, SHEET_LINE, SHEET_POINTS, SHEET_STORAGE};
+use nw_world::settlements::{is_settlement_slice, settlement_storage, settlement_wire_id};
 
 use crate::activity::{
     Act, Activity, ActivityData, ActivityKind, BOT_FACTION, BotSight, ENEMY_FACTION, FILL_WAIT,
@@ -75,6 +75,7 @@ use crate::group_finder::GROUP_FINDER_BOTS;
 use crate::play::{CALL_COMPONENT, SALVAGE_FIRST, SALVAGE_ONE, SALVAGE_UNKNOWN};
 use crate::random_queue::RANDOM_QUEUE_BOTS;
 use crate::rep::Received;
+use crate::respawn::respawn_request;
 
 /// A check of `nw-testclient systems`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1230,8 +1231,7 @@ const NO_COMPANY: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 /// The board word of a bot in no company.
 const IN_NO_COMPANY: &str = "none";
 
-/// The step that asks for the bot's own company (5492, as the retail client does) and notes it
-/// under `key` from its own company state (3147; retail answered no 5492, 28 of 28): its id, or
+/// The step that asks for the bot's own company (5492) and notes it under `key`: its id, or
 /// [`IN_NO_COMPANY`] when `note_none` (else nothing for no company). A bot of an earlier run is
 /// still in the company it made or joined then (runs9 2026-11-30: each war and invasion check
 /// of the same accounts stopped at its new company, which a player in a company does not make),
@@ -1249,7 +1249,7 @@ fn own_company_step(board: &Arc<SystemsBoard>, key: &'static str, note_none: boo
         })],
         Proof::Check(
             Box::new(move |sight| {
-                let guild = sight.world.own_company()?;
+                let guild = company_answer(sight.messages)?;
                 if guild != NO_COMPANY {
                     board.post(key, HEXLOWER.encode(&guild));
                 } else if note_none {
@@ -1257,7 +1257,7 @@ fn own_company_step(board: &Arc<SystemsBoard>, key: &'static str, note_none: boo
                 }
                 Some(Ok(()))
             }),
-            "the own company's id (3147)".to_owned(),
+            "the own company's id (5429)".to_owned(),
         ),
         STEP_WAIT,
     )
@@ -1730,7 +1730,7 @@ fn war(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String> {
 
 fn invasion(seat: &GroupSeat, data: &SystemsData<'_>) -> Result<Vec<Step>, String> {
     let territory = INVASION_FIGHT_TERRITORY;
-    let claim = sim::world::claim_position(territory)
+    let claim = nw_messages::land_claim::claim_position(territory)
         .ok_or_else(|| format!("territory {territory} has no claim position"))?;
     let board = &data.board;
     let mut steps = if seat.number() <= DEFENDER_MEMBER {
@@ -1884,11 +1884,7 @@ pub(crate) fn respawn_if_dead() -> Act {
         if !sight.dead {
             return Some(Ok(Vec::new()));
         }
-        Some(
-            nw_messages::RequestRespawnMsg::default()
-                .encode()
-                .map(|body| vec![(nw_messages::REQUEST_RESPAWN_TYPE_INDEX, body)]),
-        )
+        Some(respawn_request(sight.own).map(|call| vec![call]))
     }))
 }
 

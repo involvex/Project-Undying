@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Saved launcher settings (M2 spec section 6): the saved servers (a name and an address), the
-//! selected server, theme and launch options. The launcher token of each server is kept in the
-//! OS credential store on Windows ([`crate::token_store`]), not in this file; elsewhere it stays
-//! in this file, readable only by the user. No password is ever saved.
+//! Saved launcher settings (M2 spec section 6): the saved servers (a name, an address and the
+//! launcher token of each), the selected server, theme and launch options. The same file and
+//! rules on Windows and Linux. The file is readable only by the user on Unix. On Windows the
+//! launcher tokens are not in the file: they are kept in the Windows Credential Manager
+//! ([`TokenVault`], `crate::credential_vault`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,16 +11,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::options::LaunchOptions;
-use crate::server::{BUILT_IN_SERVER, api_base_url};
-use crate::token_store;
+use crate::server::api_base_url;
 
-/// Folder under the user config folder. It is this launcher's own, so it never shares settings
-/// with the upstream launcher.
-pub const SETTINGS_DIR: &str = "undying-launcher";
-/// The server a new launcher already has saved and selected.
-pub const DEFAULT_SERVER: &str = BUILT_IN_SERVER;
-/// The name the default server is saved under.
-pub const DEFAULT_SERVER_NAME: &str = "Project Undying";
+/// Folder under the user config folder.
+pub const SETTINGS_DIR: &str = "cursed-mists-launcher";
+/// Older launcher folders read once, then settings are written to [`SETTINGS_DIR`].
+pub const LEGACY_SETTINGS_DIRS: [&str; 2] = ["undying-launcher", "blighted-launcher"];
 /// Settings file name.
 pub const SETTINGS_FILE: &str = "settings.json";
 /// File mode of the settings file on Unix: owner read and write only.
@@ -30,7 +27,7 @@ const OWNER_ONLY_MODE: u32 = 0o600;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
-    /// The dark theme (ember on a dark ground).
+    /// The website's dark violet theme.
     #[default]
     Night,
     /// A light theme of the same colours.
@@ -46,9 +43,7 @@ pub struct ServerProfile {
     /// The server address as typed.
     pub server: String,
     /// Launcher session token of this server, when logged in. A token belongs to one server
-    /// (review finding 5), so each saved server keeps its own. Read from older files, but on
-    /// Windows written only to the credential store.
-    #[cfg_attr(any(windows, test), serde(skip_serializing))]
+    /// (review finding 5), so each saved server keeps its own.
     pub launcher_token: Option<String>,
 }
 
@@ -72,6 +67,66 @@ pub struct Settings {
     /// The token of an older launcher's server; read, never written.
     #[serde(skip_serializing)]
     launcher_token: Option<String>,
+    /// Saved servers removed since the load: their token is deleted from the vault at the next
+    /// save.
+    #[serde(skip)]
+    forgotten: Vec<String>,
+}
+
+/// A store of launcher tokens outside the settings file, one per saved server. `Send` so the
+/// launcher session, which the shared state moves between threads, can hold one.
+pub trait TokenVault: Send {
+    /// The token saved for `server`, if any.
+    fn read(&self, server: &str) -> Result<Option<String>, String>;
+    /// Saves `token` for `server`, replacing an older one.
+    fn write(&self, server: &str, token: &str) -> Result<(), String>;
+    /// Deletes the token of `server`; deleting a missing token is not an error.
+    fn forget(&self, server: &str) -> Result<(), String>;
+}
+
+/// The vault key of a typed server address: its launcher API base URL, so two addresses of one
+/// server ([`same_server`]) share one token.
+fn vault_key(server: &str) -> String {
+    api_base_url(server).unwrap_or_else(|_| server.trim().to_owned())
+}
+
+/// The token vault of this system: the Windows Credential Manager on Windows; none elsewhere,
+/// where the tokens stay in the owner-only settings file. Boxed, so the session can hold it and
+/// its tests can put a vault in memory in its place.
+pub(crate) fn platform_vault() -> Option<Box<dyn TokenVault>> {
+    #[cfg(windows)]
+    {
+        Some(Box::new(crate::credential_vault::CredentialVault))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// A token vault in memory, as the Windows Credential Manager is to the launcher. The tests of
+/// the launcher and the session use it so they never touch the real credential store.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct MemoryVault(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+#[cfg(test)]
+impl TokenVault for MemoryVault {
+    fn read(&self, server: &str) -> Result<Option<String>, String> {
+        Ok(self.0.borrow().get(server).cloned())
+    }
+
+    fn write(&self, server: &str, token: &str) -> Result<(), String> {
+        self.0
+            .borrow_mut()
+            .insert(server.to_owned(), token.to_owned());
+        Ok(())
+    }
+
+    fn forget(&self, server: &str) -> Result<(), String> {
+        self.0.borrow_mut().remove(server);
+        Ok(())
+    }
 }
 
 /// Whether two typed addresses name the same server: the same launcher API base URL
@@ -81,11 +136,6 @@ pub fn same_server(one: &str, other: &str) -> bool {
         (Ok(one), Ok(other)) => one == other,
         _ => one.trim() == other.trim(),
     }
-}
-
-/// The credential store key of a server: its API base URL, so equal addresses share one login.
-fn token_key(server: &str) -> String {
-    api_base_url(server).unwrap_or_else(|_| server.trim().to_owned())
 }
 
 /// The settings file could not be read or written.
@@ -103,9 +153,14 @@ pub enum SettingsError {
         #[source]
         source: std::io::Error,
     },
-    /// The credential store refused to keep or forget a login.
-    #[error("cannot save the login in the Windows credential store: {0}")]
-    TokenStore(String),
+    /// The token vault refused a read, write or delete.
+    #[error("the token store failed for {server}: {message}")]
+    Vault {
+        /// The vault key of the server.
+        server: String,
+        /// The vault's error.
+        message: String,
+    },
     /// The file is not valid JSON settings.
     #[error("settings file {} is not valid: {source}", .path.display())]
     Parse {
@@ -146,11 +201,28 @@ fn config_dir(lookup: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     }
 }
 
-/// `<user config folder>/undying-launcher/settings.json`.
+/// `<user config folder>/cursed-mists-launcher/settings.json`. Copies an older
+/// `undying-launcher` or `blighted-launcher` folder once when the new one is missing.
 pub fn default_settings_path() -> Result<PathBuf, SettingsError> {
-    config_dir(|name| std::env::var(name).ok())
-        .map(|dir| dir.join(SETTINGS_DIR).join(SETTINGS_FILE))
-        .ok_or(SettingsError::NoConfigDir)
+    let root = config_dir(|name| std::env::var(name).ok()).ok_or(SettingsError::NoConfigDir)?;
+    let current = root.join(SETTINGS_DIR);
+    if !current.join(SETTINGS_FILE).is_file() {
+        for legacy in LEGACY_SETTINGS_DIRS {
+            let old = root.join(legacy);
+            if old.join(SETTINGS_FILE).is_file() || old.join("dev-server.txt").is_file() {
+                let _ = std::fs::create_dir_all(&current);
+                for name in [SETTINGS_FILE, "dev-server.txt"] {
+                    let from = old.join(name);
+                    let to = current.join(name);
+                    if from.is_file() && !to.exists() {
+                        let _ = std::fs::copy(&from, &to);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Ok(current.join(SETTINGS_FILE))
 }
 
 impl Settings {
@@ -216,12 +288,15 @@ impl Settings {
 
     /// Forgets the saved server `server` and its login; when it was selected, none is.
     pub fn remove(&mut self, server: &str) {
-        if token_store::OUTSIDE_SETTINGS_FILE {
-            // A login that stays behind is harmless; it is replaced at the next login.
-            let _ = token_store::save(&token_key(server), None);
-        }
-        self.profiles
-            .retain(|profile| !same_server(&profile.server, server));
+        let (removed, kept) = std::mem::take(&mut self.profiles)
+            .into_iter()
+            .partition(|profile| same_server(&profile.server, server));
+        self.profiles = kept;
+        self.forgotten.extend(
+            removed
+                .into_iter()
+                .map(|profile: ServerProfile| profile.server),
+        );
         if self
             .selected
             .as_deref()
@@ -247,27 +322,74 @@ impl Settings {
         self.selected.get_or_insert(server);
     }
 
-    /// The settings of a launcher that starts for the first time: the defaults, with
-    /// [`DEFAULT_SERVER`] saved and selected, so the player does not type it. Other servers can
-    /// still be added, and this one can be removed.
-    pub fn first_run() -> Self {
-        Self {
-            profiles: vec![ServerProfile {
-                name: DEFAULT_SERVER_NAME.to_owned(),
-                server: DEFAULT_SERVER.to_owned(),
-                launcher_token: None,
-            }],
-            selected: Some(DEFAULT_SERVER.to_owned()),
-            ..Self::default()
-        }
+    /// Reads the settings; a missing file gives the defaults. On Windows the tokens come from the
+    /// Windows Credential Manager.
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        Self::load_with(path, platform_vault().as_deref())
     }
 
-    /// Reads the settings; a missing file gives the first-run settings ([`Self::first_run`]).
-    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+    /// Reads the settings, with the tokens from `vault` when there is one. A token still in the
+    /// file (from an older launcher) is kept, and moves to the vault at the next save.
+    pub(crate) fn load_with(
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<Self, SettingsError> {
+        let mut settings = Self::read_file(path)?;
+        if let Some(vault) = vault {
+            for profile in &mut settings.profiles {
+                if profile.launcher_token.is_none() {
+                    let key = vault_key(&profile.server);
+                    profile.launcher_token =
+                        vault.read(&key).map_err(|message| SettingsError::Vault {
+                            server: key,
+                            message,
+                        })?;
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Writes the settings, creating the folder. On Unix only the owner can read the file. With a
+    /// `vault` (the Windows Credential Manager), every saved server's token is written to it (a
+    /// server with no token, or a removed one, has its token deleted) and the file holds no token.
+    pub(crate) fn save_with(
+        &self,
+        path: &Path,
+        vault: Option<&dyn TokenVault>,
+    ) -> Result<(), SettingsError> {
+        let Some(vault) = vault else {
+            return self.write_file(path);
+        };
+        let vault_error = |server: String| move |message| SettingsError::Vault { server, message };
+        for server in &self.forgotten {
+            if self
+                .profiles
+                .iter()
+                .any(|profile| same_server(&profile.server, server))
+            {
+                continue;
+            }
+            let key = vault_key(server);
+            vault.forget(&key).map_err(vault_error(key))?;
+        }
+        let mut without_tokens = self.clone();
+        for profile in &mut without_tokens.profiles {
+            let key = vault_key(&profile.server);
+            match profile.launcher_token.take() {
+                Some(token) => vault.write(&key, &token).map_err(vault_error(key))?,
+                None => vault.forget(&key).map_err(vault_error(key))?,
+            }
+        }
+        without_tokens.write_file(path)
+    }
+
+    /// Reads and parses the settings file; a missing file gives the defaults.
+    fn read_file(path: &Path) -> Result<Self, SettingsError> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::first_run());
+                return Ok(Self::default());
             }
             Err(source) => {
                 return Err(SettingsError::Io {
@@ -282,38 +404,15 @@ impl Settings {
                 source,
             })?;
         settings.adopt_older_server();
-        if token_store::OUTSIDE_SETTINGS_FILE {
-            let mut token_in_file = false;
-            for profile in &mut settings.profiles {
-                if profile.launcher_token.is_some() {
-                    token_in_file = true;
-                } else {
-                    profile.launcher_token = token_store::load(&token_key(&profile.server));
-                }
-            }
-            // An older launcher's file had tokens in it: move them to the credential store.
-            if token_in_file {
-                settings.save(path)?;
-            }
-        }
         Ok(settings)
     }
 
-    /// Writes the settings, creating the folder. On Unix only the owner can read the file.
-    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+    /// Writes the settings file, creating the folder. On Unix only the owner can read the file.
+    fn write_file(&self, path: &Path) -> Result<(), SettingsError> {
         let io_error = |source| SettingsError::Io {
             path: path.to_path_buf(),
             source,
         };
-        if token_store::OUTSIDE_SETTINGS_FILE {
-            for profile in &self.profiles {
-                token_store::save(
-                    &token_key(&profile.server),
-                    profile.launcher_token.as_deref(),
-                )
-                .map_err(SettingsError::TokenStore)?;
-            }
-        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io_error)?;
         }
@@ -430,53 +529,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_gives_the_first_run_settings() {
+    fn missing_file_gives_defaults() {
         let dir = tempfile::tempdir().expect("dir");
-        let loaded = Settings::load(&dir.path().join("none.json")).expect("load");
-        assert_eq!(loaded, Settings::first_run());
         assert_eq!(
-            loaded.profiles,
-            [profile("Project Undying", DEFAULT_SERVER, None)]
+            Settings::load(&dir.path().join("none.json")).expect("load"),
+            Settings::default()
         );
-        assert_eq!(
-            loaded.selected_profile().map(|saved| saved.server.as_str()),
-            Some(DEFAULT_SERVER),
-            "the default server is selected"
-        );
-        assert!(api_base_url(DEFAULT_SERVER).is_ok());
-    }
-
-    #[test]
-    fn an_existing_file_does_not_get_the_default_server_again() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join(SETTINGS_FILE);
-        let mut settings = Settings::first_run();
-        settings.remove(DEFAULT_SERVER);
-        settings.save(&path).expect("save");
-        let loaded = Settings::load(&path).expect("load");
-        assert!(loaded.profiles.is_empty());
-        assert_eq!(loaded.selected, None);
     }
 
     #[test]
     fn save_then_load_round_trips() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join(SETTINGS_DIR).join(SETTINGS_FILE);
-        sample().save(&path).expect("save");
+        sample().save_with(&path, None).expect("save");
         assert_eq!(Settings::load(&path).expect("load"), sample());
-    }
-
-    #[test]
-    fn the_token_is_not_in_the_settings_file() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join(SETTINGS_FILE);
-        sample().save(&path).expect("save");
-        let text = std::fs::read_to_string(&path).expect("read");
-        assert!(!text.contains("launcher_token"), "{text}");
-        assert_eq!(
-            token_store::load(&token_key("example.org")).as_deref(),
-            Some("token")
-        );
     }
 
     /// Mode of a file that others can read.
@@ -495,7 +561,7 @@ mod tests {
         std::fs::write(&path, "{}").expect("old file");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(WORLD_READABLE_MODE))
             .expect("open rights");
-        sample().save(&path).expect("save");
+        sample().save_with(&path, None).expect("save");
         let mode = std::fs::metadata(&path)
             .expect("metadata")
             .permissions()
@@ -527,18 +593,12 @@ mod tests {
             loaded.profiles[0].name, "Test world",
             "it takes the server's name"
         );
-        loaded.save(&path).expect("save");
+        loaded.save_with(&path, None).expect("save");
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
         for older in ["server", "launcher_token"] {
             assert!(written.get(older).is_none(), "{older} is not written again");
         }
-        assert!(
-            !std::fs::read_to_string(&path)
-                .expect("read")
-                .contains("token\""),
-            "the token moved to the credential store"
-        );
         assert_eq!(Settings::load(&path).expect("load"), loaded);
     }
 
@@ -550,6 +610,110 @@ mod tests {
         assert!(matches!(
             Settings::load(&path),
             Err(SettingsError::Parse { .. })
+        ));
+    }
+
+    /// A vault that refuses every call.
+    struct BrokenVault;
+
+    const BROKEN_VAULT_MESSAGE: &str = "the store is locked";
+
+    impl TokenVault for BrokenVault {
+        fn read(&self, _: &str) -> Result<Option<String>, String> {
+            Err(BROKEN_VAULT_MESSAGE.to_owned())
+        }
+
+        fn write(&self, _: &str, _: &str) -> Result<(), String> {
+            Err(BROKEN_VAULT_MESSAGE.to_owned())
+        }
+
+        fn forget(&self, _: &str) -> Result<(), String> {
+            Err(BROKEN_VAULT_MESSAGE.to_owned())
+        }
+    }
+
+    #[test]
+    fn with_a_vault_the_token_is_in_the_vault_and_not_in_the_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let vault = MemoryVault::default();
+        sample().save_with(&path, Some(&vault)).expect("save");
+        let text = std::fs::read_to_string(&path).expect("file");
+        assert!(
+            !text.contains("\"token\""),
+            "the file holds no token: {text}"
+        );
+        assert_eq!(
+            vault.read(&vault_key("example.org")).expect("read"),
+            Some("token".to_owned())
+        );
+        assert_eq!(
+            Settings::load_with(&path, Some(&vault)).expect("load"),
+            sample()
+        );
+    }
+
+    #[test]
+    fn with_a_vault_a_token_of_an_older_file_moves_to_the_vault() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        sample()
+            .write_file(&path)
+            .expect("older file with its token");
+        let vault = MemoryVault::default();
+        let loaded = Settings::load_with(&path, Some(&vault)).expect("load");
+        assert_eq!(loaded.token(), Some("token"), "the file's token is kept");
+        loaded.save_with(&path, Some(&vault)).expect("save");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .expect("file")
+                .contains("\"token\"")
+        );
+        assert_eq!(
+            vault.read(&vault_key("example.org")).expect("read"),
+            Some("token".to_owned())
+        );
+    }
+
+    #[test]
+    fn with_a_vault_log_out_and_remove_delete_the_token() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let vault = MemoryVault::default();
+        let mut settings = sample();
+        settings.save_with(&path, Some(&vault)).expect("save");
+        settings.set_token(None);
+        settings.save_with(&path, Some(&vault)).expect("log out");
+        assert_eq!(vault.read(&vault_key("example.org")).expect("read"), None);
+
+        settings.set_token(Some("again".to_owned()));
+        settings.save_with(&path, Some(&vault)).expect("log in");
+        settings.remove("example.org");
+        settings.save_with(&path, Some(&vault)).expect("remove");
+        assert_eq!(vault.read(&vault_key("example.org")).expect("read"), None);
+    }
+
+    #[test]
+    fn two_addresses_of_one_server_share_one_vault_token() {
+        assert_eq!(vault_key("Example.org"), vault_key("example.org:443"));
+    }
+
+    #[test]
+    fn a_vault_error_is_reported_with_the_server() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(SETTINGS_FILE);
+        assert!(matches!(
+            sample().save_with(&path, Some(&BrokenVault)),
+            Err(SettingsError::Vault { message, .. }) if message == BROKEN_VAULT_MESSAGE
+        ));
+        let mut without_token = sample();
+        without_token.set_token(None);
+        without_token
+            .write_file(&path)
+            .expect("file without a token");
+        assert!(matches!(
+            Settings::load_with(&path, Some(&BrokenVault)),
+            Err(SettingsError::Vault { .. })
         ));
     }
 }

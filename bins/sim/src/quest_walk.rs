@@ -29,7 +29,7 @@ const WALK_GATEWAY: &str = "quest-walk";
 /// The sim id of the walk's world.
 const WALK_SIM: &str = "quest-walk";
 /// The world time the walk starts at.
-const START_MS: u64 = 10_000;
+pub(crate) const START_MS: u64 = 10_000;
 /// The quests between two progress lines.
 const PROGRESS_EVERY: usize = 100;
 /// The log filter of the walk: the world's own lines stay quiet.
@@ -45,13 +45,14 @@ const WALK_LOG_FILTER: &str = "warn";
 pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Result<(), RunError> {
     let config = load_sim_config(config_path)?;
     let _log_flush = init_logging(WALK_LOG_FILTER)?;
-    let level = load_level(&config, &nw_content::layout::content_dir())?;
+    let content_dir = nw_content::layout::content_dir();
+    let level = load_level(&config, &content_dir)?;
     let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).map_err(RunError::WalkId)?;
     let guide = QuestGuide {
-        instance_spawns: instance_spawns(&config, &level)?,
+        instance_spawns: instance_spawns(&config, &level, &content_dir)?,
         ..level.content.quest_guide.clone()
     };
-    let mut world = walk_world(&config, &level)?;
+    let mut world = offline_world(&config, &level, false)?;
     let lower_only = only.map(str::to_lowercase);
     let quests: Vec<(String, String)> = level
         .content
@@ -87,13 +88,14 @@ pub fn walk(config_path: &Path, report_path: &Path, only: Option<&str>) -> Resul
 
 /// The vitals spawns of the level of each instance game mode of `level`'s content, by lowercase
 /// `GameModeID`: a kill step of a game mode is checked against them. A game mode whose level
-/// the content folder does not hold has no entry.
+/// content folder `content_dir` does not hold has no entry.
 fn instance_spawns(
     config: &SimConfig,
     level: &LoadedLevel,
+    content_dir: &Path,
 ) -> Result<HashMap<String, Vec<VitalsSpawn>>, RunError> {
     let build = load_client_build(&config.client_build_config).map_err(RunError::ClientBuild)?;
-    let layout = ContentLayout::open(nw_content::layout::content_dir(), &build)?;
+    let layout = ContentLayout::open(content_dir, &build)?;
     let mut by_folder: HashMap<&str, Vec<VitalsSpawn>> = HashMap::new();
     by_folder.insert(
         config.level.as_str(),
@@ -120,23 +122,35 @@ fn instance_spawns(
     Ok(spawns)
 }
 
-/// The walk's world of `level` under `config`: a sim of its own, with no database and no bus.
-fn walk_world(config: &SimConfig, level: &LoadedLevel) -> Result<SimWorld, RunError> {
-    let (settings, combat, spawn_ai) = world_parts(config, level)?;
-    let me = SimSlot {
+/// The slot of an offline world's sim ([`offline_world`]).
+pub(crate) fn offline_slot() -> Result<SimSlot, RunError> {
+    Ok(SimSlot {
         id: BusId::try_from(WALK_SIM.to_owned()).map_err(RunError::WalkId)?,
         generation: START_MS,
-    };
+    })
+}
+
+/// A world of `level` under `config` that runs offline: a sim of its own, with no database and
+/// no bus (the quest walk's). Its mobs walk by the walk map when `walk_map` is on.
+pub(crate) fn offline_world(
+    config: &SimConfig,
+    level: &LoadedLevel,
+    walk_map: bool,
+) -> Result<SimWorld, RunError> {
+    let (settings, combat, spawn_ai) = world_parts(config, level)?;
+    let me = offline_slot()?;
+    let ground = level.world_ground(walk_map);
     let mut world = SimWorld::new(
         settings,
         WorldIds::random(START_MS).map_err(RunError::WorldIds)?,
-        level.ground.clone(),
+        ground.ground,
         me,
         combat,
         Arc::clone(&level.content),
     );
     world.set_mob_ai(spawn_ai);
-    world.set_mob_ground(level.mob_ground.clone());
+    world.set_entity_states(ground.entity_states, ground.stated_ground);
+    world.set_mob_ground(ground.mob_ground, ground.mob_solids);
     world.set_design(&level.design);
     Ok(world)
 }
@@ -418,8 +432,8 @@ fn report(level: &str, walks: &[(String, QuestWalk)]) -> String {
     let _ = writeln!(
         text,
         "A test character took each quest, played its steps and turned it in. Talks, accepts, \
-         territory entries, topics, cinematics, screens, faction picks and turn-ins went through \
-         the client calls. Kills, gathers, crafts, catches and the like went in as the game \
+         topics, cinematics, screens, faction picks and turn-ins went through the client calls, \
+         and the server set its areas from its place. Kills, gathers, crafts, catches and the like went in as the game \
          event the server makes of them, after a check that the level has the mob, the item \
          source, the recipe or the place. The character is at the top level, and it was given \
          the achievements a quest requires.\n"
@@ -472,7 +486,17 @@ pub(crate) mod tests {
     /// the repository's content folder as a live sim loads it. `name` names the test's edge
     /// config folder.
     #[cfg(feature = "local-data")]
-    pub(crate) fn retail_world(name: &str) -> (LoadedLevel, SimWorld) {
+    pub(crate) fn retail_world(name: &str) -> (Arc<LoadedLevel>, SimWorld) {
+        let (_, level, world) = retail_config_and_world(name);
+        (level, world)
+    }
+
+    /// [`retail_world`] with the sim config it was loaded with. The level is read once per test
+    /// program and shared by its tests (every test loads it with the committed config): each
+    /// test read it for itself, and side by side they took all the memory of the host.
+    #[cfg(feature = "local-data")]
+    pub(crate) fn retail_config_and_world(name: &str) -> (SimConfig, Arc<LoadedLevel>, SimWorld) {
+        static LEVEL: std::sync::OnceLock<Arc<LoadedLevel>> = std::sync::OnceLock::new();
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut config = load_sim_config(&repo.join("config/sim.toml")).expect("config");
         config.client_build_config = repo.join(&config.client_build_config);
@@ -484,10 +508,196 @@ pub(crate) mod tests {
             &folder,
             &crate::gameplay::tests::AS_COMMITTED,
         );
-        let level =
-            load_level(&config, nw_content::layout::repo_layout().content_dir()).expect("level");
-        let world = walk_world(&config, &level).expect("world");
-        (level, world)
+        let level = Arc::clone(LEVEL.get_or_init(|| {
+            Arc::new(
+                load_level(&config, nw_content::layout::repo_layout().content_dir())
+                    .expect("level"),
+            )
+        }));
+        let world = offline_world(&config, &level, false).expect("world");
+        (config, level, world)
+    }
+
+    /// Every vitals spawn the open world runs, and every spawn an instance sim of each game
+    /// mode's level stands, has a look: the mob prefab table holds a prefab for every creature
+    /// slice of the paks (made from the slice when no capture showed it), a spawn on a capital's
+    /// slice, or on a slice that it places inside it, shows that slice, and an object without a
+    /// slice of its own does not stand, so a client sees each mob. Before 2026-12-20 these
+    /// levels had 223,282 spawns of 288 kinds without one, sent with an asset id no client can
+    /// find.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn every_spawn_kind_has_a_look() {
+        use std::collections::BTreeSet;
+
+        use crate::config::SimRole;
+        use crate::run::{
+            SpawnedWorld, level_sim_spawns, level_spawn_looks, world_with_encounters,
+        };
+
+        let (config, level, _) = retail_config_and_world("looks");
+        let (_, combat, _) = world_parts(&config, &level).expect("parts");
+        let looks = &level.content.mob_looks;
+        let mut without = looks.without_look(combat.spawns.iter(), &level.content.spawn_looks);
+        let build = load_client_build(&config.client_build_config).expect("client build");
+        let layout = ContentLayout::open(nw_content::layout::repo_layout().content_dir(), &build)
+            .expect("layout");
+        let folders: BTreeSet<&str> = level
+            .content
+            .instances
+            .modes()
+            .map(|mode| mode.map.folder.as_str())
+            .filter(|folder| *folder != config.level)
+            .collect();
+        for folder in folders {
+            let Ok(SpawnedWorld {
+                world_file,
+                random_encounters,
+                alias_spawners,
+            }) = world_with_encounters(&layout, folder)
+            else {
+                continue;
+            };
+            let spawn_looks = level_spawn_looks(
+                alias_spawners.as_ref(),
+                &world_file,
+                random_encounters.as_ref(),
+                looks,
+            );
+            let spawns = level_sim_spawns(
+                folder,
+                SimRole::Instance,
+                &world_file,
+                &spawn_looks,
+                &level.content,
+                &vec![None; world_file.vitals.len()],
+            )
+            .spawns;
+            for (vitals_id, (count, at)) in looks.without_look(spawns.iter(), &spawn_looks) {
+                without.entry(vitals_id).or_insert((0, at)).0 += count;
+            }
+        }
+        assert!(without.is_empty(), "kinds without a look: {without:?}");
+    }
+
+    /// The quests of the 2026-12-11 recheck whose walk faults came from the walk, walked on the
+    /// retail level as `quest-walk` walks them, each to its proven outcome (proof in
+    /// `local-data/scratch-work/quest-recheck/groupG`): a faction rank quest stops at the
+    /// handoff objective that has no row; a courier template no row gives is not offered; an
+    /// artifact quest passes its craft step by the craft of its recipe and its equip step by
+    /// the equip into its slot (its perk steps have faults of their own); the song sheet quest
+    /// passes its
+    /// achievement step by the sheet's salvage and stops at the bait no table of the data
+    /// has; the mount tour ends by the reward box's salvage; a kill at the Empyrean Forge
+    /// needs a run of its expedition; the altar puzzle ends by the altars' gathers.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_rechecked_quests_walk_to_their_proven_outcomes() {
+        const ARTIFACT_PREFIX: &str = "objective_artifact_";
+        const ARTIFACT_QUESTS: usize = 73;
+        const NO_HANDOFF: &str = "which has no objective row";
+        const NEEDS_RUN: &str = "needs a run of game mode DungeonGreatCleave01";
+        const NO_BAIT: &str = "no source of BaitMaudlinbugT1";
+        const ARTIFACT_CRAFT_STEP: &str = "Task_Craft_";
+        const ARTIFACT_EQUIP_STEP: &str = "Task_Equip_";
+        let wanted: [(&str, Outcome, Option<&str>); 13] = [
+            ("9804_C_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9804_M_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9809_C_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("9809_M_0001_RankUp", Outcome::Broken, Some(NO_HANDOFF)),
+            ("M_delivery", Outcome::NotOffered, None),
+            ("M_merchant_transport_item", Outcome::NotOffered, None),
+            ("CM_merchant_transport_item", Outcome::NotOffered, None),
+            ("13_Summer_02_Maudlinbugs", Outcome::Broken, Some(NO_BAIT)),
+            ("EF_Tour_0", Outcome::Completed, None),
+            ("FM_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("FM_C_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("FM_S_Raid_0314", Outcome::NotWalked, Some(NEEDS_RUN)),
+            ("99G_MSQ_SM_AttackMentally", Outcome::Completed, None),
+        ];
+        let (config, level, mut world) = retail_config_and_world("rechecked-quests");
+        let guide = QuestGuide {
+            instance_spawns: instance_spawns(
+                &config,
+                &level,
+                nw_content::layout::repo_layout().content_dir(),
+            )
+            .expect("instance spawns"),
+            ..level.content.quest_guide.clone()
+        };
+        let artifacts: Vec<String> = level
+            .content
+            .quests
+            .listing()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| id.to_lowercase().starts_with(ARTIFACT_PREFIX))
+            .collect();
+        assert_eq!(artifacts.len(), ARTIFACT_QUESTS);
+        let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).expect("id");
+        let mut now_ms = START_MS;
+        let mut wrong = Vec::new();
+        let mut number = 0;
+        for (quest, outcome, stop) in wanted {
+            number += 1;
+            let walked = world.walk_quest(&guide, &gateway, number, quest, &mut now_ms);
+            let stop_fits = stop.is_none_or(|stop| {
+                walked
+                    .stop
+                    .as_deref()
+                    .is_some_and(|said| said.contains(stop))
+            });
+            if walked.outcome != outcome || !stop_fits {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        for quest in artifacts {
+            number += 1;
+            let walked = world.walk_quest(&guide, &gateway, number, &quest, &mut now_ms);
+            println!(
+                "{}\t{:?}\t{}",
+                walked.quest,
+                walked.outcome,
+                walked.stop.as_deref().unwrap_or("")
+            );
+            let at_own_step = walked.stop.as_deref().is_some_and(|said| {
+                said.contains(ARTIFACT_CRAFT_STEP) || said.contains(ARTIFACT_EQUIP_STEP)
+            });
+            if at_own_step {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The Syndicate join chain, from the push quest at Aventus to the faction pick at Astrid,
+    /// walks to its end on the retail level, quest by quest in chain order (the tasks of
+    /// `javelindata_c98_objectivetasks`; no step is a fishing step). The wolf lure's own run
+    /// is in [`crate::world::quest_walk`]'s open world test.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_syndicate_join_chain_walks_to_its_end() {
+        const CHAIN: [&str; 6] = [
+            "Vector_Faction_PushQuest",
+            "FactionIntro_Syndicate_01",
+            "FactionIntro_Syndicate_02",
+            "FactionIntro_Syndicate_Vector",
+            "FactionIntro_Syndicate_03",
+            "FactionIntro_Syndicate_Recruitment",
+        ];
+        let (level, mut world) = retail_world("syndicate-chain");
+        let guide = level.content.quest_guide.clone();
+        let gateway = BusId::try_from(WALK_GATEWAY.to_owned()).expect("id");
+        let mut now_ms = START_MS;
+        let mut wrong = Vec::new();
+        for (number, quest) in (1..).zip(CHAIN) {
+            let walked = world.walk_quest(&guide, &gateway, number, quest, &mut now_ms);
+            println!("{walked:?}");
+            if walked.outcome != Outcome::Completed {
+                wrong.push(format!("{walked:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

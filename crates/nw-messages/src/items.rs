@@ -27,11 +27,25 @@ pub const SYNC_CONTAINER: u8 = 3;
 /// Sync reason of an item that moved mid-session: into a bag (retail potions) or out of a
 /// taken container (the beach bag's empty records).
 pub const SYNC_MOVED: u8 = 6;
-/// Sync reason of the empty record a removed worn item leaves in its visible slot (retail
-/// 2026-09-18: the tutorial sword taken after the ship's sinking).
-pub const SYNC_REMOVED: u8 = 5;
+/// Sync reason of an item taken off the paperdoll (the client's `ActionCausingSync` "Item
+/// Unequipped", `FUN_142d14b80`): the empty record a removed worn item leaves in its visible
+/// slot (retail 2026-09-18: the tutorial sword taken after the ship's sinking), and the bag
+/// record of a worn item an equip put back in the bag (retail newchar 2026-09-18 at
+/// 1792696532378, 1792696533713, 1792697155174, 1792697156523 and 1792697157673: 5 of 5, each
+/// in the bag slot the new item left, with its container slot).
+pub const SYNC_UNEQUIPPED: u8 = 5;
 /// Sync reason of an owned item at login (type 5437).
 pub const SYNC_OWNED: u8 = 17;
+/// Sync reason of a bag stack that a resource node's gather made or added to (retail
+/// `gathering_attempt_while_node_is_busy` 1781818123037 ms, `gathering_S-M-L_orichalcum_nodes`
+/// 1781486081725 and 1781486101924 ms: 113 entries in 9 of 9 sessions, and 93 of 93 stacks a
+/// gather added to). A loot container's gather gives [`SYNC_MOVED`] (5 of 5).
+pub const SYNC_GATHERED: u8 = 1;
+/// Sync reason of the empty record that goes before an item in a new bag slot past the end of
+/// the list ([`ItemRecord::NEW_SLOT`]).
+pub const SYNC_NEW_SLOT: u8 = 17;
+/// The quantity of [`ItemRecord::NEW_SLOT`].
+const NEW_SLOT_QUANTITY: u32 = 1;
 /// Sync reason of a bag stack that a craft used (retail `12-2_skinningknife`, 1790514751716 ms:
 /// the flint and the wood of the skinning knife; `12-3_boarfeast`: the meat of the rations).
 pub const SYNC_CRAFT_USED: u8 = 2;
@@ -43,6 +57,10 @@ pub const SYNC_CRAFTED: u8 = 3;
 /// added to (retail `FFA_ExitFFAAndCleanse` 246.447 s and `FFA_KillPlayerAndLoot` 237.905 s: 5
 /// of 5 stacks); the slot of a stack it took shows [`SYNC_CRAFT_USED`].
 pub const SYNC_CONVERTED: u8 = 40;
+/// Sync reason of an item in the bag of cursed items a free-for-all death dropped (retail
+/// `FFA_KillPlayerAndLoot` 183.924 s: 3 of 3 stacks; `FFA_KillNamedThenDie` 326.666 s and
+/// 629.012 s, `FFA_BallLightningDeath` 108.698 s: 1 of 1 each).
+pub const SYNC_FFA_DROPPED: u8 = 41;
 /// Sync reason of the bag stack a salvage took from, or of its emptied slot (retail
 /// `MSQ6-lv28` 888.480 s, `Playthrough_Part_03` 218.774 s, `20261008-145727-200` 699.612 s: 20 of
 /// 20 salvages).
@@ -142,6 +160,16 @@ impl ItemRecord {
         flags: 0,
         transmog: 0,
         transmog_dye: [0; DYE_BYTES],
+    };
+
+    /// The empty record retail sends for a new bag slot past the end of the list, before the
+    /// item of that slot: quantity 1, [`SYNC_NEW_SLOT`], in no container, no item (packed
+    /// `00013a1688b00000`; 49 of 49 such records in 9 retail sessions,
+    /// `gathering_attempt_while_node_is_busy` 1781818123037 ms the first).
+    pub const NEW_SLOT: Self = Self {
+        quantity: NEW_SLOT_QUANTITY,
+        sync_reason: SYNC_NEW_SLOT,
+        ..Self::EMPTY_SLOT
     };
 
     /// Reads one item.
@@ -368,7 +396,7 @@ mod tests {
         assert_eq!(encode(&chest())[..8], RETAIL_CHEST_PACKED);
         assert_eq!(encode(&ItemRecord::EMPTY_SLOT)[..8], RETAIL_EMPTY_PACKED);
         let removed = ItemRecord {
-            sync_reason: SYNC_REMOVED,
+            sync_reason: SYNC_UNEQUIPPED,
             ..ItemRecord::EMPTY_SLOT
         };
         assert_eq!(encode(&removed)[..8], RETAIL_REMOVED_PACKED);

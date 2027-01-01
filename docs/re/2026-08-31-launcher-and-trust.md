@@ -11,8 +11,8 @@ Related notes:
 - [2026-08-31 client endpoint configuration](2026-08-31-client-endpoint-configuration.md) (endpoint note)
 - [2026-08-29 client protocol: login, GridMate, and world entry](2026-08-29-client-protocol-login-gridmate.md), section 1.1 for channel fields, section 1.4 for the certificate, and the implications section (protocol note)
 - [2026-08-29 client install findings](2026-08-29-client-install-findings.md) (install note: build `22469132` only)
-- Master architecture spec, local file `2026-08-29-emulator-architecture-design.md` (not in git). Sections 3, 4.1, 4.2, 4.3, and 5.
-- `README.md` does not list listen addresses. It points at that local spec and at `config/client-build.toml`.
+- Master architecture spec of 2026-08-29 (not kept). Sections 3, 4.1, 4.2, 4.3, and 5.
+- `README.md` does not list listen addresses. It points at `config/client-build.toml`.
 
 ## Summary
 
@@ -153,7 +153,7 @@ Game server:
 - The private key is not in the client executable and is not in this repo.
 - Do not replace that trust anchor with a new CA. Do not patch the client. No launch argument selects a different game-server certificate.
 
-**Later finding.** The project now patches a copy of the client. `scripts/patch-client.py` writes a separate patched executable and keeps the official file. `docs/client-patch.md` gives the procedure.
+**Later finding.** The project now patches a copy of the client. `scripts/patch-client.py` writes a separate patched executable and keeps the official file. `docs/client-patch.md` gives the procedure. The patched copy checks no server certificate, so `rep-gateway` uses its own certificate (`rep-gateway generate-certificate`, `config/rep-gateway.toml`). The certificate rules in "What the server must present" and "Effect on the design" hold only for the unpatched client.
 
 ## Server config in this repo
 

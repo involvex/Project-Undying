@@ -1,7 +1,7 @@
 [package]
 name = "nw-design"
 version = "0.1.0"
-description = "Design files of the Blighted Emu team (content/): loading, checks, and the merge over the client data."
+description = "Design files of the Cursed Mists team (content/): loading, checks, and the merge over the client data."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

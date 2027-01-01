@@ -42,6 +42,31 @@ pub const LAND_CLAIM_MANAGER_COMPONENT: u64 = 2;
 pub const LAND_CLAIM_MANAGER_INTEREST: u64 = MUTATION_SCHEDULER_INTEREST;
 /// The territory id of each claim, by claim index (Observed: the same in all three ledgers).
 pub const CLAIM_KEYS: [u16; 13] = [10, 12, 6, 5, 17, 8, 2, 4, 13, 15, 16, 11, 14];
+/// The position of each claim, by claim index (Observed: the same in the three retail ledgers).
+pub const CLAIM_POSITIONS: [[f32; 3]; CLAIM_KEYS.len()] = [
+    [6851.21, 1330.6776, 62.924_44],
+    [6305.3696, 3352.3557, 53.653_294],
+    [8928.186, 3289.11, 70.321_95],
+    [10986.032, 2357.098, 46.180_897],
+    [4344.5234, 4873.731, 120.192_15],
+    [5902.4795, 5428.118, 57.516_47],
+    [8913.23, 5783.515, 168.272_63],
+    [8461.229, 4877.2725, 180.431_1],
+    [11017.301, 5906.705, 146.002_23],
+    [14046.733, 4820.699, 57.624_416],
+    [5805.467, 7387.4556, 71.078],
+    [13694.403, 6314.9653, 45.882_137],
+    [11507.5625, 8964.927, 418.562_65],
+];
+
+/// The claim position of territory `territory` (its key in [`CLAIM_KEYS`]); `None` for a key
+/// that is no claim. A bot that defends an invasion stands there.
+pub fn claim_position(territory: u16) -> Option<[f32; 3]> {
+    CLAIM_KEYS
+        .iter()
+        .position(|key| *key == territory)
+        .map(|index| CLAIM_POSITIONS[index])
+}
 
 /// Children of the state's only slot.
 const MANAGER_CHILDREN: u8 = 18;

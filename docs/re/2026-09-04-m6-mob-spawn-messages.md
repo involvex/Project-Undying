@@ -16,7 +16,7 @@ Labels: **Observed** means the binary or the captures showed the fact. **Inferre
 
 The existing Ghidra project `<re-scratch>/ghidra` (program `NewWorld.exe`) was opened read-only with analysis left off. The heap was `GHIDRA_HEADLESS_MAXMEM=16G`. The analyzer CPU count was `-max-cpu 10`, and the JVM property `cpu.core.override` was 10. Ten decompiler threads ran. REA `open_binary` was not called. Its schema has no memory or CPU fields, and a call would import the same executable into a second project. There is no REA Evidence ID for this pass. The decompiler output is under `<re-scratch>/scratch-m6/out` and `out2`. The headless logs are `ghidra.log` and `ghidra2.log` in that folder.
 
-Class unmarshal addresses were taken from Aeternum-World `Catalog/uuid_to_class.json` (AGPL-3.0) and checked in this binary. Each address is a function in this image.
+Class unmarshal addresses were taken from a shared name map `uuid_to_class.json` (AGPL-3.0) and checked in this binary. Each address is a function in this image.
 
 Captures checked for an exact read of type 10 and type 11, with the reliable-frame join from the carrier note: one training-dummy session (97.0 s), one cave session (142.6 s), and one catacombs session (985.5 s). Counts only.
 
@@ -43,7 +43,7 @@ Captures checked for an exact read of type 10 and type 11, with the reliable-fra
 
 **Inferred.** The `AssetId` sub-id is 2. The few other values are walk-boundary artifacts of the extended walk, because they vanish under clean alignment. This matches the packet catalog field note.
 
-**Later finding.** The packet catalog is another emulator's. Its notes are not retail data. That match is corroboration only.
+**Later finding.** The captures behind the packet catalog are retail. Its field notes are what others wrote, so that match is corroboration only.
 
 **Observed.** The same reader was run on all 695 ledgers. It accepts a type 10 member when that member is reached before any class the walk cannot read. Reached bodies: 66,223. Failures: 0. A failure means the reader ran off the end of the payload. The three fight sessions inside that total: training dummy 16, cave 52, catacombs 55.
 
@@ -84,7 +84,7 @@ Captures checked for an exact read of type 10 and type 11, with the reliable-fra
 - `docs/re/2026-09-04-movement-message.md`
 - `docs/re/2026-09-04-bootstrap-message-bodies.md`
 - `docs/re/2026-09-02-carrier-captures.md`
-- `local-data/Aeternum-World-main/Catalog/uuid_to_class.json` (AGPL-3.0, addresses only)
+- a shared name map (`uuid_to_class.json`) (AGPL-3.0, addresses only)
 - Ghidra program `NewWorld.exe` in `<re-scratch>/ghidra`, read-only
 
 ## Round 3

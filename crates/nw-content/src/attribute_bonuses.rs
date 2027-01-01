@@ -15,26 +15,15 @@
 //! rows), yield (`MULT_*`, 250), luck (`ROL_*`, Constitution 50 and the 350 rows), the fish size
 //! roll (Focus 25, 200, 250) and cast distance (Focus 50, [`crate::fishing`]).
 
-use std::collections::{HashMap, HashSet};
-
-use nw_formats::objectstream::lowercase_crc32;
+use std::collections::HashMap;
 
 use crate::Tables;
 use crate::character_points::ATTRIBUTE_NAMES;
 use crate::generated::AbilityData;
-use crate::passive_abilities::has_event;
-
-/// Undying (perks1): the `CDRImmediatelyOptions` of the held weapon's abilities.
-const ACTIVE_WEAPON: &str = "ActiveWeapon";
-/// Undying (perks1): the `CDRImmediatelyOptions` of the `CooldownId` ability.
-const ABILITY_SPECIFIC: &str = "AbilitySpecific";
+use crate::passive_abilities::names_an_event;
 
 /// Separates the abilities of an `EquipAbilities` cell.
 const ABILITY_SEPARATOR: char = ',';
-
-/// Undying (perks1): how many lasting cuts of one ability's cooldown the stats keep (build
-/// 25810808: 5 rows cut one ability lasting, a player holds a few).
-pub const ABILITY_CUT_SLOTS: usize = 4;
 
 /// What the held abilities add to the mana and the cooldowns, as shares of the base.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -43,198 +32,72 @@ pub struct AbilityStats {
     pub max_mana: f64,
     /// `ManaRate`.
     pub mana_rate: f64,
-    /// `CooldownTimer` (below 0: shorter cooldowns).
+    /// `CooldownTimer` of every cooldown (below 0: shorter cooldowns); a row with a
+    /// `CooldownID` is in [`AttributeBonuses::cooldown_cuts_of`] instead.
     pub cooldown: f64,
-    /// Undying (perks1): the lasting `CooldownTimer` of the rows with `CDRImmediatelyOptions`
-    /// `ActiveWeapon` and no event ([`lasting_cuts`]): a share of every cooldown of the held
-    /// weapon's abilities.
-    pub weapon_cooldown: f64,
-    /// Undying (perks1): `MaxHealth`, a share of the max health ([`max_health_share`]).
-    pub max_health: f64,
-    /// Undying (perks1): the lasting `CooldownTimer` of the rows with `AbilitySpecific` and no
-    /// event: (CRC-32 of the lowercase `CooldownId`, share); 0: an empty slot.
-    pub ability_cooldowns: [(u32, f64); ABILITY_CUT_SLOTS],
 }
 
 impl AbilityStats {
-    fn plus(self, other: Self) -> Self {
-        let mut ability_cooldowns = self.ability_cooldowns;
-        for (crc, share) in other.ability_cooldowns.into_iter().filter(|(crc, _)| *crc != 0) {
-            if let Some(slot) = ability_cooldowns
-                .iter_mut()
-                .find(|(own, _)| *own == crc || *own == 0)
-            {
-                *slot = (crc, slot.1 + share);
-            }
+    /// These stats of an ability held with potency `potency`.
+    fn times(self, potency: f64) -> Self {
+        Self {
+            max_mana: self.max_mana * potency,
+            mana_rate: self.mana_rate * potency,
+            cooldown: self.cooldown * potency,
         }
+    }
+
+    fn plus(self, other: Self) -> Self {
         Self {
             max_mana: self.max_mana + other.max_mana,
             mana_rate: self.mana_rate + other.mana_rate,
             cooldown: self.cooldown + other.cooldown,
-            weapon_cooldown: self.weapon_cooldown + other.weapon_cooldown,
-            max_health: self.max_health + other.max_health,
-            ability_cooldowns,
         }
-    }
-
-    /// Undying (perks1): these stats times `scale`.
-    fn scaled(self, scale: f64) -> Self {
-        Self {
-            max_mana: self.max_mana * scale,
-            mana_rate: self.mana_rate * scale,
-            cooldown: self.cooldown * scale,
-            weapon_cooldown: self.weapon_cooldown * scale,
-            max_health: self.max_health * scale,
-            ability_cooldowns: self
-                .ability_cooldowns
-                .map(|(crc, share)| (crc, share * scale)),
-        }
-    }
-
-    /// Undying (perks1): the share these stats add to the cooldown of ability `id` (any case),
-    /// one of the held weapon's (`weapon`) or not: every cooldown's, the weapon's and the
-    /// ability's own.
-    pub fn cooldown_share(&self, id: &str, weapon: bool) -> f64 {
-        let crc = lowercase_crc32(id);
-        let own: f64 = self
-            .ability_cooldowns
-            .iter()
-            .filter(|(slot, _)| *slot != 0 && *slot == crc)
-            .map(|(_, share)| share)
-            .sum();
-        self.cooldown + if weapon { self.weapon_cooldown } else { 0.0 } + own
     }
 }
 
-/// The lasting cooldown shares of a row: its `CooldownTimer` a share of every cooldown it
-/// starts when it has no `CDRImmediatelyOptions`; none for a row with the option and an event,
-/// whose timer cuts running cooldowns once at its event ([`crate::passive_abilities`]). Build
-/// 25810808: 131 rows with a timer have the option (the flail's `Upgrade_Flail_Slam_Upgrade1`,
-/// `AbilitySpecific` for its Slam on a hit; `Foc_Bonus_350_1`, `All` when a heart rune is
-/// used); `Foc_Bonus_25_1` (-0.03) has none. Ours added the 131 to every cooldown: the server's
-/// flail and life staff cooldowns ended before the client's, and the client played no animation
-/// for a press the server took (live 2026-11-14).
-///
-/// Undying (perks1): whether `row` holds all the time it is held: no event, and none of the
-/// conditions that gate it to a moment (after a dodge: `CDROnDodgePerk1-3`,
-/// `Global_Common_CDRonDodge`; a hit on a debuffed target: `Passive_Bow_Skirmish_DebuffDur`).
-fn lasting(row: &AbilityData) -> bool {
-    let filled = |cell: &Option<String>| cell.as_deref().is_some_and(|cell| !cell.trim().is_empty());
-    !has_event(row)
-        && ![
-            &row.after_action,
-            &row.after_sequence,
-            &row.in_action,
-            &row.in_sequence,
-            &row.target_status_effect,
-            &row.target_status_effect_category,
-        ]
-        .into_iter()
-        .any(filled)
-        && row.require_reaction != Some(true)
-        && row.track_hit_count != Some(true)
-}
-
-/// Undying (perks1): 18 rows have the option and no event, so no event cuts with them: the
-/// perks Refreshing (`Global_Common_CDR`, `ActiveWeapon` -0.02: "Reduce max cooldowns by 2%"),
-/// Refreshment II, Deadly Frost (`AbilitySpecific` `IceMagic_IceShower` -0.03). Read as a lasting
-/// share of the held weapon's cooldowns, or of the named one (Inferred from the texts). Before,
-/// they did nothing.
-fn lasting_cuts(row: &AbilityData) -> (f64, f64, [(u32, f64); ABILITY_CUT_SLOTS]) {
-    let mut cuts = [(0, 0.0); ABILITY_CUT_SLOTS];
-    let Some(timer) = row.cooldown_timer.filter(|timer| *timer != 0.0) else {
-        return (0.0, 0.0, cuts);
-    };
-    let options = row
+/// The share that a held ability's `CooldownTimer` adds to the cooldowns it starts: none for a
+/// row with `CDRImmediatelyOptions` and an event, whose timer cuts running cooldowns once at it
+/// ([`crate::passive_abilities`]). A row with the option and no event stands while held: the gear
+/// perk `Global_Common_CDR` among them (**Observed**: the client's `FUN_1467f4b70` adds up every
+/// held row but the consumable ones; live 2026-12-27, three such perks at gear score 725 made the
+/// client's Shockwave 17.8 s where ours sent 19.4 s). Build 25810808: the flail's
+/// `Upgrade_Flail_Slam_Upgrade1` cuts its Slam on a hit; `Foc_Bonus_350_1` cuts all when a
+/// heart rune is used. Ours once added those event rows to every cooldown: the server's flail
+/// and life staff cooldowns ended before the client's, and the client played no animation for a
+/// press the server took (live 2026-11-14). None either for a row `of_consumables`
+/// (`OnUsedConsumable`): the client leaves it out of an ability's whole time. Build 25810808:
+/// 7 rows, the potion perks of the earrings. Ours added them to every weapon cooldown, and the
+/// client's icon shows no number for more than its whole time
+/// (`GlobalPerk_Artifact_Set1_Earring1_2`: 0.25 more).
+fn lasting_cooldown(row: &AbilityData) -> f64 {
+    let once = row
         .cdr_immediately_options
         .as_deref()
-        .map(str::trim)
-        .filter(|options| !options.is_empty());
-    match options {
-        None => (timer, 0.0, cuts),
-        Some(_) if !lasting(row) => (0.0, 0.0, cuts),
-        Some(ACTIVE_WEAPON) => (0.0, timer, cuts),
-        Some(ABILITY_SPECIFIC) => {
-            if let Some(id) = row
-                .cooldown_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
-                cuts[0] = (lowercase_crc32(id), timer);
-            }
-            (0.0, 0.0, cuts)
-        }
-        Some(_) => (0.0, 0.0, cuts),
-    }
-}
-
-/// Undying (perks1): the share of the max health `row`'s `MaxHealth` adds while it is held: the
-/// perks (Health, `Global_Amulet_HP` 0.03: "Increase max health by 3% of the base value"; the
-/// stat swap, the artifacts). None for an attribute threshold ability (`threshold_ids`,
-/// lowercase): Observed (`general-other-01`, level 64, Constitution 200, which holds
-/// `Con_Bonus_100_1`'s 0.03) a max of exactly 856 + 7168 + 6419 = 14443, so the Constitution
-/// table holds it. Inferred: the share is of the whole max; the artifact's `EquipLoadCategory`
-/// is not checked.
-fn max_health_share(row: &AbilityData, threshold_ids: &HashSet<String>) -> f64 {
-    if !lasting(row) || threshold_ids.contains(&row.ability_id.to_lowercase()) {
+        .is_some_and(|options| !options.trim().is_empty())
+        && names_an_event(row);
+    if once || row.on_used_consumable.unwrap_or_default() {
         return 0.0;
     }
-    row.max_health.unwrap_or_default()
+    row.cooldown_timer.unwrap_or_default()
 }
 
-/// Undying (perks1): the lasting shares held abilities add to status effect durations: the rows
-/// without an event that fill `StatusEffectDurationReduction` with `StatusEffectDurationCats`
-/// (the effects put on the holder: Freedom, "Reduce the base duration of Slow, Stun, and Root
-/// by 3%", `CC` -0.03; Prolonged Favor, `Buff` 0.0786) or `TargetStatusEffectDurationMult`
-/// with `TargetStatusEffectDurationCats` / `TargetStatusEffectDurationList` (the effects it puts
-/// on others). Read from the rows and texts; before, they did nothing.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DurationMods {
-    /// (lowercase category, share) of the effects put on the holder.
-    pub incoming: Vec<(String, f64)>,
-    /// (lowercase category or `StatusID`, share) of the effects the holder puts on others.
-    pub outgoing: Vec<(String, f64)>,
+/// The `CooldownID` of `row`: the one ability its cooldown share is for.
+fn cooldown_of(row: &AbilityData) -> Option<&str> {
+    row.cooldown_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
 }
 
-impl DurationMods {
-    /// The lasting duration shares of `row`; `None` for a row with an event or without them.
-    fn of_row(row: &AbilityData) -> Option<Self> {
-        if !lasting(row) {
-            return None;
-        }
-        let names = |cells: &[&Option<String>]| -> Vec<String> {
-            cells
-                .iter()
-                .filter_map(|cell| cell.as_deref())
-                .flat_map(|cell| cell.split(ABILITY_SEPARATOR))
-                .map(|name| name.trim().to_lowercase())
-                .filter(|name| !name.is_empty())
-                .collect()
-        };
-        let share_of = |share: Option<f64>, names: Vec<String>| -> Vec<(String, f64)> {
-            share
-                .filter(|share| *share != 0.0)
-                .map_or_else(Vec::new, |share| {
-                    names.into_iter().map(|name| (name, share)).collect()
-                })
-        };
-        let mods = Self {
-            incoming: share_of(
-                row.status_effect_duration_reduction
-                    .or(row.status_effect_duration_mult),
-                names(&[&row.status_effect_duration_cats]),
-            ),
-            outgoing: share_of(
-                row.target_status_effect_duration_mult,
-                names(&[
-                    &row.target_status_effect_duration_cats,
-                    &row.target_status_effect_duration_list,
-                ]),
-            ),
-        };
-        (mods != Self::default()).then_some(mods)
+/// How many held copies of the ability of `row` count (`IsStackableAbility`, `IsStackableMax`).
+fn copies_of(row: &AbilityData) -> usize {
+    if row.is_stackable_ability != Some(true) {
+        return 1;
     }
+    row.is_stackable_max
+        .and_then(|max| usize::try_from(max).ok())
+        .unwrap_or(usize::MAX)
 }
 
 /// The threshold abilities of every attribute and their stats.
@@ -247,18 +110,22 @@ pub struct AttributeBonuses {
     /// The `OnEquipStatusEffect` of the threshold abilities that have one, by lowercase
     /// `AbilityID`.
     equip_effects: HashMap<String, String>,
-    /// Undying (perks1): the copies of each ability with stats that count, by lowercase
-    /// `AbilityID` (`IsStackableMax` of a stackable row, else 1); an ability not here counts
-    /// every copy.
-    stack_max: HashMap<String, u32>,
-    /// Undying (perks1): the lasting duration shares of the abilities that have them, by
-    /// lowercase `AbilityID`.
-    durations: HashMap<String, DurationMods>,
+    /// The `NumFreeCooldownsPerUse` of the abilities that have some, with the `CooldownID` they
+    /// give them to, by lowercase `AbilityID`. Build 25810808: `Ability_Musket_ShootersStance`
+    /// 2 and `Upgrade_Musket_Shooters_ShootMore` 2 (`Ability_Musket_ShootersStance`),
+    /// `Upgrade_Musket_DoubleTrap` 1 (`Ability_Musket_Traps`); no other row.
+    free_cooldowns: HashMap<String, (String, u32)>,
+    /// The `CooldownTimer` of the rows that name a `CooldownID`, with it, by lowercase
+    /// `AbilityID`.
+    cooldown_cuts: HashMap<String, (String, f64)>,
+    /// How many held copies of an ability with stats count, by lowercase `AbilityID`; an ability
+    /// without an entry counts every copy.
+    copies: HashMap<String, usize>,
 }
 
 impl AttributeBonuses {
     /// The bonuses of `tables`: the `EquipAbilities` of each attribute table's rows, and the
-    /// `MaxMana`, `ManaRate` and lasting `CooldownTimer` ([`lasting_cuts`]) of every
+    /// `MaxMana`, `ManaRate` and lasting `CooldownTimer` ([`lasting_cooldown`]) of every
     /// `AbilityData` row.
     pub fn from_tables(tables: &Tables) -> Self {
         let thresholds = tables.attribute_definition.iter().flat_map(|table| {
@@ -274,29 +141,17 @@ impl AttributeBonuses {
                 ))
             })
         });
-        let threshold_ids: HashSet<String> = tables
-            .attribute_definition
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter_map(|row| row.equip_abilities.as_deref())
-            .flat_map(|cell| cell.split(ABILITY_SEPARATOR))
-            .map(|id| id.trim().to_lowercase())
-            .collect();
         let stats = tables
             .ability_data
             .iter()
             .flat_map(|table| &table.rows)
             .map(|row| {
-                let (cooldown, weapon_cooldown, ability_cooldowns) = lasting_cuts(row);
                 (
                     row.ability_id.clone(),
                     AbilityStats {
                         max_mana: row.max_mana.unwrap_or_default(),
                         mana_rate: row.mana_rate.unwrap_or_default(),
-                        cooldown,
-                        weapon_cooldown,
-                        ability_cooldowns,
-                        max_health: max_health_share(row, &threshold_ids),
+                        cooldown: cooldown_of(row).map_or_else(|| lasting_cooldown(row), |_| 0.0),
                     },
                 )
             })
@@ -309,31 +164,105 @@ impl AttributeBonuses {
                 let effect = row.on_equip_status_effect.as_deref()?.trim();
                 (!effect.is_empty()).then(|| (row.ability_id.clone(), effect.to_owned()))
             });
-        let stack_max = tables
+        let free_cooldowns = tables
             .ability_data
             .iter()
             .flat_map(|table| &table.rows)
-            .map(|row| {
-                let max = if row.is_stackable_ability == Some(true) {
-                    row.is_stackable_max
-                        .and_then(|max| u32::try_from(max).ok())
-                        .unwrap_or(1)
-                        .max(1)
-                } else {
-                    1
-                };
-                (row.ability_id.to_lowercase(), max)
+            .filter_map(|row| {
+                let count = u32::try_from(row.num_free_cooldowns_per_use?).ok()?;
+                let cooldown = row.cooldown_id.as_deref()?.trim();
+                (count > 0 && !cooldown.is_empty())
+                    .then(|| (row.ability_id.clone(), (cooldown.to_owned(), count)))
+            });
+        let rows = || tables.ability_data.iter().flat_map(|table| &table.rows);
+        let cooldown_cuts = rows().filter_map(|row| {
+            let share = lasting_cooldown(row);
+            let id = cooldown_of(row).filter(|_| share != 0.0)?;
+            Some((row.ability_id.clone(), (id.to_owned(), share)))
+        });
+        let copies = rows().map(|row| (row.ability_id.clone(), copies_of(row)));
+        Self::build(thresholds, stats)
+            .with_equip_effects(equip_effects)
+            .with_free_cooldowns(free_cooldowns)
+            .with_cooldown_cuts(cooldown_cuts)
+            .with_copies(copies)
+    }
+
+    /// These bonuses with the cooldown shares `cuts` (ability id, its `CooldownID` and share).
+    #[must_use]
+    pub fn with_cooldown_cuts(
+        mut self,
+        cuts: impl IntoIterator<Item = (String, (String, f64))>,
+    ) -> Self {
+        self.cooldown_cuts = cuts
+            .into_iter()
+            .map(|(ability, cut)| (ability.to_lowercase(), cut))
+            .collect();
+        self
+    }
+
+    /// These bonuses with the counted copies `copies` (ability id, count).
+    #[must_use]
+    pub fn with_copies(mut self, copies: impl IntoIterator<Item = (String, usize)>) -> Self {
+        self.copies = copies
+            .into_iter()
+            .map(|(ability, count)| (ability.to_lowercase(), count))
+            .collect();
+        self
+    }
+
+    /// Those of `abilities` (any case, each with its potency) that count, in lowercase: no more
+    /// copies of one than its row allows.
+    fn counted<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> impl Iterator<Item = (String, f64)> {
+        let mut held: HashMap<String, usize> = HashMap::new();
+        abilities
+            .into_iter()
+            .map(|(ability, potency)| (ability.to_lowercase(), potency))
+            .filter(move |(ability, _)| {
+                let count = held.entry(ability.clone()).or_default();
+                *count += 1;
+                self.copies.get(ability).is_none_or(|most| *count <= *most)
             })
+    }
+
+    /// Each cooldown id that one of `abilities` (any case, with its potency) cuts, with the
+    /// share.
+    pub fn cooldown_cuts_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = (&'a str, f64)>,
+    ) -> impl Iterator<Item = (&str, f64)> {
+        self.counted(abilities).filter_map(|(ability, potency)| {
+            let (id, share) = self.cooldown_cuts.get(&ability)?;
+            Some((id.as_str(), share * potency))
+        })
+    }
+
+    /// These bonuses with the free cooldowns `free` (ability id, its `CooldownID` and
+    /// `NumFreeCooldownsPerUse`).
+    #[must_use]
+    pub fn with_free_cooldowns(
+        mut self,
+        free: impl IntoIterator<Item = (String, (String, u32))>,
+    ) -> Self {
+        self.free_cooldowns = free
+            .into_iter()
+            .map(|(ability, free)| (ability.to_lowercase(), free))
             .collect();
-        let mut bonuses = Self::build(thresholds, stats).with_equip_effects(equip_effects);
-        bonuses.stack_max = stack_max;
-        bonuses.durations = tables
-            .ability_data
-            .iter()
-            .flat_map(|table| &table.rows)
-            .filter_map(|row| Some((row.ability_id.to_lowercase(), DurationMods::of_row(row)?)))
-            .collect();
-        bonuses
+        self
+    }
+
+    /// Each cooldown id that one of `abilities` (any case) gives free uses of, with their count.
+    pub fn free_cooldowns_of<'a>(
+        &self,
+        abilities: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = (&str, u32)> {
+        abilities
+            .into_iter()
+            .filter_map(|ability| self.free_cooldowns.get(&ability.to_lowercase()))
+            .map(|(id, count)| (id.as_str(), *count))
     }
 
     /// These bonuses with the `OnEquipStatusEffect` of their threshold abilities among
@@ -380,8 +309,9 @@ impl AttributeBonuses {
                 .map(|(id, stats)| (id.to_lowercase(), stats))
                 .collect(),
             equip_effects: HashMap::new(),
-            stack_max: HashMap::new(),
-            durations: HashMap::new(),
+            free_cooldowns: HashMap::new(),
+            cooldown_cuts: HashMap::new(),
+            copies: HashMap::new(),
         }
     }
 
@@ -405,92 +335,15 @@ impl AttributeBonuses {
             .map(String::as_str)
     }
 
-    /// The summed stats of `abilities` (any case; one without stats adds nothing).
-    pub fn stats_of<'a>(&self, abilities: impl IntoIterator<Item = &'a str>) -> AbilityStats {
-        self.stats_of_scaled(abilities.into_iter().map(|ability| (ability, 1.0)))
-    }
-
-    /// Undying (perks1): the summed stats of `abilities` (id in any case, the multiple of its
-    /// numbers: a perk's gear score potency), each ability counting at most its stack max of
-    /// copies (the strongest first). Before, every copy counted unscaled.
-    pub fn stats_of_scaled<'a>(
+    /// The summed stats of `abilities` (any case, each with the potency it is held with; one
+    /// without stats adds nothing).
+    pub fn stats_of<'a>(
         &self,
         abilities: impl IntoIterator<Item = (&'a str, f64)>,
     ) -> AbilityStats {
-        self.counted(abilities, |id| self.stats.contains_key(id))
-            .into_iter()
-            .fold(AbilityStats::default(), |sum, (id, scale)| {
-                sum.plus(self.stats[&id].scaled(scale))
-            })
-    }
-
-    /// Undying (perks1): the lasting duration shares of `abilities` (id in any case, the
-    /// multiple of its numbers), each counting at most its stack max of copies.
-    pub fn durations_of_scaled<'a>(
-        &self,
-        abilities: impl IntoIterator<Item = (&'a str, f64)>,
-    ) -> DurationMods {
-        let mut mods = DurationMods::default();
-        for (id, scale) in self.counted(abilities, |id| self.durations.contains_key(id)) {
-            let own = &self.durations[&id];
-            let scaled = |entries: &[(String, f64)]| {
-                entries
-                    .iter()
-                    .map(|(name, share)| (name.clone(), share * scale))
-                    .collect::<Vec<_>>()
-            };
-            mods.incoming.extend(scaled(&own.incoming));
-            mods.outgoing.extend(scaled(&own.outgoing));
-        }
-        mods
-    }
-
-    /// Undying (perks1): the copies of `abilities` (id, scale) that `kept` keeps (lowercase id),
-    /// at most each one's stack max of them, the strongest first.
-    fn counted<'a>(
-        &self,
-        abilities: impl IntoIterator<Item = (&'a str, f64)>,
-        kept: impl Fn(&str) -> bool,
-    ) -> Vec<(String, f64)> {
-        let mut copies: HashMap<String, Vec<f64>> = HashMap::new();
-        for (ability, scale) in abilities {
-            let id = ability.to_lowercase();
-            if kept(&id) {
-                copies.entry(id).or_default().push(scale);
-            }
-        }
-        let mut counted = Vec::new();
-        for (id, mut scales) in copies {
-            let max = self.stack_max.get(&id).map_or(scales.len(), |max| {
-                usize::try_from(*max).unwrap_or(usize::MAX)
-            });
-            scales.sort_by(|a, b| b.total_cmp(a));
-            counted.extend(scales.into_iter().take(max).map(|scale| (id.clone(), scale)));
-        }
-        counted
-    }
-
-    /// Undying (perks1), tests: these bonuses with the lasting duration shares of `rows`.
-    #[must_use]
-    pub fn with_duration_rows<'a>(
-        mut self,
-        rows: impl IntoIterator<Item = &'a AbilityData>,
-    ) -> Self {
-        self.durations = rows
-            .into_iter()
-            .filter_map(|row| Some((row.ability_id.to_lowercase(), DurationMods::of_row(row)?)))
-            .collect();
-        self
-    }
-
-    /// Undying (perks1), tests: these bonuses with the stack max `stack_max` (id, copies).
-    #[must_use]
-    pub fn with_stack_max(mut self, stack_max: impl IntoIterator<Item = (String, u32)>) -> Self {
-        self.stack_max = stack_max
-            .into_iter()
-            .map(|(id, max)| (id.to_lowercase(), max))
-            .collect();
-        self
+        self.counted(abilities)
+            .filter_map(|(ability, potency)| Some(self.stats.get(&ability)?.times(potency)))
+            .fold(AbilityStats::default(), AbilityStats::plus)
     }
 }
 
@@ -500,6 +353,7 @@ mod tests {
 
     const FOCUS: u32 = 1;
     const STRENGTH: u32 = 2;
+    const PLAIN: f64 = 1.0;
 
     /// The Focus rows 25 and 100 and their abilities (build 25810808).
     fn bonuses() -> AttributeBonuses {
@@ -530,6 +384,58 @@ mod tests {
     }
 
     #[test]
+    fn a_cooldown_share_counts_no_more_copies_than_its_row_allows() {
+        const PERK: &str = "Global_Common_CDR";
+        const SCOPED: &str = "Perk_Of_One_Ability";
+        const MOST: usize = 3;
+        const SHARE: f64 = -0.02;
+        let bonuses = AttributeBonuses::build(
+            [],
+            [(
+                PERK.to_owned(),
+                AbilityStats {
+                    cooldown: SHARE,
+                    ..AbilityStats::default()
+                },
+            )],
+        )
+        .with_cooldown_cuts([(SCOPED.to_owned(), ("Ability_One".to_owned(), SHARE))])
+        .with_copies([(PERK.to_owned(), MOST), (SCOPED.to_owned(), 1)]);
+        let held = bonuses.stats_of([(PERK, PLAIN); MOST + 1]);
+        assert!((held.cooldown - SHARE * MOST as f64).abs() < 1e-9);
+        let cuts: Vec<_> = bonuses
+            .cooldown_cuts_of([(SCOPED, 1.5), (SCOPED, 1.5)])
+            .collect();
+        assert_eq!(cuts, [("Ability_One", SHARE * 1.5)]);
+    }
+
+    /// Build 25810808: Shooter's Stance gives 2 free cooldowns and Shoot More 2 more; Double
+    /// Trap gives the trap's 1. An ability that is not held gives none.
+    #[test]
+    fn the_held_abilities_add_up_their_free_cooldowns_of_one_cooldown() {
+        const STANCE: &str = "Ability_Musket_ShootersStance";
+        const SHOOT_MORE: &str = "Upgrade_Musket_Shooters_ShootMore";
+        const TRAPS: &str = "Ability_Musket_Traps";
+        const DOUBLE_TRAP: &str = "Upgrade_Musket_DoubleTrap";
+        let bonuses = AttributeBonuses::default().with_free_cooldowns([
+            (STANCE.to_owned(), (STANCE.to_owned(), 2)),
+            (SHOOT_MORE.to_owned(), (STANCE.to_owned(), 2)),
+            (DOUBLE_TRAP.to_owned(), (TRAPS.to_owned(), 1)),
+        ]);
+        let free = |abilities: &[&'static str], cooldown: &str| -> u32 {
+            bonuses
+                .free_cooldowns_of(abilities.iter().copied())
+                .filter(|(id, _)| *id == cooldown)
+                .map(|(_, count)| count)
+                .sum()
+        };
+        assert_eq!(free(&[STANCE], STANCE), 2);
+        assert_eq!(free(&[STANCE, SHOOT_MORE], STANCE), 4);
+        assert_eq!(free(&[STANCE, DOUBLE_TRAP], TRAPS), 1);
+        assert_eq!(free(&[STANCE, SHOOT_MORE], TRAPS), 0);
+    }
+
+    #[test]
     fn an_attribute_value_holds_the_abilities_of_its_rows_and_their_stats_add_up() {
         let bonuses = bonuses();
         let focus = |value: u32| move |attribute: u32| if attribute == FOCUS { value } else { 5 };
@@ -543,154 +449,45 @@ mod tests {
                 "Foc_Bonus_100_2"
             ]
         );
-        let stats = bonuses.stats_of(bonuses.abilities(focus(250)));
+        let held = bonuses.abilities(focus(250));
+        let stats = bonuses.stats_of(held.iter().map(|ability| (*ability, PLAIN)));
         assert!((stats.max_mana - 0.1).abs() < 1e-9);
         assert!((stats.mana_rate - 0.2).abs() < 1e-9);
         assert!((stats.cooldown + 0.03).abs() < 1e-9);
         assert_eq!(
-            bonuses.stats_of(["foc_bonus_25_2"]),
+            bonuses.stats_of([("foc_bonus_25_2", PLAIN)]),
             AbilityStats::default()
         );
+        let perk = bonuses.stats_of([("Foc_Bonus_100_1", 2.5)]);
+        assert!((perk.max_mana - 0.25).abs() < 1e-9, "a worn perk's potency");
     }
 
-    /// Undying (perks1): copies past the stack max add nothing, the strongest count, and each
-    /// counts times its scale.
-    #[test]
-    fn copies_count_to_their_stack_max_each_by_its_scale() {
-        let bonuses = bonuses().with_stack_max([("Foc_Bonus_25_1".to_owned(), 2)]);
-        let stats = bonuses.stats_of_scaled([
-            ("Foc_Bonus_25_1", 1.0),
-            ("foc_bonus_25_1", 1.5),
-            ("Foc_Bonus_25_1", 1.2),
-        ]);
-        assert!((stats.cooldown + 0.03 * 2.7).abs() < 1e-9);
-    }
-
-    fn row(fields: serde_json::Value) -> AbilityData {
-        serde_json::from_value(fields).expect("row")
+    fn row(mut cells: serde_json::Value) -> AbilityData {
+        cells["ability_id"] = "row".into();
+        serde_json::from_value(cells).expect("ability row")
     }
 
     #[test]
     fn a_cooldown_cut_at_an_event_is_no_lasting_share() {
-        let cuts = |fields: serde_json::Value| lasting_cuts(&row(fields));
-        let (all, weapon, _) =
-            cuts(serde_json::json!({"ability_id": "A", "cooldown_timer": -0.03}));
-        assert!((all + 0.03).abs() < 1e-9 && weapon == 0.0);
-        let (all, _, _) = cuts(serde_json::json!({
-            "ability_id": "A", "cooldown_timer": -0.03, "cdr_immediately_options": " "
-        }));
-        assert!((all + 0.03).abs() < 1e-9);
-        for options in ["AbilitySpecific", "All", "ActiveWeapon"] {
-            let (all, weapon, specific) = cuts(serde_json::json!({
-                "ability_id": "A", "on_hit": true, "cooldown_timer": -0.05,
-                "cdr_immediately_options": options, "cooldown_id": "Ability_X"
-            }));
-            assert_eq!((all, weapon), (0.0, 0.0), "{options}");
-            assert_eq!(specific[0].0, 0, "{options}");
-        }
-        assert_eq!(cuts(serde_json::json!({"ability_id": "A"})).0, 0.0);
+        let share = |cells| lasting_cooldown(&row(cells));
+        let held = serde_json::json!({ "cooldown_timer": -0.03 });
+        assert!((share(held) + 0.03).abs() < 1e-9);
+        let at_hit = serde_json::json!({
+            "cooldown_timer": -0.05, "cdr_immediately_options": "AbilitySpecific", "on_hit": true
+        });
+        assert_eq!(share(at_hit), 0.0);
+        // the gear perk: the option and no event stands while held
+        let gear = serde_json::json!({
+            "cooldown_timer": -0.07, "cdr_immediately_options": "All"
+        });
+        assert!((share(gear) + 0.07).abs() < 1e-9);
+        assert_eq!(share(serde_json::json!({})), 0.0);
     }
 
-    /// Undying (perks1): Freedom (`Global_Armor_DurCC`, 4 copies stack) shortens the CC put on
-    /// the holder; a row with a target list lengthens what the holder puts on others; a row with
-    /// an event (Shield Bash's perk) holds nothing lasting.
     #[test]
-    fn lasting_duration_shares_come_from_rows_without_an_event() {
-        let rows = [
-            row(serde_json::json!({
-                "ability_id": "Global_Armor_DurCC",
-                "status_effect_categories": "CC",
-                "status_effect_duration_reduction": -0.03,
-                "status_effect_duration_cats": "CC"
-            })),
-            row(serde_json::json!({
-                "ability_id": "Test_Outgoing",
-                "target_status_effect_duration_mult": 0.1,
-                "target_status_effect_duration_cats": "Burn",
-                "target_status_effect_duration_list": "Rapier_Bleed_DOT"
-            })),
-            row(serde_json::json!({
-                "ability_id": "GlobalPerk_Ability_Shield_ShieldBash",
-                "on_hit": true,
-                "target_status_effect_duration_cats": "Buff",
-                "target_status_effect_duration_mult": -0.15
-            })),
-            row(serde_json::json!({
-                "ability_id": "Passive_Bow_Skirmish_DebuffDur",
-                "require_reaction": true,
-                "target_status_effect_category": "Debuff",
-                "target_status_effect_duration_cats": "Debilitate,DoT",
-                "target_status_effect_duration_mult": 0.2
-            })),
-        ];
-        let bonuses = AttributeBonuses::default()
-            .with_duration_rows(&rows)
-            .with_stack_max([("Global_Armor_DurCC".to_owned(), 4)]);
-        let mods = bonuses.durations_of_scaled([
-            ("Global_Armor_DurCC", 1.5),
-            ("Global_Armor_DurCC", 1.0),
-            ("Test_Outgoing", 1.0),
-            ("GlobalPerk_Ability_Shield_ShieldBash", 1.0),
-            ("Passive_Bow_Skirmish_DebuffDur", 1.0),
-        ]);
-        let incoming: f64 = mods.incoming.iter().map(|(_, share)| share).sum();
-        assert!((incoming + 0.075).abs() < 1e-9);
-        assert!(mods.incoming.iter().all(|(name, _)| name == "cc"));
-        assert_eq!(
-            mods.outgoing,
-            [("burn".to_owned(), 0.1), ("rapier_bleed_dot".to_owned(), 0.1)]
-        );
-    }
-
-    /// Undying (perks1): the Health perk adds its `MaxHealth`; Constitution 100's does not (the
-    /// Constitution table holds it).
-    #[test]
-    fn a_perks_max_health_counts_and_a_thresholds_does_not() {
-        let thresholds: HashSet<String> = ["con_bonus_100_1".to_owned()].into_iter().collect();
-        let amulet = row(serde_json::json!({"ability_id": "Global_Amulet_HP", "max_health": 0.03}));
-        let con = row(serde_json::json!({"ability_id": "Con_Bonus_100_1", "max_health": 0.03}));
-        assert!((max_health_share(&amulet, &thresholds) - 0.03).abs() < 1e-12);
-        assert_eq!(max_health_share(&con, &thresholds), 0.0);
-    }
-
-    /// Undying (perks1): Refreshing (`Global_Common_CDR`) and Deadly Frost
-    /// (`GlobalPerk_Ability_IceGauntlet_DeadlyFrost`) name no event: lasting cuts of the held
-    /// weapon's cooldowns and of the Ice Shower's.
-    #[test]
-    fn a_cut_without_an_event_lasts_for_its_scope() {
-        let refreshing = lasting_cuts(&row(serde_json::json!({
-            "ability_id": "Global_Common_CDR",
-            "is_stackable_ability": true,
-            "is_stackable_max": 3,
-            "cdr_immediately_options": "ActiveWeapon",
-            "cooldown_timer": -0.02
-        })));
-        assert!(refreshing.0 == 0.0 && (refreshing.1 + 0.02).abs() < 1e-9);
-        let frost = lasting_cuts(&row(serde_json::json!({
-            "ability_id": "GlobalPerk_Ability_IceGauntlet_DeadlyFrost",
-            "cooldown_id": "IceMagic_IceShower",
-            "cdr_immediately_options": "AbilitySpecific",
-            "cooldown_timer": -0.03
-        })));
-        assert_eq!(frost.2[0], (lowercase_crc32("icemagic_iceshower"), -0.03));
-        let dodge = lasting_cuts(&row(serde_json::json!({
-            "ability_id": "Global_Common_CDRonDodge",
-            "after_action": "Dodge",
-            "duration": 2.0,
-            "cdr_immediately_options": "ActiveWeapon",
-            "cooldown_timer": -0.005
-        })));
-        assert!(dodge.0 == 0.0 && dodge.1 == 0.0, "only after a dodge");
-        let stats = AbilityStats {
-            cooldown: -0.01,
-            weapon_cooldown: refreshing.1,
-            ability_cooldowns: frost.2,
-            ..AbilityStats::default()
-        };
-        let stats = stats.plus(stats.scaled(0.5));
-        let frost_share = stats.cooldown_share("IceMagic_IceShower", true);
-        assert!((frost_share + 0.015 + 0.03 + 0.045).abs() < 1e-9);
-        assert!((stats.cooldown_share("Ability_Rune", false) + 0.015).abs() < 1e-9);
+    fn a_potion_perk_leaves_the_ability_cooldowns() {
+        let potion = serde_json::json!({ "cooldown_timer": 0.25, "on_used_consumable": true });
+        assert_eq!(lasting_cooldown(&row(potion)), 0.0);
     }
 
     /// The real rows: Focus 25 cuts every cooldown by 3 %; Focus 350 and the Slam's first
@@ -700,14 +497,31 @@ mod tests {
     fn the_real_event_cuts_are_no_lasting_share() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let bonuses = AttributeBonuses::from_tables(&bundle.tables);
-        assert!((bonuses.stats_of(["Foc_Bonus_25_1"]).cooldown + 0.03).abs() < 1e-9);
+        assert!((bonuses.stats_of([("Foc_Bonus_25_1", PLAIN)]).cooldown + 0.03).abs() < 1e-9);
+        // three of the gear perk count, a fourth does not
+        let worn = [("Global_Common_CDR", PLAIN); 4];
+        assert!((bonuses.stats_of(worn).cooldown + 0.06).abs() < 1e-9);
+        let stands = bonuses.stats_of([("Global_Shield_Kite", PLAIN)]);
+        assert!((stands.cooldown + 0.01).abs() < 1e-9);
+        let one_ability: Vec<_> = bonuses
+            .cooldown_cuts_of([("GlobalPerk_Ability_IceGauntlet_DeadlyFrost", PLAIN)])
+            .collect();
+        assert_eq!(one_ability.len(), 1);
+        assert!((one_ability[0].1 + 0.03).abs() < 1e-9);
         for event_cut in [
+            "Global_Weapon_CDRBasic",
+            "Blunderbuss_FuturePlanning",
+            "CDROnDodgePerk1",
             "Foc_Bonus_350_1",
+            "Ability_Perk_Earring_PotionCDR",
+            "GlobalPerk_Artifact_Set1_Earring1_2",
+            "GlobalPerk_RechargePotion",
             "Upgrade_Flail_Slam_Upgrade1",
             "Passive_Flail_Eldritch_Passive2",
             "GlobalPerk_Ability_Flail_DefensiveStrike",
         ] {
-            assert_eq!(bonuses.stats_of([event_cut]).cooldown, 0.0, "{event_cut}");
+            let stats = bonuses.stats_of([(event_cut, PLAIN)]);
+            assert_eq!(stats.cooldown, 0.0, "{event_cut}");
         }
     }
 

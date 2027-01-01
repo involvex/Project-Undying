@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nw_common::config::{ConfigError, load_config};
-use nw_login::look::bot_creation_params;
-use nw_login::names::CHARACTER_NAME_MAX_LEN;
+use nw_common::config::{ConfigError, load_config_apart};
+use nw_protocol::names::CHARACTER_NAME_MAX_LEN;
+use nw_rep_client::creation::bot_creation_params;
 use serde::Deserialize;
 
 use crate::fleet::{FleetSettings, MAX_BOTS, NAME_SUFFIX_LETTERS};
@@ -17,10 +17,13 @@ use crate::gather::{GatherNode, GatherSettings};
 use crate::hunt::{HuntSettings, MAX_BOTS_PER_START};
 use crate::route::{Route, RouteError};
 use crate::swarm::SwarmSettings;
-use crate::walk::CHARACTER_CREATION_PARAMS;
+use crate::walk::host_overrides;
 
 /// Environment prefix of overrides.
 pub const TESTCLIENT_ENV_PREFIX: &str = "NW_TESTCLIENT_";
+/// The bad connection switch of the link ([`nw_rep_client::udp::LINK_FAULTS_ENV`]), which starts
+/// with [`TESTCLIENT_ENV_PREFIX`] too but is no config key.
+const TESTCLIENT_FOREIGN_ENV: &[&str] = &[nw_rep_client::udp::LINK_FAULTS_ENV];
 /// Environment variable with the account password.
 pub const PASSWORD_ENV: &str = "NW_SECRET_TESTCLIENT_PASSWORD";
 /// Environment variable with the password of the second account (`pair`).
@@ -28,10 +31,10 @@ pub const SECOND_PASSWORD_ENV: &str = "NW_SECRET_TESTCLIENT_PASSWORD_B";
 /// Environment variable with the password of every bot account (`swarm`).
 pub const SWARM_PASSWORD_ENV: &str = "NW_SECRET_TESTCLIENT_SWARM_PASSWORD";
 
-/// The whole test client configuration.
+/// The whole client bot configuration.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TestClientConfig {
+pub struct BotConfig {
     /// `https://login.<domain>`.
     pub login_url: String,
     /// `https://game.<domain>`.
@@ -121,6 +124,8 @@ pub struct HuntConfig {
     pub character_prefix: String,
     /// New bots per second.
     pub bots_per_second: u32,
+    /// The archetype pick of a new bot character (`Archetype_Soldier`): its starter kit.
+    pub backstory: String,
     /// The hunt starts, east and north, in metres.
     pub starts_m: Vec<[f32; 2]>,
     /// A bot attacks a mob within this distance, in metres.
@@ -135,17 +140,6 @@ pub struct HuntConfig {
     pub max_bundle_gap_ms: u64,
     /// The metrics URL of every sim.
     pub metrics_urls: Vec<String>,
-    /// Undying (T353): most bots per start; left out: 30 ([`MAX_BOTS_PER_START`]); 0: no limit
-    /// (a load test: the bots then see mostly bots).
-    #[serde(default)]
-    pub max_bots_per_start: Option<usize>,
-    /// Undying (T353): bot `n` asks for start `n` modulo the count with `!tp` before it hunts
-    /// (its account needs the game master rank); left out: off.
-    #[serde(default)]
-    pub spread: bool,
-    /// Undying: the archetype pick of a new bot character (`Archetype_Soldier`); left out: none.
-    #[serde(default)]
-    pub backstory: Option<String>,
 }
 
 /// `[swarm]` (M5 spec section 11).
@@ -165,6 +159,8 @@ pub struct SwarmConfig {
     pub character_prefix: String,
     /// New bots per second.
     pub bots_per_second: u32,
+    /// The archetype pick of a new bot character (`Archetype_Soldier`): its starter kit.
+    pub backstory: String,
     /// Lanes are spread this far north and south of the start, in metres.
     pub lane_spread_m: f32,
     /// Bots walk this far east and west of the start line, in metres.
@@ -189,25 +185,6 @@ pub struct SwarmConfig {
     pub client_build_config: PathBuf,
     /// The open map level.
     pub level: String,
-    /// Undying (T353): bot `n` asks for start `n` modulo the count with `!tp` and walks its
-    /// lanes there (its account needs the game master rank); left out: off, each bot walks at
-    /// the start nearest where it appears.
-    #[serde(default)]
-    pub spread: bool,
-    /// Undying (T359): each bot sends `!god on` once it registered and after each respawn (its
-    /// account needs the game master rank); left out: off.
-    #[serde(default)]
-    pub god: bool,
-    /// Undying (T389): the bots of `swarm` and `hunt` ask the way search around solids; off, they
-    /// walk straight and take detours only (a load test bot then uses a fraction of the CPU);
-    /// left out: on.
-    #[serde(default = "way_search_on")]
-    pub way_search: bool,
-}
-
-/// Undying (T389): the way search is on when `[swarm] way_search` is left out.
-const fn way_search_on() -> bool {
-    true
 }
 
 /// A `[swarm]` or `[hunt]` value that is not allowed.
@@ -220,7 +197,7 @@ pub struct ScenarioConfigError {
     pub reason: &'static str,
 }
 
-impl TestClientConfig {
+impl BotConfig {
     /// The host overrides of [`Self::connect_address`]: the host of `login_url` and of
     /// `game_url`, each with that address and the URL's port. Empty without a connect address.
     ///
@@ -228,20 +205,10 @@ impl TestClientConfig {
     ///
     /// Returns the URL and the reason when a URL has no host or no port.
     pub fn host_overrides(&self) -> Result<Vec<(String, SocketAddr)>, String> {
-        let Some(address) = self.connect_address else {
-            return Ok(Vec::new());
-        };
-        [&self.login_url, &self.game_url]
-            .into_iter()
-            .map(|url| {
-                let parsed = reqwest::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-                let host = parsed.host_str().ok_or_else(|| format!("{url}: no host"))?;
-                let port = parsed
-                    .port_or_known_default()
-                    .ok_or_else(|| format!("{url}: no port"))?;
-                Ok((host.to_owned(), SocketAddr::new(address, port)))
-            })
-            .collect()
+        self.connect_address.map_or_else(
+            || Ok(Vec::new()),
+            |address| host_overrides(&[&self.login_url, &self.game_url], address),
+        )
     }
 
     /// The walk of `pair`.
@@ -268,7 +235,7 @@ impl TestClientConfig {
                 bots_per_second: swarm.bots_per_second,
                 duration_seconds: swarm.duration_seconds,
                 metrics_urls: &swarm.metrics_urls,
-                creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+                creation_params: archetype_pick(&swarm.backstory)?,
             },
             password,
         )?;
@@ -293,9 +260,6 @@ impl TestClientConfig {
             starts: swarm.starts_m.clone(),
             block_toggle: swarm.block_toggle_ms.map(Duration::from_millis),
             max_sync_latency: Duration::from_millis(swarm.max_sync_latency_ms),
-            spread: swarm.spread,
-            god: swarm.god,
-            way_search: swarm.way_search,
         })
     }
 
@@ -321,25 +285,13 @@ impl TestClientConfig {
                 bots_per_second: hunt.bots_per_second,
                 duration_seconds: hunt.duration_seconds,
                 metrics_urls: &hunt.metrics_urls,
-                creation_params: match &hunt.backstory {
-                    Some(backstory) => match bot_creation_params(backstory) {
-                        Some(params) => params,
-                        None => return invalid("backstory", "the creation settings do not write"),
-                    },
-                    None => CHARACTER_CREATION_PARAMS.to_owned(),
-                },
+                creation_params: archetype_pick(&hunt.backstory)?,
             },
             password,
         )?;
         valid_starts(&hunt.starts_m)?;
-        // Undying (T353): `max_bots_per_start` lifts the limit for a load test; 0 is none.
-        let per_start = hunt.max_bots_per_start.unwrap_or(MAX_BOTS_PER_START);
-        if per_start > 0 && hunt.bots > hunt.starts_m.len() * per_start {
-            return invalid(
-                "bots",
-                "at most `max_bots_per_start` (30 when left out) bots per start: more see only \
-                 bots",
-            );
+        if hunt.bots > hunt.starts_m.len() * MAX_BOTS_PER_START {
+            return invalid("bots", "at most 30 bots per start: more see only bots");
         }
         if !positive(hunt.reach_m) {
             return invalid("reach_m", "the reach must be a finite number above 0");
@@ -357,8 +309,6 @@ impl TestClientConfig {
             attack_interval: Duration::from_millis(hunt.attack_interval_ms),
             respawn_wait: Duration::from_millis(hunt.respawn_wait_ms),
             max_bundle_gap: Duration::from_millis(hunt.max_bundle_gap_ms),
-            spread: hunt.spread,
-            way_search: self.swarm.way_search,
         })
     }
 
@@ -378,12 +328,10 @@ impl TestClientConfig {
         {
             return invalid(
                 "account_prefix",
-                "the gather needs its own accounts: their characters pick an archetype",
+                "the gather needs its own accounts: swarm and hunt runs move their bots",
             );
         }
-        let Some(creation_params) = bot_creation_params(&gather.backstory) else {
-            return invalid("backstory", "the creation settings do not write");
-        };
+        let creation_params = archetype_pick(&gather.backstory)?;
         let fleet = self.fleet_settings(
             Fleet {
                 bots: gather.bots,
@@ -461,6 +409,9 @@ impl TestClientConfig {
             registration_timeout: Duration::from_secs(self.registration_timeout_seconds),
             metrics_urls: fleet.metrics_urls.to_vec(),
             udp_buffer_bytes: swarm.udp_buffer_bytes,
+            // the old bot ends a run when the server closes it
+            reconnect: false,
+            relog_after: None,
         })
     }
 }
@@ -478,6 +429,16 @@ struct Fleet<'a> {
 
 fn invalid<T>(key: &'static str, reason: &'static str) -> Result<T, ScenarioConfigError> {
     Err(ScenarioConfigError { key, reason })
+}
+
+/// The creation settings of a new bot character that picks the archetype `backstory`: it starts
+/// with that archetype's starter kit, as a player does. Without a pick the sim gives no kit
+/// (`Gear::starter`), and the bot fights with bare fists in white clothes.
+fn archetype_pick(backstory: &str) -> Result<String, ScenarioConfigError> {
+    bot_creation_params(backstory).map_or_else(
+        || invalid("backstory", "the creation settings do not write"),
+        Ok,
+    )
 }
 
 fn positive(value: f32) -> bool {
@@ -498,13 +459,14 @@ fn valid_starts(starts: &[[f32; 2]]) -> Result<(), ScenarioConfigError> {
 /// # Errors
 ///
 /// Returns [`ConfigError`] when the file is missing or has a wrong key or type.
-pub fn load_testclient_config(path: &Path) -> Result<TestClientConfig, ConfigError> {
-    load_config(path, TESTCLIENT_ENV_PREFIX)
+pub fn load_testclient_config(path: &Path) -> Result<BotConfig, ConfigError> {
+    load_config_apart(path, TESTCLIENT_ENV_PREFIX, TESTCLIENT_FOREIGN_ENV)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::walk::CHARACTER_CREATION_PARAMS;
 
     const COMMITTED_CONFIG: &str = "../../config/nw-testclient.toml";
     const HOLD_SECONDS: u64 = 60;
@@ -623,6 +585,25 @@ mod tests {
     }
 
     #[test]
+    fn swarm_and_hunt_bots_pick_an_archetype() {
+        // Live 2026-12-10: hunt and swarm bots made with no pick fought with bare fists in white
+        // clothes; the sim gives no starter kit without one.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
+        let config = load_testclient_config(&path).expect("config");
+        let swarm = config.swarm_settings(String::new()).expect("swarm");
+        let hunt = config.hunt_settings(String::new()).expect("hunt");
+        for (fleet, picked) in [
+            ("swarm", swarm.fleet.creation_params),
+            ("hunt", hunt.fleet.creation_params),
+        ] {
+            assert_ne!(
+                picked, CHARACTER_CREATION_PARAMS,
+                "a {fleet} bot picks an archetype"
+            );
+        }
+    }
+
+    #[test]
     fn gather_bots_pick_an_archetype_and_bad_values_are_refused() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let config = load_testclient_config(&path).expect("config");
@@ -634,7 +615,7 @@ mod tests {
             gather.fleet.creation_params, CHARACTER_CREATION_PARAMS,
             "a gather bot picks an archetype"
         );
-        let refused = |change: fn(&mut TestClientConfig)| {
+        let refused = |change: fn(&mut BotConfig)| {
             let mut bad = config.clone();
             change(&mut bad);
             bad.gather_settings(String::new(), Arc::clone(&nodes))
@@ -652,52 +633,24 @@ mod tests {
     fn bad_hunt_values_are_refused() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
         let config = load_testclient_config(&path).expect("config");
-        let refused = |change: fn(&mut HuntConfig)| {
+        let refused = |change: fn(&mut BotConfig)| {
             let mut bad = config.clone();
-            change(&mut bad.hunt);
+            change(&mut bad);
             bad.hunt_settings(String::new()).is_err()
         };
-        assert!(refused(|hunt| hunt.bots = 0));
-        assert!(refused(|hunt| hunt.bots_per_second = 0));
-        assert!(refused(|hunt| hunt.starts_m.clear()));
-        assert!(refused(|hunt| hunt.reach_m = 0.0));
-        assert!(refused(|hunt| hunt.attack_interval_ms = 0));
-        assert!(refused(|hunt| hunt.respawn_wait_ms = 0));
-        assert!(refused(|hunt| hunt.character_prefix = "Hunt1".to_owned()));
-        assert!(refused(|hunt| hunt.account_prefix = "bot".to_owned()));
+        assert!(refused(|bad| bad.hunt.bots = 0));
+        assert!(refused(|bad| bad.hunt.bots_per_second = 0));
+        assert!(refused(|bad| bad.hunt.starts_m.clear()));
+        assert!(refused(|bad| bad.hunt.reach_m = 0.0));
+        assert!(refused(|bad| bad.hunt.attack_interval_ms = 0));
+        assert!(refused(|bad| bad.hunt.respawn_wait_ms = 0));
+        assert!(refused(|bad| bad.hunt.character_prefix = "Hunt1".to_owned()));
+        assert!(refused(
+            |bad| bad.hunt.account_prefix = bad.swarm.account_prefix.clone()
+        ));
         assert!(
-            refused(|hunt| hunt.bots = MAX_BOTS_PER_START + 1),
+            refused(|bad| bad.hunt.bots = MAX_BOTS_PER_START + 1),
             "a crowd at one start sees only bots"
         );
-    }
-
-    /// Undying (T353): a load test may lift the 30 bots per start and spread the bots.
-    #[test]
-    fn a_hunt_load_test_may_lift_the_start_limit_and_spread() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(COMMITTED_CONFIG);
-        let mut config = load_testclient_config(&path).expect("config");
-        assert!(!config.hunt.spread && !config.swarm.spread, "off when left out");
-        config.hunt.bots = 200;
-        assert!(config.hunt_settings(String::new()).is_err(), "default 30");
-        config.hunt.max_bots_per_start = Some(0);
-        assert!(config.hunt_settings(String::new()).is_ok(), "no limit");
-        config.hunt.max_bots_per_start = Some(100);
-        assert!(config.hunt_settings(String::new()).is_err(), "100 per start");
-        config.hunt.starts_m = vec![[100.0, 100.0], [5000.0, 5000.0]];
-        config.hunt.spread = true;
-        let hunt = config.hunt_settings(String::new()).expect("two starts");
-        assert!(hunt.spread);
-        config.swarm.spread = true;
-        assert!(config.swarm_settings(String::new()).expect("swarm").spread);
-        // Undying (T359): god mode for the swarm bots, off when left out.
-        assert!(!config.swarm.god, "off when left out");
-        config.swarm.god = true;
-        assert!(config.swarm_settings(String::new()).expect("swarm").god);
-        // Undying (T389): the way search, on when left out, and read by the hunt too.
-        assert!(config.swarm.way_search, "on when left out");
-        assert!(config.swarm_settings(String::new()).expect("swarm").way_search);
-        config.swarm.way_search = false;
-        assert!(!config.swarm_settings(String::new()).expect("swarm").way_search);
-        assert!(!config.hunt_settings(String::new()).expect("hunt").way_search);
     }
 }

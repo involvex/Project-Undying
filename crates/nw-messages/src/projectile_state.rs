@@ -39,6 +39,10 @@ pub struct ProjectileState {
     /// Child 4, `timeAnchorMicroseconds`: microseconds since 2000-01-01 (Inferred; which
     /// clock is Unknown).
     pub time_anchor_us: Option<u64>,
+    /// Child 5, `timeOffsetStartAccel`: ms after the anchor at which its gravity starts
+    pub accel_ms: Option<u16>,
+    /// Child 6, `timeOffsetBounceMilliseconds`: ms after the anchor of its last bounce
+    pub bounce_ms: Option<u16>,
     /// Child 7, `collidedWithGDEId`: the facet entity of what it hit.
     pub collided_with: Option<u64>,
     /// Child 8, `collidedWithHitVolumeIndex`.
@@ -52,6 +56,12 @@ pub struct ProjectileState {
     pub ranged_attack: Option<u64>,
     /// Child 12, `weaponEffectCRC`: CRC-32 of the weapon's damage effect name.
     pub weapon_effect: Option<u32>,
+    /// child 13: the weapon that a mob throws or its ammo, as the client's number of the item.
+    /// Observed (retail): 222 (`DryadSiren_Spear`), 310 (`Ghastly_Villager_Hatchet_1H_ThrowingAxe`),
+    /// 337 (`Hercyne_Wolf_Typhon_Weapon`), 67, 94 and 135 (an axe, a javelin and a ball of vomit)
+    /// and 1297 (`Arrow_AI`: row 654 of the sheet after 643 items). the member table names it
+    /// `ammoIdCRC`, and none of its values is the CRC of an ammo
+    pub thrown_weapon: Option<u32>,
     /// Child 14, `damageTableId`: CRC-32 of the lowercase damage table name.
     pub damage_table: Option<u32>,
     /// Child 15, `damageTableRowIndex`: the row of the hit in its damage table.
@@ -119,15 +129,15 @@ impl ProjectileState {
             self.velocity.is_some(),
             self.gravity_override.is_some(),
             self.time_anchor_us.is_some(),
-            false,
-            false,
+            self.accel_ms.is_some(),
+            self.bounce_ms.is_some(),
             self.collided_with.is_some(),
             self.hit_volume.is_some(),
             self.flags.is_some(),
             self.owner.is_some(),
             ranged_attack.is_some(),
             self.weapon_effect.is_some(),
-            false,
+            self.thrown_weapon.is_some(),
             self.damage_table.is_some(),
             self.damage_row.is_some(),
         ]);
@@ -146,12 +156,18 @@ impl ProjectileState {
                     .map(|gravity| writer.u16(half_bits(gravity))),
             ),
             4 => drop(self.time_anchor_us.map(|time| writer.u64(time))),
+            5 => drop(self.accel_ms.map(|offset| writer.u16(offset))),
+            6 => drop(self.bounce_ms.map(|offset| writer.u16(offset))),
             7 => drop(self.collided_with.map(|target| writer.u64(target))),
             8 => drop(self.hit_volume.map(|volume| writer.u8(volume))),
             9 => drop(self.flags.map(|flags| writer.u8(flags))),
             10 => drop(self.owner.map(|owner| writer.u64(owner))),
             11 => drop(ranged_attack.as_deref().map(|coded| writer.bytes(coded))),
             12 => drop(self.weapon_effect.map(|effect| writer.u32(effect))),
+            13 => drop(
+                self.thrown_weapon
+                    .map(|row| writer.wide_prefixed(u64::from(row))),
+            ),
             14 => drop(self.damage_table.map(|table| writer.u32(table))),
             _ => drop(self.damage_row.map(|row| writer.u16(row))),
         });
@@ -226,6 +242,26 @@ mod tests {
         );
     }
 
+    /// Retail `CATACOMBS6-22194fa3387a4db1` at 1790420983913 unix ms: the card state of a sticky
+    /// hatchet (weapon row 310), with a made-up owner.
+    #[test]
+    fn the_card_state_of_a_retail_hatchet_writes_the_same_bytes() {
+        let hatchet = ProjectileState {
+            position: Some(at(0x43c3_a5bd, 0x4472_0273, 0x1ac4)),
+            velocity: Some([17.328_125, -30.843_75, -27.812_5]),
+            owner: Some(SHOOTER),
+            ranged_attack: Some(56),
+            thrown_weapon: Some(310),
+            damage_table: Some(0x96ad_895e),
+            damage_row: Some(2),
+            ..ProjectileState::default()
+        };
+        assert_eq!(
+            hex(&hatchet),
+            "018543c3a5bd447202731ac44c55cfb6cef4d8807060504030201038b6040396ad895e0002"
+        );
+    }
+
     /// Retail `EXP-Empyrian-Forge-M1` at 2,093,182 ms: a fire staff bolt's time anchor and its
     /// hit on an entity (made-up target).
     #[test]
@@ -249,6 +285,18 @@ mod tests {
             ..ProjectileState::default()
         };
         assert_eq!(hex(&world_hit), "018145e66ec845a908ae15610401");
+    }
+
+    /// Retail `8ff763d9bb3b605e`: a splitting grenade's bounce, 371 ms after its anchor.
+    #[test]
+    fn the_bounce_of_a_retail_grenade_writes_the_same_bytes() {
+        let bounce = ProjectileState {
+            position: Some(at(0x4582_abbe, 0x45c9_cef5, 0x2514)),
+            velocity: Some([-4.996, 10.234_375, 1.619]),
+            bounce_ms: Some(371),
+            ..ProjectileState::default()
+        };
+        assert_eq!(hex(&bounce), "01454582abbe45c9cef52514c4ff491e3e7a0173");
     }
 
     #[test]

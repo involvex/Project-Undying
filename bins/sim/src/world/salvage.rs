@@ -56,6 +56,11 @@ enum SalvageRefusal {
 /// An empty perk slot of an item.
 const NO_PERK: u32 = 0;
 
+/// How many of an item's perk slots `perks` hold a perk.
+fn own_perks(perks: &[u32]) -> usize {
+    perks.iter().filter(|perk| **perk != NO_PERK).count()
+}
+
 /// Whether a rarity mask takes an item of `rarity` (bit `rarity` set).
 fn rarity_taken(rarities: u8, rarity: u32) -> bool {
     1_u32
@@ -105,8 +110,7 @@ impl SimWorld {
                     })
                     .filter(|(bag_slot, _, _, _)| {
                         gear.bag_item(*bag_slot).is_some_and(|(_, item)| {
-                            let perks = item.perks.iter().filter(|perk| **perk != NO_PERK).count();
-                            rarity_taken(rarities, rarity(perks))
+                            rarity_taken(rarities, rarity(own_perks(&item.perks)))
                         })
                     })
                     .map(|(bag_slot, _, instance, _)| SalvageTarget {
@@ -138,7 +142,7 @@ impl SimWorld {
         now_ms: u64,
     ) -> Result<(), SalvageRefusal> {
         let content = Arc::clone(&self.content);
-        let (item_id, gear_score, quantity, gained_reason) = {
+        let (item_id, (gear_score, own_rarity), quantity, gained_reason) = {
             let mut player = self
                 .world
                 .get_mut::<Player>(entity)
@@ -158,6 +162,7 @@ impl SimWorld {
             }
             let quantity = target.quantity.unwrap_or(item.quantity);
             let (item_id, gear_score) = (item_id.to_owned(), item.gear_score);
+            let own_rarity = rarity(own_perks(&item.perks));
             let gained_reason = if item.max_durability > 0 {
                 SYNC_SALVAGE_GEAR
             } else {
@@ -173,7 +178,7 @@ impl SimWorld {
             ) {
                 return Err(SalvageRefusal::Quantity);
             }
-            (item_id, gear_score, quantity, gained_reason)
+            (item_id, (gear_score, own_rarity), quantity, gained_reason)
         };
         let Some(rule) = content.salvage.of(&item_id) else {
             return Err(SalvageRefusal::NotSalvageable);
@@ -188,7 +193,7 @@ impl SimWorld {
                     let rolled = content.loot.roll_salvage(
                         table,
                         context,
-                        rule.levels(gear_score),
+                        rule.levels(gear_score, own_rarity),
                         &mut |below| dice.below(below),
                     );
                     items.extend(self.limit_loot(number, rolled));
@@ -283,11 +288,12 @@ mod tests {
         (0..slots).find(|slot| gear.bag_item(*slot).is_some_and(|(id, _)| id == item))
     }
 
-    /// A world with `content` and one player with the test backstory's kit, outside the
-    /// tutorial.
-    fn admitted(content: PlayerContent) -> (SimWorld, Entity) {
+    /// A world with `content` and achievement `rules`, and one player with the test
+    /// backstory's kit, outside the tutorial.
+    fn admitted(content: PlayerContent, rules: AchievementRules) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(content);
+        world.achievement_rules = rules;
         let mut admit = admit_at(PLAYER, 0.0, true);
         admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
@@ -297,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_salvage_takes_the_item_and_gives_its_resources_and_coins() {
-        let (mut world, entity) = admitted(content());
+        let (mut world, entity) = admitted(content(), AchievementRules::default());
         let number = PLAYER;
         let (chest, ingot) = {
             let kits = &world.content.kits;
@@ -366,53 +372,95 @@ mod tests {
         assert_eq!(count(&world, INGOT), 2, "an ingot is not salvageable");
     }
 
-    #[test]
-    fn a_schematic_salvage_sets_the_achievement_its_recipe_asks_for() {
-        /// A weapon schematic of build 25810808 and the achievement its recipe asks for.
-        const SCHEMATIC: &str = "Schematic_ShatterslashT4";
-        const UNLOCK: &str = "ShatterslashT4";
-        const UNLOCK_BIT: u32 = 3;
+    /// Whether a player has achievement `achievement` before and after the salvage of one
+    /// `item` (master item classes `classes`) by salvage row `row`, with game event grants
+    /// `grants`.
+    fn achievement_around_salvage(
+        item: &str,
+        classes: &str,
+        row: SalvageRow,
+        grants: EventGrants,
+        achievement: &str,
+    ) -> (bool, bool) {
+        const ACHIEVEMENT_BIT: u32 = 3;
         let mut content = content();
-        content.kits = gear::tests::kits_with(&[(SCHEMATIC, "Resource+WeaponSchematic")]);
-        content.salvage = Salvage::build(
-            [SalvageRow {
-                item: SCHEMATIC.to_owned(),
-                salvageable: true,
-                achievement: Some(UNLOCK.to_owned()),
-                ..SalvageRow::default()
-            }],
-            [],
-        );
-        let mut world = world_with_spawns(Vec::new());
-        world.content = Arc::new(content);
-        world.achievement_rules = AchievementRules::of(
-            &AchievementIndexes::build([(UNLOCK.to_owned(), UNLOCK_BIT)]),
+        content.kits = gear::tests::kits_with(&[(item, classes)]);
+        content.salvage = Salvage::build([row], []);
+        content.event_grants = grants;
+        let rules = AchievementRules::of(
+            &AchievementIndexes::build([(achievement.to_owned(), ACHIEVEMENT_BIT)]),
             &[],
         );
-        let mut admit = admit_at(PLAYER, 0.0, true);
-        admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
-        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-        let entity = world.by_connection[&connection(PLAYER)];
-        let schematic = world.content.kits.item(SCHEMATIC).cloned().expect("item");
+        let (mut world, entity) = admitted(content, rules);
+        let given = world.content.kits.item(item).cloned().expect("item");
         let slot = {
             let mut player = world.world.get_mut::<Player>(entity).expect("player");
             let gear = player.gear.as_mut().expect("gear");
-            assert!(gear.add(&schematic, 1, ItemReason::GmGive));
-            slot_of(gear, SCHEMATIC).expect("slot")
+            assert!(gear.add(&given, 1, ItemReason::GmGive));
+            slot_of(gear, item).expect("slot")
         };
         let rules = world.achievement_rules.clone();
-        let player = world.world.get::<Player>(entity).expect("player");
-        assert!(!player.flow.has_achievement(&rules, UNLOCK));
+        let has = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .flow
+                .has_achievement(&rules, achievement)
+        };
+        let before = has(&world);
         let target = SalvageTarget {
             bag_slot: slot,
             instance: None,
             quantity: None,
         };
         world.salvage(entity, PLAYER, &[target], NOW);
-        let player = world.world.get::<Player>(entity).expect("player");
-        assert!(
-            player.flow.has_achievement(&rules, UNLOCK),
+        (before, has(&world))
+    }
+
+    #[test]
+    fn a_schematic_salvage_sets_the_achievement_its_recipe_asks_for() {
+        /// A weapon schematic of build 25810808 and the achievement its recipe asks for.
+        const SCHEMATIC: &str = "Schematic_ShatterslashT4";
+        const UNLOCK: &str = "ShatterslashT4";
+        let row = SalvageRow {
+            item: SCHEMATIC.to_owned(),
+            salvageable: true,
+            achievement: Some(UNLOCK.to_owned()),
+            ..SalvageRow::default()
+        };
+        let grants = EventGrants::default();
+        assert_eq!(
+            achievement_around_salvage(SCHEMATIC, "Resource+WeaponSchematic", row, grants, UNLOCK),
+            (false, true),
             "the recipe is learned"
+        );
+    }
+
+    #[test]
+    fn a_reward_box_salvage_sets_the_achievement_of_its_game_event() {
+        /// Rows of build 25810808: the mount reward box of `EF_Tour_0`, its salvage game event
+        /// and the achievement that event sets (the quest's `9401_OpenedReward` waits for it).
+        const BOX: &str = "MountItem_MountReward_Box_1";
+        const EVENT: &str = "Reward_MountReward_Box_1";
+        const AWARD: &str = "AwardAchievement_Mount_Horse_1";
+        let row = SalvageRow {
+            item: BOX.to_owned(),
+            salvageable: true,
+            event: Some(EVENT.to_owned()),
+            ..SalvageRow::default()
+        };
+        let grants = EventGrants::build([(
+            EVENT.to_owned(),
+            EventGrant {
+                achievement: Some(AWARD.to_owned()),
+                ..EventGrant::default()
+            },
+        )]);
+        assert_eq!(
+            achievement_around_salvage(BOX, "LootContainer", row, grants, AWARD),
+            (false, true),
+            "the box's event sets it"
         );
     }
 

@@ -36,7 +36,9 @@
 //!   exit's 3951 at 516.051 s).
 //!
 //! Inferred: the raid entity's id and the group ids are name-based ids of the war (a war raid:
-//! every sim names the same ones without a store) or of the instance (a match team); a war
+//! every sim names the same ones without a store) or of the instance (a match team), with bit 0
+//! of the first byte cleared (Observed: no retail raid or group card id has it set; with it set
+//! the client takes the id as a level object, `FUN_146167060`); a war
 //! player's raid group is its roster group (both have ten groups of five); a match player's raid
 //! group is its team place divided by the group size (Observed: the arena team of
 //! `20261010-125035-658` in group 0, the Outpost Rush player of `opr_match_2` in group 2); a run
@@ -44,6 +46,13 @@
 //! five of Amrine), and a player that comes back keeps its group; a run's raid id is
 //! [`RAID_ID_BASE`] (retail numbers 1658, 3354, 5178 are counters of its servers; one raid per
 //! instance, so the raid entity, named under the instance, tells two runs apart).
+//!
+//! **Solo raids** (`[solo_dungeons]` on; no retail rule). The client enters a raid only from a
+//! players' raid (`dungeonenterscreen.luac`: `IsInRaidGroup` must equal `isRaidTrial`), and a
+//! player alone cannot make one. A player in no group that opens the menu of a raid or season
+//! trial gets a players' raid of one ([`SocialInput::SoloRaid`]). It keeps the raid for the run
+//! and leaves it with the instance's exit. Without an entry it leaves it when it opens another
+//! menu or walks [`SOLO_RAID_REACH_M`] away, as an expedition refuses a player in such a raid.
 //!
 //! **Pre-raid status** (715, Observed in all 22 of 13 ledgers: a status `u32`, then the war id):
 //! the war roster's changes reach the player they are about, `army-management` 24.033 s to
@@ -85,10 +94,14 @@ use uuid::Uuid;
 use nw_content::instances::InstanceKind;
 
 use super::arena_match::RAID_ID_BASE;
-use super::{Player, SimWorld};
+use super::{Body, Player, SimWorld};
 
 /// The opposing raid of a match team (Observed: none in the arena and Outpost Rush).
 const NO_OPPOSING_RAID: u64 = 0;
+
+/// How far a player may walk from the place where it opened a raid's menu before its unused raid
+/// of one ends (metres; the menu is closed well before).
+const SOLO_RAID_REACH_M: f32 = 10.0;
 
 /// The move into a war instance that a roster player's raid invite stands for.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,9 +120,6 @@ pub(super) struct SimRaids {
     /// The open instances of the wars without a result, by war: the instance, its sim and its
     /// phase (the director's news), for the invites of players that get a roster place later.
     open_war_instances: HashMap<Uuid, (Uuid, SimSlot, u64)>,
-    /// Undying: the open instances of wars this sim had not read yet when the news came; their
-    /// invites go out at the next read that has the war.
-    unread_war_instances: HashMap<Uuid, (Uuid, SimSlot, u64)>,
     /// The raid groups of the players of this sim's expedition or catacombs run.
     run_groups: HashMap<Uuid, u8>,
 }
@@ -122,7 +132,9 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
         .map(|index| {
             let mut name = raid_name.to_vec();
             name.extend_from_slice(&index.to_be_bytes());
-            Uuid::new_v5(&namespace, &name)
+            Uuid::from_bytes(as_dynamic_raw_id(
+                *Uuid::new_v5(&namespace, &name).as_bytes(),
+            ))
         })
         .collect();
     RaidSpec {
@@ -132,6 +144,16 @@ pub(super) fn raid_spec(namespace: Uuid, raid: u64, kind: u8, opposing: u64) -> 
         entity: as_dynamic_raw_id(*Uuid::new_v5(&namespace, &raid_name).as_bytes()),
         groups,
     }
+}
+
+/// The raid of the expedition or catacombs run `instance` (module doc).
+pub(super) fn run_raid_spec(instance: Uuid) -> RaidSpec {
+    raid_spec(
+        instance,
+        RAID_ID_BASE,
+        RAID_TYPE_GAME_MODE,
+        NO_OPPOSING_RAID,
+    )
 }
 
 impl SimWorld {
@@ -198,10 +220,7 @@ impl SimWorld {
             .open_war_instances
             .retain(|open, _| wars.war(*open).is_some_and(|war| war.result.is_none()));
         let Some(known) = self.wars.war(war).cloned() else {
-            tracing::warn!(%war, "war instance of a war this sim has not read; invites wait");
-            if self.raids.unread_war_instances.len() < 64 {
-                self.raids.unread_war_instances.insert(war, target);
-            }
+            tracing::warn!(%war, "war instance of a war this sim has not read");
             return;
         };
         if known.result.is_some() {
@@ -226,48 +245,10 @@ impl SimWorld {
             else {
                 continue;
             };
-            let Some([x, y, z]) = fort.arrival(side) else {
+            let Some(place) = self.war_arrival(fort, side) else {
                 continue;
             };
-            self.invite_to_war_raid(entity, war, target.clone(), Position { x, y, z });
-        }
-    }
-
-    /// Undying: the wars read now that opened their instance before this sim knew them get
-    /// their roster invites.
-    pub(super) fn invite_unread_war_instances(&mut self) {
-        if self.raids.unread_war_instances.is_empty() {
-            return;
-        }
-        let wars = &self.wars;
-        let known: Vec<Uuid> = self
-            .raids
-            .unread_war_instances
-            .keys()
-            .copied()
-            .filter(|war| wars.war(*war).is_some())
-            .collect();
-        for war in known {
-            if let Some(target) = self.raids.unread_war_instances.remove(&war) {
-                self.invite_war_roster(war, target, None);
-            }
-        }
-    }
-
-    /// Undying: the player of `character` came over a sim border, or (T478) logged in and is in
-    /// game: when it has a roster place in a war whose instance is open, it gets its raid invite
-    /// from this sim. The answer to
-    /// an invite goes to the sim that asked, and the sim it left can move it nowhere; the
-    /// social service keeps one invite per activity, so the new one takes the old one's place.
-    pub(super) fn invite_arrived_roster_player(&mut self, character: Uuid) {
-        let open: Vec<(Uuid, (Uuid, SimSlot, u64))> = self
-            .raids
-            .open_war_instances
-            .iter()
-            .map(|(war, target)| (*war, target.clone()))
-            .collect();
-        for (war, target) in open {
-            self.invite_war_roster(war, target, Some(&[character]));
+            self.invite_to_war_raid(entity, war, target.clone(), place);
         }
     }
 
@@ -387,7 +368,7 @@ impl SimWorld {
         if !runs_raid {
             return;
         }
-        let spec = raid_spec(id, RAID_ID_BASE, RAID_TYPE_GAME_MODE, NO_OPPOSING_RAID);
+        let spec = run_raid_spec(id);
         let last_group = u8::try_from(spec.groups.len().saturating_sub(1)).unwrap_or(u8::MAX);
         let seated = self.raids.run_groups.len() / GROUP_SIZE;
         let next = u8::try_from(seated).unwrap_or(u8::MAX).min(last_group);
@@ -406,6 +387,54 @@ impl SimWorld {
         };
         self.social_inputs
             .push(SocialInput::RaidLeave { character, raid });
+    }
+
+    /// Player `entity` opened a dungeon menu, of a raid or season trial when `raid`: with
+    /// `[solo_dungeons]` on, a player in no group and no raid gets a raid of one for it (module
+    /// doc).
+    pub(super) fn offer_solo_raid(&mut self, entity: Entity, raid: bool) {
+        if !self.content.gameplay.solo_dungeons() {
+            return;
+        }
+        let Some(place) = self
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+        else {
+            return;
+        };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
+        player.arena.solo_raid_at = raid.then_some(place);
+        if raid && player.social.group().is_none() && player.social.raid().is_none() {
+            let character = player.character;
+            self.social_inputs.push(SocialInput::SoloRaid { character });
+        }
+    }
+
+    /// The players of this open-world sim that no longer need their raid of one leave it (module
+    /// doc). A player that came back from a relog has no menu place, so it leaves too.
+    pub(super) fn leave_unused_solo_raids(&mut self) {
+        if self.instance_sim {
+            return;
+        }
+        let mut query = self.world.query::<(&Player, &Body)>();
+        for (player, body) in query.iter(&self.world) {
+            let Some(raid) = player.social.solo_raid() else {
+                continue;
+            };
+            let near = player.arena.solo_raid_at.is_some_and(|place| {
+                let here = body.motion.position();
+                (here.x - place.x).hypot(here.y - place.y) <= SOLO_RAID_REACH_M
+            });
+            if !near && !player.arena.enters_instance() {
+                self.social_inputs.push(SocialInput::RaidLeave {
+                    character: player.character,
+                    raid,
+                });
+            }
+        }
     }
 
     /// Sends this sim's players the pre-raid statuses of the change of the wars from `before`
@@ -529,8 +558,10 @@ pub(super) fn pre_raid_statuses(
 }
 
 #[cfg(test)]
-mod tests {
-    use nw_messages::social::raid_data::{EVENT_RAID_GROUPS, RAID_TYPE_WAR};
+pub(in crate::world) mod tests {
+    use nw_messages::social::raid_data::{
+        EVENT_RAID_GROUPS, PLAYER_RAID_GROUPS, RAID_TYPE_PLAYER, RAID_TYPE_WAR, RaidDataState,
+    };
 
     use super::*;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
@@ -550,6 +581,76 @@ mod tests {
         world.wars.read(Ok(vec![entry]));
         let entity = world.player_by_number(PLAYER).expect("player");
         (world, entity, admit.character, war_id)
+    }
+
+    /// The raid entity of [`give_player_raid`].
+    const PLAYER_RAID: [u8; 16] = [0x24; 16];
+
+    /// The social service tells `world` that `character` is in players' raid `raid` with
+    /// `members` members.
+    pub(in crate::world) fn give_player_raid(
+        world: &mut SimWorld,
+        character: Uuid,
+        raid: u64,
+        members: u8,
+    ) {
+        let groups = vec![[1; 16]; PLAYER_RAID_GROUPS];
+        let state = RaidDataState::whole(raid, RAID_TYPE_PLAYER, members, groups);
+        let mut writer = nw_messages::wire::Writer::new();
+        state.write(&mut writer).expect("writes");
+        world.apply_social_states(&nw_bus::SocialDeliveries {
+            raid_entities: vec![nw_bus::RaidEntityDelivery {
+                character,
+                view: Some(nw_bus::RaidEntityView {
+                    entity: PLAYER_RAID,
+                    body: writer.finish(),
+                    groups: Vec::new(),
+                }),
+            }],
+            ..nw_bus::SocialDeliveries::default()
+        });
+    }
+
+    /// The raid of one ends when the player walks away from the raid's menu, opens another
+    /// dungeon's menu or logs in again; a raid of two is a normal raid and stays.
+    #[test]
+    fn an_unused_raid_of_one_ends_away_from_its_menu() {
+        const RAID: u64 = 0x1_0000;
+        let mut world = world_with_spawns(Vec::new());
+        let mut content = crate::player_content::PlayerContent::default();
+        content.gameplay.game_modes.easy_dungeon_testing = Some(true);
+        world.content = std::sync::Arc::new(content);
+        let admit = admit_at(PLAYER, 0.0, true);
+        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let leaves = |world: &mut SimWorld| {
+            world.take_social_inputs();
+            world.leave_unused_solo_raids();
+            world.take_social_inputs()
+        };
+        let left = vec![SocialInput::RaidLeave {
+            character: admit.character,
+            raid: PLAYER_RAID,
+        }];
+        world.offer_solo_raid(entity, true);
+        assert_eq!(
+            world.take_social_inputs(),
+            vec![SocialInput::SoloRaid {
+                character: admit.character
+            }]
+        );
+        give_player_raid(&mut world, admit.character, RAID, 1);
+        assert!(leaves(&mut world).is_empty(), "at the menu");
+        world.offer_solo_raid(entity, true);
+        assert!(world.take_social_inputs().is_empty(), "one raid is enough");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let place = player.arena.solo_raid_at.as_mut().expect("a menu place");
+        place.x += SOLO_RAID_REACH_M + 1.0;
+        assert_eq!(leaves(&mut world), left, "walked away");
+        world.offer_solo_raid(entity, false);
+        assert_eq!(leaves(&mut world), left, "another menu, or a new login");
+        give_player_raid(&mut world, admit.character, RAID, 2);
+        assert!(leaves(&mut world).is_empty(), "a raid of two");
     }
 
     fn target() -> (Uuid, SimSlot, u64) {
@@ -615,102 +716,10 @@ mod tests {
         "arrivals": [{"side": 1, "position": [6001.5, 5291.0, 56.6]}],
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
-        "points": []}]}"#;
-
-    /// Undying: a roster player that walks over a sim border gets its invite from the taker;
-    /// a player on no roster gets none.
-    #[test]
-    fn a_roster_player_that_comes_over_a_border_gets_its_invite_again() {
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
-            ..crate::player_content::PlayerContent::default()
-        });
-        let admit = admit_at(PLAYER, 0.0, true);
-        let other = admit_at(PLAYER + 1, 0.0, true);
-        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
-        let war_id = placed.war;
-        world.wars_done(Vec::new(), Ok(vec![placed]));
-        world.invite_war_roster(war_id, target(), None);
-        assert!(world.take_social_inputs().is_empty(), "nobody is here yet");
-
-        world.admit(&other, NOW, SERVER_TIME).expect("admit");
-        world.invite_arrived_roster_player(other.character);
-        assert!(world.take_social_inputs().is_empty(), "on no roster");
-
-        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-        world.invite_arrived_roster_player(admit.character);
-        let inputs = world.take_social_inputs();
-        assert!(
-            matches!(
-                inputs.as_slice(),
-                [SocialInput::RaidInvite { character, activity, group, .. }]
-                    if *character == admit.character && *activity == war_id && *group == ROSTER_GROUP
-            ),
-            "the taker's invite: {inputs:?}"
-        );
-        assert!(world.raids.war_moves.contains_key(&admit.character));
-    }
-
-    /// Undying (T478): a roster player that logs in after the invites went out gets its invite
-    /// once its client is in game, and only once.
-    #[test]
-    fn a_roster_player_that_logs_in_during_the_war_gets_its_invite_in_game() {
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
-            ..crate::player_content::PlayerContent::default()
-        });
-        let admit = admit_at(PLAYER, 0.0, true);
-        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
-        let war_id = placed.war;
-        world.wars_done(Vec::new(), Ok(vec![placed]));
-        world.invite_war_roster(war_id, target(), None);
-        assert!(world.take_social_inputs().is_empty(), "offline at the opening");
-
-        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-        world.take_social_inputs();
-        let entity = world.player_by_number(PLAYER).expect("player");
-        world.heard_from(&admit.connection);
-        assert!(world.take_social_inputs().is_empty(), "not in game before its card");
-        world
-            .world
-            .get_mut::<Player>(entity)
-            .expect("player")
-            .own_card_sent = true;
-        world.heard_from(&admit.connection);
-        let inputs = world.take_social_inputs();
-        assert!(
-            matches!(
-                inputs.as_slice(),
-                [SocialInput::RaidInvite { character, activity, group, .. }]
-                    if *character == admit.character && *activity == war_id && *group == ROSTER_GROUP
-            ),
-            "the login's invite: {inputs:?}"
-        );
-        world.heard_from(&admit.connection);
-        assert!(world.take_social_inputs().is_empty(), "once");
-    }
-
-    #[test]
-    fn an_instance_opened_before_the_war_was_read_invites_at_the_read() {
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            war_forts: nw_content::war_forts::WarForts::parse(LATE_FORT).expect("forts"),
-            ..crate::player_content::PlayerContent::default()
-        });
-        let admit = admit_at(PLAYER, 0.0, true);
-        world.admit(&admit, NOW, SERVER_TIME).expect("admit");
-        let placed = war(vec![signup(admit.character, None, Some((ROSTER_GROUP, 0)))]);
-        world.invite_war_roster(placed.war, target(), None);
-        assert!(world.take_social_inputs().is_empty(), "the war is not read yet");
-
-        world.wars_done(Vec::new(), Ok(vec![placed]));
-        assert!(
-            matches!(world.take_social_inputs().as_slice(), [SocialInput::RaidInvite { .. }]),
-            "the invite goes out at the read"
-        );
-    }
+        "points": [{"number": 4, "asset": "33333333333333333333333333333333",
+          "gde_ref": "44444444444444444444444444444444", "facet": {"xor": "0000000000000000", "component": "0000000000000001"},
+          "place": [5902.5, 5428.1, 57.7], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
+          "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#;
 
     #[test]
     fn a_player_placed_after_the_instance_opened_gets_its_invite_at_the_next_read() {
@@ -815,7 +824,6 @@ mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
-                    return_layer: 1,
                     return_position: nw_bus::StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,
@@ -838,12 +846,7 @@ mod tests {
     #[test]
     fn run_players_join_the_instance_raid_five_to_a_group() {
         let (mut world, instance) = run_world();
-        let spec = raid_spec(
-            instance,
-            RAID_ID_BASE,
-            RAID_TYPE_GAME_MODE,
-            NO_OPPOSING_RAID,
-        );
+        let spec = run_raid_spec(instance);
         let joins: Vec<(RaidSpec, u8)> = world
             .take_social_inputs()
             .into_iter()
@@ -886,6 +889,31 @@ mod tests {
             as_dynamic_raw_id(first.entity),
             "a dynamic id"
         );
+    }
+
+    /// Every raid group id of a war, a match and a run has the dynamic form. Observed: the 377
+    /// distinct group entity ids of the retail group cards (127 ledgers, war ledgers among them)
+    /// all have bit 0 of the first byte clear, and `FUN_146167060` takes an id with that bit set
+    /// as a level (offline) object, so the client shows no group of it.
+    #[test]
+    fn every_raid_group_id_has_the_dynamic_form() {
+        const NAMESPACES: u128 = 64;
+        for namespace in (0..NAMESPACES).map(Uuid::from_u128) {
+            let specs = [
+                raid_spec(namespace, 9428, RAID_TYPE_WAR, 9429),
+                raid_spec(namespace, 1, RAID_TYPE_GAME_MODE, NO_OPPOSING_RAID),
+                run_raid_spec(namespace),
+            ];
+            for spec in specs {
+                for group in &spec.groups {
+                    assert!(
+                        nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                        "group {group} of raid {} is no dynamic id",
+                        spec.raid
+                    );
+                }
+            }
+        }
     }
 
     /// The pre-raid statuses `world` sent to the test player since the last call.

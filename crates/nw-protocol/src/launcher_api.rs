@@ -12,16 +12,11 @@ pub const INFO_PATH: &str = "/launcher/info";
 pub const REGISTER_PATH: &str = "/launcher/register";
 /// `POST` password login.
 pub const LOGIN_PATH: &str = "/launcher/login";
-/// Undying: `POST` sign-up with the authenticator step ([`LoginStep`] reply).
-pub const V2_REGISTER_PATH: &str = "/launcher/v2/register";
-/// Undying: `POST` password login with the authenticator step ([`LoginStep`] reply).
-pub const V2_LOGIN_PATH: &str = "/launcher/v2/login";
-/// Undying: `POST` the authenticator or recovery code ([`SecondFactorRequest`]).
-pub const SECOND_FACTOR_PATH: &str = "/launcher/v2/second-factor";
-/// Undying: `POST` the email of an account that has none ([`EmailRequest`]).
-pub const EMAIL_PATH: &str = "/launcher/v2/email";
 /// `POST` new game session key.
 pub const PLAY_PATH: &str = "/launcher/play";
+/// `GET` the live layers of each world ([`LayersReply`]); `POST` the player's wish for them
+/// before the game starts ([`LayerWishes`]). Old servers answer `404`: then there is no choice.
+pub const LAYERS_PATH: &str = "/launcher/layers";
 /// `POST` end the launcher session.
 pub const LOGOUT_PATH: &str = "/launcher/logout";
 /// `GET` where the launcher reads the server's news ([`NewsSource`]). Old servers answer `404`:
@@ -31,6 +26,25 @@ pub const NEWS_SOURCE_PATH: &str = "/launcher/news-source";
 pub const DISCORD_START_PATH: &str = "/launcher/discord/start";
 /// `POST` ask whether a Discord login finished.
 pub const DISCORD_POLL_PATH: &str = "/launcher/discord/poll";
+/// `POST` the authenticator code of a Discord login whose poll answered
+/// [`DiscordPollReply::CodeNeeded`] ([`DiscordCode`]); the reply is a [`LauncherSession`].
+pub const DISCORD_CODE_PATH: &str = "/launcher/discord/code";
+/// `GET` the authenticator state of the session's account ([`TotpStatus`]). A server with the
+/// authenticator off answers `404` with the code `totp_off`; an older server `404` too.
+pub const TOTP_PATH: &str = "/launcher/totp";
+/// `POST` a new authenticator secret for the session's account ([`TotpSetup`]).
+pub const TOTP_BEGIN_PATH: &str = "/launcher/totp/begin";
+/// `POST` the first code of the new secret ([`TotpCode`]); turns the authenticator on and
+/// answers the recovery codes, once ([`RecoveryCodes`]).
+pub const TOTP_CONFIRM_PATH: &str = "/launcher/totp/confirm";
+/// `POST` a code or a recovery code ([`TotpCode`]); turns the authenticator off.
+pub const TOTP_OFF_PATH: &str = "/launcher/totp/off";
+/// Error code of a login that needs the authenticator code.
+pub const TOTP_REQUIRED_CODE: &str = "totp_required";
+/// Error code of a wrong or used authenticator code or recovery code.
+pub const TOTP_WRONG_CODE: &str = "totp_wrong";
+/// Error code of a server with the authenticator off.
+pub const TOTP_OFF_CODE: &str = "totp_off";
 
 /// Discord login page. The server builds its login links on it; the launcher opens only links
 /// to this page.
@@ -84,7 +98,7 @@ pub struct LauncherInfo {
     pub aws_mirror: AwsMirror,
 }
 
-/// Body of `POST /launcher/login`.
+/// Body of `POST /launcher/register` and `POST /launcher/login`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordCredentials {
@@ -92,20 +106,10 @@ pub struct PasswordCredentials {
     pub username: String,
     /// Password.
     pub password: String,
-}
-
-/// Undying: body of `POST /launcher/register`. Errors: `invalid_username`, `invalid_password`
-/// (length), `weak_password`, `invalid_email`, `username_taken`, `email_taken`, `banned`,
-/// `rate_limited`, `registration_closed`, `bad_request`, `unavailable`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegisterRequest {
-    /// Username as typed; the server stores it in lower case.
-    pub username: String,
-    /// Password.
-    pub password: String,
-    /// Email address; the server stores it encrypted and unverified.
-    pub email: String,
+    /// The authenticator code or a recovery code, for an account with the authenticator on.
+    /// Sent only when the player typed one, so older servers take the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
 }
 
 /// Reply of a successful login: a launcher session.
@@ -118,104 +122,70 @@ pub struct LauncherSession {
     pub expires_at: i64,
 }
 
-/// Undying: reply of the `v2` sign-in paths, tagged by `step`. Unknown keys may be added later.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case")]
-pub enum LoginStep {
-    /// Signed in.
-    Session {
-        /// Bearer token for later launcher calls.
-        launcher_token: String,
-        /// Expiry, Unix seconds.
-        expires_at: i64,
-    },
-    /// Set up the authenticator: show the QR code of `otpauth_uri`, then send its first code.
-    Enrol {
-        /// Token for [`SECOND_FACTOR_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-        /// The secret, base32, for typing it in by hand.
-        secret: String,
-        /// `otpauth://totp/...` for the QR code.
-        otpauth_uri: String,
-        /// Issuer shown in the app.
-        issuer: String,
-        /// Account name shown in the app.
-        account_name: String,
-        /// Code digits.
-        digits: u32,
-        /// Seconds per code.
-        period: i64,
-    },
-    /// Send the code from the authenticator app (or a recovery code).
-    SecondFactor {
-        /// Token for [`SECOND_FACTOR_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-    },
-    /// The account has no email: send one to [`EMAIL_PATH`] with this token.
-    EmailRequired {
-        /// Token for [`EMAIL_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-    },
-    /// Authenticator set up and signed in; the recovery codes are shown once.
-    Enrolled {
-        /// Bearer token for later launcher calls.
-        launcher_token: String,
-        /// Expiry, Unix seconds.
-        expires_at: i64,
-        /// One-time recovery codes.
-        recovery_codes: Vec<String>,
-    },
-}
-
-impl std::fmt::Debug for LoginStep {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let step = match self {
-            Self::Session { .. } => "Session",
-            Self::Enrol { .. } => "Enrol",
-            Self::SecondFactor { .. } => "SecondFactor",
-            Self::EmailRequired { .. } => "EmailRequired",
-            Self::Enrolled { .. } => "Enrolled",
-        };
-        write!(formatter, "LoginStep::{step}(..)")
-    }
-}
-
-/// Undying: body of [`SECOND_FACTOR_PATH`].
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Reply of `GET /launcher/layers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SecondFactorRequest {
-    /// From the [`LoginStep`] reply.
-    pub pending_token: String,
-    /// Six digits from the app, or a recovery code.
-    pub code: String,
+pub struct LayersReply {
+    /// The worlds, in the server's order.
+    pub worlds: Vec<WorldLayers>,
 }
 
-impl std::fmt::Debug for SecondFactorRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SecondFactorRequest(..)")
-    }
-}
-
-/// Undying: body of [`EMAIL_PATH`].
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The live layers of one world: copies of the same open world, each with its own players.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EmailRequest {
-    /// From the `email_required` [`LoginStep`].
-    pub pending_token: String,
-    /// The email address.
-    pub email: String,
+pub struct WorldLayers {
+    /// The world.
+    pub world_id: String,
+    /// Its name.
+    pub name: String,
+    /// Its layers, by number.
+    pub layers: Vec<LayerInfo>,
 }
 
-impl std::fmt::Debug for EmailRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("EmailRequest(..)")
-    }
+/// One live layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerInfo {
+    /// Its number, from 1.
+    pub layer: u16,
+    /// Its players.
+    pub players: u32,
+    /// Whether it takes no new players now.
+    pub full: bool,
+    /// `IPv4:port` to measure the way to it; none for a layer on the server's own machine.
+    pub ping_address: Option<String>,
+}
+
+/// Body of `POST /launcher/layers`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerWishes {
+    /// The player's wish for each world.
+    pub worlds: Vec<WorldWish>,
+}
+
+/// What a player's launcher says about the layers of one world.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorldWish {
+    /// The world.
+    pub world_id: String,
+    /// The layer the player chose by hand; none leaves the choice to the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u16>,
+    /// The measured time to each layer.
+    #[serde(default)]
+    pub pings: Vec<LayerTime>,
+}
+
+/// The measured time to a layer and back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerTime {
+    /// The layer.
+    pub layer: u16,
+    /// Milliseconds there and back.
+    pub ping_ms: u32,
 }
 
 /// Reply of `POST /launcher/play`.
@@ -252,6 +222,54 @@ pub enum DiscordPollReply {
     Pending,
     /// Login finished.
     Ready(LauncherSession),
+    /// Discord login finished; the account needs its authenticator code ([`DISCORD_CODE_PATH`]).
+    CodeNeeded,
+}
+
+/// Body of `POST /launcher/discord/code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordCode {
+    /// Login attempt id from [`DiscordStart`].
+    pub state: String,
+    /// The authenticator code or a recovery code.
+    pub code: String,
+}
+
+/// Reply of `GET /launcher/totp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpStatus {
+    /// Logins of the account need an authenticator code.
+    pub active: bool,
+    /// Recovery codes that were not used.
+    pub recovery_codes_left: u32,
+}
+
+/// Reply of `POST /launcher/totp/begin`: the new secret, for the authenticator app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpSetup {
+    /// The secret as base32, to type into the app.
+    pub secret: String,
+    /// The `otpauth://totp/...` link of the secret.
+    pub otpauth_uri: String,
+}
+
+/// Body of `POST /launcher/totp/confirm` and `POST /launcher/totp/off`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TotpCode {
+    /// The authenticator code; for `off` a recovery code works too.
+    pub code: String,
+}
+
+/// Reply of `POST /launcher/totp/confirm`: the recovery codes, shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryCodes {
+    /// Each works once in place of an authenticator code.
+    pub codes: Vec<String>,
 }
 
 /// Reply of `GET /launcher/news-source`: the site feed the launcher reads its news from. It is a
@@ -368,6 +386,10 @@ mod tests {
             serde_json::json!({"status": "pending"})
         );
         assert_eq!(
+            json(&DiscordPollReply::CodeNeeded),
+            serde_json::json!({"status": "code_needed"})
+        );
+        assert_eq!(
             serde_json::from_value::<DiscordPollReply>(value).expect("parse"),
             ready
         );
@@ -380,40 +402,48 @@ mod tests {
     }
 
     #[test]
-    fn login_steps_are_tagged() {
-        let step = LoginStep::SecondFactor {
-            pending_token: "p_x".to_owned(),
-            pending_expires_at: 5,
+    fn credentials_carry_a_code_only_when_one_was_typed() {
+        let mut credentials = PasswordCredentials {
+            username: "ada".to_owned(),
+            password: "secret-1".to_owned(),
+            totp_code: None,
         };
-        let value = json(&step);
+        assert_eq!(keys(&json(&credentials)), ["password", "username"]);
+        let old: PasswordCredentials =
+            serde_json::from_str(r#"{"username":"ada","password":"secret-1"}"#).expect("old");
+        assert_eq!(old, credentials);
+        credentials.totp_code = Some("123456".to_owned());
         assert_eq!(
-            keys(&value),
-            ["pending_expires_at", "pending_token", "step"]
+            keys(&json(&credentials)),
+            ["password", "totp_code", "username"]
         );
-        assert_eq!(value["step"], "second_factor");
-        let enrolled = LoginStep::Enrolled {
-            launcher_token: TOKEN.to_owned(),
-            expires_at: EXPIRES_AT,
-            recovery_codes: vec!["abcde-fghij".to_owned()],
-        };
-        assert_eq!(json(&enrolled)["step"], "enrolled");
-        assert_eq!(format!("{enrolled:?}"), "LoginStep::Enrolled(..)");
-        let later = r#"{"step":"session","launcher_token":"t","expires_at":1,"new_key":true}"#;
-        assert!(serde_json::from_str::<LoginStep>(later).is_ok(), "lenient");
-        let request: SecondFactorRequest =
-            serde_json::from_str(r#"{"pending_token":"p_x","code":"123456"}"#).expect("request");
-        assert_eq!(format!("{request:?}"), "SecondFactorRequest(..)");
     }
 
     #[test]
-    fn register_needs_an_email() {
-        let text = r#"{"username":"ada","password":"secret-1","email":"ada@example.org"}"#;
-        let request: RegisterRequest = serde_json::from_str(text).expect("register");
-        assert_eq!(request.email, "ada@example.org");
-        assert_eq!(keys(&json(&request)), ["email", "password", "username"]);
-        let old = r#"{"username":"ada","password":"secret-1"}"#;
-        assert!(serde_json::from_str::<RegisterRequest>(old).is_err());
-        assert!(serde_json::from_str::<PasswordCredentials>(old).is_ok());
+    fn authenticator_bodies_have_the_documented_keys() {
+        let status = TotpStatus {
+            active: true,
+            recovery_codes_left: 9,
+        };
+        assert_eq!(keys(&json(&status)), ["active", "recovery_codes_left"]);
+        let setup = TotpSetup {
+            secret: "GEZDGNBV".to_owned(),
+            otpauth_uri: "otpauth://totp/x".to_owned(),
+        };
+        assert_eq!(keys(&json(&setup)), ["otpauth_uri", "secret"]);
+        let code = TotpCode {
+            code: "123456".to_owned(),
+        };
+        assert_eq!(keys(&json(&code)), ["code"]);
+        let codes = RecoveryCodes {
+            codes: vec!["AAAA-BBBB-CCCC-DDDD".to_owned()],
+        };
+        assert_eq!(keys(&json(&codes)), ["codes"]);
+        let discord = DiscordCode {
+            state: "state".to_owned(),
+            code: "123456".to_owned(),
+        };
+        assert_eq!(keys(&json(&discord)), ["code", "state"]);
     }
 
     #[test]

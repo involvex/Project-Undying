@@ -20,10 +20,16 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+
+[[bin]]
+name = "nw-client-patch"
+path = "src/bin/nw-client-patch.rs"
+required-features = ["builder"]
 
 [features]
 # The owner's side: patch descriptions (TOML), key generation and signing.
-builder = ["dep:toml"]
+builder = ["dep:toml", "dep:clap"]
 
 [dev-dependencies]
 tempfile.workspace = true

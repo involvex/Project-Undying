@@ -7,6 +7,10 @@ exclude-dev = true
 
 [advisories]
 unmaintained = "workspace"
+# chrono is unmaintained (RUSTSEC-2026-0543): every version is affected and no safe
+# upgrade exists. Replacing chrono (used widely for date/time) is out of scope here,
+# so the advisory is acknowledged rather than failing the build.
+ignore = ["RUSTSEC-2026-0543"]
 
 [licenses]
 confidence-threshold = 0.93
@@ -25,7 +29,7 @@ allow = [
 # Copyleft is allowed only for our own crates, each listed here (spec 5.3).
 exceptions = [
     { crate = "edge-http", allow = ["AGPL-3.0-or-later"] },
-    { crate = "blighted-admin", allow = ["AGPL-3.0-or-later"] },
+    { crate = "mists-admin", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-ai", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-bus", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-capture", allow = ["AGPL-3.0-or-later"] },
@@ -40,6 +44,7 @@ exceptions = [
     { crate = "nw-oodle", allow = ["GPL-3.0-or-later"] },
     { crate = "nw-protocol", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-reflect", allow = ["AGPL-3.0-or-later"] },
+    { crate = "nw-rep-client", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-sim-core", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-social", allow = ["AGPL-3.0-or-later"] },
     { crate = "nw-world", allow = ["AGPL-3.0-or-later"] },
@@ -47,12 +52,17 @@ exceptions = [
     { crate = "rep-gateway", allow = ["AGPL-3.0-or-later"] },
     { crate = "sim", allow = ["AGPL-3.0-or-later"] },
     { crate = "world-director", allow = ["AGPL-3.0-or-later"] },
-    { crate = "nw-testclient", allow = ["AGPL-3.0-or-later"] },
-    { crate = "nw-tcp-sniff", allow = ["AGPL-3.0-or-later"] },
+    { crate = "old-client-bot", allow = ["AGPL-3.0-or-later"] },
+    { crate = "client-bot", allow = ["AGPL-3.0-or-later"] },
+    { crate = "retail-bot", allow = ["AGPL-3.0-or-later"] },
+    { crate = "retail-bot-offline", allow = ["AGPL-3.0-or-later"] },
     { crate = "social", allow = ["AGPL-3.0-or-later"] },
     { crate = "status-reporter", allow = ["AGPL-3.0-or-later"] },
     { crate = "voice-server", allow = ["AGPL-3.0-or-later"] },
     { crate = "launcher", allow = ["GPL-3.0-or-later"] },
+    { crate = "nw-client-patch", allow = ["GPL-3.0-or-later"] },
+    { crate = "nw-tcp-sniff", allow = ["AGPL-3.0-or-later"] },
+    { crate = "nw-testclient", allow = ["AGPL-3.0-or-later"] },
     # Font files that egui draws text with; OFL and the Ubuntu font licence allow bundling.
     # Launcher only (Tauri): the HTML reader of tauri-utils and the folder lookup of tauri.
     { crate = "cssparser", allow = ["MPL-2.0"] },
@@ -96,9 +106,7 @@ skip = [
     { crate = "toml_edit@0.22.27", reason = "figment 0.10 (config) uses toml 0.8; bevy_ecs macros (build time only) use toml_edit 0.25" },
     { crate = "winnow@0.5.40", reason = "launcher: toml_edit 0.19 and 0.20 (gtk-rs 0.18 macros) use winnow 0.5" },
     { crate = "winnow@0.7.15", reason = "figment 0.10 (config) uses toml 0.8; bevy_ecs macros (build time only) use toml_edit 0.25" },
-    { crate = "windows-sys@0.45.0", reason = "older Windows crates pin windows-sys 0.45; the rest of the graph uses 0.52, 0.60 and 0.61" },
     { crate = "windows-sys@0.52.0", reason = "errno (rustix, signal-hook-registry) and rustls-platform-verifier (reqwest) pin windows-sys 0.52; bevy_platform and anstyle-query/anstyle-wincon (anstream) use 0.61" },
-    { crate = "windows-sys@0.60.2", reason = "some Windows crates pin windows-sys 0.60; bevy_platform and anstyle use 0.61" },
 ]
 
 [sources]

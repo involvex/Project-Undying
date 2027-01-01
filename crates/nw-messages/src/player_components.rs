@@ -14,6 +14,8 @@
 //! every captured body only bits 0 to 2 are set, so one slot byte of 0 is a whole empty body.
 //! Component 0 (the spawn card) and 16 (`ALCReplicatedState`) are not in the table.
 
+use std::convert::Infallible;
+
 use crate::abilities::{ABILITY_COMPONENT, ABILITY_TYPE_INDEX, AbilityState};
 use crate::achievements::{ACHIEVEMENT_TYPE_INDEX, AchievementState};
 use crate::appearance::PlayerLook;
@@ -48,6 +50,7 @@ use crate::objective_interactor::OBJECTIVE_INTERACTOR_TYPE_INDEX;
 use crate::objectives::{OBJECTIVES_TYPE_INDEX, ObjectivesState};
 use crate::paperdoll::PAPERDOLL_TYPE_INDEX;
 use crate::payload::{BundleMember, MemberState};
+use crate::platform_account::STEAM_PLATFORM_TYPE;
 use crate::progression::{PROGRESSION_TYPE_INDEX, ProgressionState};
 use crate::progression_points::{
     PROGRESSION_POINT_COMPONENT, PROGRESSION_POINT_TYPE_INDEX, ProgressionPointState,
@@ -61,6 +64,7 @@ use crate::social::states::{
     GROUPS_STATE_TYPE_INDEX, GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX, GroupsState,
     GuildsState, SocialState,
 };
+use crate::stat_multipliers::{PLAIN_STAT_MULTIPLIER, STAT_MULTIPLIER_TABLE_TYPE_INDEX};
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::TEMPORARY_AFFILIATION_TYPE_INDEX;
 use crate::title_choice::{SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX, ShownSocial};
@@ -109,13 +113,15 @@ const CHILD_ON_DEATH_RESPAWN_COOLDOWN: u32 = 1 << 12;
 /// (live 2026-11-03; Inferred: its UI follows `OnIsChangingMountChanged`).
 const CHILD_IS_CHANGING_MOUNT: u32 = 1 << 16;
 /// The `onDeathRespawnCooldown` of an open-world death (retail: 0.0 in all three captured
-/// deaths). In a war it is the seconds to the player's respawn wave (Observed: 0.3 to 52.1 s in
-/// the war and invasion deaths of `arvaysa_ES_attacker_war_45vs45`, `CK_won_offensive_war`,
-/// `joining_defending_war_2` and `Reekwater_Invasion`; the 1938 came once it ran out).
+/// deaths; the meaning of other values is Unknown).
 const OPEN_WORLD_RESPAWN_COOLDOWN: f32 = 0.0;
-/// The `onDeathRespawnCooldown` after a respawn (Observed: -1.0, 80 to 450 ms after every
-/// answered 1938 of the war ledgers and of `Hivecamp` and `HiveNormaleStarstone`).
-pub const RESPAWNED_COOLDOWN_S: f32 = -1.0;
+/// The `onDeathRespawnCooldown` of a player who lives again after a death. Observed (retail
+/// `Playthrough_Part_12`, two give ups in one session): -1.0 with the alive vitals block of each
+/// respawn, and the client opened its death screen at both deaths. A revive at death's door sends
+/// no such child (`Playthrough_Part_18`, 14.2 s at the door).
+const NO_RESPAWN_COOLDOWN: f32 = -1.0;
+/// The bytes of `platformAccountId`.
+const PLATFORM_ACCOUNT_ID_LEN: usize = 8;
 /// The component of the player's 3935 state.
 pub const PLAYER_COMPONENT_COMPONENT: u64 = 9;
 /// Slot-byte bit for slot 2 (packet `group1`: `characterId`, `playerConnected`, …).
@@ -137,6 +143,15 @@ const CHILD_LOOKING_THROUGH_LOADOUT: u16 = 1 << 4;
 /// Slot 2 child 6: `isInStore`, one boolean byte (retail `unlock_store_content`: `04 40 01` 84 ms
 /// after the client's 4908 with 1, `04 40 00` 48 ms after the one with 0).
 const CHILD_IS_IN_STORE: u16 = 1 << 6;
+/// Slot 2 child 7: `platformAccountId`, 8 bytes big-endian (client `+0x1cb`). Retail sends
+/// children 7 and 8 on every other player's card (42,667 of 42,667) and on the own card
+/// (13,062 of 13,069); a Steam player's id is its Steam 64-bit id (`01100001...` on all 40,058
+/// cards of type 1).
+const CHILD_PLATFORM_ACCOUNT_ID: u16 = 1 << 7;
+/// Slot 2 child 8: `platformType`, one byte (client `+0x1d2`): retail 1 (40,027 cards), 14
+/// (1,906) and 13 (703); the chat and player data platform of the same players has the same
+/// value.
+const CHILD_PLATFORM_TYPE: u16 = 1 << 8;
 /// Presence flag bit 0: take the fixed 16-byte path (`FUN_14087ac50`).
 const PRESENCE_FLAG_FIXED: u8 = 0x01;
 /// Presence flag bit 2: the client turns the 16 bytes into lowercase dashed UUID text. The
@@ -169,8 +184,8 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (ATTRIBUTE_COMPONENT, ATTRIBUTE_TYPE_INDEX),
     (28, COMBAT_STATUS_TYPE_INDEX),
     (29, 6234),
-    (31, 1927),
-    (32, 2895),
+    (REACTION_TRACKING_COMPONENT, REACTION_TRACKING_TYPE_INDEX),
+    (MAGIC_COMPONENT, MAGIC_TYPE_INDEX),
     (crate::loot::LOOT_TRACKER_COMPONENT, LOOT_TRACKER_TYPE_INDEX),
     (34, 4913),
     (35, 3765),
@@ -187,7 +202,7 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     (49, 3152),
     (50, 4321),
     (GROUPS_STATE_COMPONENT, GROUPS_STATE_TYPE_INDEX),
-    (54, PLAYER_NAME_TAG_TYPE_INDEX),
+    (NAME_TAG_COMPONENT, PLAYER_NAME_TAG_TYPE_INDEX),
     (SOCIAL_COMPONENT, SOCIAL_TYPE_INDEX),
     (GUILDS_STATE_COMPONENT, GUILDS_STATE_TYPE_INDEX),
     (CHAT_STATE_COMPONENT, CHAT_STATE_TYPE_INDEX),
@@ -220,36 +235,119 @@ pub const PLAYER_EMPTY_COMPONENTS: [(u64, u64); 58] = [
     ),
 ];
 
-/// Type index of `MB::PlayerNameTagComponentReplicatedState` (component 54).
+/// Type index of `MB::PlayerNameTagComponentReplicatedState` (component 54): slot 0 child 0
+/// `replicatedHideLevel`, a `u32` (its meaning to the client is Unknown).
 pub const PLAYER_NAME_TAG_TYPE_INDEX: u64 = 100;
+/// The player component of the name tag state, the own one and another player's.
+pub const NAME_TAG_COMPONENT: u64 = 54;
+/// The slot byte of a name tag state: slot 0.
+const NAME_TAG_SLOT: u8 = 0x01;
+/// The child byte of a name tag state: child 0, `replicatedHideLevel`.
+const NAME_TAG_HIDE_LEVEL_CHILD: u8 = 0x01;
+/// `replicatedHideLevel` outside a gather: every retail card that holds the state (own 14 of
+/// 14, `Hivebushflint` and `cooking_mount_vittles`; other players' 33 of 36, the other 3 1
+/// mid-gather), and the change after the client's end of a gather (2473; 72 of 72 own changes
+/// to 0, 50 to 150 ms after it, `newchar-retail-2026-09-18` 1792696195973 ms).
+///
+/// Inferred: a card holds the state only once the player's name tag was set since its login
+/// (its first gather's start), as [`name_tag_member`]; before that the own card leaves it at no
+/// slot set ([`EmptyState`]) and another player's card leaves it out. Proof: most first cards
+/// of other players in `general-other-01` hold no name tag ([`REMOTE_PLAYER_CARD_CLASSES`]),
+/// the own first card of `newchar-retail-2026-09-18` holds none and its first name tag state is
+/// the first gather's 1 (1792695903841), and the cards that hold it carry 0 or, mid-gather, 1.
+pub const NAME_TAG_IDLE: u32 = 0;
+/// `replicatedHideLevel` during a gather: the change 20 to 74 ms after the gather's accept
+/// (3743 kind 14, status 1; 73 of 73 own changes to 1, `newchar-retail-2026-09-18`
+/// 1792696195640 ms).
+pub const NAME_TAG_GATHERING: u32 = 1;
+/// `replicatedHideLevel` of a prone body: retail set it in the same tick as align-to-terrain 2
+/// and set it back to 0 with align-to-terrain 0 (Observed: own, 6 changes to 2 and 6 back in
+/// `EXP-Starstone-Barrows`, `3v3_arena_group` and `aasdf`, each with 2850 `01 01 02` or
+/// `01 01 00` in the same bundle; others, 180 changes to 2 in 25 ledgers).
+pub const NAME_TAG_PRONE: u32 = 2;
 /// Type index of `MB::ChargeComponentReplicatedState` (component 48): slot 0 child 0
 /// `chrgPcnt`, the heart rune charge in whole percent.
 pub const CHARGE_TYPE_INDEX: u64 = 5257;
 /// The own player component of the charge state.
 pub const CHARGE_COMPONENT: u64 = 48;
+
+/// The heart rune charge, percent, of the charge state body `body`.
+pub fn charge_in(body: &[u8]) -> Option<u8> {
+    child_0_in(body)
+}
+
+/// Whether the incapacitated state body `body` is on: the player lies at death's door.
+pub fn incapacitated_in(body: &[u8]) -> Option<bool> {
+    child_0_in(body).map(|enabled| enabled != 0)
+}
+
+/// The byte of a state body that holds slot 0 child 0 alone (what [`child_0_member`] writes).
+fn child_0_in(body: &[u8]) -> Option<u8> {
+    match body {
+        [crate::slots::SLOT_0, CHILD_0, value] => Some(*value),
+        _ => None,
+    }
+}
+
 /// Type index of `MB::AudioProxyComponentReplicatedState` (component 13).
 const AUDIO_PROXY_TYPE_INDEX: u64 = 603;
 /// Type index of `MB::IncapacitatedReplicatedState`: slot 0 child 0 `enabled`.
-const INCAPACITATED_TYPE_INDEX: u64 = 670;
+pub const INCAPACITATED_TYPE_INDEX: u64 = 670;
 /// The own player component of the incapacitated state (retail own cards: 64).
-const INCAPACITATED_COMPONENT: u64 = 64;
-/// The child byte bit of the incapacitated state's child 0, `enabled`.
-const INCAPACITATED_ENABLED_CHILD: u8 = 0x01;
+pub const INCAPACITATED_COMPONENT: u64 = 64;
+/// The child byte bit of child 0 of a slot-0 state that holds one byte there (the
+/// incapacitated `enabled` and the four states below).
+const CHILD_0: u8 = 0x01;
 
-/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState` (component 1).
+/// The player component of `MB::InteractReplicatedState` (retail own and other players: 78).
+const INTERACT_COMPONENT: u64 = 78;
+/// Type index of `MB::AlignToTerrainComponentReplicatedState`: slot 0 child 0 `AlignmentMode`.
+pub const ALIGN_TO_TERRAIN_TYPE_INDEX: u64 = 2850;
+/// The player component of the align-to-terrain state (retail own and other players: 30).
+const ALIGN_TO_TERRAIN_COMPONENT: u64 = 30;
+/// `AlignmentMode` of a prone body (retail: every change to 2 came while child 43 showed prone,
+/// own 18 of 18, others 117 of 117).
+pub const ALIGN_TO_TERRAIN_PRONE: u8 = 2;
+/// `AlignmentMode` of a body that stands or crouches.
+pub const ALIGN_TO_TERRAIN_NONE: u8 = 0;
+/// Type index of `MB::WaterLevelComponentReplicatedState`: slot 0 child 0
+/// `m_isBeingGatheredFrom`.
+const WATER_LEVEL_TYPE_INDEX: u64 = 4320;
+/// The player component of the water level state (retail own and other players: 37).
+const WATER_LEVEL_COMPONENT: u64 = 37;
+/// Type index of `MB::StealthInvisibilityComponentReplicatedState`: slot 0 child 0
+/// `m_isStealthed`.
+const STEALTH_TYPE_INDEX: u64 = 6883;
+/// The player component of the stealth state (retail own and other players: 8).
+const STEALTH_COMPONENT: u64 = 8;
+
+/// Type index of `Javelin::PointsAccumulatorComponentReplicatedState`: slot 0 child 0 the
+/// points, child 1 the most, child 2 when they clear.
 const POINTS_ACCUMULATOR_TYPE_INDEX: u64 = 6951;
-/// Type index of `MB::MagicComponentReplicatedState` (component 32).
+/// The player component of the points state.
+const POINTS_ACCUMULATOR_COMPONENT: u64 = 1;
+const POINTS_CHILD: u8 = 1;
+const MOST_POINTS_CHILD: u8 = 1 << 1;
+const POINTS_CLEAR_CHILD: u8 = 1 << 2;
+/// Type index of `MB::MagicComponentReplicatedState`: slot 0 child 0 the raycast state of the
+/// spell's place, child 1 the channel's.
 const MAGIC_TYPE_INDEX: u64 = 2895;
+/// The player component of the magic state.
+const MAGIC_COMPONENT: u64 = 32;
 /// Type index of `Javelin::InstancedSlayerScriptReplicatedState` (component 29).
 const INSTANCED_SLAYER_SCRIPT_TYPE_INDEX: u64 = 6234;
 /// Type index of `MB::RewardTrackComponentReplicatedState` (component 34).
 const REWARD_TRACK_TYPE_INDEX: u64 = 4913;
 /// Type index of `MB::ItemSkinningComponentReplicatedState` (component 35).
 const ITEM_SKINNING_TYPE_INDEX: u64 = 3765;
-/// Type index of `MB::StatMultiplierTableComponentReplicatedState` (component 43).
-const STAT_MULTIPLIER_TABLE_TYPE_INDEX: u64 = 1525;
 /// Type index of `MB::ReactionTrackingReplicatedState` (component 31).
-const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
+pub const REACTION_TRACKING_TYPE_INDEX: u64 = 1927;
+/// The own player component of the reaction tracking state (Observed: own only).
+const REACTION_TRACKING_COMPONENT: u64 = 31;
+/// Its children, and the ones a hit sets: all but child 1, `damagingGDEID` (Observed: the hit
+/// changes of 986 retail ledgers).
+const REACTION_TRACKING_CHILDREN: u8 = 9;
+const REACTION_TRACKING_OF_A_HIT: u16 = 0b1_1111_1101;
 
 /// The classes of the player components that the card of another player carries, besides the
 /// card and the position. Retail sends these in every card of another player and never the own
@@ -352,13 +450,8 @@ const FACTION_PUBLIC_FIRST_BODY: [u8; 4] = [
 /// never picked a lock-on or attack target (Inferred: its relation filter reads the faction).
 /// Classes whose first body names the character (groups, abilities, attributes, status
 /// effects, contribution) are not among them.
-const RETAIL_FIRST_BODIES: [(u64, &[u8]); 6] = [
+const RETAIL_FIRST_BODIES: [(u64, &[u8]); 5] = [
     (FACTION_TYPE_INDEX, &FACTION_FIRST_BODY),
-    // Slot 0 child 0: 1.
-    (
-        PLAYER_NAME_TAG_TYPE_INDEX,
-        &[0x01, 0x01, 0x00, 0x00, 0x00, 0x01],
-    ),
     (CHARGE_TYPE_INDEX, &[0x01, 0x01, 0x00]),
     (AUDIO_PROXY_TYPE_INDEX, &[0x01, 0x01, 0x00]),
     // Slot 0 child 0 `enabled`: 0 (every retail own card that has it, component 64).
@@ -368,8 +461,6 @@ const RETAIL_FIRST_BODIES: [(u64, &[u8]); 6] = [
 
 /// The stats of the stat multiplier table (`StatMultiplierData` rows, keys 1 to 84).
 const STAT_MULTIPLIERS: u8 = 84;
-/// The multiplier of a stat that nothing changes: 1.0 in ten-thousandths.
-const PLAIN_STAT_MULTIPLIER: u32 = 10_000;
 /// The keys whose entry carries the flag 1 (Observed in both new-character cards; Inferred from
 /// the row order: the "Max" stats, `MaxHealth`, `MaxFood`, `MaxDrink`, `MaxStamina`, `MaxMana`,
 /// `PhysicalArmorMaxHealth`).
@@ -485,25 +576,23 @@ impl EmptyState {
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::Unsized`] for another body that sets a slot: this server does not
-    /// know the children of these classes, so a bundle walk stops there.
+    /// Returns [`MessageError::Unsized`] for another body that sets a slot, a shorter one that
+    /// starts like the fixed one included: this server does not know the children of these
+    /// classes, so a bundle walk stops there.
     pub(crate) fn read(class: u64, reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let byte = reader.u8()?;
         let body = first_body(class);
-        let unsized_body = MessageError::Unsized {
-            field: "player component",
-            byte,
-        };
         if byte == NO_SLOT {
             return Ok(Self { class });
         }
-        // A shorter body (a delta) is not this one either: Unsized, so the walk falls back to
-        // the wire layout instead of failing on the missing bytes.
-        if body.first() != Some(&byte) || reader.rest().get(..body.len() - 1) != Some(&body[1..])
-        {
-            return Err(unsized_body);
+        let children = body.get(1..).unwrap_or_default();
+        if body.first() != Some(&byte) || !reader.rest().starts_with(children) {
+            return Err(MessageError::Unsized {
+                field: "player component",
+                byte,
+            });
         }
-        reader.bytes(body.len() - 1)?;
+        reader.bytes(children.len())?;
         Ok(Self { class })
     }
 
@@ -553,6 +642,10 @@ pub struct PlayerComponentState {
     pub looking_through_loadout: Option<bool>,
     /// Slot 2 child 6: whether this player has the store open, when sent.
     pub is_in_store: Option<bool>,
+    /// Slot 2 child 7: the platform account id, when sent.
+    pub platform_account_id: Option<u64>,
+    /// Slot 2 child 8: the platform type, when sent.
+    pub platform_type: Option<u8>,
 }
 
 impl PlayerComponentState {
@@ -569,16 +662,29 @@ impl PlayerComponentState {
             player_connected: Some(true),
             looking_through_loadout: None,
             is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
     }
 
     /// The change at the player's death that opens its death screen (retail
     /// `09 9f3d 02 80 20 00000000`, 7 to 55 ms after the 4299).
     pub const fn died() -> Self {
+        Self::respawn_cooldown(OPEN_WORLD_RESPAWN_COOLDOWN)
+    }
+
+    /// The change at the player's respawn after a death ([`NO_RESPAWN_COOLDOWN`]): the next
+    /// death changes the child again.
+    pub const fn respawned() -> Self {
+        Self::respawn_cooldown(NO_RESPAWN_COOLDOWN)
+    }
+
+    /// A change of `onDeathRespawnCooldown` alone.
+    const fn respawn_cooldown(cooldown: f32) -> Self {
         Self {
             account_in_probation: None,
             session_start: None,
-            on_death_respawn_cooldown: Some(OPEN_WORLD_RESPAWN_COOLDOWN),
+            on_death_respawn_cooldown: Some(cooldown),
             is_changing_mount: None,
             character_id: None,
             character_name: None,
@@ -586,42 +692,9 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: None,
             is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
-    }
-
-    /// The change of `onDeathRespawnCooldown` to `seconds` ([`OPEN_WORLD_RESPAWN_COOLDOWN`]).
-    pub fn respawn_cooldown(seconds: f32) -> Self {
-        Self {
-            on_death_respawn_cooldown: Some(seconds),
-            ..Self::default()
-        }
-    }
-
-    /// Takes every child that `later` sets over this one.
-    pub fn merge(&mut self, later: Self) {
-        let Self {
-            account_in_probation,
-            session_start,
-            on_death_respawn_cooldown,
-            is_changing_mount,
-            character_id,
-            character_name,
-            home_world_id,
-            player_connected,
-            looking_through_loadout,
-            is_in_store,
-        } = later;
-        self.account_in_probation = account_in_probation.or(self.account_in_probation);
-        self.session_start = session_start.or(self.session_start);
-        self.on_death_respawn_cooldown =
-            on_death_respawn_cooldown.or(self.on_death_respawn_cooldown);
-        self.is_changing_mount = is_changing_mount.or(self.is_changing_mount);
-        self.character_id = character_id.or(self.character_id);
-        self.character_name = character_name.or_else(|| self.character_name.take());
-        self.home_world_id = home_world_id.or(self.home_world_id);
-        self.player_connected = player_connected.or(self.player_connected);
-        self.looking_through_loadout = looking_through_loadout.or(self.looking_through_loadout);
-        self.is_in_store = is_in_store.or(self.is_in_store);
     }
 
     /// The change of `lookingThroughLoadout` to `looking`. Retail sends it at every open and
@@ -642,6 +715,8 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: Some(looking),
             is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
     }
 
@@ -659,6 +734,28 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: None,
             is_in_store: Some(in_store),
+            platform_account_id: None,
+            platform_type: None,
+        }
+    }
+
+    /// The change of `playerConnected` to `connected`: retail sends every viewer `04 08 00`
+    /// when a player's client leaves while its body stays, and `04 08 01` when the character
+    /// logs in again in time (2,931 changes of other players over all retail ledgers).
+    pub const fn connection(connected: bool) -> Self {
+        Self {
+            account_in_probation: None,
+            session_start: None,
+            on_death_respawn_cooldown: None,
+            is_changing_mount: None,
+            character_id: None,
+            character_name: None,
+            home_world_id: None,
+            player_connected: Some(connected),
+            looking_through_loadout: None,
+            is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
     }
 
@@ -675,6 +772,8 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: None,
             is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
     }
 
@@ -699,6 +798,8 @@ impl PlayerComponentState {
             player_connected: None,
             looking_through_loadout: None,
             is_in_store: None,
+            platform_account_id: None,
+            platform_type: None,
         }
     }
 
@@ -767,6 +868,13 @@ impl PlayerComponentState {
                         state.looking_through_loadout = Some(reader.boolean()?);
                     }
                     CHILD_IS_IN_STORE => state.is_in_store = Some(reader.boolean()?),
+                    CHILD_PLATFORM_ACCOUNT_ID => {
+                        let id = reader.bytes(PLATFORM_ACCOUNT_ID_LEN)?;
+                        state.platform_account_id = Some(u64::from_be_bytes(
+                            id.try_into().map_err(|_| unsized_child(child))?,
+                        ));
+                    }
+                    CHILD_PLATFORM_TYPE => state.platform_type = Some(reader.u8()?),
                     _ => return Err(unsized_child(child)),
                 }
                 Ok(())
@@ -801,6 +909,8 @@ impl PlayerComponentState {
         let player_connected = self.player_connected;
         let looking = self.looking_through_loadout;
         let in_store = self.is_in_store;
+        let platform_account_id = self.platform_account_id;
+        let platform_type = self.platform_type;
         let slot_2_children = children_mask(&[
             character_id.is_some(),
             character_name.is_some(),
@@ -809,6 +919,8 @@ impl PlayerComponentState {
             looking.is_some(),
             false,
             in_store.is_some(),
+            platform_account_id.is_some(),
+            platform_type.is_some(),
         ]);
         let slots = if slot_1_children != 0 {
             SLOT_1_BIT
@@ -868,6 +980,12 @@ impl PlayerComponentState {
                         }
                         CHILD_IS_IN_STORE => {
                             in_store.map(|in_store| writer.boolean(in_store));
+                        }
+                        CHILD_PLATFORM_ACCOUNT_ID => {
+                            platform_account_id.map(|id| writer.bytes(&id.to_be_bytes()));
+                        }
+                        CHILD_PLATFORM_TYPE => {
+                            platform_type.map(|platform| writer.u8(platform));
                         }
                         _ => {
                             looking.map(|looking| writer.boolean(looking));
@@ -1025,6 +1143,9 @@ pub struct PlayerIdentity<'a> {
     pub name: &'a str,
     /// The id of the world the character lives in.
     pub home_world: [u8; RAW_ID_LEN],
+    /// Its account's Steam id: the card's `platformAccountId` with `platformType`
+    /// [`STEAM_PLATFORM_TYPE`]; a player with none sends neither child.
+    pub steam_id: Option<u64>,
     /// Its life block: alive since its spawn, or dead.
     pub life: VitalsData,
     /// The title and the pronoun type it shows. A character with neither sends none (the
@@ -1055,8 +1176,7 @@ impl HealthChange {
     pub fn vitals(&self) -> VitalsState {
         let vitals = match self.life {
             Some(life) => VitalsState::player_life(self.health, life),
-            None if self.first_damage => VitalsState::creature_first_damage(self.health),
-            None => VitalsState::creature_health(self.health),
+            None => VitalsState::player_health(self.health, self.first_damage),
         };
         match self.max {
             Some(max) => vitals.with_health_max(max),
@@ -1114,17 +1234,192 @@ fn public_state(state: MemberState) -> MemberState {
     }
 }
 
+/// A state of `class` at `component` whose slot 0 child 0 is the byte `value`: `01 01 value`.
+fn child_0_member(component: u64, class: u64, value: u8) -> BundleMember {
+    BundleMember {
+        component,
+        state: MemberState::Recorded {
+            class,
+            body: vec![crate::slots::SLOT_0, CHILD_0, value],
+        },
+    }
+}
+
 /// The incapacitated state with `enabled`: slot 0, child 0, the flag.
 fn incapacitated_member(enabled: bool) -> BundleMember {
+    child_0_member(
+        INCAPACITATED_COMPONENT,
+        INCAPACITATED_TYPE_INDEX,
+        u8::from(enabled),
+    )
+}
+
+/// The interact state of a player with `Enabled` `enabled`: whether it can be revived (retail
+/// sends child 0 only, with each incapacitated change of the same value).
+pub fn interact_member(enabled: bool) -> BundleMember {
+    child_0_member(
+        INTERACT_COMPONENT,
+        crate::components::INTERACT_TYPE_INDEX,
+        u8::from(enabled),
+    )
+}
+
+/// The align-to-terrain state with `AlignmentMode` `mode` ([`ALIGN_TO_TERRAIN_PRONE`],
+/// [`ALIGN_TO_TERRAIN_NONE`]).
+pub fn align_to_terrain_member(mode: u8) -> BundleMember {
+    child_0_member(
+        ALIGN_TO_TERRAIN_COMPONENT,
+        ALIGN_TO_TERRAIN_TYPE_INDEX,
+        mode,
+    )
+}
+
+/// The water level state with `m_isBeingGatheredFrom` `gathered`: on while the player gathers
+/// water.
+pub fn water_level_member(gathered: bool) -> BundleMember {
+    child_0_member(
+        WATER_LEVEL_COMPONENT,
+        WATER_LEVEL_TYPE_INDEX,
+        u8::from(gathered),
+    )
+}
+
+/// The stealth state with `m_isStealthed` `stealthed`.
+pub fn stealth_member(stealthed: bool) -> BundleMember {
+    child_0_member(STEALTH_COMPONENT, STEALTH_TYPE_INDEX, u8::from(stealthed))
+}
+
+/// The magic state with the raycast state `state` of the spell's place, big-endian (retail own:
+/// `010100000001` at the aim, `010100000002` with the place, `0101ffffffff` for none).
+pub fn spell_place_member(state: i32) -> BundleMember {
+    let mut body = vec![crate::slots::SLOT_0, CHILD_0];
+    body.extend(state.to_be_bytes());
     BundleMember {
-        component: INCAPACITATED_COMPONENT,
+        component: MAGIC_COMPONENT,
         state: MemberState::Recorded {
-            class: INCAPACITATED_TYPE_INDEX,
-            body: vec![
-                crate::slots::SLOT_0,
-                INCAPACITATED_ENABLED_CHILD,
-                u8::from(enabled),
-            ],
+            class: MAGIC_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
+/// What changed of a player's combo points.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ComboPointsChange {
+    /// The points.
+    pub points: Option<f32>,
+    /// The most the drawn weapon gives, 0 for a weapon with none.
+    pub most: Option<u32>,
+    /// When they clear, server time in ns; 0 with no points.
+    pub clears_ns: Option<u64>,
+}
+
+/// The combo points state with `change`, big-endian (retail own, `WEAPON-CODEX` and a dagger
+/// capture: `010200000006` as the dagger comes out, `01053f800000…` at a hit, `0104…` at a hit
+/// with all 6, `0105` and zeros 10 s after the last).
+pub fn combo_points_member(change: ComboPointsChange) -> BundleMember {
+    let children = [
+        (
+            POINTS_CHILD,
+            change.points.map(|points| points.to_be_bytes().to_vec()),
+        ),
+        (
+            MOST_POINTS_CHILD,
+            change.most.map(|most| most.to_be_bytes().to_vec()),
+        ),
+        (
+            POINTS_CLEAR_CHILD,
+            change.clears_ns.map(|ns| ns.to_be_bytes().to_vec()),
+        ),
+    ];
+    let mut body = vec![crate::slots::SLOT_0, 0];
+    for (child, value) in children {
+        if let Some(value) = value {
+            body[1] |= child;
+            body.extend(value);
+        }
+    }
+    BundleMember {
+        component: POINTS_ACCUMULATOR_COMPONENT,
+        state: MemberState::Recorded {
+            class: POINTS_ACCUMULATOR_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
+/// The name tag state with `replicatedHideLevel` `hide_level` ([`NAME_TAG_IDLE`],
+/// [`NAME_TAG_GATHERING`]): slot 0, child 0, the big-endian value. Retail sends the own player
+/// and the other players near the same change (29 changes on 5 other players in 3 sessions,
+/// `Hivebushflint` 24 of them).
+pub fn name_tag_member(hide_level: u32) -> BundleMember {
+    let mut body = vec![NAME_TAG_SLOT, NAME_TAG_HIDE_LEVEL_CHILD];
+    body.extend_from_slice(&hide_level.to_be_bytes());
+    BundleMember {
+        component: NAME_TAG_COMPONENT,
+        state: MemberState::Recorded {
+            class: PLAYER_NAME_TAG_TYPE_INDEX,
+            body,
+        },
+    }
+}
+
+/// A hit on the client's own player: the client's script plays the reaction and the push of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitReactionState {
+    /// `reactionRefCount`: the number of the hit, never 0 (the client opens the hit's window
+    /// for a count above 0).
+    pub count: u8,
+    /// `damageTableId`: the CRC-32 of the damage table's lowercase id.
+    pub damage_table: u32,
+    /// `damageTableRow`: the row's place in the table.
+    pub damage_row: u16,
+    /// `damagedDir`: the unit vector from the attacker to the player.
+    pub way: [f32; 3],
+    /// `impactDist`, metres: to the right of the way, along it and up.
+    pub push_m: [f32; 3],
+    /// `stunToBreakout`: the player's reaction count.
+    pub stun_to_breakout: f32,
+    /// `reactionFlags`: how the hit was met.
+    pub flags: u8,
+    /// `attackerLevel`: 0, except for a hit that the level gap changed. The client gives a hit
+    /// with a level here the power level and stun of the gap's row, whatever that row says
+    /// (Observed, client `FUN_146891750` and `FUN_14683ebe0`; retail: 0 in 16,762 of 16,762).
+    pub attacker_level: u8,
+}
+
+/// The reaction tracking state of the hit `hit`: slot 0 with the children of a hit
+/// ([`REACTION_TRACKING_OF_A_HIT`]).
+pub fn hit_reaction_member(hit: &HitReactionState) -> BundleMember {
+    let mut writer = Writer::new();
+    writer.u8(crate::slots::SLOT_0);
+    let vector = |vector: [f32; 3]| {
+        let halves = vector.map(|part| crate::alc::half_bits(part).to_be_bytes());
+        halves.concat()
+    };
+    let Ok(()) = write_children(
+        &mut writer,
+        REACTION_TRACKING_OF_A_HIT,
+        REACTION_TRACKING_CHILDREN,
+        |writer, child| -> Result<(), Infallible> {
+            match child {
+                0 => writer.u8(hit.count),
+                2 => writer.u32(hit.damage_table),
+                3 => writer.u16(hit.damage_row),
+                4 => writer.bytes(&vector(hit.way)),
+                5 => writer.bytes(&vector(hit.push_m)),
+                6 => writer.u32(hit.stun_to_breakout.to_bits()),
+                7 => writer.u8(hit.flags),
+                _ => writer.u8(hit.attacker_level),
+            };
+            Ok(())
+        },
+    );
+    BundleMember {
+        component: REACTION_TRACKING_COMPONENT,
+        state: MemberState::Recorded {
+            class: REACTION_TRACKING_TYPE_INDEX,
+            body: writer.finish(),
         },
     }
 }
@@ -1163,11 +1458,19 @@ pub fn change_members(states: PlayerStates<'_>) -> Vec<BundleMember> {
         .collect();
     if let Some(change) = states.health_change {
         // A death opens the client's death screen through the 3935 respawn cooldown, which goes
-        // with the dead vitals (death note).
-        if change.life.is_some_and(|life| life.is_dead()) {
+        // with the dead vitals (death note); a respawn after it sets the cooldown back, a revive
+        // at death's door (which ends the incapacitated state) does not.
+        let respawn_cooldown = match change.life {
+            Some(life) if life.is_dead() => Some(PlayerComponentState::died()),
+            Some(life) if life.is_alive() && change.incapacitated.is_none() => {
+                Some(PlayerComponentState::respawned())
+            }
+            _ => None,
+        };
+        if let Some(state) = respawn_cooldown {
             members.push(BundleMember {
                 component: PLAYER_COMPONENT_COMPONENT,
-                state: MemberState::PlayerComponent(PlayerComponentState::died()),
+                state: MemberState::PlayerComponent(state),
             });
         }
         members.push(BundleMember {
@@ -1324,6 +1627,8 @@ fn player_state(states: PlayerStates<'_>, component: u64, class: u64) -> MemberS
                 Some(identity) => PlayerComponentState {
                     character_name: Some(identity.name.as_bytes().to_vec()),
                     home_world_id: Some(identity.home_world),
+                    platform_account_id: identity.steam_id,
+                    platform_type: identity.steam_id.map(|_| STEAM_PLATFORM_TYPE),
                     ..connected
                 },
                 None => connected,
@@ -1389,16 +1694,23 @@ fn has_own_reader(class: u64) -> bool {
             | OBJECTIVE_INTERACTOR_TYPE_INDEX
             | TEMPORARY_AFFILIATION_TYPE_INDEX
             | GAME_EVENT_TYPE_INDEX
+            | STAT_MULTIPLIER_TABLE_TYPE_INDEX
     )
 }
 
 /// Puts `member` into the own group `members`: in place of the member of its component (an
 /// empty state of the card), else before the last member (the position, which ends an own
-/// group, as [`change_members`] go). A second game mode participant state of the tick merges
-/// into the first
+/// group until it is sent, as [`change_members`] go). A second game mode participant state of
+/// the tick merges into the first
 /// ([`crate::game_mode_participant::GameModeParticipantState::merge`]): a bundle holds one member per
 /// component, and the client must get what both set (live 2026-11-23 03:52:08Z: an Outpost
 /// Rush invite in the tick of its pop took the pop's match id away, and no player could accept).
+/// A second global storage state merges the same way ([`GlobalStorageState::merge`]): the
+/// answer to a storage request and the weight change of a deposit may go in one tick. So does a
+/// second vitals state ([`VitalsState::merge`]): the cutscene shield's invulnerability and a
+/// health change may go in one tick. So does a second paperdoll state
+/// ([`crate::paperdoll::PaperdollState::merge`]): a mount-up's active map and the put-away of the
+/// weapon in the hand may go in one tick (live 2026-12-31 19:10:13 UTC).
 pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
     match members
         .iter_mut()
@@ -1411,8 +1723,17 @@ pub fn put_member(members: &mut Vec<BundleMember>, member: BundleMember) {
             ) => {
                 earlier.merge(later);
             }
-            (MemberState::PlayerComponent(earlier), MemberState::PlayerComponent(later)) => {
+            (MemberState::LootTracker(earlier), MemberState::LootTracker(later)) => {
                 earlier.merge(later);
+            }
+            (MemberState::GlobalStorage(earlier), MemberState::GlobalStorage(later)) => {
+                earlier.merge(later);
+            }
+            (MemberState::Vitals(earlier), MemberState::Vitals(later)) => {
+                earlier.merge(later);
+            }
+            (MemberState::Paperdoll(earlier), MemberState::Paperdoll(later)) => {
+                earlier.merge(*later);
             }
             (state, later) => *state = later,
         },
@@ -1459,6 +1780,18 @@ pub fn put_is_in_store(members: &mut Vec<BundleMember>, in_store: bool) {
     });
 }
 
+/// Puts the change of `playerConnected` to `connected` into the group `members`, as
+/// [`put_looking_through_loadout`] puts its change.
+pub fn put_player_connected(members: &mut Vec<BundleMember>, connected: bool) {
+    put_player_change(
+        members,
+        PlayerComponentState::connection(connected),
+        |state| {
+            state.player_connected = Some(connected);
+        },
+    );
+}
+
 /// Puts the change of `isChangingMount` to `changing` into the own group `members`, as
 /// [`put_looking_through_loadout`] puts its change.
 pub fn put_is_changing_mount(members: &mut Vec<BundleMember>, changing: bool) {
@@ -1466,16 +1799,6 @@ pub fn put_is_changing_mount(members: &mut Vec<BundleMember>, changing: bool) {
         members,
         PlayerComponentState::changing_mount(changing),
         |state| state.is_changing_mount = Some(changing),
-    );
-}
-
-/// Puts the change of `onDeathRespawnCooldown` to `seconds` into the own group `members`, as
-/// [`put_looking_through_loadout`] puts its change.
-pub fn put_respawn_cooldown(members: &mut Vec<BundleMember>, seconds: f32) {
-    put_player_change(
-        members,
-        PlayerComponentState::respawn_cooldown(seconds),
-        |state| state.on_death_respawn_cooldown = Some(seconds),
     );
 }
 
@@ -1545,6 +1868,39 @@ mod tests {
             "the card's empty state is replaced"
         );
     }
+
+    /// A second vitals state of the tick merges into the first: the cutscene shield's
+    /// invulnerability goes with the health change, and the health stays.
+    #[test]
+    fn a_second_vitals_state_merges_into_the_first() {
+        const HEALTH: u32 = 900;
+        let vitals = |state| BundleMember {
+            component: PLAYER_VITALS_COMPONENT,
+            state: MemberState::Vitals(state),
+        };
+        let mut members = vec![vitals(VitalsState::creature_health(HEALTH))];
+        put_member(
+            &mut members,
+            vitals(VitalsState::shields_change(Some(1), Some(1)).expect("change")),
+        );
+        let mut merged = VitalsState::creature_health(HEALTH);
+        merged.merge(VitalsState::shields_change(Some(1), Some(1)).expect("change"));
+        assert_eq!(members, [vitals(merged.clone())]);
+        let slot_0 = merged.slot_0.expect("slot 0");
+        assert_eq!(
+            (slot_0.invulnerability, slot_0.display_immune),
+            (Some(1), Some(1))
+        );
+        #[allow(clippy::cast_precision_loss, reason = "a small health")]
+        let health = HEALTH as f32;
+        assert_eq!(slot_0.health_amount, Some(health));
+        merged.merge(VitalsState::shields_change(Some(0), Some(0)).expect("change"));
+        assert_eq!(
+            merged.slot_0.and_then(|slot| slot.invulnerability),
+            Some(0),
+            "the later child wins"
+        );
+    }
     use crate::payload::{BundleGroup, BundlePayload};
 
     const LOCAL_SLOT: u64 = 1;
@@ -1571,6 +1927,31 @@ mod tests {
         };
         let read = BundlePayload::decode(&payload.encode().expect("payload")).expect("read");
         assert_eq!(read.groups[0].members, members);
+    }
+
+    /// Retail bodies of `WEAPON-CODEX`.
+    #[test]
+    fn combo_points_are_written_as_retail() {
+        let body = |change| match combo_points_member(change).state {
+            MemberState::Recorded { body, .. } => hex::encode(body),
+            other => panic!("not recorded: {other:?}"),
+        };
+        let most = ComboPointsChange {
+            most: Some(6),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(most), "010200000006");
+        let hit = ComboPointsChange {
+            points: Some(1.0),
+            clears_ns: Some(842_860_677_457_992_457),
+            ..ComboPointsChange::default()
+        };
+        assert_eq!(body(hit), "01053f8000000bb271520b075b09");
+        let full = ComboPointsChange {
+            points: None,
+            ..hit
+        };
+        assert_eq!(body(full), "01040bb271520b075b09");
     }
 
     /// The first bodies of the new character of newchar-retail-2026-09-18 (open-world card,
@@ -1695,15 +2076,18 @@ mod tests {
     }
 
     #[test]
-    fn a_card_with_the_identity_carries_the_name_the_world_and_the_life_block() {
+    fn a_card_with_the_identity_carries_the_name_the_world_the_steam_id_and_the_life_block() {
         const WORLD: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
         const SPAWNED_MS: u64 = 1_000_000;
+        /// A made-up Steam id (universe 0, which no real account has).
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
         let life = VitalsData::player_alive(SPAWNED_MS);
         let states = PlayerStates {
             character_id: CHARACTER_ID,
             identity: Some(PlayerIdentity {
                 name: "Testname",
                 home_world: WORLD,
+                steam_id: Some(STEAM_ID),
                 life,
                 social: ShownSocial::default(),
             }),
@@ -1741,6 +2125,12 @@ mod tests {
             assert_eq!(player.character_name.as_deref(), Some(&b"Testname"[..]));
             assert_eq!(player.home_world_id, Some(WORLD));
             assert_eq!(player.player_connected, Some(true));
+            assert_eq!(
+                player.platform_account_id,
+                Some(STEAM_ID),
+                "own and other cards"
+            );
+            assert_eq!(player.platform_type, Some(STEAM_PLATFORM_TYPE));
             let MemberState::Vitals(vitals) = state_of(VITALS_TYPE_INDEX) else {
                 panic!("vitals");
             };
@@ -1833,7 +2223,9 @@ mod tests {
                 assert!(bytes.len() <= MAX_EMPTY_MEMBER_BYTES, "{member:?}");
             }
         }
-        // Retail: the faction is `064100000a0000`, the name tag `010100000001`.
+        // Retail: the faction is `064100000a0000`; the name tag has no slot set before the
+        // first gather ([`NAME_TAG_IDLE`]), as the own first card of newchar-retail-2026-09-18
+        // holds none.
         let body_of = |class: u64| {
             members
                 .iter()
@@ -1845,10 +2237,62 @@ mod tests {
                 .is_some_and(|bytes| bytes.ends_with(&[0x06, 0x41, 0x00, 0x00, 0x0a, 0x00, 0x00]))
         );
         assert!(
-            body_of(PLAYER_NAME_TAG_TYPE_INDEX)
-                .is_some_and(|bytes| bytes.ends_with(&[0x01, 0x01, 0x00, 0x00, 0x00, 0x01]))
+            body_of(PLAYER_NAME_TAG_TYPE_INDEX).is_some_and(|bytes| bytes.ends_with(&[NO_SLOT]))
         );
         reads_back(&members);
+    }
+
+    /// Retail `newchar-retail-2026-09-18`: the own name tag `01 01 00000001` 49 ms after a
+    /// gather's accept (1792696195640) and `01 01 00000000` 77 ms after the client's end of it
+    /// (1792696195973).
+    /// Retail ledger 1791046961715: a hit of row 3 of table `722a3c2c` that pushes 1 m. Retail
+    /// left the attacker's level out of it; ours goes with it (child byte `03` and the level).
+    #[test]
+    fn the_hit_reaction_member_is_retails() {
+        const RETAIL: &str = "01fd01722a3c2c0003b660bb4cae2700003c0000003f8000000100";
+        const LAST_CHILDREN: usize = 4;
+        let hit = HitReactionState {
+            count: 1,
+            damage_table: 0x722a_3c2c,
+            damage_row: 3,
+            way: [0xb660, 0xbb4c, 0xae27].map(crate::alc::half_value),
+            push_m: [0.0, 1.0, 0.0],
+            stun_to_breakout: 1.0,
+            flags: 0,
+            attacker_level: 9,
+        };
+        let MemberState::Recorded { body, .. } = hit_reaction_member(&hit).state else {
+            panic!("a recorded body");
+        };
+        let same = &RETAIL[..RETAIL.len() - LAST_CHILDREN];
+        let ours: String = body.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(ours, format!("{same}030009"));
+    }
+
+    #[test]
+    fn the_name_tag_member_carries_the_retail_bodies() {
+        const RETAIL_GATHERING_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x01];
+        const RETAIL_IDLE_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x00];
+        for (hide_level, retail) in [
+            (NAME_TAG_GATHERING, RETAIL_GATHERING_BODY),
+            (NAME_TAG_IDLE, RETAIL_IDLE_BODY),
+        ] {
+            let member = name_tag_member(hide_level);
+            assert_eq!(member.component, NAME_TAG_COMPONENT);
+            assert_eq!(
+                member.state,
+                MemberState::Recorded {
+                    class: PLAYER_NAME_TAG_TYPE_INDEX,
+                    body: retail.to_vec(),
+                }
+            );
+            assert!(member.encode().expect("member").ends_with(&retail));
+        }
+        assert_eq!(
+            first_body(PLAYER_NAME_TAG_TYPE_INDEX),
+            [NO_SLOT],
+            "a card before the first gather sets no slot"
+        );
     }
 
     #[test]
@@ -1917,29 +2361,38 @@ mod tests {
         assert_eq!(writer.finish(), RETAIL_BODY);
     }
 
-    /// Undying (T477): a war's wait put after the death's 3935 takes its place and keeps the
-    /// other children of that 3935.
     #[test]
-    fn a_respawn_cooldown_put_after_a_death_keeps_the_other_children() {
-        const WAIT_S: f32 = 12.5;
-        let mut members = vec![BundleMember {
-            component: PLAYER_COMPONENT_COMPONENT,
-            state: MemberState::PlayerComponent(PlayerComponentState::died()),
-        }];
-        put_looking_through_loadout(&mut members, true);
-        let mut extra = Vec::new();
-        put_respawn_cooldown(&mut extra, WAIT_S);
-        for member in extra {
-            put_member(&mut members, member);
-        }
-        let [member] = members.as_slice() else {
-            panic!("one 3935: {members:?}");
+    fn the_respawn_cooldown_goes_back_to_minus_one_at_a_respawn() {
+        // Slot 1, the mask group of child 12, then the f32 -1.0 (big-endian, as the 0.0 of a
+        // death): the value of retail `Playthrough_Part_12` at both respawns.
+        const BODY: [u8; 7] = [0x02, 0x80, 0x20, 0xbf, 0x80, 0x00, 0x00];
+        let state = PlayerComponentState::respawned();
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        assert_eq!(writer.finish(), BODY);
+        let read = PlayerComponentState::read(&mut Reader::new(&BODY)).expect("read");
+        assert_eq!(read.on_death_respawn_cooldown, Some(NO_RESPAWN_COOLDOWN));
+        assert_ne!(read, PlayerComponentState::died());
+    }
+
+    // the max of a player at death's door goes without a life block: the dead block of a creature
+    // at 0 health showed it dead and alive again (retail sends no block there, `NH-MSQ-5.1`)
+    #[test]
+    fn a_new_max_at_no_health_carries_no_life_block() {
+        const MAX: u32 = 15_550;
+        let change = HealthChange {
+            health: 0,
+            first_damage: false,
+            life: None,
+            max: Some(MAX),
+            incapacitated: None,
         };
-        let MemberState::PlayerComponent(state) = &member.state else {
-            panic!("a 3935");
-        };
-        assert_eq!(state.on_death_respawn_cooldown, Some(WAIT_S));
-        assert_eq!(state.looking_through_loadout, Some(true));
+        let sent = change.vitals().slot_0.expect("the public slot");
+        assert_eq!(sent.vitals_data, None);
+        assert_eq!(sent.health_change_flags, None);
+        assert_eq!(sent.health_max, Some(MAX as f32));
+        let creature = VitalsState::creature_health(0).slot_0.expect("slot");
+        assert!(creature.vitals_data.is_some(), "a creature");
     }
 
     #[test]
@@ -1988,10 +2441,34 @@ mod tests {
             }),
             ..death
         };
+        // Retail `Playthrough_Part_12`: -1.0 with the alive block of each respawn.
+        let respawned = change_members(alive);
         assert_eq!(
-            change_members(alive).len(),
-            1,
-            "a respawn sends the vitals only"
+            respawned.len(),
+            2,
+            "a respawn sets the respawn cooldown back"
+        );
+        assert_eq!(respawned[0].component, PLAYER_COMPONENT_COMPONENT);
+        assert_eq!(
+            respawned[0].state,
+            MemberState::PlayerComponent(PlayerComponentState::respawned())
+        );
+        // Retail `Playthrough_Part_18`: a revive at death's door sends no respawn cooldown.
+        let revived = PlayerStates {
+            health_change: Some(HealthChange {
+                health: HEALTH.1,
+                first_damage: false,
+                life: Some(VitalsData::player_alive(SPAWNED_MS)),
+                max: None,
+                incapacitated: Some(false),
+            }),
+            ..death
+        };
+        assert!(
+            change_members(revived)
+                .iter()
+                .all(|member| member.component != PLAYER_COMPONENT_COMPONENT),
+            "a revive at the door"
         );
         // Retail `12a_msq_20_collectcrown`: `40 9e0a 01 01 01` with the death's door block.
         let door = PlayerStates {
@@ -2017,6 +2494,9 @@ mod tests {
                 }
             ))
         );
+        assert_eq!(incapacitated_in(&[0x01, 0x01, 0x01]), Some(true));
+        assert_eq!(incapacitated_in(&[0x01, 0x01, 0x00]), Some(false));
+        assert_eq!(incapacitated_in(&[]), None);
     }
 
     #[test]
@@ -2321,6 +2801,21 @@ mod tests {
     }
 
     #[test]
+    fn a_short_body_that_starts_like_the_first_body_stops_the_walk() {
+        // Observed (a retail duel ledger, class 1927): a 6-byte change of a reaction tracking
+        // state, whose slot byte is the first body's.
+        let change = [0x01, 0xf3, 0x00, 0x00, 0x00, 0x06];
+        let mut reader = Reader::new(&change);
+        assert!(matches!(
+            EmptyState::read(REACTION_TRACKING_TYPE_INDEX, &mut reader),
+            Err(MessageError::Unsized { .. })
+        ));
+        let mut reader = Reader::new(first_body(REACTION_TRACKING_TYPE_INDEX));
+        assert!(EmptyState::read(REACTION_TRACKING_TYPE_INDEX, &mut reader).is_ok());
+        assert_eq!(reader.remaining(), 0);
+    }
+
+    #[test]
     fn a_connected_player_component_round_trips() {
         const ID: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
         let state = PlayerComponentState::connected(ID);
@@ -2429,8 +2924,8 @@ mod tests {
     #[test]
     fn another_players_first_body_has_the_retail_slot_2_layout() {
         // general-other-01 1792964399779 (other player's first card): `04 9f <id> 0c <name>
-        // <world> 01 00`, then the platform children 7 and 8, which this server does not have.
-        // Made-up ids and name in place of the captured ones.
+        // <world> 01 00`, then the platform children 7 and 8 (a player with no Steam id sends
+        // none). Made-up ids and name in place of the captured ones.
         const ID: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
         const WORLD: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
         const NAME: &[u8] = b"Testname";
@@ -2453,6 +2948,46 @@ mod tests {
         expected.push(presence);
         expected.extend_from_slice(&WORLD);
         expected.extend_from_slice(&[1, 0]);
+        assert_eq!(bytes, expected);
+        assert_eq!(
+            PlayerComponentState::read(&mut Reader::new(&bytes)).expect("read"),
+            state
+        );
+    }
+
+    /// Retail cards end slot 2 with children 7 and 8: the Steam id high byte first (`01 10 00 01`
+    /// on all 40,058 cards of type 1) and the platform type 1. A made-up Steam id (universe 0,
+    /// which no real account has).
+    #[test]
+    fn a_steam_players_card_carries_the_platform_children() {
+        const ID: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
+        const WORLD: [u8; RAW_ID_LEN] = [9; RAW_ID_LEN];
+        const NAME: &[u8] = b"Testname";
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        /// Children 0 to 3 and the next-byte bit.
+        const CHILDREN_0_TO_3_AND_MORE: u8 = 0x8f;
+        /// Children 7 and 8 in the second child byte.
+        const CHILDREN_7_AND_8: u8 = 0x03;
+        let state = PlayerComponentState {
+            character_name: Some(NAME.to_vec()),
+            home_world_id: Some(WORLD),
+            platform_account_id: Some(STEAM_ID),
+            platform_type: Some(STEAM_PLATFORM_TYPE),
+            ..PlayerComponentState::connected(ID)
+        };
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("write");
+        let bytes = writer.finish();
+        let presence = PRESENCE_FLAG_FIXED | PRESENCE_FLAG_UUID_TEXT;
+        let mut expected = vec![SLOT_2_BIT, CHILDREN_0_TO_3_AND_MORE, presence];
+        expected.extend_from_slice(&ID);
+        expected.push(NAME.len() as u8);
+        expected.extend_from_slice(NAME);
+        expected.push(presence);
+        expected.extend_from_slice(&WORLD);
+        expected.extend_from_slice(&[1, CHILDREN_7_AND_8]);
+        expected.extend_from_slice(&[0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01]);
+        expected.push(STEAM_PLATFORM_TYPE);
         assert_eq!(bytes, expected);
         assert_eq!(
             PlayerComponentState::read(&mut Reader::new(&bytes)).expect("read"),
@@ -2657,40 +3192,5 @@ mod tests {
             hex(&STAT_MULTIPLIER_PUBLIC_FIRST_BODY),
             "040100010301010000271001"
         );
-    }
-
-    /// A slot 1 delta of the stat multiplier table, shorter than the 518-byte first body, falls
-    /// back to the wire layout and the walk goes on (before, it failed "517 bytes needed").
-    /// Same layout as retail's own-player deltas (`02 01`, count, mask, key, version,
-    /// multiplier, flag; 1533164617285505324_Swimming record 3413); the values are made up.
-    /// The second member is a retail mob's body (mob prefab table, component 8, slot 2).
-    #[test]
-    fn a_short_stat_multiplier_delta_is_read_by_its_layout() {
-        use crate::payload::BundlePayload;
-        use nw_reflect::{TypeId, encode_type_id};
-        const DELTA: [u8; 12] = [
-            0x02, 0x01, 0x01, 0x01, 0x0b, 0x01, 0x01, 0x00, 0x00, 0x27, 0x10, 0x00,
-        ];
-        const MOB_BODY: [u8; 12] = [
-            0x04, 0x01, 0x00, 0x01, 0x02, 0x01, 0x01, 0x00, 0x00, 0x27, 0x74, 0x01,
-        ];
-        let state = MemberState::decode(STAT_MULTIPLIER_TABLE_TYPE_INDEX, &DELTA).expect("delta");
-        assert_eq!(
-            state,
-            MemberState::Recorded {
-                class: STAT_MULTIPLIER_TABLE_TYPE_INDEX,
-                body: DELTA.to_vec()
-            }
-        );
-        let class =
-            encode_type_id(&TypeId::FileSlot(STAT_MULTIPLIER_TABLE_TYPE_INDEX)).expect("class");
-        let mut payload = Writer::new();
-        payload.prefixed(1).expect("interest").u8(2);
-        payload.prefixed(43).expect("component").bytes(&class).bytes(&DELTA);
-        payload.prefixed(8).expect("component").bytes(&class).bytes(&MOB_BODY);
-        let known = BundlePayload::decode_known(&payload.finish()).expect("payload");
-        assert_eq!(known.failed, None);
-        assert_eq!(known.members.len(), 2);
-        assert_eq!(known.members[1].0.component, 8);
     }
 }

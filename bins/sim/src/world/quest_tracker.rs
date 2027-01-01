@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use nw_bus::MissionTake;
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::FullList;
+use nw_messages::keyed_list::IndexedList;
 use nw_messages::{
     ListChange, ObjectiveRecord, ObjectivesState, ReplicatedList, TaskEntry, TaskWireState,
 };
@@ -35,6 +36,16 @@ const EMPTY_REPEATS: usize = 3;
 /// How many bundles in a row carry the lists without a dropped objective (retail faction
 /// missions: 6, all at one version, for each of 4 drops).
 const ABANDON_REPEATS: usize = 6;
+/// How long an event stays in a player's list after they leave its ring (retail 5.1, 5.3 and 6.3 s,
+/// capture 20261202-153729-574).
+const POI_LINGER_MS: u64 = 5_000;
+/// The most objectives the client's tracked list holds (Inferred, `FUN_143a07c30`: a count above
+/// 8 is refused; `FUN_143a64690` adds a pin only below 8).
+const MAX_TRACKED: usize = 8;
+/// The most tracked objectives that are not main story (Inferred, `FUN_143a64690`: before an
+/// auto-pin, with 6 or more such pins tracked, the client unpins the oldest tracked objective
+/// whose type is not 13, `MainStoryQuest`).
+const MAX_SIDE_TRACKED: usize = 6;
 /// Names the objective instance ids this server makes.
 const INSTANCE_NAMESPACE: u64 = 0x6f62_6a65_6374_6976;
 
@@ -44,6 +55,20 @@ pub(super) fn instance_of(objective: &str, player: u64) -> u64 {
     let namespace = Uuid::from_u64_pair(INSTANCE_NAMESPACE, player);
     let (high, _) = Uuid::new_v5(&namespace, objective.as_bytes()).as_u64_pair();
     high.max(1)
+}
+
+/// A new instance id for an objective that a journal reset starts again: the first 8 bytes of a
+/// random version-4 UUID, read little-endian, so its byte 6 (the version nibble 4) is bits 48 to
+/// 55 and it is never 0. Observed: 19 of 19 retail instance ids of the 3 reset ledgers have 4 as
+/// their third hex digit (`084244430ca2f885`, `784fec773ff7b55a`, ...), and each of the 3 resets
+/// gave its quest a new one (`084244430ca2f885` to `784fec773ff7b55a`, `da44b25848d7edd3` to
+/// `f3474322f0657300`, `c64ce649a5e0ee1a` to `654ae03e63c5598c`). The client addresses its
+/// objective by it (`ObjectiveRequestBus` takes an `ObjectiveInstanceId`, client script calls).
+fn new_instance() -> u64 {
+    let bytes = Uuid::new_v4().into_bytes();
+    let mut low = [0; 8];
+    low.copy_from_slice(&bytes[..8]);
+    u64::from_le_bytes(low)
 }
 
 /// What the journal record of an objective names besides its instance: the objective (a
@@ -56,6 +81,8 @@ pub(super) struct JournalRecord {
     pub mission: u32,
     /// The mission's take.
     pub take: Option<MissionTake>,
+    /// The objective is main story (`Type` `MainStoryQuest`, the client's type 13).
+    pub main_story: bool,
 }
 
 impl JournalRecord {
@@ -75,12 +102,21 @@ struct Entry {
     key: u32,
     /// What its record names.
     record: JournalRecord,
-    /// The player's instance of the objective: the same on every call for a player, never 0.
+    /// The player's instance of the objective, never 0: the one its id names ([`instance_of`]),
+    /// or a new one after a journal reset ([`QuestTracker::renew`]).
     instance: u64,
     /// Its task list of the newest state.
     tasks: Vec<TaskProgress>,
     /// The quest tracker shows it.
     tracked: bool,
+}
+
+/// An event in the player's list: its root's facet entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EventPoi {
+    id: u64,
+    /// When the player left its ring; `None` while they stand in it.
+    left_ms: Option<u64>,
 }
 
 /// The tracker state of one player's journal.
@@ -96,6 +132,8 @@ pub(super) struct QuestTracker {
     completed: Vec<u64>,
     /// A new accept pins its objective (2709). Off when every client flag is 0.
     auto_pin: bool,
+    /// The events whose ring the player stands in, or just left.
+    pois: Vec<EventPoi>,
     /// States to send, one per bundle.
     pending: VecDeque<ObjectivesState>,
 }
@@ -109,6 +147,7 @@ impl QuestTracker {
             entries: Vec::new(),
             completed: Vec::new(),
             auto_pin: true,
+            pois: Vec::new(),
             pending: VecDeque::new(),
         }
     }
@@ -141,9 +180,24 @@ impl QuestTracker {
         self.entries.iter().any(|entry| entry.key == crc)
     }
 
-    /// The instance of quest or mission `objective` (its id) for this player.
+    /// The instance of quest or mission `objective` (its id) for this player: its entry's, or
+    /// the one its id names ([`instance_of`]) when it is not in the journal.
     pub(super) fn instance(&self, objective: &str) -> u64 {
-        instance_of(objective, self.player)
+        let crc = lowercase_crc32(objective);
+        self.entries
+            .iter()
+            .find(|entry| entry.key == crc)
+            .map_or_else(
+                || instance_of(objective, self.player),
+                |entry| entry.instance,
+            )
+    }
+
+    /// The instance a journal reset gave objective `objective` (its id), for its save and its
+    /// handoff; `None` when it has the one its id names, or is not in the journal.
+    pub(super) fn renewed_instance(&self, objective: &str) -> Option<u64> {
+        Some(self.instance(objective))
+            .filter(|instance| *instance != instance_of(objective, self.player))
     }
 
     fn list<T>(&self, elements: Vec<T>) -> Option<FullList<T>> {
@@ -161,6 +215,27 @@ impl QuestTracker {
             .collect()
     }
 
+    /// The objective at `position`, not tracked yet, takes a pin as the client's auto-pin does
+    /// ([`MAX_SIDE_TRACKED`], [`MAX_TRACKED`]): one not of the main story unpins the oldest
+    /// tracked side objective when the side pins are full. One of the main story unpins it when
+    /// the list is full (Inferred: the main story stays first). It gets no pin on a list still
+    /// full.
+    fn pin(&mut self, position: usize) {
+        let is_side = |entry: &Entry| entry.tracked && !entry.record.main_story;
+        let tracked = self.entries.iter().filter(|entry| entry.tracked).count();
+        let side = self.entries.iter().filter(|entry| is_side(entry)).count();
+        let full = if self.entries[position].record.main_story {
+            tracked >= MAX_TRACKED
+        } else {
+            side >= MAX_SIDE_TRACKED
+        };
+        if full && let Some(oldest) = self.entries.iter_mut().find(|entry| is_side(entry)) {
+            oldest.tracked = false;
+        }
+        self.entries[position].tracked =
+            self.entries.iter().filter(|entry| entry.tracked).count() < MAX_TRACKED;
+    }
+
     fn records(&self) -> Vec<ObjectiveRecord> {
         self.entries
             .iter()
@@ -172,6 +247,7 @@ impl QuestTracker {
                         destination: take.board,
                         accept_time: take.accepted_ns,
                         origin_territory: take.territory,
+                        community_goal: take.community_goal,
                         ..record
                     },
                     None => record,
@@ -200,6 +276,50 @@ impl QuestTracker {
             .collect()
     }
 
+    fn poi_list(&self) -> Option<IndexedList<u64>> {
+        self.list(self.pois.iter().map(|poi| poi.id).collect())
+            .map(IndexedList::Full)
+    }
+
+    /// The player stands in the rings of the events `inside` at `now_ms`: retail lists each in
+    /// `objectivePoiEntityIds`, and takes it off [`POI_LINGER_MS`] after the player left.
+    pub(super) fn sense_pois(&mut self, inside: &[u64], now_ms: u64) {
+        let count = self.pois.len();
+        for poi in &mut self.pois {
+            poi.left_ms = if inside.contains(&poi.id) {
+                None
+            } else {
+                poi.left_ms.or(Some(now_ms))
+            };
+        }
+        self.pois.retain(|poi| {
+            poi.left_ms
+                .is_none_or(|left| now_ms.saturating_sub(left) < POI_LINGER_MS)
+        });
+        let mut changed = self.pois.len() != count;
+        for &id in inside {
+            if self.pois.iter().all(|poi| poi.id != id) {
+                self.pois.push(EventPoi { id, left_ms: None });
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.version += 1;
+        let state = ObjectivesState {
+            poi_entities: self.poi_list(),
+            ..ObjectivesState::default()
+        };
+        tracing::debug!(
+            player = self.player,
+            pois = ?state.poi_entities,
+            "objective poi list out"
+        );
+        self.pending
+            .extend(std::iter::repeat_n(state, EMPTY_REPEATS));
+    }
+
     /// The tracked, active and task lists of the running objectives.
     fn running_state(&self) -> ObjectivesState {
         ObjectivesState {
@@ -220,6 +340,7 @@ impl QuestTracker {
             } else {
                 self.list(self.completed.clone()).map(ReplicatedList::Full)
             },
+            poi_entities: self.poi_list().filter(|_| !self.pois.is_empty()),
             ..self.running_state()
         }
     }
@@ -239,7 +360,7 @@ impl QuestTracker {
     /// at 9.37 s. Live 2026-09-26: our two copies came before the client was in game, and it
     /// pinned nothing for 171 s). A journal with nothing running sends nothing.
     pub(super) fn in_game(&mut self) {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty() || !self.pois.is_empty() {
             self.pending.push_back(self.first_state());
         }
     }
@@ -256,11 +377,13 @@ impl QuestTracker {
     }
 
     /// Objective `objective` (its id), with record `record`, goes on from another sim or a save
-    /// with the task list `tasks`, tracked; the first own card sends it.
+    /// with the task list `tasks` and the instance `renewed` a journal reset gave it (`None`: the
+    /// one its id names), tracked when the client's pin rule lets it ([`Self::pin`]); the first
+    /// own card sends it.
     pub(super) fn resume(
         &mut self,
         objective: &str,
-        record: JournalRecord,
+        (record, renewed): (JournalRecord, Option<u64>),
         tasks: Vec<TaskProgress>,
     ) {
         if self.has(objective) {
@@ -269,40 +392,49 @@ impl QuestTracker {
         self.entries.push(Entry {
             key: lowercase_crc32(objective),
             record,
-            instance: instance_of(objective, self.player),
+            instance: renewed.unwrap_or_else(|| instance_of(objective, self.player)),
             tasks,
-            tracked: true,
+            tracked: false,
         });
+        self.pin(self.entries.len() - 1);
     }
 
     /// The player accepted objective `objective` (its id), whose task list is `tasks`: the client
     /// learns it is tracked and active, with its tasks, in [`ACCEPT_REPEATS`] bundles at one new
     /// version (retail reply to a 3772; without the active record the journal shows nothing,
     /// live 2026-09-18). A client that turned every auto-pin flag off gets it active and not
-    /// tracked. A repeatable objective that ran before leaves the completed list while it runs.
+    /// tracked, and one past the client's pin rule ([`Self::pin`]) too. A repeatable objective
+    /// that ran before leaves the completed list while it runs.
     pub(super) fn accept(
         &mut self,
         objective: &str,
         record: JournalRecord,
         tasks: Vec<TaskProgress>,
     ) {
-        let tracked = self.auto_pin;
         let crc = lowercase_crc32(objective);
         let instance = instance_of(objective, self.player);
         self.completed.retain(|done| *done != instance);
-        match self.entries.iter_mut().find(|entry| entry.key == crc) {
-            Some(entry) => {
+        let position = match self.entries.iter().position(|entry| entry.key == crc) {
+            Some(position) => {
+                let entry = &mut self.entries[position];
                 entry.record = record;
                 entry.tasks = tasks;
-                entry.tracked = tracked;
+                entry.tracked = false;
+                position
             }
-            None => self.entries.push(Entry {
-                key: crc,
-                record,
-                instance,
-                tasks,
-                tracked,
-            }),
+            None => {
+                self.entries.push(Entry {
+                    key: crc,
+                    record,
+                    instance,
+                    tasks,
+                    tracked: false,
+                });
+                self.entries.len() - 1
+            }
+        };
+        if self.auto_pin {
+            self.pin(position);
         }
         self.version += 1;
         let state = self.running_state();
@@ -328,9 +460,11 @@ impl QuestTracker {
                     record: JournalRecord::of(objective),
                     instance,
                     tasks: Vec::new(),
-                    tracked: true,
+                    tracked: false,
                 });
-                self.entries.len() - 1
+                let position = self.entries.len() - 1;
+                self.pin(position);
+                position
             }
         };
         if tasks != self.entries[position].tasks {
@@ -379,6 +513,48 @@ impl QuestTracker {
             .extend(std::iter::repeat_n(without, ABANDON_REPEATS));
     }
 
+    /// The running tasks of objective `objective` (its id) stop at a journal reset (5600): the
+    /// task list goes out once with them `Inactive` and the done ones as they were, and the
+    /// objective stays in the journal until its restart (Observed, retail
+    /// `Hive_join_yellow_faction_quest` 1782053712443 ms, 34 ms after the 5600 of
+    /// `FactionIntro_Covenant_02`: its two `Active` tasks `Inactive`, its seven `Complete` ones
+    /// kept). An objective not in the journal, or with no running task, changes nothing.
+    pub(super) fn stop_tasks(&mut self, objective: &str) {
+        let crc = lowercase_crc32(objective);
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == crc) else {
+            return;
+        };
+        let mut stopped = false;
+        for task in &mut entry.tasks {
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Stopped;
+                stopped = true;
+            }
+        }
+        if !stopped {
+            return;
+        }
+        self.version += 1;
+        self.pending.push_back(ObjectivesState {
+            tasks: self.list(self.task_entries()),
+            ..ObjectivesState::default()
+        });
+    }
+
+    /// Objective `objective` (its id) goes to the end of the journal for its restart after a
+    /// journal reset, at a new instance ([`new_instance`]), with no state of its own: the accept
+    /// of the restart sends it there with its new task list, in one state (Observed, the 3 retail
+    /// resets: the active list 2.07 s after the 5600 holds the quest again as its last record, at
+    /// a new instance, with no list in between).
+    pub(super) fn renew(&mut self, objective: &str) {
+        let crc = lowercase_crc32(objective);
+        if let Some(position) = self.entries.iter().position(|entry| entry.key == crc) {
+            let mut entry = self.entries.remove(position);
+            entry.instance = new_instance();
+            self.entries.push(entry);
+        }
+    }
+
     /// Takes objective `objective` (its id) off the finished list, for a GM reset: the lists sent
     /// from now on do not name it as finished. The client keeps the finished entry it had until
     /// its next login.
@@ -417,6 +593,110 @@ mod tests {
 
     fn instance(objective: &str) -> u64 {
         instance_of(objective, PLAYER)
+    }
+
+    fn side_quest(number: usize) -> String {
+        format!("test_side_{number}")
+    }
+
+    fn main_story(number: usize) -> String {
+        format!("test_msq_{number}")
+    }
+
+    fn story_record(objective: &str) -> JournalRecord {
+        JournalRecord {
+            main_story: true,
+            ..JournalRecord::of(objective)
+        }
+    }
+
+    #[test]
+    fn an_event_stays_listed_until_five_seconds_after_the_player_leaves_its_ring() {
+        const EVENT: u64 = 0x86;
+        const LEFT_MS: u64 = 1_000;
+        let listed = |state: ObjectivesState| match state.poi_entities {
+            Some(IndexedList::Full(list)) => list.elements,
+            _ => panic!("a whole list"),
+        };
+        let mut tracker = QuestTracker::new(PLAYER);
+        tracker.sense_pois(&[EVENT], 0);
+        assert_eq!(listed(tracker.take_change().expect("in")), [EVENT]);
+        assert_eq!(listed(tracker.first_state()), [EVENT]);
+        tracker.pending.clear();
+        tracker.sense_pois(&[], LEFT_MS);
+        tracker.sense_pois(&[], LEFT_MS + POI_LINGER_MS - 1);
+        assert!(tracker.take_change().is_none(), "it lingers");
+        tracker.sense_pois(&[], LEFT_MS + POI_LINGER_MS);
+        assert!(listed(tracker.take_change().expect("out")).is_empty());
+        assert!(tracker.first_state().poi_entities.is_none());
+    }
+
+    #[test]
+    fn nine_and_more_resumed_quests_track_at_most_eight_and_keep_the_main_story() {
+        const SIDE_QUESTS: usize = 7;
+        const MAIN_STORY: usize = 3;
+        let mut tracker = QuestTracker::new(PLAYER);
+        for number in 0..SIDE_QUESTS {
+            let id = side_quest(number);
+            tracker.resume(&id, (JournalRecord::of(&id), None), vec![task(0, 0, false)]);
+        }
+        for number in 0..MAIN_STORY {
+            let id = main_story(number);
+            tracker.resume(&id, (story_record(&id), None), vec![task(0, 0, false)]);
+        }
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_TRACKED);
+        for number in 0..MAIN_STORY {
+            assert!(
+                tracked.contains(&instance(&main_story(number))),
+                "main story {number}"
+            );
+        }
+        let side = (0..SIDE_QUESTS)
+            .filter(|number| tracked.contains(&instance(&side_quest(*number))))
+            .count();
+        assert_eq!(side, MAX_TRACKED - MAIN_STORY);
+        assert!(
+            !tracked.contains(&instance(&side_quest(0))),
+            "the oldest side quest goes first"
+        );
+        assert_eq!(
+            tracker.first_state().active.map(|list| list.elements.len()),
+            Some(SIDE_QUESTS + MAIN_STORY),
+            "every quest stays active"
+        );
+    }
+
+    #[test]
+    fn an_accept_past_six_side_pins_unpins_the_oldest_side_quest() {
+        const ACCEPTS: usize = MAX_SIDE_TRACKED + 1;
+        let mut tracker = QuestTracker::new(PLAYER);
+        let id = main_story(0);
+        tracker.accept(&id, story_record(&id), vec![task(0, 0, false)]);
+        for number in 0..ACCEPTS {
+            let id = side_quest(number);
+            tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+        }
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_SIDE_TRACKED + 1);
+        assert!(tracked.contains(&instance(&main_story(0))));
+        assert!(!tracked.contains(&instance(&side_quest(0))));
+        assert!(tracked.contains(&instance(&side_quest(ACCEPTS - 1))));
+    }
+
+    #[test]
+    fn a_full_list_of_main_story_takes_no_more_pins() {
+        let mut tracker = QuestTracker::new(PLAYER);
+        for number in 0..=MAX_TRACKED {
+            let id = main_story(number);
+            tracker.resume(&id, (story_record(&id), None), vec![task(0, 0, false)]);
+        }
+        let id = side_quest(0);
+        tracker.accept(&id, JournalRecord::of(&id), vec![task(0, 0, false)]);
+        let tracked = tracker.first_state().tracked.expect("tracked").elements;
+        assert_eq!(tracked.len(), MAX_TRACKED);
+        assert!(!tracked.contains(&instance(&main_story(MAX_TRACKED))));
+        assert!(!tracked.contains(&instance(&side_quest(0))));
     }
 
     #[test]
@@ -649,6 +929,75 @@ mod tests {
         assert_eq!(added(&completed), [(0, instance(SKINNING_KNIFE))]);
     }
 
+    /// A journal reset stops the quest's running tasks in one task list and keeps its done ones
+    /// (retail `Hive_join_yellow_faction_quest` 1782053712443 ms: `FactionIntro_Covenant_02`'s
+    /// two `Active` tasks `Inactive`, its `Complete` ones kept); its restart puts it at the end of
+    /// the active list at a new instance with its new tasks, in the accept's states and no list
+    /// in between (retail 1782053714493 ms: the quest again as the last record, instance
+    /// `084244430ca2f885` became `784fec773ff7b55a`).
+    #[test]
+    fn a_reset_quest_stops_its_tasks_then_comes_back_last_with_new_tasks() {
+        let mut tracker = QuestTracker::new(PLAYER);
+        let started = vec![task(0, 1, true), task(1, 0, false)];
+        tracker.accept(SKINNING_KNIFE, JournalRecord::of(SKINNING_KNIFE), started);
+        tracker.accept(
+            TRUFFLES,
+            JournalRecord::of(TRUFFLES),
+            vec![task(3, 0, false)],
+        );
+        while tracker.take_change().is_some() {}
+        tracker.stop_tasks(SKINNING_KNIFE);
+        let stopped = tracker.take_change().expect("the stopped tasks");
+        assert_eq!((&stopped.active, &stopped.tracked), (&None, &None));
+        let states: Vec<(u64, u8, TaskWireState)> = stopped
+            .tasks
+            .expect("a task list")
+            .elements
+            .iter()
+            .map(|entry| (entry.instance, entry.index, entry.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (instance(SKINNING_KNIFE), 0, TaskWireState::Complete),
+                (instance(SKINNING_KNIFE), 1, TaskWireState::Inactive),
+                (instance(TRUFFLES), 3, TaskWireState::Active),
+            ]
+        );
+        assert_eq!(tracker.take_change(), None, "one state");
+        tracker.stop_tasks(SKINNING_KNIFE);
+        assert_eq!(tracker.take_change(), None, "nothing runs any more");
+        tracker.renew(SKINNING_KNIFE);
+        assert_eq!(tracker.take_change(), None, "no list in between");
+        let renewed = tracker.instance(SKINNING_KNIFE);
+        assert_ne!(renewed, instance(SKINNING_KNIFE), "a new instance");
+        assert_eq!(tracker.renewed_instance(SKINNING_KNIFE), Some(renewed));
+        assert_eq!(tracker.renewed_instance(TRUFFLES), None);
+        tracker.accept(
+            SKINNING_KNIFE,
+            JournalRecord::of(SKINNING_KNIFE),
+            vec![task(0, 0, false)],
+        );
+        for _ in 0..ACCEPT_REPEATS {
+            let restarted = tracker.take_change().expect("the restart");
+            let records: Vec<u64> = restarted
+                .active
+                .expect("an active list")
+                .elements
+                .iter()
+                .map(|record| record.instance)
+                .collect();
+            assert_eq!(records, [instance(TRUFFLES), renewed]);
+            let tasks = restarted.tasks.expect("a task list").elements;
+            assert!(
+                tasks.iter().any(|entry| entry.instance == renewed
+                    && entry.index == 0
+                    && entry.state == TaskWireState::Active),
+                "its first step runs again"
+            );
+        }
+    }
+
     #[test]
     fn a_dropped_quest_leaves_the_lists_without_joining_the_completed_list() {
         let mut tracker = QuestTracker::new(PLAYER);
@@ -742,12 +1091,12 @@ mod tests {
         let mut tracker = QuestTracker::new(PLAYER);
         tracker.resume(
             TRUFFLES,
-            JournalRecord::of(TRUFFLES),
+            (JournalRecord::of(TRUFFLES), None),
             vec![task(0, 1, false)],
         );
         tracker.resume(
             TRUFFLES,
-            JournalRecord::of(TRUFFLES),
+            (JournalRecord::of(TRUFFLES), None),
             vec![task(0, 1, false)],
         );
         assert_eq!(tracker.take_change(), None, "nothing queued");

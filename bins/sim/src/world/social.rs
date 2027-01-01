@@ -8,13 +8,15 @@ use std::collections::HashMap;
 
 use nw_bus::ConnectionRef;
 use nw_content::titles::{TitleProgress, TitleScope};
-use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::{ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, PlayerDataView};
-use nw_protocol::cosmetics::{CosmeticKind, rewards_of};
-use nw_messages::social::players::ONLINE_STATE_ONLINE;
+use nw_messages::{
+    ClientOptionMsg, FULL_CULL_LIMIT_PERCENT, FacetHeader, PlayerDataView, ServerMessage,
+    TitlesUnlockMsg,
+};
 use uuid::Uuid;
 
+use super::level_flow::AchievementRules;
 use super::{Player, SimWorld};
+use crate::player_content::PlayerContent;
 use crate::social::player_view;
 
 /// The titles one character earned now, by whose they are.
@@ -26,6 +28,82 @@ pub struct EarnedTitles {
     pub account: Vec<u32>,
     /// Its own titles (`TitleType` `Character`).
     pub character_titles: Vec<u32>,
+}
+
+impl EarnedTitles {
+    /// The titles `player` earned now by its level, ranks, achievements and meta achievements.
+    pub(super) fn of(
+        content: &PlayerContent,
+        achievements: &AchievementRules,
+        player: &Player,
+    ) -> Self {
+        let progression = &content.progression;
+        // Weapon masteries and trade skills are categorical progressions of one list.
+        let rank = |id: &str| u32::from(player.masteries.rank(progression, id));
+        let achievement = |id: &str| player.flow.has_achievement(achievements, id);
+        let meta_achievement = |id: &str| player.meta.is_completed(id);
+        let progress = TitleProgress {
+            level: progression.level_of(player.experience),
+            rank: &rank,
+            achievement: &achievement,
+            meta_achievement: &meta_achievement,
+        };
+        let mut earned = Self {
+            character: player.character,
+            account: Vec::new(),
+            character_titles: Vec::new(),
+        };
+        for title in content.titles.earned(&progress) {
+            match title.scope {
+                TitleScope::Account => earned.account.push(title.id),
+                TitleScope::Character => earned.character_titles.push(title.id),
+            }
+        }
+        earned
+    }
+
+    /// How many titles there are.
+    pub(super) const fn count(&self) -> usize {
+        self.account.len() + self.character_titles.len()
+    }
+
+    /// Leaves out the titles of `known`.
+    pub(super) fn without(mut self, known: &[u32]) -> Self {
+        self.account.retain(|title| !known.contains(title));
+        self.character_titles.retain(|title| !known.contains(title));
+        self
+    }
+
+    /// Every title.
+    pub(super) fn all(&self) -> impl Iterator<Item = u32> + '_ {
+        self.account.iter().chain(&self.character_titles).copied()
+    }
+}
+
+/// The titles a player earned in play, to store and then to announce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleNews {
+    /// The player's client.
+    pub connection: ConnectionRef,
+    /// Resolve the target in the player's world. The account lookup runs outside
+    /// its IdRealm and cannot reconstruct the same header from a player number.
+    pub(super) header: FacetHeader,
+    /// The titles.
+    pub earned: EarnedTitles,
+}
+
+impl TitleNews {
+    /// The announcement (3585) once the account titles are stored and `added` are the ones the
+    /// account did not have; `None` when nothing is new. Inferred: no capture holds the moment
+    /// a player earns a title, and the client shows each title of a 3585 it does not have yet.
+    pub fn announcement(&self, added: Vec<u32>) -> Option<ServerMessage> {
+        let mut titles = added;
+        titles.extend(&self.earned.character_titles);
+        (!titles.is_empty()).then_some(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
+            header: self.header,
+            titles,
+        }))
+    }
 }
 
 /// The most other players a viewer with cull limit `percent` sees: that share of `max_visible`,
@@ -54,12 +132,16 @@ impl SimWorld {
             }
             ClientOptionMsg::PhasingAck { sequence, .. } => player.flow.ack_phasing(*sequence),
             ClientOptionMsg::Settings { bits, .. } => {
-                // Undying (T370): 97c9 strafes, 96c9 faces the move (ledger 1524410496550436874).
-                player.strafe_camera = bits & super::facing::STRAFE_CAMERA_BIT != 0;
-                tracing::debug!(player = player.number, bits, "client settings");
+                // The player script runner's `IfPlayerSetting` reads these bits.
+                player.slayer.set_settings(*bits);
+                tracing::debug!(player = player.number, bits, "player settings");
             }
-            ClientOptionMsg::AutoTraversal { .. }
-            | ClientOptionMsg::SpectatePublic { .. }
+            ClientOptionMsg::AutoTraversal { enabled, .. } => {
+                // The player script runner's `IfAutoTraverse` reads it.
+                player.slayer.set_auto_traverse(*enabled);
+                tracing::debug!(player = player.number, enabled, "auto traversal");
+            }
+            ClientOptionMsg::SpectatePublic { .. }
             | ClientOptionMsg::BandwidthMode { .. }
             | ClientOptionMsg::TelemetryOptions { .. } => {
                 tracing::debug!(player = player.number, ?option, "client option");
@@ -71,15 +153,6 @@ impl SimWorld {
     pub fn character_of(&self, connection: &ConnectionRef) -> Option<Uuid> {
         let entity = self.by_connection.get(connection)?;
         Some(self.world.get::<Player>(*entity)?.character)
-    }
-
-    /// The online states the player of `connection` was told of others (4128 relayed to it).
-    pub fn online_states_seen(&self, connection: &ConnectionRef) -> HashMap<Uuid, u8> {
-        self.by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .map(|player| player.social.online_seen().clone())
-            .unwrap_or_default()
     }
 
     /// The data of the players of `characters` that are in this sim, in world `world`.
@@ -95,14 +168,14 @@ impl SimWorld {
             .filter(|player| characters.contains(&player.character))
             .map(|player| {
                 let level = progression.level_of(player.experience);
-                let mut view = player_view(
+                let view = player_view(
                     player.character,
                     &player.name,
                     player.look.as_ref(),
                     level,
                     world,
-                );
-                view.presence = ONLINE_STATE_ONLINE;
+                )
+                .with_steam_id(player.steam_id);
                 (player.character, view)
             })
             .collect()
@@ -113,64 +186,16 @@ impl SimWorld {
     pub fn earned_titles(&self, connection: &ConnectionRef) -> Option<EarnedTitles> {
         let entity = self.by_connection.get(connection)?;
         let player = self.world.get::<Player>(*entity)?;
-        let content = &self.content;
-        let achievements = player.progression().achievements;
-        // Weapon masteries and trade skills are categorical progressions of one list.
-        let rank = |id: &str| {
-            content
-                .progression
-                .categoricals()
-                .find(|categorical| categorical.id.eq_ignore_ascii_case(id))
-                .map_or(0, |categorical| {
-                    u32::from(
-                        categorical
-                            .rank_of(player.masteries.experience(categorical))
-                            .0,
-                    )
-                })
-        };
-        let achievement = |id: &str| {
-            content
-                .achievements
-                .index(id)
-                .is_some_and(|bit| achievements.binary_search(&bit).is_ok())
-        };
-        let meta_achievement = |id: &str| player.meta.is_completed(id);
-        let progress = TitleProgress {
-            level: content.progression.level_of(player.experience),
-            rank: &rank,
-            achievement: &achievement,
-            meta_achievement: &meta_achievement,
-        };
-        let mut earned = EarnedTitles {
-            character: player.character,
-            account: Vec::new(),
-            character_titles: Vec::new(),
-        };
-        for title in content.titles.earned(&progress) {
-            match title.scope {
-                TitleScope::Account => earned.account.push(title.id),
-                TitleScope::Character => earned.character_titles.push(title.id),
-            }
-        }
-        // T075: the entitlement titles every account owns (a title id is the CRC-32 of its
-        // lowercase `TitleID`).
-        // Undying earn store: and the sold titles the account bought.
-        let bought = content
-            .store
-            .locked
-            .iter()
-            .filter(|cosmetic| {
-                cosmetic.kind == CosmeticKind::PlayerTitle && player.holds(&cosmetic.entitlement)
-            })
-            .flat_map(|cosmetic| cosmetic.rewards.iter().map(String::as_str));
-        for title in rewards_of(&content.store.cosmetics, CosmeticKind::PlayerTitle).chain(bought) {
-            let id = lowercase_crc32(title);
-            if !earned.account.contains(&id) {
-                earned.account.push(id);
-            }
-        }
-        Some(earned)
+        Some(EarnedTitles::of(
+            &self.content,
+            &self.achievement_rules,
+            player,
+        ))
+    }
+
+    /// The titles that players earned in play since the last call.
+    pub fn take_title_news(&mut self) -> Vec<TitleNews> {
+        std::mem::take(&mut self.title_news)
     }
 }
 
@@ -180,7 +205,7 @@ mod tests {
 
     use nw_content::titles::{TitleRequirement, TitleRules};
     use nw_formats::objectstream::lowercase_crc32;
-    use nw_messages::FacetHeader;
+    use nw_messages::social::SocialFacet;
 
     use super::*;
     use crate::player_content::PlayerContent;
@@ -228,25 +253,6 @@ mod tests {
     }
 
     #[test]
-    fn the_granted_entitlement_titles_are_every_account_s() {
-        use nw_protocol::cosmetics::Cosmetic;
-        const STOIC: &str = "PlayerTitle_Stoic";
-        let mut world = world();
-        Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
-            entitlement: "EntitlementTitle_Stoic".to_owned(),
-            name: "Stoic".to_owned(),
-            kind: CosmeticKind::PlayerTitle,
-            rewards: vec![STOIC.to_owned(), LEVEL_TITLE.to_owned()],
-        }];
-        let earned = world.earned_titles(&connection(PLAYER)).expect("here");
-        assert_eq!(
-            earned.account,
-            [lowercase_crc32(LEVEL_TITLE), lowercase_crc32(STOIC)],
-            "each title once"
-        );
-    }
-
-    #[test]
     fn players_of_this_sim_answer_from_their_live_state() {
         let world = world();
         let character = world.character_of(&connection(PLAYER)).expect("here");
@@ -257,37 +263,6 @@ mod tests {
         assert_eq!(view.name, format!("Player{PLAYER}").as_bytes());
         assert_eq!(view.world, world_id.hyphenated().to_string().as_bytes());
         assert_eq!(world.character_of(&connection(OTHER + 1)), None);
-        assert_eq!(view.presence, ONLINE_STATE_ONLINE, "online (eOnlineState)");
-    }
-
-    #[test]
-    fn a_relayed_online_state_is_the_presence_of_a_player_elsewhere() {
-        use nw_messages::social::SocialPush;
-        use nw_messages::social::players::{ONLINE_STATE_CHANGE_TYPE_INDEX, PlayerPush};
-        let mut world = world();
-        let character = world.character_of(&connection(PLAYER)).expect("here");
-        let friend = Uuid::from_u128(77);
-        let push = SocialPush::Player(PlayerPush::OnlineState {
-            character: friend.hyphenated().to_string(),
-            state: ONLINE_STATE_ONLINE,
-        });
-        let delivery = nw_bus::SocialDelivery {
-            recipients: vec![character],
-            header: nw_bus::SocialHeader::Echo {
-                target: 0,
-                entity: 0,
-            },
-            type_index: ONLINE_STATE_CHANGE_TYPE_INDEX,
-            args: push.encode_args().expect("encodes"),
-        };
-        world.apply_social_states(&nw_bus::SocialDeliveries {
-            deliveries: vec![delivery],
-            ..nw_bus::SocialDeliveries::default()
-        });
-        assert_eq!(
-            world.online_states_seen(&connection(PLAYER)).get(&friend),
-            Some(&ONLINE_STATE_ONLINE)
-        );
     }
 
     #[test]
@@ -302,6 +277,42 @@ mod tests {
         assert_eq!(
             Some(earned.character),
             world.character_of(&connection(PLAYER))
+        );
+    }
+
+    #[test]
+    fn a_title_earned_in_play_is_announced_once_and_one_from_before_is_not() {
+        const KILLS_TITLE: u32 = 7;
+        const OWN_TITLE: u32 = 8;
+        let news = |account: &[u32], character_titles: &[u32]| TitleNews {
+            connection: connection(PLAYER),
+            header: SocialFacet::Social.header(PLAYER),
+            earned: EarnedTitles {
+                character: Uuid::from_u128(1),
+                account: account.to_vec(),
+                character_titles: character_titles.to_vec(),
+            },
+        };
+        let unlock = |titles: &[u32]| {
+            Some(ServerMessage::TitlesUnlock(TitlesUnlockMsg {
+                header: SocialFacet::Social.header(PLAYER),
+                titles: titles.to_vec(),
+            }))
+        };
+        let earned = news(&[KILLS_TITLE], &[]);
+        assert_eq!(
+            earned.announcement(vec![KILLS_TITLE]),
+            unlock(&[KILLS_TITLE])
+        );
+        assert_eq!(
+            earned.announcement(Vec::new()),
+            None,
+            "another character of the account earned it before"
+        );
+        assert_eq!(
+            news(&[], &[OWN_TITLE]).announcement(Vec::new()),
+            unlock(&[OWN_TITLE]),
+            "a title of the character alone"
         );
     }
 
@@ -331,6 +342,34 @@ mod tests {
                 header: HEADER,
                 percent: FULL_CULL_LIMIT_PERCENT,
             },
+        );
+    }
+
+    #[test]
+    fn the_auto_traversal_option_reaches_the_runner_and_goes_with_a_handoff() {
+        let mut world = world();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let auto_traverse = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .slayer
+                .auto_traverse()
+        };
+        assert!(!auto_traverse(&world), "off before the option comes");
+        world.client_option(
+            &connection(PLAYER),
+            &ClientOptionMsg::AutoTraversal {
+                header: HEADER,
+                enabled: true,
+            },
+        );
+        assert!(auto_traverse(&world));
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(
+            player.slayer.carried().auto_traverse,
+            "a handoff carries it"
         );
     }
 

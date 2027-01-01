@@ -8,7 +8,8 @@
 #
 # Any key here can also be set with an environment variable: NW_GATEWAY_ and the key in
 # capitals. Join the keys of a section with "__", for example
-# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required.
+# NW_GATEWAY_LIMITS__MAX_CONNECTIONS=500. Every key is required, except ping_listen and
+# client_ledger_dir.
 
 # The public UDP address and port. Players must reach it. The rep_address of this world's
 # [[world]] in config/edge.toml must point here, with the public IP address of this machine.
@@ -29,42 +30,45 @@ valkey_url = "redis://127.0.0.1:6379"
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9101"
+# The plain HTTP address that answers the launcher's ping. Set it only when this gateway runs on
+# a machine of its own for one layer of the world: the launcher then measures how far that
+# machine is. Players must reach it, and the ping_address of the layer's [[world.layers]] in
+# config/edge.toml must point here. Not set: the launcher measures the way to edge-http.
+# ping_listen = "0.0.0.0:80"
 # The largest encrypted packet, in bytes, from 576 to 1500. 1200 fits through almost every
 # network. Make it smaller only if players on a VPN or tunnel cannot connect.
 mtu = 1200
 # How much the gateway logs: "error", "warn", "info", "debug" or "trace", or a filter per
 # module, for example "info,rep_gateway=debug".
 log_filter = "info"
-# The name of this gateway on the message bus. Every gateway of a world needs its own name.
+# The name of this gateway on the message bus.
 gateway_id = "gw-1"
-# Undying (gateway per box): with one gateway per machine, the public IP address and port that
-# players reach udp_listen at. edge-http then hands this gateway out in the login tickets of the
-# players the world director puts on this machine, instead of rep_address in config/edge.toml.
-# Left out (one gateway): never handed out; rep_address points here.
-# public_address = "203.0.113.10:33435"
-# Undying (gateway per box): the layers (layer of config/sim.toml) whose area sims run on this
-# machine. The director puts a player who came through this gateway on them first, and a
-# character goes back to the gateway of its last layer. Left out: none in particular.
-# layers = [2]
 # The NATS message bus that links the servers. Keep it on an address that only your servers
 # can reach.
 nats_url = "nats://127.0.0.1:4222"
 # The longest wait, in milliseconds, for the world director to place a player on a sim. Keep it
-# above admit_timeout_ms of config/world-director.toml and below
-# limits.registration_timeout_ms.
+# above admit_timeout_ms + takeover_timeout_ms of config/world-director.toml and below
+# limits.registration_timeout_ms. When the wait runs out, the gateway cancels the login at the
+# director.
 join_timeout_ms = 5000
 # How often, in milliseconds, the gateway tells the other servers that it is alive.
 heartbeat_interval_ms = 1000
 # The number of worker threads on udp_listen. Use one for each CPU core you give the gateway.
 # More than one needs Linux (SO_REUSEPORT). The counts in [limits] are shared out over the
 # workers.
-workers = 2
+workers = 1
 # The receive and send buffer of each socket, in bytes. Linux caps it at net.core.rmem_max and
 # net.core.wmem_max. Raise those with sysctl if you raise this value.
 udp_buffer_bytes = 4194304
 # The most players of a lost sim that may wait at one time for the director to move them to
 # another sim.
 max_resumes_in_flight = 64
+# The client ledgers, for tests only. When set, each connection writes all its game packets
+# (after decryption) to its own file in this folder, in the capture ledger format:
+# <start time in ms>-<connection id>.ledger.bin. The files hold the player's messages: keep the
+# folder in local-data/ and never put it in git. Not set: no file. Leave it unset on a public
+# server. To turn it on for one run, set NW_GATEWAY_CLIENT_LEDGER_DIR.
+# client_ledger_dir = "local-data/scratch-work/client-ledgers"
 
 # Limits that keep the gateway safe from too much traffic.
 [limits]
@@ -74,6 +78,11 @@ max_connections = 2000
 max_handshakes = 256
 # The most new connections a second from one IP address (for IPv6, from one /64 network).
 handshakes_per_ip_per_second = 5
+# The most open connections from one IP address (for IPv6, from one /64 network) on this
+# gateway, over all its workers. 0 means no limit (the default here: a bot run opens up to 250
+# connections from one address). Each gateway counts only its own connections: with more than
+# one gateway, set the limit of each one.
+max_connections_per_ip = 0
 # The longest time, in milliseconds, from a client's first packet to its finished login. A
 # client that is slower than this is dropped.
 registration_timeout_ms = 10000
@@ -83,13 +92,3 @@ silence_timeout_ms = 10000
 datagrams_per_connection_per_second = 400
 # How often, in milliseconds, the gateway pings each client.
 ping_interval_ms = 1000
-# Undying (T383): the most open connections from one IP address (for IPv6, from one /64
-# network), over all workers. A load test that runs its bots from one address must raise it,
-# for example NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=5000.
-connections_per_ip = 8
-# Undying (T383): the longest time, in milliseconds, from the end of the encryption handshake
-# to the client's entry ticket. A client that sends none in this time is dropped.
-ticket_timeout_ms = 5000
-# Undying (T383): the most connections that have not sent their entry ticket yet. Without this
-# key it is a quarter of max_connections, so such connections can never take every place.
-# max_connections_without_ticket = 500

@@ -8,16 +8,23 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+hex = { workspace = true, features = ["serde"] }
 nw-content.workspace = true
 nw-formats.workspace = true
+nw-messages.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 nw-content = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+
+[features]
+# Tests that read the real levels and tables of local-data/content (NW_CONTENT_DIR).
+local-data = []
 
 [lints]
 workspace = true

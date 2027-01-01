@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# make-icons.ps1 - make the launcher icons from the Project Undying logo.
+# make-icons.ps1 - make the launcher icons from the Cursed Mists placeholder logo.
 # Run: powershell -NoProfile -ExecutionPolicy Bypass -File make-icons.ps1 -Launcher <path to bins\launcher>
 # It writes icons: 32x32.png, 128x128.png, 128x128@2x.png, icon.png, icon.ico, and ui/img/crest.png.
 #

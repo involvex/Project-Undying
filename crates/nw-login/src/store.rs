@@ -5,13 +5,11 @@
 use std::future::Future;
 
 use nw_db::{
-    Account, AccountConsumable, AccountEntitlement, AnalyticsRecord, BoardEntry, BoardOrder,
-    BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting, StatValues, Wallet,
+    Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
+    BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
+    Sealed, StatValues, SteamIdBind, Wallet,
 };
-use nw_db::{BanKind, PendingLogin, PendingPurpose, SecondFactorRow};
 use nw_protocol::launcher_api::LauncherSession;
-
-use crate::pii::Sealed;
 use uuid::Uuid;
 
 /// A store could not answer.
@@ -20,9 +18,6 @@ pub enum StoreError {
     /// That username is already registered.
     #[error("username is already registered")]
     DuplicateUsername,
-    /// Undying: that email is already registered.
-    #[error("email is already registered")]
-    DuplicateEmail,
     /// That character name is used in some world.
     #[error("character name is taken")]
     DuplicateCharacterName,
@@ -50,133 +45,6 @@ pub trait AccountStore: Clone + Send + Sync + 'static {
         password_hash: &str,
     ) -> impl Future<Output = Result<Account, StoreError>> + Send;
 
-    /// Undying: creates an account with a password login and a sealed email.
-    fn create_password_account_with_email(
-        &self,
-        username: &str,
-        password_hash: &str,
-        email: &Sealed,
-    ) -> impl Future<Output = Result<Account, StoreError>> + Send;
-
-    /// Undying: records that the account used the sealed address now; sets its last login.
-    fn record_ip(
-        &self,
-        account_id: Uuid,
-        ip: &Sealed,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    /// Undying: the reason of an active ban on the value with lookup hash `hash`.
-    fn value_ban(
-        &self,
-        kind: BanKind,
-        hash: [u8; 32],
-    ) -> impl Future<Output = Result<Option<String>, StoreError>> + Send;
-
-    /// Undying: one account by id.
-    fn account(
-        &self,
-        account_id: Uuid,
-    ) -> impl Future<Output = Result<Option<Account>, StoreError>> + Send;
-
-    /// Undying: whether the account has an email.
-    fn account_has_email(
-        &self,
-        account_id: Uuid,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: gives an account without an email its sealed email; `false` when it has one.
-    /// Error: [`StoreError::DuplicateEmail`].
-    fn add_account_email(
-        &self,
-        account_id: Uuid,
-        email: &Sealed,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: the second factor of an account.
-    fn second_factor(
-        &self,
-        account_id: Uuid,
-    ) -> impl Future<Output = Result<Option<SecondFactorRow>, StoreError>> + Send;
-
-    /// Undying: stores a sealed authenticator secret that waits for its first code.
-    fn set_enrol_secret(
-        &self,
-        account_id: Uuid,
-        enc: &[u8],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    /// Undying: confirms the waiting secret at `step` and stores the recovery code hashes.
-    fn confirm_totp(
-        &self,
-        account_id: Uuid,
-        step: i64,
-        recovery_hashes: &[[u8; 32]],
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: accepts `step` when it is newer than the last accepted one.
-    fn accept_totp_step(
-        &self,
-        account_id: Uuid,
-        step: i64,
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: burns an unused recovery code.
-    fn use_recovery_code(
-        &self,
-        account_id: Uuid,
-        hash: [u8; 32],
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: counts a wrong code; returns the lock end when this one locked the account.
-    fn second_factor_failure(
-        &self,
-        account_id: Uuid,
-        max_failures: u32,
-        lock_seconds: u64,
-    ) -> impl Future<Output = Result<Option<i64>, StoreError>> + Send;
-
-    /// Undying: stores a pending login.
-    fn create_pending_login(
-        &self,
-        token_hash: [u8; 32],
-        account_id: Uuid,
-        ip_hash: [u8; 32],
-        purpose: PendingPurpose,
-        expires_at: i64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    /// Undying: a live pending login.
-    fn pending_login(
-        &self,
-        token_hash: [u8; 32],
-    ) -> impl Future<Output = Result<Option<PendingLogin>, StoreError>> + Send;
-
-    /// Undying: uses up a pending login; false when it was gone.
-    fn take_pending_login(
-        &self,
-        token_hash: [u8; 32],
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: marks a launcher session as made after the second step.
-    fn mark_session_verified(
-        &self,
-        token_hash: [u8; 32],
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
-    /// Undying: whether a launcher session was made after the second step.
-    fn session_verified(
-        &self,
-        token_hash: [u8; 32],
-    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
-
-    /// Undying: a security event of an account with its sealed address.
-    fn security_event(
-        &self,
-        account_id: Uuid,
-        event: &str,
-        ip: Option<&Sealed>,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
-
     /// The account and stored hash of a lower-case username.
     fn password_login(
         &self,
@@ -184,11 +52,80 @@ pub trait AccountStore: Clone + Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<(Account, String)>, StoreError>> + Send;
 
     /// Finds or creates the account of a Discord user and stores the user's newest Discord
-    /// username and email.
+    /// username and `email`, the sealed form of the profile's email.
     fn discord_account(
         &self,
         profile: &DiscordProfile,
+        email: Option<&Sealed>,
     ) -> impl Future<Output = Result<Account, StoreError>> + Send;
+
+    /// One account.
+    fn account(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<Option<Account>, StoreError>> + Send;
+
+    /// The first login ban that refuses a login with `keys`, or with the stored Discord email
+    /// and user of `account` ([`nw_db::login_ban_hit`]).
+    fn login_ban(
+        &self,
+        account: Option<Uuid>,
+        keys: &[BanKey],
+    ) -> impl Future<Output = Result<Option<BanKind>, StoreError>> + Send;
+
+    /// Stores the sealed address of the account's newest login.
+    fn record_login_address(
+        &self,
+        account_id: Uuid,
+        address: &Sealed,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The authenticator of an account, confirmed or not.
+    fn totp(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<Option<AccountTotp>, StoreError>> + Send;
+
+    /// Stores a new unconfirmed authenticator secret; false when one is confirmed.
+    fn begin_totp(
+        &self,
+        account_id: Uuid,
+        secret_sealed: &[u8],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Confirms the unconfirmed authenticator with the good code of `step` and stores the keyed
+    /// hashes of the new recovery codes; false when there is none to confirm.
+    fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_code_keys: &[Vec<u8>],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Uses `step` of the confirmed authenticator; false when it or a newer step was used.
+    fn use_totp_step(
+        &self,
+        account_id: Uuid,
+        step: i64,
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Uses the recovery code with keyed hash `code_key`; false when there is none or it was
+    /// used.
+    fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        code_key: &[u8],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// The recovery codes that were not used.
+    fn recovery_codes_left(
+        &self,
+        account_id: Uuid,
+    ) -> impl Future<Output = Result<u32, StoreError>> + Send;
+
+    /// Removes the authenticator and its recovery codes; false when there was none.
+    fn clear_totp(&self, account_id: Uuid)
+    -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     /// The Discord login of an account (user id and server roles at the last login), if it has
     /// one.
@@ -258,11 +195,27 @@ pub trait CharacterStore: Clone + Send + Sync + 'static {
     /// Whether a character name (compared in lower case) is used in any world.
     fn name_taken(&self, name: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
-    /// Whether `account` is banned (global database); an unknown account is not.
-    fn account_banned(
+    /// Whether `account` may not log in from `address` (global database): its own ban or a
+    /// login ban ([`nw_db::account_login_refused`]); an unknown account is not refused.
+    fn login_refused(
         &self,
         account: Uuid,
+        address: &BanKey,
     ) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    /// Gives `account` the checked Steam id `steam_id` when it has none yet; its first Steam id
+    /// stays ([`nw_db::bind_steam_id`]).
+    fn bind_steam_id(
+        &self,
+        account: Uuid,
+        steam_id: u64,
+    ) -> impl Future<Output = Result<SteamIdBind, StoreError>> + Send;
+
+    /// The Steam id `account` keeps; `None` when it has none.
+    fn account_steam_id(
+        &self,
+        account: Uuid,
+    ) -> impl Future<Output = Result<Option<u64>, StoreError>> + Send;
 
     /// Reserves the name over all worlds, then inserts the character into its world; frees the
     /// name again when the insert fails (M2 spec section 7).
@@ -304,6 +257,8 @@ pub enum DiscordAttempt {
     Pending,
     /// Finished. Returned once, then removed.
     Ready(LauncherSession),
+    /// Finished in Discord; the account needs its authenticator code.
+    CodeNeeded,
 }
 
 /// Discord login attempts (Valkey).
@@ -333,6 +288,23 @@ pub trait DiscordStateStore: Clone + Send + Sync + 'static {
 
     /// The attempt state; `Ready` is removed when it is returned.
     fn poll(&self, state: &str) -> impl Future<Output = Result<DiscordAttempt, StoreError>> + Send;
+
+    /// Marks a finished attempt as waiting for the authenticator code of `account_id`.
+    fn need_code(
+        &self,
+        state: &str,
+        account_id: Uuid,
+        ttl_seconds: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The account of an attempt that waits for its authenticator code.
+    fn code_account(
+        &self,
+        state: &str,
+    ) -> impl Future<Output = Result<Option<Uuid>, StoreError>> + Send;
+
+    /// Ends an attempt that waited for its code, once the code was good.
+    fn end_attempt(&self, state: &str) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
 /// The store entitlements and wallets of accounts (global database): the store service lists them.

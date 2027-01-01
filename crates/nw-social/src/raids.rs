@@ -90,7 +90,7 @@
 use nw_bus::{BusId, RaidInviteAnswer, RaidSpec};
 use nw_messages::social::group_data::{GroupDataState, GroupMemberView};
 use nw_messages::social::groups::{
-    INVITE_ENDED_ANSWERED, REMOVED_KICKED, REMOVED_LEFT, REPLY_ACCEPT,
+    INVITE_ENDED_ACCEPTED, REMOVED_KICKED, REMOVED_LEFT, REPLY_ACCEPT,
 };
 use nw_messages::social::raid_data::{RAID_TYPE_GAME_MODE, RAID_TYPE_PLAYER};
 use nw_messages::social::raid_data::{RaidDataState, groups_of};
@@ -279,7 +279,7 @@ impl Raid {
 
 /// What a raid member's sim shows of its raid but its own group: the raid entity and the raid's
 /// other groups.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RaidView {
     pub(crate) entity: [u8; 16],
     pub(crate) state: RaidDataState,
@@ -500,7 +500,7 @@ impl SocialWorld {
         let push = GroupPush::InviteRemoved {
             invite: id,
             other: CharacterRef(None),
-            kind: INVITE_ENDED_ANSWERED,
+            kind: INVITE_ENDED_ACCEPTED,
             second: CharacterRef(None),
             outbound: false,
             flag: INVITE_REMOVED_FLAG,
@@ -552,9 +552,15 @@ impl SocialWorld {
         std::mem::take(&mut self.out)
     }
 
-    /// The group entity of `group` of `raid`: its members in join order, the group's lead
-    /// (module doc), a players' raid's leader and assistants marked.
-    fn raid_group_entity(&self, raid: &Raid, group: u8) -> Option<(Uuid, GroupDataState)> {
+    /// The group entity of `group` of `raid` as `viewer` gets it: its members in join order, the
+    /// group's lead (module doc), a players' raid's leader and assistants marked, the members'
+    /// pings ([`SocialWorld::pings_seen_by`]).
+    fn raid_group_entity(
+        &self,
+        raid: &Raid,
+        group: u8,
+        viewer: Uuid,
+    ) -> Option<(Uuid, GroupDataState)> {
         let id = *raid.spec.groups.get(usize::from(group))?;
         let members: Vec<GroupMemberView> = raid
             .members_of(group)
@@ -570,15 +576,18 @@ impl SocialWorld {
             .collect();
         Some((
             id,
-            GroupDataState::whole(*id.as_bytes(), &members).in_raid_group(group),
+            GroupDataState::whole(*id.as_bytes(), &members)
+                .with_pings(&self.pings_seen_by(viewer, &members))
+                .in_raid_group(group),
         ))
     }
 
-    /// The group entity of the raid group of `character`; `None` outside a raid.
+    /// The group entity of the raid group of `character`, with its members' places (the own
+    /// group's alone, [`nw_messages::social::group_data::GroupPlace`]); `None` outside a raid.
     pub(crate) fn own_raid_group_entity(&self, character: Uuid) -> Option<(Uuid, GroupDataState)> {
         let (raid, group) = self.raid_seat(character)?;
-        let (id, state) = self.raid_group_entity(raid, group)?;
-        Some((id, crate::views::without_own_position(state, character)))
+        let (id, state) = self.raid_group_entity(raid, group, character)?;
+        Some((id, state.with_places(|member| self.group_place_of(member))))
     }
 
     /// The raid entity of `character` with the raid's other groups; `None` outside a raid.
@@ -587,16 +596,7 @@ impl SocialWorld {
         let groups = (0..raid.spec.groups.len())
             .filter_map(|index| u8::try_from(index).ok())
             .filter(|index| *index != own)
-            .filter_map(|index| self.raid_group_entity(raid, index))
-            .map(|(id, mut state)| {
-                // The other groups' member positions are not sent: a move would resend the
-                // whole raid view to every member.
-                for place in &mut state.places {
-                    place.position_absolute = None;
-                    place.position_relative = None;
-                }
-                (id, state)
-            })
+            .filter_map(|index| self.raid_group_entity(raid, index, character))
             .collect();
         let members = u8::try_from(raid.seats.len()).unwrap_or(u8::MAX);
         Some(RaidView {
@@ -617,10 +617,10 @@ impl SocialWorld {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nw_bus::{LeaveReason, SocialInput, SocialStateKind};
     use nw_messages::payload::MemberState;
-    use nw_messages::social::group_data::{FLAG_CONNECTED, FLAG_LEADER};
+    use nw_messages::social::group_data::{FLAG_CONNECTED, FLAG_LEADER, GroupPlace};
     use nw_messages::social::groups::{
         GROUP_INVITE_TYPE_INDEX, INVITE_REMOVED_TYPE_INDEX, MEMBER_REMOVED_TYPE_INDEX,
         REPLY_TO_INVITE_TYPE_INDEX,
@@ -636,7 +636,7 @@ mod tests {
     use crate::world::tests::{NOW_MS, call, character, deliveries, join, pushes, sim, world};
 
     const RAID: u64 = 9428;
-    /// The raid entity's id of [`spec`].
+    /// The raid entity's id of [`raid_spec`].
     const RAID_ENTITY: [u8; 16] = [0x24; 16];
     const OPPOSING: u64 = 9429;
     const ON: &str = "sim-a";
@@ -648,7 +648,8 @@ mod tests {
     /// 26.777 s): no other player, kind 0, no second player, inbound, flag 0.
     const RETAIL_RAID_INVITE_REMOVED_TAIL: [u8; 10] = [0; 10];
 
-    fn spec(kind: u8) -> RaidSpec {
+    /// A raid of kind `kind` with the event's raid groups.
+    pub(crate) fn raid_spec(kind: u8) -> RaidSpec {
         RaidSpec {
             raid: RAID,
             kind,
@@ -669,7 +670,7 @@ mod tests {
             world,
             SocialInput::RaidJoin {
                 character: character(member),
-                raid: spec(kind),
+                raid: raid_spec(kind),
                 group,
             },
         )
@@ -719,7 +720,7 @@ mod tests {
             world,
             SocialInput::RaidInvite {
                 character: character(member),
-                raid: spec(RAID_TYPE_WAR),
+                raid: raid_spec(RAID_TYPE_WAR),
                 group,
                 activity: Uuid::from_u128(WAR),
             },
@@ -975,7 +976,7 @@ mod tests {
         raid_join(&mut world, 1, 10, RAID_TYPE_WAR);
         let short = RaidSpec {
             groups: vec![Uuid::from_u128(1)],
-            ..spec(RAID_TYPE_WAR)
+            ..raid_spec(RAID_TYPE_WAR)
         };
         input(
             &mut world,
@@ -1071,6 +1072,46 @@ mod tests {
             shown_flags(&world, 1)[..2],
             [Some(LEADING), Some(SEATED)],
             "a member that comes to a led group does not lead"
+        );
+    }
+
+    #[test]
+    fn a_raid_member_place_goes_to_its_own_raid_group_alone() {
+        /// A test place in metres (east, north, up).
+        const PLACE: [f32; 3] = [1000.0, 2000.0, 30.0];
+        let mut world = world();
+        join(&mut world, 1, "Ann", ON);
+        join(&mut world, 2, "Bob", ON);
+        join(&mut world, 3, "Cid", ON);
+        raid_join(&mut world, 1, 0, RAID_TYPE_WAR);
+        raid_join(&mut world, 2, 0, RAID_TYPE_WAR);
+        raid_join(&mut world, 3, 1, RAID_TYPE_WAR);
+        let effects = input(
+            &mut world,
+            SocialInput::Place(nw_bus::PlayerPlace {
+                character: character(1),
+                position: PLACE,
+            }),
+        );
+        let told: Vec<Uuid> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::GroupEntity { delivery, .. } => Some(delivery.character),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [character(1), character(2)], "the own raid group");
+        let (_, state) = world
+            .own_raid_group_entity(character(2))
+            .expect("a raid group entity");
+        assert!(state.places[0].place.absolute.is_some());
+        let other = world.raid_view(character(3)).expect("a raid view");
+        assert!(
+            other.groups.iter().all(|(_, state)| state
+                .places
+                .iter()
+                .all(|slot| slot.place == GroupPlace::default())),
+            "another raid group's entity holds no places"
         );
     }
 }

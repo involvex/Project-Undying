@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The economy of this sim's players (economy note `local-data/scratch-work/run15/economy`):
-//! the trading post, player trades, the store flag and the season and reward calls.
+//! The economy of this sim's players (economy note
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`): the trading post, player
+//! trades, the store flag and the season and reward calls.
 //!
 //! The trading post's orders are the world's (world database, [`nw_db::post_order`] and the
 //! other order calls): a call becomes an [`EconomyJob`] that the loop runs in its own task, and
@@ -30,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
-use nw_bus::{ConnectionRef, ItemState};
+use nw_bus::{ConnectionRef, ItemState, PlayerShopPurchase};
 use nw_common::time::unix_ms;
 use nw_content::progression::Mastery;
 use nw_db::{
@@ -60,23 +61,33 @@ use nw_messages::shop::ShopPurchaseCall;
 use nw_messages::store::StoreCall;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
-    BundleMember, EconomyCall, EconomyMessage, FacetHeader, InteractionRequest, MemberState,
-    ServerMessage, put_is_in_store,
+    BundleMember, EconomyCall, EconomyMessage, FacetHeader, GeneralCooldown, InteractionRequest,
+    MemberState, NS_PER_MS, RETAIL_GENERAL_COUNT, ServerMessage, put_is_in_store,
 };
 use uuid::Uuid;
 
 use super::anti_cheat::Suspect;
 use super::gear::{BagEntry, Gear, ItemReason, ItemRefusal, MAX_CONTAINER_SLOTS, MovedStack};
 use super::quest_objects::with_coins;
-use super::statics::interactor_target;
 use super::wallet::CoinReason;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::server::{saved_rolls, stored_values};
-use crate::shop::ShopOffer;
 use crate::trading_post::{
     ContractView, MS_PER_DAY, TradeItem, completion_cost, contract_of, next_page_token, order_kind,
-    settlement_storage,
 };
+use nw_content::resets::{ResetClock, ResetCycle};
+use nw_content::shop::{ShopCatalog, ShopOffer};
+use nw_world::settlements::settlement_storage;
+
+/// `BuyCooldownSeconds` of an offer bought again after the next daily reset: one day (61 rows;
+/// Inferred: the retail ends of these rows are on the reset hour, with the purchase's sub-second
+/// part).
+const DAILY_COOLDOWN_MS: u64 = MS_PER_DAY;
+/// Days in the cooldown of an offer bought again after the next weekly reset.
+const DAYS_PER_WEEK: u64 = 7;
+/// `BuyCooldownSeconds` of an offer bought again after the next weekly reset: one week (10
+/// rows).
+const WEEKLY_COOLDOWN_MS: u64 = MS_PER_DAY * DAYS_PER_WEEK;
 
 /// The interaction kind of a trading post (`InteractionUIActions` `OpenTradingPost`).
 pub(super) const TRADING_POST_KIND: u8 = 21;
@@ -84,15 +95,6 @@ pub(super) const TRADING_POST_KIND: u8 = 21;
 const INTERACTION_ACCEPTED: u8 = 1;
 /// The status of a refused use of the trading post (Inferred: the refusal of a busy gather, 2).
 const INTERACTION_REFUSED: u8 = 2;
-/// The interaction a trade start refuses when the player had none (retail
-/// `trading_between_players` records 2078, 3455: kind 0, no target, this facet entity).
-const NO_INTERACTION: InteractionRequest = InteractionRequest {
-    target: [0; nw_messages::wire::RAW_ID_LEN],
-    target_entity: 0x0000_0000_ffff_ffff,
-    interaction: 0,
-    kind: 0,
-    gatherable: None,
-};
 /// The unnamed `u32` of retail's answer to a trading post interaction (Observed: all 14 answers
 /// of 5 captures, at T3 and T5 trading posts).
 const TRADING_POST_ANSWER_EXTRA: u32 = 0x5a3f_1797;
@@ -113,9 +115,6 @@ const GEM_PERK_TYPE: &str = "Gem";
 pub const METRIC_ECONOMY_CALLS: &str = "sim_economy_calls_total";
 /// Metric: deliveries given to players.
 pub const METRIC_DELIVERIES: &str = "sim_trading_post_deliveries_total";
-/// Undying (T068): delivery rounds between two counts of the world's open orders (a server
-/// cadence, not a game value: 15 rounds of the default 2 s poll).
-const ORDER_COUNT_ROUNDS: u32 = 15;
 /// Metric: economy jobs that failed in the database.
 pub const METRIC_FAILED_JOBS: &str = "sim_economy_failed_jobs_total";
 const CALL_LABEL: &str = "call";
@@ -242,17 +241,7 @@ pub enum EconomyJob {
     Take {
         /// The characters.
         characters: Vec<Uuid>,
-        /// Undying (T082): the delivery rows this sim gave and still settles; not taken again.
-        skip: Vec<i64>,
     },
-    /// Undying (T082): store the removal of the deliveries this sim gave one character with its
-    /// state after them, in one transaction.
-    Settle {
-        /// What to settle.
-        settle: Box<Settle>,
-    },
-    /// Undying (T068): count the world's open orders for the trading posts' state.
-    CountOrders,
     /// Owe these deliveries again.
     Return {
         /// The deliveries.
@@ -281,20 +270,6 @@ pub enum EconomyJob {
     },
 }
 
-/// Undying (T082): the deliveries a sim gave one character, to remove from the world database
-/// together with the character's state after them ([`nw_db::settle_deliveries`]).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Settle {
-    /// The character.
-    pub character: Uuid,
-    /// The delivery rows given.
-    pub ids: Vec<i64>,
-    /// What the character could not receive: owed again.
-    pub leftovers: Vec<Delivery>,
-    /// The character's whole state after them; `None` in the tutorial.
-    pub save: Option<CharacterSave>,
-}
-
 impl EconomyResult {
     /// The characters whose coins or items the answer moves in this sim (a buy or a cancel
     /// that the database took, the deliveries it gave out): their state is saved at once after
@@ -304,14 +279,9 @@ impl EconomyResult {
             Self::Posted { caller, .. }
             | Self::Completed { caller, .. }
             | Self::Canceled { caller, .. } => vec![caller.character],
-            // Undying (T082): the deliveries go into the settle's own save
-            // ([`EconomyJob::Settle`]); a save of its own here could store them before the
-            // settle removes their rows.
+            Self::Taken { characters, .. } => characters.clone(),
             Self::ShopClaimed { claim, .. } => vec![claim.character],
-            Self::Taken { .. }
-            | Self::Settled { .. }
-            | Self::OrdersCounted { .. }
-            | Self::Searched { .. }
+            Self::Searched { .. }
             | Self::Found { .. }
             | Self::Listed { .. }
             | Self::Inspected { .. } => Vec::new(),
@@ -331,15 +301,13 @@ impl EconomyJob {
             | Self::Cancel { caller, .. } => {
                 vec![caller.character]
             }
-            Self::Take { characters, .. } => characters.clone(),
+            Self::Take { characters } => characters.clone(),
             Self::RecordTrade { first, second, .. } => vec![first.character, second.character],
             Self::ClaimShop { claim } | Self::ReleaseShop { claim, .. } => vec![claim.character],
             Self::Search { .. }
             | Self::Lookup { .. }
             | Self::CharacterLookup { .. }
             | Self::Inspect { .. }
-            | Self::Settle { .. }
-            | Self::CountOrders
             | Self::Return { .. } => Vec::new(),
         }
     }
@@ -442,18 +410,6 @@ pub enum EconomyResult {
         /// The deliveries.
         taken: Result<Vec<TakenDelivery>, DbError>,
     },
-    /// Undying (T082): a settle of given deliveries.
-    Settled {
-        /// What was settled.
-        settle: Box<Settle>,
-        /// `Ok(false)`: a row was gone, nothing stored.
-        settled: Result<bool, DbError>,
-    },
-    /// Undying (T068): the world's open orders, buy and sell.
-    OrdersCounted {
-        /// The counts.
-        counted: Result<(u32, u32), DbError>,
-    },
     /// A shop purchase claim.
     ShopClaimed {
         /// The purchase.
@@ -527,22 +483,9 @@ pub async fn run_job(world: &PgPool, job: EconomyJob) -> Option<EconomyResult> {
             canceled: nw_db::cancel_order(world, order, caller.character, unix_ms()).await,
             caller,
         },
-        EconomyJob::Take { characters, skip } => EconomyResult::Taken {
-            taken: nw_db::peek_deliveries(world, &characters, &skip).await,
+        EconomyJob::Take { characters } => EconomyResult::Taken {
+            taken: nw_db::take_deliveries(world, &characters).await,
             characters,
-        },
-        EconomyJob::Settle { settle } => EconomyResult::Settled {
-            settled: nw_db::settle_deliveries(
-                world,
-                &settle.ids,
-                &settle.leftovers,
-                settle.save.as_ref(),
-            )
-            .await,
-            settle,
-        },
-        EconomyJob::CountOrders => EconomyResult::OrdersCounted {
-            counted: nw_db::count_open_orders(world, unix_ms()).await,
         },
         EconomyJob::Return { deliveries } => {
             if let Err(error) = nw_db::return_deliveries(world, &deliveries).await {
@@ -686,20 +629,8 @@ pub(super) struct Economy {
     pub(super) invites: super::invites::Invites,
     /// The store purchases whose entitlement the loop saves next.
     pub(super) grants: Vec<super::store_purchase::StoreGrant>,
-    /// Undying: the earn clocks ([`super::earn`]).
-    pub(super) earn: super::earn::EarnClocks,
     /// The last store transaction number given.
     pub(super) last_transaction: u64,
-    /// Undying (T082): the delivery rows given and not yet settled.
-    settling: HashSet<i64>,
-    /// Undying (T082): settles that failed in the database, tried again next round.
-    unsettled: Vec<Settle>,
-    /// Undying (T068): the rounds since the last order count.
-    rounds: u32,
-    /// Undying (T068): whether an order count runs.
-    counting: bool,
-    /// Undying (T068): the last order counts shown, buy and sell.
-    order_counts: Option<(u32, u32)>,
 }
 
 impl Economy {
@@ -826,6 +757,15 @@ fn transfer_check_orders(character: Uuid) -> CharacterOrders {
     }
 }
 
+impl Player {
+    /// Adds `coins` to its coins, at most to `cap`: what did not fit.
+    fn take_in(&mut self, coins: u64, cap: Option<u64>, reason: CoinReason) -> u64 {
+        let before = self.coins;
+        self.set_coins(with_coins(before, coins, cap), reason);
+        coins - (self.coins - before)
+    }
+}
+
 impl SimWorld {
     /// The economy work queued since the last call, for the loop.
     pub fn take_economy_jobs(&mut self) -> Vec<EconomyJob> {
@@ -845,18 +785,6 @@ impl SimWorld {
             .filter(|character| !self.economy.taking.contains(character))
             .collect();
         self.take_deliveries(characters);
-        // Undying (T082): a settle the database failed goes again.
-        for settle in std::mem::take(&mut self.economy.unsettled) {
-            self.economy.jobs.push(EconomyJob::Settle {
-                settle: Box::new(settle),
-            });
-        }
-        // Undying (T068): the trading posts show the world's open orders.
-        if self.economy.rounds % ORDER_COUNT_ROUNDS == 0 && !self.economy.counting {
-            self.economy.counting = true;
-            self.economy.jobs.push(EconomyJob::CountOrders);
-        }
-        self.economy.rounds = self.economy.rounds.wrapping_add(1);
     }
 
     fn take_deliveries(&mut self, characters: Vec<Uuid>) {
@@ -865,10 +793,7 @@ impl SimWorld {
             .filter(|character| self.economy.taking.insert(*character))
             .collect();
         if !characters.is_empty() {
-            let skip = self.economy.settling.iter().copied().collect();
-            self.economy
-                .jobs
-                .push(EconomyJob::Take { characters, skip });
+            self.economy.jobs.push(EconomyJob::Take { characters });
         }
     }
 
@@ -985,10 +910,7 @@ impl SimWorld {
                 order,
                 request,
                 ..
-            } => {
-                tracing::info!(?entity, "trading post order posted");
-                self.create_order(entity, header, &order, request, now_ms);
-            }
+            } => self.create_order(entity, header, &order, request, now_ms),
             ContractCall::Complete {
                 header,
                 contract,
@@ -1050,9 +972,7 @@ impl SimWorld {
     /// ([`TRADING_POST_ANSWER_EXTRA`]); the post's settlement is the one whose capital is
     /// nearest to the player ([`crate::trading_post::Settlements::nearest`]). Far from every
     /// settlement the use is refused (status 2, Inferred as for a busy gather): a client cannot
-    /// open the trading post from anywhere. An accepted open makes the post the player's
-    /// interactor target, as retail did on each first open (`tradepost_post_sell_cancel`
-    /// 16.258 s, `buy-sell-TP` 65.743 s, `my_session_01` 17.091 s).
+    /// open the trading post from anywhere.
     pub(super) fn open_trading_post(
         &mut self,
         entity: Entity,
@@ -1060,22 +980,26 @@ impl SimWorld {
         request: InteractionRequest,
         name: &[u8],
     ) {
-        let outpost = self
+        let at = self
             .world
             .get::<Body>(entity)
-            .map(|body| body.motion.position())
-            .and_then(|at| self.content.settlements.nearest(at.x, at.y));
+            .map(|body| body.motion.position());
+        let outpost = at.and_then(|at| self.content.settlements.nearest(at.x, at.y));
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
         let connection = player.connection.clone();
         let Some(outpost) = outpost else {
             self.economy.posts.remove(&number);
-            // Undying: at info, so a live test shows each use.
-            tracing::info!(
+            // Its orders fail with `InvalidOutpost` (a Discord report): the place shows whether
+            // the server held the body away from the client's.
+            let closest = at.and_then(|at| self.content.settlements.closest(at.x, at.y));
+            tracing::warn!(
                 player = number,
-                target = request.target_entity,
-                "trading post refused: far from every settlement"
+                ?at,
+                ?closest,
+                reach_m = crate::trading_post::SETTLEMENT_REACH_M,
+                "trading post far from every settlement"
             );
             let refusal = gather_answer(number, request, INTERACTION_REFUSED, &[]);
             send_now(&mut self.combat_messages, &connection, &[refusal]);
@@ -1087,19 +1011,7 @@ impl SimWorld {
             validated.extra = TRADING_POST_ANSWER_EXTRA;
         }
         send_now(&mut self.combat_messages, &connection, &[answer]);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player
-                .extra_members
-                .push(interactor_target(request.target_entity));
-        }
-        tracing::info!(
-            player = number,
-            target = request.target_entity,
-            outpost = format_args!("{outpost:016x}"),
-            "trading post opened"
-        );
-        let play = self.interaction_play(request.kind);
-        self.play_interaction(entity, play);
+        tracing::debug!(player = number, outpost, "trading post opened");
     }
 
     /// A create call (2972) of player `entity`: checked here, its coins and items taken, then
@@ -1292,6 +1204,33 @@ impl SimWorld {
         }
     }
 
+    /// Pays `coins` to `character`: at once when it plays here and is not frozen for its handoff.
+    /// What it cannot take now waits as a delivery of the world database.
+    pub(super) fn pay_coins(&mut self, character: Uuid, coins: u64, reason: CoinReason) {
+        let wallet_cap = self.content.gameplay.wallet_cap;
+        let here = self.by_connection.values().copied().find(|entity| {
+            self.moves_goods_here(*entity)
+                && self
+                    .world
+                    .get::<Player>(*entity)
+                    .is_some_and(|player| player.character == character)
+        });
+        let left = here
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+            .map_or(coins, |mut player| {
+                player.take_in(coins, wallet_cap, reason)
+            });
+        if left > 0 {
+            let owed = Refund {
+                coins: left,
+                ..Refund::default()
+            };
+            self.economy.jobs.push(EconomyJob::Return {
+                deliveries: vec![owed.delivery(character)],
+            });
+        }
+    }
+
     /// Gives `delivery`'s coins (under the wallet cap) and items to player `entity`: the items
     /// into storage `storage` when it names one, else into the bag; what does not fit comes
     /// back. The items of a completion show [`SYNC_TRADING_POST_BOUGHT`]; those given back (a
@@ -1315,12 +1254,7 @@ impl SimWorld {
             ..delivery.clone()
         };
         if delivery.coins > 0 {
-            let before = player.coins;
-            player.set_coins(
-                with_coins(before, delivery.coins, wallet_cap),
-                CoinReason::TradingPost,
-            );
-            leftover.coins = delivery.coins - (player.coins - before).min(delivery.coins);
+            leftover.coins = player.take_in(delivery.coins, wallet_cap, CoinReason::TradingPost);
         }
         if let Some((item, quantity)) = delivery.item {
             let reason = if delivery.completed_count > 0 {
@@ -1505,70 +1439,6 @@ impl SimWorld {
                 }
             }
             EconomyResult::ShopClaimed { claim, claimed } => self.shop_claimed(claim, claimed),
-            EconomyResult::Settled { settle, settled } => self.settled(*settle, settled),
-            EconomyResult::OrdersCounted { counted } => {
-                self.economy.counting = false;
-                match counted {
-                    Ok(counts) => self.show_order_counts(counts),
-                    Err(error) => {
-                        metrics::counter!(METRIC_FAILED_JOBS).increment(1);
-                        tracing::warn!(%error, "trading post orders not counted");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Undying (T082): the answer of a settle. A failed one goes again next round with the
-    /// same state (an older state than a stored one changes nothing); a row another sim took
-    /// is a double the database refused, so it is logged.
-    fn settled(&mut self, settle: Settle, settled: Result<bool, DbError>) {
-        match settled {
-            Ok(true) => {
-                for id in &settle.ids {
-                    self.economy.settling.remove(id);
-                }
-            }
-            Ok(false) => {
-                for id in &settle.ids {
-                    self.economy.settling.remove(id);
-                }
-                metrics::counter!(METRIC_FAILED_JOBS).increment(1);
-                tracing::error!(
-                    character = %settle.character,
-                    ids = ?settle.ids,
-                    "given deliveries were settled elsewhere"
-                );
-            }
-            Err(error) => {
-                metrics::counter!(METRIC_FAILED_JOBS).increment(1);
-                tracing::warn!(%error, character = %settle.character, "deliveries not settled");
-                self.economy.unsettled.push(settle);
-            }
-        }
-    }
-
-    /// Undying (T068): shows `counts` (buy, sell) on every trading post when they changed.
-    fn show_order_counts(&mut self, counts: (u32, u32)) {
-        if self.economy.order_counts == Some(counts) {
-            return;
-        }
-        self.economy.order_counts = Some(counts);
-        for number in super::trading_post_cards::post_numbers(&self.stations) {
-            let member = super::trading_post_cards::order_counts_member(counts);
-            let changed = vec![member.clone()];
-            self.stations.change_camp(
-                number,
-                |members| {
-                    for old in members
-                        .iter_mut()
-                        .filter(|old| old.component == member.component)
-                    {
-                        *old = member.clone();
-                    }
-                },
-                changed,
-            );
         }
     }
 
@@ -1723,24 +1593,14 @@ impl SimWorld {
                 ))
             })
             .collect();
-        // Undying (T082): what each character got, settled with its state in one transaction.
-        let mut given: HashMap<Uuid, (Entity, Settle)> = HashMap::new();
+        let mut returned = Vec::new();
         let expiry_batch = *Uuid::new_v4().as_bytes();
-        for TakenDelivery {
-            id,
-            delivery,
-            order,
-        } in taken
-        {
-            // A character not here (or frozen) keeps its row owed; a row given already waits
-            // for its settle.
+        for TakenDelivery { delivery, order } in taken {
             let Some((entity, number, connection)) = present.get(&delivery.character).cloned()
             else {
+                returned.push(delivery);
                 continue;
             };
-            if !self.economy.settling.insert(id) {
-                continue;
-            }
             let header = FacetHeader::of(CONTRACTS_COMPONENT, number);
             let character = delivery.character;
             let messages: Vec<ServerMessage> = match (&order, delivery.notice) {
@@ -1788,28 +1648,14 @@ impl SimWorld {
                         && self.content.settlements.contains(order.outpost)
                 })
                 .map(|order| settlement_storage(order.outpost));
-            let leftover = self.give(entity, delivery, storage);
-            let (_, settle) = given.entry(character).or_insert_with(|| {
-                (
-                    entity,
-                    Settle {
-                        character,
-                        ids: Vec::new(),
-                        leftovers: Vec::new(),
-                        save: None,
-                    },
-                )
-            });
-            settle.ids.push(id);
-            settle.leftovers.extend(leftover);
+            if let Some(leftover) = self.give(entity, delivery, storage) {
+                returned.push(leftover);
+            }
             send_now(&mut self.combat_messages, &connection, &messages);
         }
-        let mut settles: Vec<(Entity, Settle)> = given.into_values().collect();
-        settles.sort_by_key(|(_, settle)| settle.character);
-        for (entity, mut settle) in settles {
-            settle.save = self.character_save(entity);
-            self.economy.jobs.push(EconomyJob::Settle {
-                settle: Box::new(settle),
+        if !returned.is_empty() {
+            self.economy.jobs.push(EconomyJob::Return {
+                deliveries: returned,
             });
         }
     }
@@ -1821,7 +1667,6 @@ impl SimWorld {
         self.economy.searched_ms.remove(&number);
         self.invites_left(number);
         self.end_trade(number, trade_failure::TRADE_CANCELED);
-        self.earn_left(number);
     }
 
     /// Whether player `number` trades.
@@ -1829,29 +1674,15 @@ impl SimWorld {
         self.economy.trades.contains_key(&number)
     }
 
-    /// Undying: ends the trade of player `number` when neither side offered, locked or
-    /// confirmed anything; `true` when one ended.
-    pub(super) fn end_idle_trade(&mut self, number: u64) -> bool {
-        let idle = self
-            .economy
-            .trades
-            .get(&number)
-            .and_then(|id| self.economy.sessions.get(id))
-            .is_some_and(|session| {
-                session.sides.iter().all(|side| {
-                    side.stacks.is_empty() && side.coin == 0 && !side.locked && !side.confirmed
-                })
-            });
-        if idle {
-            self.end_trade(number, trade_failure::TRADE_CANCELED);
-        }
-        idle
-    }
-
     fn store_call(&mut self, entity: Entity, call: &StoreCall) {
         match call {
+            // Retail answers only a change: a 4908 of 0 while the flag is 0 gets nothing (354
+            // calls of 0, 23 changes).
             StoreCall::SetIsInStore { in_store, .. } => {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                if let Some(mut player) = self.world.get_mut::<Player>(entity)
+                    && player.in_store.unwrap_or_default() != *in_store
+                {
+                    player.in_store = Some(*in_store);
                     put_is_in_store(&mut player.extra_members, *in_store);
                 }
                 count_call("store_flag", true);
@@ -1863,15 +1694,10 @@ impl SimWorld {
                 header,
                 entitlement,
             } => self.claim_entitlement(entity, *header, *entitlement),
-            StoreCall::PurchaseReward { item, cost, .. } => {
-                // The reward track state of every player is empty: no reward is offered.
-                count_call("reward_track_purchase", false);
-                tracing::info!(item, cost, "reward track purchase refused: no track here");
-            }
-            StoreCall::ResetRewardTrack { .. } => {
-                count_call("reward_track_reset", false);
-                tracing::info!("reward track reset refused: no track here");
-            }
+            StoreCall::PurchaseReward {
+                slot, item, cost, ..
+            } => self.take_track_reward(entity, *slot, *item, *cost),
+            StoreCall::ResetRewardTrack { .. } => self.pvp_rank_up(entity),
             StoreCall::AppearanceChange(request) => self.barber_change(entity, request),
             StoreCall::TokenDebit { entitlement, .. } => self.token_debit(entity, entitlement),
         }
@@ -1948,6 +1774,16 @@ impl SimWorld {
         match priced {
             Ok((entity, priced)) => {
                 self.pay_purchase(entity, priced);
+                // Its client gets the whole `gencds` again with the next bundle: our choice,
+                // retail's answer to a purchase with a cooldown is Unknown.
+                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                    record_shop_purchase(
+                        &mut player.shop_purchases,
+                        &claim.conversion_id,
+                        claim.now_ms,
+                    );
+                    player.shop_purchases_changed = true;
+                }
                 count_call("shop", true);
             }
             Err(refusal) => {
@@ -2116,31 +1952,14 @@ impl SimWorld {
                 }),
             )
         });
-        // Undying: the start of each trade, to follow a real client's flow.
-        tracing::info!(first = a.number, second = b.number, trade = id, "trade started");
         self.economy
             .sessions
             .insert(id, TradeSession { sides: [a, b] });
         for (entity, message) in started {
             self.send_to(entity, &[message]);
             self.put_trade_state(entity, reset_state());
-            self.refuse_last_interaction(entity);
         }
         true
-    }
-
-    /// Retail followed every trade start (2652) with a refusal (3743 status 2, no name) of
-    /// the player's last interaction, or of [`NO_INTERACTION`]: 21 of 21 starts of the
-    /// `trading_between_players*` ledgers, 78 to 255 ms later.
-    fn refuse_last_interaction(&mut self, entity: Entity) {
-        let Some(player) = self.world.get::<Player>(entity) else {
-            return;
-        };
-        let request = player
-            .last_interaction
-            .map_or(NO_INTERACTION, |last| last.request());
-        let refusal = gather_answer(player.number, request, INTERACTION_REFUSED, &[]);
-        self.send_to(entity, &[refusal]);
     }
 
     pub(crate) fn send_to(&mut self, entity: Entity, messages: &[ServerMessage]) {
@@ -2163,11 +1982,6 @@ impl SimWorld {
         }
     }
 
-    /// Undying (T060): whether player `number` is in a trade.
-    pub(super) fn in_trade(&self, number: u64) -> bool {
-        self.trade_of(number).is_some()
-    }
-
     /// The session of player `number` and its side index.
     fn trade_of(&self, number: u64) -> Option<(u64, usize)> {
         let id = *self.economy.trades.get(&number)?;
@@ -2183,7 +1997,6 @@ impl SimWorld {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
-        tracing::debug!(player = number, ?call, "trade call");
         let header = call.header();
         let Some((id, side)) = self.trade_of(number) else {
             if let TradeCall::Cancel { .. } = call {
@@ -2600,7 +2413,6 @@ impl SimWorld {
         let Some(session) = self.economy.sessions.remove(&id) else {
             return;
         };
-        tracing::info!(player = number, trade = id, reason = reason_value, "trade ended");
         for side in &session.sides {
             self.economy.trades.remove(&side.number);
             let ended = trade_message(TradeMessage::Ended {
@@ -2631,6 +2443,64 @@ const fn moves_goods(call: &EconomyCall) -> bool {
         EconomyCall::Contract(ContractCall::Create { .. } | ContractCall::Complete { .. })
             | EconomyCall::Shop(_)
     ) || matches!(call, EconomyCall::Trade(trade) if !matches!(trade, TradeCall::Cancel { .. }))
+}
+
+/// The 2932 `gencds` of `purchases` (proof `quest-recheck/wire-2932-2938.md`, section 1): one entry
+/// per purchase of an offer of `shops` with a cooldown, its end by `clock`
+/// ([`shop_cooldown_end_ns`]), ended ones too (every retail entry had ended before its record
+/// time). A purchase of an offer the content no longer has, or that has no cooldown, has no end and
+/// is left out.
+pub(super) fn general_cooldowns(
+    shops: &ShopCatalog,
+    clock: ResetClock,
+    purchases: &[PlayerShopPurchase],
+) -> Vec<GeneralCooldown> {
+    purchases
+        .iter()
+        .filter_map(|purchase| {
+            let offer = lowercase_crc32(&purchase.conversion_id);
+            let cooldown_ms = shops.by_crc(offer)?.cooldown_ms?;
+            Some(GeneralCooldown {
+                offer,
+                count: RETAIL_GENERAL_COUNT,
+                end_ns: shop_cooldown_end_ns(
+                    clock,
+                    cooldown_ms,
+                    purchase.bought_ms.saturating_mul(NS_PER_MS),
+                ),
+            })
+        })
+        .collect()
+}
+
+/// The end, Unix ns, of a shop cooldown of `cooldown_ms` that a purchase at Unix ns `bought_ns`
+/// started: the next daily reset after it for [`DAILY_COOLDOWN_MS`], the next weekly reset for
+/// [`WEEKLY_COOLDOWN_MS`], whole seconds after the purchase ([`ResetClock::end_ns`]). Any other
+/// cooldown (23 h, 3 days, 10 s) ends at the purchase plus the cooldown: our choice, retail is
+/// Unknown for these rows.
+fn shop_cooldown_end_ns(clock: ResetClock, cooldown_ms: u64, bought_ns: u64) -> u64 {
+    match cooldown_ms {
+        DAILY_COOLDOWN_MS => clock.end_ns(ResetCycle::Daily, bought_ns),
+        WEEKLY_COOLDOWN_MS => clock.end_ns(ResetCycle::Weekly, bought_ns),
+        _ => bought_ns.saturating_add(cooldown_ms.saturating_mul(NS_PER_MS)),
+    }
+}
+
+/// Keeps the purchase of offer `conversion_id` at Unix ms `bought_ms` as the offer's last one in
+/// `purchases` (by `ConversionID`, as [`nw_db::shop_purchases_of`] reads them).
+fn record_shop_purchase(
+    purchases: &mut Vec<PlayerShopPurchase>,
+    conversion_id: &str,
+    bought_ms: u64,
+) {
+    let purchase = PlayerShopPurchase {
+        conversion_id: conversion_id.to_owned(),
+        bought_ms,
+    };
+    match purchases.binary_search_by(|held| held.conversion_id.as_str().cmp(conversion_id)) {
+        Ok(index) => purchases[index] = purchase,
+        Err(index) => purchases.insert(index, purchase),
+    }
 }
 
 /// Logs and counts a refused shop purchase of offer `conversion`.
@@ -2664,12 +2534,12 @@ fn reset_state() -> P2PTradeState {
 mod tests {
     use super::*;
     use crate::player_content::PlayerContent;
-    use crate::shop::ShopCatalog;
     use crate::trading_post::{Settlement, Settlements};
     use crate::world::gear;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, world_with_spawns};
     use nw_content::generated::ItemCurrencyConversionData;
     use nw_content::progression::{Progression, ProgressionSource};
+    use nw_messages::CooldownsState;
     use nw_messages::contracts::Participant;
 
     #[test]
@@ -2698,8 +2568,7 @@ mod tests {
         );
         assert_eq!(
             EconomyJob::Take {
-                characters: vec![seller],
-                skip: Vec::new(),
+                characters: vec![seller]
             }
             .movers(),
             [seller]
@@ -2721,14 +2590,13 @@ mod tests {
             .is_empty(),
             "a look-up moves nothing"
         );
-        assert!(
+        assert_eq!(
             EconomyResult::Taken {
                 characters: vec![seller],
                 taken: Ok(Vec::new()),
             }
-            .movers()
-            .is_empty(),
-            "Undying (T082): the deliveries are saved in their settle"
+            .movers(),
+            [seller]
         );
     }
 
@@ -3046,6 +2914,129 @@ mod tests {
         );
     }
 
+    /// The own cooldowns state of the buyer in the bundle of the tick at `now` and server time
+    /// `server_time`; `None` without one.
+    fn own_cooldowns(world: &mut SimWorld, now: u64, server_time: u64) -> Option<CooldownsState> {
+        let messages = world.tick(now, server_time).expect("tick").messages;
+        crate::world::tests::own_member_states(&messages, &crate::world::tests::connection(BUYER))
+            .into_iter()
+            .find_map(|state| match state {
+                MemberState::Cooldowns(state) if state != CooldownsState::default() => Some(state),
+                _ => None,
+            })
+    }
+
+    /// Proof `quest-recheck/wire-2932-2938.md`, section 1: the first own card carries the next
+    /// resets of the clock at its time and no `gencds` without a purchase; a purchase with a
+    /// cooldown sends `gencds` whole; once the daily reset passed, the next resets go alone.
+    #[test]
+    fn the_own_card_carries_the_resets_and_a_purchase_its_cooldown() {
+        /// Five hours of server time: past the test clock's first daily reset (EU Central, 04:00
+        /// UTC on 2000-01-01).
+        const PAST_RESET_MS: u64 = 5 * 3_600_000;
+        const OFFER: &str = "Daily";
+        let rows = [ItemCurrencyConversionData {
+            buy_cooldown_seconds: Some(COOLDOWN_SECONDS),
+            ..offer_row(OFFER)
+        }];
+        let (mut world, entity) = shop_world(&rows);
+        crate::world::gathering::tests::with_resets(Arc::make_mut(&mut world.content));
+        let clock = world.content.loot_limits.as_ref().expect("resets").clock;
+        let card_at = NOW + crate::world::OWN_CARD_DELAY_MS;
+        let card = own_cooldowns(&mut world, card_at, SERVER_TIME).expect("with the own card");
+        let now_ns = gear::unix_ns(SERVER_TIME);
+        assert_eq!(
+            card.next_daily_ns,
+            Some(clock.end_ns(ResetCycle::Daily, now_ns))
+        );
+        assert_eq!(
+            card.next_weekly_ns,
+            Some(clock.end_ns(ResetCycle::Weekly, now_ns))
+        );
+        assert_eq!(card.general, None, "no purchase, no `gencds`");
+        world
+            .world
+            .get_mut::<crate::world::attack::Vitals>(entity)
+            .expect("vitals")
+            .spawned = true;
+        world.shop_purchase(entity, &purchase(OFFER, 1), NOW);
+        let jobs = world.take_economy_jobs();
+        let [EconomyJob::ClaimShop { claim }] = jobs.as_slice() else {
+            panic!("one claim: {jobs:?}");
+        };
+        world.shop_claimed(claim.clone(), Ok(Some(None)));
+        let bought = own_cooldowns(&mut world, card_at + crate::config::TICK_MS, SERVER_TIME)
+            .expect("after the purchase");
+        assert_eq!(
+            bought.general.map(|list| list.elements),
+            Some(vec![GeneralCooldown {
+                offer: lowercase_crc32(OFFER),
+                count: RETAIL_GENERAL_COUNT,
+                end_ns: clock.end_ns(ResetCycle::Daily, NOW * NS_PER_MS),
+            }]),
+            "a daily offer's cooldown ends at the next daily reset"
+        );
+        assert_eq!(bought.next_daily_ns, None, "the reset did not pass");
+        let past = SERVER_TIME + PAST_RESET_MS;
+        let reset = own_cooldowns(&mut world, card_at + 2 * crate::config::TICK_MS, past)
+            .expect("at the reset");
+        assert_eq!(
+            reset,
+            CooldownsState {
+                next_daily_ns: Some(clock.end_ns(ResetCycle::Daily, gear::unix_ns(past))),
+                next_weekly_ns: Some(clock.end_ns(ResetCycle::Weekly, gear::unix_ns(past))),
+                ..CooldownsState::default()
+            },
+            "the next resets alone"
+        );
+        assert_eq!(
+            own_cooldowns(&mut world, card_at + 3 * crate::config::TICK_MS, past),
+            None,
+            "sent once"
+        );
+    }
+
+    #[test]
+    fn a_shop_cooldown_of_a_day_or_a_week_ends_at_the_reset_and_another_after_it() {
+        /// Monday 2026-06-15 12:00:00.5 UTC.
+        const BOUGHT_NS: u64 = 1_781_524_800_500_000_000;
+        /// The 23 h cooldown of 54 rows.
+        const HOURS_23_MS: u64 = 82_800_000;
+        let clock = ResetClock {
+            region: nw_content::resets::ServerRegion::EuCentral,
+        };
+        assert_eq!(
+            shop_cooldown_end_ns(clock, DAILY_COOLDOWN_MS, BOUGHT_NS),
+            clock.end_ns(ResetCycle::Daily, BOUGHT_NS)
+        );
+        assert_eq!(
+            shop_cooldown_end_ns(clock, WEEKLY_COOLDOWN_MS, BOUGHT_NS),
+            clock.end_ns(ResetCycle::Weekly, BOUGHT_NS)
+        );
+        assert_eq!(
+            shop_cooldown_end_ns(clock, HOURS_23_MS, BOUGHT_NS),
+            BOUGHT_NS + HOURS_23_MS * NS_PER_MS
+        );
+        let mut purchases = Vec::new();
+        record_shop_purchase(&mut purchases, "S_ChromaticSeal", 2);
+        record_shop_purchase(&mut purchases, "C_GypsumOrb1", 1);
+        record_shop_purchase(&mut purchases, "S_ChromaticSeal", 3);
+        assert_eq!(
+            purchases,
+            [
+                PlayerShopPurchase {
+                    conversion_id: "C_GypsumOrb1".to_owned(),
+                    bought_ms: 1,
+                },
+                PlayerShopPurchase {
+                    conversion_id: "S_ChromaticSeal".to_owned(),
+                    bought_ms: 3,
+                },
+            ],
+            "one purchase per offer, by `ConversionID`"
+        );
+    }
+
     const SELLER: u64 = 2;
     const OFFERED_COINS: u64 = 250;
 
@@ -3057,55 +3048,6 @@ mod tests {
         call: fn(FacetHeader) -> TradeCall,
     ) {
         world.trade_call(entity, &call(FacetHeader::of(P2P_TRADE_COMPONENT, number)));
-    }
-
-    /// Retail `trading_between_players` record 2078 and `trading_captures/trading_between_players_7`
-    /// record 2569: the 3743 after a trade start, header and trailing id cut.
-    const RETAIL_NO_INTERACTION: &str = "0000000000000000000000000000000000000000ffffffff000000000000000000020000000000";
-    const RETAIL_STORAGE_REFUSAL: &str = "03b11a87649264b40000000000000000b4649264871ab1033308b30ccf13d32b1a020000000000";
-
-    /// The body of a 3743 without its header and trailing id.
-    fn refusal_core(message: &ServerMessage) -> Option<String> {
-        use nw_messages::wire::BodyCodec;
-        let ServerMessage::InteractionValidated(answer) = message else {
-            return None;
-        };
-        let bytes = answer.encode().expect("encode");
-        Some(hex::encode(&bytes[16..bytes.len() - 16]))
-    }
-
-    /// A trade start refuses each player's last interaction, or none, as retail did.
-    #[test]
-    fn a_trade_start_refuses_the_last_interaction_as_retail_did() {
-        let (mut world, buyer) = shop_world(&[]);
-        world
-            .admit(&admit_at(SELLER, 1.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let seller = world.player_by_number(SELLER).expect("seller");
-        let retail = hex::decode(RETAIL_STORAGE_REFUSAL).expect("hex");
-        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
-        target.copy_from_slice(&retail[..16]);
-        let read = |at: usize| u64::from_be_bytes(retail[at..at + 8].try_into().expect("8"));
-        world.world.get_mut::<Player>(seller).expect("seller").last_interaction =
-            Some(crate::world::LastInteraction {
-                asked: (crate::world::item_calls::OPEN_STORAGE_KIND, read(24)),
-                target: (target, read(16)),
-                at_ms: NOW,
-                cancelled: true,
-            });
-        let _ = std::mem::take(&mut world.combat_messages);
-        assert!(world.start_trade(buyer, seller));
-        let sent = std::mem::take(&mut world.combat_messages);
-        for (number, want) in [(BUYER, RETAIL_NO_INTERACTION), (SELLER, RETAIL_STORAGE_REFUSAL)] {
-            let refusals: Vec<String> = crate::world::tests::messages_for(
-                &sent,
-                &crate::world::tests::connection(number),
-            )
-            .iter()
-            .filter_map(refusal_core)
-            .collect();
-            assert_eq!(refusals, [want], "player {number}");
-        }
     }
 
     #[test]
@@ -3478,12 +3420,11 @@ mod tests {
         assert!(
             !world.take_economy_jobs().iter().any(|job| matches!(
                 job,
-                EconomyJob::Take { characters, .. } if characters.contains(&character)
+                EconomyJob::Take { characters } if characters.contains(&character)
             )),
             "no take for a frozen player"
         );
         world.deliver(vec![TakenDelivery {
-            id: 1,
             delivery: Delivery {
                 character,
                 order: None,
@@ -3498,8 +3439,10 @@ mod tests {
         }]);
         assert_eq!(flint_count(&world, buyer), 0, "not into the frozen copy");
         assert!(
-            world.take_economy_jobs().is_empty(),
-            "Undying (T082): its row stays owed in the world database, nothing to settle"
+            world.take_economy_jobs().iter().any(
+                |job| matches!(job, EconomyJob::Return { deliveries } if deliveries.len() == 1)
+            ),
+            "owed again in the world database"
         );
     }
 
@@ -3592,11 +3535,7 @@ mod tests {
             completed_ms: Some(NOW),
             updated_ms: NOW,
         };
-        let mut next_id = 0;
-        let mut units = |order: Order| {
-            next_id += 1;
-            TakenDelivery {
-            id: next_id,
+        let units = |order: Order| TakenDelivery {
             delivery: Delivery {
                 character: creator,
                 order: Some(order.id),
@@ -3609,7 +3548,6 @@ mod tests {
                 rolls: SavedItemRolls::default(),
             },
             order: Some(order),
-        }
         };
         world.deliver(vec![units(filled.clone())]);
         let held = |world: &SimWorld| {
@@ -3629,15 +3567,7 @@ mod tests {
             ..filled
         })]);
         assert_eq!(held(&world), (UNITS, Some(UNITS), Some(1)));
-        let settles: Vec<Vec<i64>> = world
-            .take_economy_jobs()
-            .into_iter()
-            .filter_map(|job| match job {
-                EconomyJob::Settle { settle } => Some(settle.ids),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(settles, [vec![1], vec![2]], "Undying (T082): each give is settled");
+        assert!(world.take_economy_jobs().is_empty(), "nothing waits");
     }
 
     /// A delivery into a bag that fills part way: the bag keeps what it took, only the rest
@@ -3842,99 +3772,6 @@ mod tests {
                 .map(|gear| gear.bag_count(gear::tests::FLINT)),
             Some(STACK)
         );
-    }
-    /// Retail `tradepost_post_sell_cancel_buyorder_sellorder` record 1769: the client's first
-    /// input of its press on the post (type 1589, interaction kind 21); the player's entity
-    /// (bytes 8 to 16) is scrubbed.
-    const RETAIL_PRESS: &str = "f0055e7bc7f33e0100000000000000010001000045a903000001930cffffffffffffffff013e1507410000001a3203f7090000ffe04700300f01006613e0000002f10000001010f80000000080804802fe00000000000010ff0000000800000004ff000108040000200200808080803d4ccccdc0415c9c3e8bbd41464d950145d9c7ac3a8903019c7abd6db0d8bff16feda450f44d0840f1bfd8b06dbd7a9c023108d961b1946f1515f1bfd8b66dbd7a9c000000000000000000000000000000000001194054726164696e67506f737454355f4d61737465724e616d650000000000000000000000000000be11b1ba0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000180010000fe1300000000000000ff0000000800000204ff00000000000000020080808080464d950545d9c76c3a880300000000c0000000fd138002fc000000000004fc000000000004000000fe00000000000080ff0000000800000204ff0000000000000002800880808080c041263c3e8c96c3464d950045d9c71c3a8803000000";
-    /// Retail record 1773: the server's accept (3743) of that press, 40 ms later; the header
-    /// and the trailing id (per player and session) are scrubbed.
-    const RETAIL_ACCEPT: &str = "000000000000000000000000000000009c7abd6db0d8bff16feda450f44d0840f1bfd8b06dbd7a9c023108d961b1946f1501194054726164696e67506f737454355f4d61737465724e616d655a3f179700000000000000000000000000000000";
-    /// Retail records 1774 to 1781: the player's interactor state that followed the accept
-    /// (component 26, class 3752, `m_cachedCommittedInteractGDEID` = the post's facet entity).
-    const RETAIL_INTERACTOR: &str = "1aa83a0101f1bfd8b06dbd7a9c";
-
-    /// The accepts (3743) the client of player `number` got.
-    fn accepts(world: &mut SimWorld, number: u64) -> Vec<nw_messages::InteractionValidatedMsg> {
-        let sent = std::mem::take(&mut world.combat_messages);
-        crate::world::tests::messages_for(&sent, &crate::world::tests::connection(number))
-            .into_iter()
-            .filter_map(|message| match message {
-                ServerMessage::InteractionValidated(accept) => Some(accept),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The recorded press of a real client opens the post: the accept matches retail's in every
-    /// field but the per-session header and id, the post becomes the player's interactor
-    /// target as retail's did, and the client's repeats of the press in its next inputs get no
-    /// second accept (retail: one 3743 for 7,864 inputs that carried the interaction).
-    #[test]
-    fn a_recorded_trading_post_press_opens_the_post_as_retail_did() {
-        use nw_messages::wire::BodyCodec;
-        let (mut world, _, buyer) = traders(crate::trading_post::RETAIL_TRADING_TAX);
-        world.economy.posts.clear();
-        let press = nw_messages::ClientInputMsg::decode(&hex::decode(RETAIL_PRESS).expect("hex"))
-            .expect("the retail input decodes");
-        let request = press.interaction().expect("an interaction");
-        let name = press.interaction_name();
-        assert_eq!(request.kind, TRADING_POST_KIND);
-        assert_eq!(name, b"@TradingPostT5_MasterName");
-        let who = crate::world::tests::connection(BUYER_NUMBER);
-        world.interact(&who, request, &name, NOW);
-        assert_eq!(world.economy.posts.get(&BUYER_NUMBER), Some(&OUTPOST));
-        let retail = nw_messages::InteractionValidatedMsg::decode(
-            &hex::decode(RETAIL_ACCEPT).expect("hex"),
-        )
-        .expect("the retail accept decodes");
-        let ours = accepts(&mut world, BUYER_NUMBER);
-        assert_eq!(ours.len(), 1, "one accept");
-        let ours = &ours[0];
-        assert_eq!(
-            (ours.target, ours.target_entity, ours.interaction),
-            (retail.target, retail.target_entity, retail.interaction)
-        );
-        assert_eq!((ours.kind, ours.status), (retail.kind, retail.status));
-        assert_eq!((&ours.name, ours.extra), (&retail.name, retail.extra));
-        let player = world.world.get::<Player>(buyer).expect("buyer");
-        let interactor: Vec<String> = player
-            .extra_members
-            .iter()
-            .filter(|member| matches!(member.state, MemberState::Interactor(_)))
-            .map(|member| hex::encode(member.encode().expect("encode")))
-            .collect();
-        assert_eq!(interactor, [RETAIL_INTERACTOR]);
-        for repeat_ms in [50, 100, 150] {
-            world.interact(&who, request, &name, NOW + repeat_ms);
-        }
-        assert!(accepts(&mut world, BUYER_NUMBER).is_empty(), "repeats");
-    }
-
-    /// Retail `my_session_01` 34.223 s and 47.958 s: after the client's cancel (2473) a new press
-    /// on the post with the same interaction id is a new open with its own accept.
-    #[test]
-    fn a_press_after_the_cancel_opens_the_post_again() {
-        use nw_messages::wire::BodyCodec;
-        let (mut world, _, _) = traders(crate::trading_post::RETAIL_TRADING_TAX);
-        let press = nw_messages::ClientInputMsg::decode(&hex::decode(RETAIL_PRESS).expect("hex"))
-            .expect("decodes");
-        let request = press.interaction().expect("an interaction");
-        let name = press.interaction_name();
-        let who = crate::world::tests::connection(BUYER_NUMBER);
-        world.interact(&who, request, &name, NOW);
-        assert_eq!(accepts(&mut world, BUYER_NUMBER).len(), 1);
-        let cancel = nw_messages::ClientFacetMsg::CancelInteraction {
-            header: FacetHeader::of(0, BUYER_NUMBER),
-            target: request.target,
-            target_entity: request.target_entity,
-            interaction: request.interaction,
-        };
-        world
-            .facet_message(&who, cancel, NOW + 100)
-            .expect("cancel");
-        world.interact(&who, request, &name, NOW + 13_700);
-        assert_eq!(accepts(&mut world, BUYER_NUMBER).len(), 1, "a new open");
     }
 }
 

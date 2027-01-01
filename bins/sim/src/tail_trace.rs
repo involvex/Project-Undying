@@ -1,218 +1,619 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Undying (tail1): what is inside the ticks that run late. The mean tick was half the budget at
-//! 25 players while 2 to 8 % of the ticks were late, so the late ones are a tail. With
-//! `UNDYING_TAIL_TRACE=<file>` the loop writes one line for each late or long tick, the ticks
-//! just before it, and one in 100 others: the gap since the last tick and the loop's work in it,
-//! the tick's parts, the loop thread's CPU and run-queue wait (`/proc/thread-self/schedstat`),
-//! the time it waited for the tick threads, and the counts that explain them. Without the
-//! variable nothing is written; the counters cost an atomic add each.
+//! What is inside the ticks that run late, and the parts of every tick.
 //!
-//! `UNDYING_CPUS_LOOP`, `UNDYING_CPUS_WORK`, `UNDYING_CPUS_PATH` and `UNDYING_CPUS_RUNTIME`
-//! (lists such as `0` or `1-3`) pin the loop thread, the tick threads, the path search threads
-//! and the runtime's threads; `UNDYING_PATH_NICE` (or `UNDYING_PATH_SEARCH_NICE`) lowers the path
-//! search threads' priority.
+//! The parts inside a tick: the mob tick's steps ([`MobPart`]), the gameplay groups
+//! ([`PlayGroup`]), the wait of the loop thread for the tick threads ([`JoinSite`]), the awake
+//! mobs and the path answers given. The tick code adds to them; the server loop takes them after
+//! each tick ([`take_inside`]) for its metrics and for the trace.
+//!
+//! The trace: with the config key `tail_trace = "<file>"` (in the environment
+//! `NW_SIM_TAIL_TRACE=<file>`) the loop writes one line for each late or long
+//! tick, the ticks just before it ([`RING`]), and one in [`SAMPLE_EVERY`] of the others. A line
+//! holds the gap since the last tick and the loop's work in it by part, the tick's parts, the loop
+//! thread's CPU and run-queue wait ([`crate::loop_clock::THREAD_SCHEDSTAT`]) and the counts that
+//! explain them. Without the key nothing is written; the counters cost an atomic add each.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Ticks kept to write before a late one.
-const RING: usize = 6;
-/// One in this many ticks is written when nothing is late.
-const SAMPLE_EVERY: u64 = 100;
-/// A trace file this large is rotated to `<file>.1`.
-const ROTATE_BYTES: u64 = 100 * 1024 * 1024;
-/// A tick whose own work is longer than this (microseconds) is written.
-const LONG_WORK_US: u64 = 25_000;
-/// A tick that starts this late (microseconds) is written.
-const LATE_START_US: u64 = 16_667;
+#[cfg(unix)]
+use crate::loop_clock::schedstat;
+use crate::loop_clock::{LoopPart, LoopTally, Sched, THREAD_SCHEDSTAT};
+use crate::world_scope;
 
-/// Nanoseconds the loop thread waited for the tick threads at the joins.
-pub static JOIN_WAIT_NS: AtomicU64 = AtomicU64::new(0);
-/// Nanoseconds the loop thread spent starting tick threads.
-pub static SPAWN_NS: AtomicU64 = AtomicU64::new(0);
-/// Path search answers given to the mobs.
-pub static PATHS_APPLIED: AtomicU64 = AtomicU64::new(0);
-/// Mob cards drafted.
-pub static CARDS: AtomicU64 = AtomicU64::new(0);
-/// Awake mobs at the last mob tick.
-pub static AWAKE: AtomicU64 = AtomicU64::new(0);
-/// Nanoseconds of the mob tick's parts ([`MOB_PART_NAMES`]).
-pub static MOB_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
-/// Names of [`MOB_PARTS`].
-pub const MOB_PART_NAMES: [&str; 8] = [
-    "respawn", "wake", "answers", "select", "think", "apply", "aggro", "chase",
-];
-/// Nanoseconds of the gameplay part's groups ([`PLAY_PART_NAMES`]).
-pub static PLAY_PARTS: [AtomicU64; PLAY_GROUPS] = [const { AtomicU64::new(0) }; PLAY_GROUPS];
-/// Groups of the gameplay part (tail1: the old quest group split in eight).
-pub const PLAY_GROUPS: usize = 13;
-/// Names of [`PLAY_PARTS`].
-pub const PLAY_PART_NAMES: [&str; PLAY_GROUPS] = [
-    "trails", "swings", "tutorials", "quests", "objects", "events", "bosses", "dungeon", "scripts",
-    "effects", "pvp", "players", "misc",
-];
+/// Ticks kept to write before a late one (our choice: about 0.2 s of ticks).
+const RING: usize = 6;
+/// One in this many ticks is written when nothing is late (our choice).
+const SAMPLE_EVERY: u64 = 100;
+/// A trace file this large is renamed to `<file>.1` and a new one starts (our choice).
+const ROTATE_BYTES: u64 = 100 * 1024 * 1024;
+/// A tick whose own work is longer than this is written: three quarters of the 33.3 ms tick
+/// (our choice), microseconds.
+const LONG_WORK_US: u64 = 25_000;
+/// A tick that starts this late is written: half a tick (our choice), microseconds.
+const LATE_START_US: u64 = 16_667;
+const NANOS_PER_MICRO: u64 = 1_000;
+/// Bytes read of a `schedstat` line.
+#[cfg(unix)]
+const SCHEDSTAT_BYTES: usize = 96;
+/// The usual length of a trace line, bytes.
+const LINE_BYTES: usize = 900;
+
+/// A step of the mob tick (`Mobs::tick`), in the order it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobPart {
+    /// Respawns due.
+    Respawn,
+    /// Mobs woken by players near them.
+    Wake,
+    /// Path search answers given to the mobs.
+    Answers,
+    /// The choice of the mobs that think this tick.
+    Select,
+    /// The trees of the mobs (on the tick threads).
+    Think,
+    /// The steps of the trees put into the world.
+    Apply,
+    /// Aggro shared with the mobs near a mob that found a target.
+    Aggro,
+    /// The chasing mobs.
+    Chase,
+}
+
+impl MobPart {
+    /// Every part, in [`Self::index`] order.
+    pub const ALL: [Self; 8] = [
+        Self::Respawn,
+        Self::Wake,
+        Self::Answers,
+        Self::Select,
+        Self::Think,
+        Self::Apply,
+        Self::Aggro,
+        Self::Chase,
+    ];
+
+    /// The place of the part in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Respawn => "respawn",
+            Self::Wake => "wake",
+            Self::Answers => "answers",
+            Self::Select => "select",
+            Self::Think => "think",
+            Self::Apply => "apply",
+            Self::Aggro => "aggro",
+            Self::Chase => "chase",
+        }
+    }
+}
+
+/// A group of the gameplay part of the world tick, in the order it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayGroup {
+    /// The mob trails.
+    Trails,
+    /// Player swings due.
+    Swings,
+    /// Tutorials, quests, quest objects and events.
+    Quests,
+    /// Boss fights, linked bosses and boss phases.
+    Bosses,
+    /// Dungeon scripts, puzzles and level scripts.
+    Dungeon,
+    /// Drinks, item effects, stamina, jail and the day phase.
+    Effects,
+    /// PvP flags, duels, arenas, game modes, effect areas, afflictions, wars, control points,
+    /// town stations, seasonal spawns, invasions, turrets and the queue.
+    Modes,
+    /// AFK, health, status effects, death's door, falls, mounts, courses, hands and pushes.
+    Players,
+    /// Gathers, corpses, loot bags, loot rights, crafts, fishing and music.
+    Gathering,
+    /// Abilities and their spell area hits.
+    Abilities,
+    /// Meta achievements, seasons, travel and phasing.
+    Misc,
+}
+
+impl PlayGroup {
+    /// Every group, in [`Self::index`] order.
+    pub const ALL: [Self; 11] = [
+        Self::Trails,
+        Self::Swings,
+        Self::Quests,
+        Self::Bosses,
+        Self::Dungeon,
+        Self::Effects,
+        Self::Modes,
+        Self::Players,
+        Self::Gathering,
+        Self::Abilities,
+        Self::Misc,
+    ];
+
+    /// The place of the group in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trails => "trails",
+            Self::Swings => "swings",
+            Self::Quests => "quests",
+            Self::Bosses => "bosses",
+            Self::Dungeon => "dungeon",
+            Self::Effects => "effects",
+            Self::Modes => "modes",
+            Self::Players => "players",
+            Self::Gathering => "gathering",
+            Self::Abilities => "abilities",
+            Self::Misc => "misc",
+        }
+    }
+}
+
+/// A part of the loop's work on the client messages and departures of the players (the
+/// `inputs` loop part, [`LoopPart`]), between two ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputPart {
+    /// Interaction requests and their end.
+    Interaction,
+    /// Travel keys.
+    Travel,
+    /// Mount keys.
+    Mount,
+    /// The body move by the input's keys and actions, with [`Self::Bodies`] inside it.
+    Move,
+    /// The search for the character bodies near the moving player (a part of [`Self::Move`]).
+    Bodies,
+    /// The script of each record ([`crate::world`]'s `script_step`, a part of
+    /// [`Self::Move`]).
+    MoveActions,
+    /// The script and the body physics of each record (a part of [`Self::Move`]). The tick threads
+    /// add their times together: the sum is thread time, not wall time.
+    MoveBody,
+    /// The check of the new place and its footing (a part of [`Self::Move`]).
+    MovePlace,
+    /// The action list checks of the record loop after the action step (a part of
+    /// [`Self::Move`]).
+    MoveChecks,
+    /// The level probes of the action step: the floor under the feet, the capsule fit and the
+    /// traversal ahead (a part of [`Self::MoveActions`]).
+    ActionGround,
+    /// The other facts and the frame of the action step (a part of [`Self::MoveActions`]).
+    ActionFacts,
+    /// The action list runner of the action step (a part of [`Self::MoveActions`]).
+    ActionRunner,
+    /// The move markers of the action step (a part of [`Self::MoveActions`]).
+    ActionMarkers,
+    /// The hand, ability and status effect changes of the action step (a part of
+    /// [`Self::MoveActions`]).
+    ActionEffects,
+    /// Fishing and music keys.
+    Fishing,
+    /// Attacks and their results.
+    Attack,
+    /// Every client message that is not an input (calls, lookups, requests).
+    Other,
+    /// Departures.
+    Leave,
+}
+
+impl InputPart {
+    /// Every part, in [`Self::index`] order.
+    pub const ALL: [Self; 18] = [
+        Self::Interaction,
+        Self::Travel,
+        Self::Mount,
+        Self::Move,
+        Self::Bodies,
+        Self::MoveActions,
+        Self::MoveBody,
+        Self::MovePlace,
+        Self::MoveChecks,
+        Self::ActionGround,
+        Self::ActionFacts,
+        Self::ActionRunner,
+        Self::ActionMarkers,
+        Self::ActionEffects,
+        Self::Fishing,
+        Self::Attack,
+        Self::Other,
+        Self::Leave,
+    ];
+
+    /// The place of the part in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Interaction => "interaction",
+            Self::Travel => "travel",
+            Self::Mount => "mount",
+            Self::Move => "move",
+            Self::Bodies => "bodies",
+            Self::MoveActions => "move_actions",
+            Self::MoveBody => "move_body",
+            Self::MovePlace => "move_place",
+            Self::MoveChecks => "move_checks",
+            Self::ActionGround => "act_ground",
+            Self::ActionFacts => "act_facts",
+            Self::ActionRunner => "act_runner",
+            Self::ActionMarkers => "act_markers",
+            Self::ActionEffects => "act_effects",
+            Self::Fishing => "fishing",
+            Self::Attack => "attack",
+            Self::Other => "other",
+            Self::Leave => "leave",
+        }
+    }
+}
+
+/// A part of the bundle of one player ([`crate::world`]'s `bundles_of`). The tick threads add
+/// their times together: the sum is thread time, not wall time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundlePart {
+    /// The players and mobs in sight: the grid search and the interest update.
+    Interest,
+    /// The entity numbers of the bundle: the world objects near, the slots and the remote
+    /// player plan.
+    Numbers,
+    /// The player's own card, teleport and own state groups.
+    Own,
+    /// The group of each entity in the bundle.
+    Entities,
+    /// The encoding of the bundles and the messages to send.
+    Encode,
+}
+
+impl BundlePart {
+    /// Every part, in [`Self::index`] order.
+    pub const ALL: [Self; 5] = [
+        Self::Interest,
+        Self::Numbers,
+        Self::Own,
+        Self::Entities,
+        Self::Encode,
+    ];
+
+    /// The place of the part in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Interest => "interest",
+            Self::Numbers => "numbers",
+            Self::Own => "own",
+            Self::Entities => "entities",
+            Self::Encode => "encode",
+        }
+    }
+}
+
+/// A kind of entity in [`BundlePart::Entities`]. The tick threads add their times together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BundleEntity {
+    /// Music performances.
+    Performances,
+    /// Social groups.
+    Social,
+    /// Crafting stations and town boards.
+    Stations,
+    /// Loot bags.
+    Bags,
+    /// Gathering nodes.
+    Nodes,
+    /// Locked doors.
+    Doors,
+    /// Governance desks.
+    Desks,
+    /// Encounter objects.
+    EncounterObjects,
+    /// Encounter roots.
+    EncounterRoots,
+    /// Quest objects.
+    QuestObjects,
+    /// Level statics and assets.
+    Tutorial,
+    /// Mobs (cards).
+    Mobs,
+    /// Remote players.
+    Players,
+}
+
+impl BundleEntity {
+    /// Every kind, in [`Self::index`] order.
+    pub const ALL: [Self; 13] = [
+        Self::Performances,
+        Self::Social,
+        Self::Stations,
+        Self::Bags,
+        Self::Nodes,
+        Self::Doors,
+        Self::Desks,
+        Self::EncounterObjects,
+        Self::EncounterRoots,
+        Self::QuestObjects,
+        Self::Tutorial,
+        Self::Mobs,
+        Self::Players,
+    ];
+
+    /// The place of the kind in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Performances => "performances",
+            Self::Social => "social",
+            Self::Stations => "stations",
+            Self::Bags => "bags",
+            Self::Nodes => "nodes",
+            Self::Doors => "doors",
+            Self::Desks => "desks",
+            Self::EncounterObjects => "encounter_objects",
+            Self::EncounterRoots => "encounter_roots",
+            Self::QuestObjects => "quest_objects",
+            Self::Tutorial => "tutorial",
+            Self::Mobs => "mobs",
+            Self::Players => "players",
+        }
+    }
+}
+
+/// A place where the loop thread waits for the tick threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSite {
+    /// The moves of the players' inputs.
+    Inputs,
+    /// The mob trees.
+    Think,
+    /// The cards of the players and mobs.
+    Cards,
+    /// The bundles.
+    Bundles,
+}
+
+impl JoinSite {
+    /// Every site, in [`Self::index`] order.
+    pub const ALL: [Self; 4] = [Self::Inputs, Self::Think, Self::Cards, Self::Bundles];
+
+    /// The place of the site in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The metric label and trace key.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Inputs => "inputs",
+            Self::Think => "think",
+            Self::Cards => "cards",
+            Self::Bundles => "bundles",
+        }
+    }
+}
+
+/// What the tick code of one sim world adds up between two [`take_inside`] calls: nanoseconds of
+/// each part, in the order of its `ALL`, and the counts.
+#[derive(Debug, Default)]
+pub struct TickCounters {
+    mob_ns: [AtomicU64; MobPart::ALL.len()],
+    play_ns: [AtomicU64; PlayGroup::ALL.len()],
+    join_ns: [AtomicU64; JoinSite::ALL.len()],
+    input_ns: [AtomicU64; InputPart::ALL.len()],
+    bundle_ns: [AtomicU64; BundlePart::ALL.len()],
+    entity_ns: [AtomicU64; BundleEntity::ALL.len()],
+    paths: AtomicU64,
+    records: AtomicU64,
+    awake: AtomicU64,
+}
+
+/// Adds `count` to the counter that `of` picks from those of the world of this thread.
+fn add(count: u64, of: impl FnOnce(&TickCounters) -> &AtomicU64) {
+    world_scope::counts(|counts| of(&counts.tick).fetch_add(count, Ordering::Relaxed));
+}
 
 /// Nanoseconds since `started`.
-pub fn nanos_since(started: Instant) -> u64 {
+fn nanos_since(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The loop thread waited for the tick threads since `started`.
-/// Join waits by site ([`JOIN_SITES`]), since the last tick start.
-pub static JOIN_SITE_NS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The sites of [`JOIN_SITE_NS`].
-pub const JOIN_SITES: [&str; 4] = ["think", "cards", "bundles", "half"];
-/// Site index: mob minds.
-pub const JOIN_THINK: usize = 0;
-/// Site index: mob cards.
-pub const JOIN_CARDS: usize = 1;
-/// Site index: bundles.
-pub const JOIN_BUNDLES: usize = 2;
-/// Site index: half-tick states.
-pub const JOIN_HALF: usize = 3;
-
 /// The loop thread waited for the tick threads of `site` since `started`.
-pub fn join_wait(site: usize, started: Instant) {
-    let nanos = nanos_since(started);
-    JOIN_WAIT_NS.fetch_add(nanos, Ordering::Relaxed);
-    if let Some(counter) = JOIN_SITE_NS.get(site) {
-        counter.fetch_add(nanos, Ordering::Relaxed);
-    }
+pub fn join_wait(site: JoinSite, started: Instant) {
+    add(nanos_since(started), |tick| &tick.join_ns[site.index()]);
 }
 
-/// The loop thread started tick threads since `started`.
-pub fn spawned(started: Instant) {
-    SPAWN_NS.fetch_add(nanos_since(started), Ordering::Relaxed);
+/// The input part `part` ran since `started`.
+pub fn input_part(part: InputPart, started: Instant) {
+    add(nanos_since(started), |tick| &tick.input_ns[part.index()]);
 }
 
-/// The mob tick's part `name` took `nanos`.
-pub fn mob_part(name: &str, nanos: u64) {
-    if let Some(index) = MOB_PART_NAMES.iter().position(|known| *known == name) {
-        MOB_PARTS[index].fetch_add(nanos, Ordering::Relaxed);
-    }
+/// The body of a player stepped one more input record.
+pub fn input_record() {
+    add(1, |tick| &tick.records);
 }
 
-/// Times the gameplay part's groups one after another.
-pub struct PlayClock(Instant);
+/// `count` path search answers were given to the mobs.
+pub fn paths_applied(count: u64) {
+    add(count, |tick| &tick.paths);
+}
 
-impl PlayClock {
-    /// Starts at now.
+/// `count` mobs are awake at the mob tick.
+pub fn awake(count: usize) {
+    let count = u64::try_from(count).unwrap_or(u64::MAX);
+    world_scope::counts(|counts| counts.tick.awake.store(count, Ordering::Relaxed));
+}
+
+/// Times parts that run one after another: each call ends the part since the last one.
+pub struct PartClock(Instant);
+
+impl PartClock {
+    /// Starts now.
+    #[must_use]
     pub fn new() -> Self {
         Self(Instant::now())
     }
 
-    /// Group `index` of [`PLAY_PART_NAMES`] ended now.
-    pub fn part(&mut self, index: usize) {
+    fn lap(&mut self) -> u64 {
         let now = Instant::now();
         let nanos = u64::try_from(now.duration_since(self.0).as_nanos()).unwrap_or(u64::MAX);
-        if let Some(part) = PLAY_PARTS.get(index) {
-            part.fetch_add(nanos, Ordering::Relaxed);
-        }
         self.0 = now;
+        nanos
+    }
+
+    /// The mob step `part` ended now.
+    pub fn mob(&mut self, part: MobPart) {
+        let nanos = self.lap();
+        add(nanos, |tick| &tick.mob_ns[part.index()]);
+    }
+
+    /// The gameplay group `group` ended now.
+    pub fn play(&mut self, group: PlayGroup) {
+        let nanos = self.lap();
+        add(nanos, |tick| &tick.play_ns[group.index()]);
+    }
+
+    /// The input part `part` ended now.
+    pub fn input(&mut self, part: InputPart) {
+        let nanos = self.lap();
+        add(nanos, |tick| &tick.input_ns[part.index()]);
+    }
+
+    /// The bundle part `part` ended now.
+    pub fn bundle(&mut self, part: BundlePart) {
+        let nanos = self.lap();
+        add(nanos, |tick| &tick.bundle_ns[part.index()]);
     }
 }
 
-impl Default for PlayClock {
+/// Times the entity kinds of one bundle. The entities come in kind blocks (sorted numbers), so
+/// the clock laps only when the kind changes.
+pub struct EntityClock {
+    kind: Option<BundleEntity>,
+    since: Instant,
+}
+
+impl EntityClock {
+    /// Starts now, with no kind yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            kind: None,
+            since: Instant::now(),
+        }
+    }
+
+    /// The next entity is of `kind`: the time since the last change goes to the kind before.
+    pub fn at(&mut self, kind: BundleEntity) {
+        if self.kind != Some(kind) {
+            self.finish();
+            self.kind = Some(kind);
+        }
+    }
+
+    /// The time since the last change goes to the current kind.
+    pub fn finish(&mut self) {
+        let now = Instant::now();
+        if let Some(kind) = self.kind {
+            let nanos =
+                u64::try_from(now.duration_since(self.since).as_nanos()).unwrap_or(u64::MAX);
+            add(nanos, |tick| &tick.entity_ns[kind.index()]);
+        }
+        self.since = now;
+    }
+}
+
+impl Default for EntityClock {
     fn default() -> Self {
         Self::new()
     }
 }
 
-fn take(counter: &AtomicU64) -> u64 {
-    counter.swap(0, Ordering::Relaxed)
-}
-
-// ---- thread placement ----
-
-/// Which threads a pin is for.
-#[derive(Debug, Clone, Copy)]
-pub enum Role {
-    /// The sim's loop thread.
-    Loop,
-    /// A tick thread (mob minds, cards, bundles, half-tick states).
-    Work,
-    /// A path search thread.
-    Path,
-    /// A thread of the async runtime.
-    Runtime,
-}
-
-/// The CPU lists of the roles, read once.
-fn cpus(role: Role) -> Option<&'static [usize]> {
-    static LISTS: OnceLock<[Option<Vec<usize>>; 4]> = OnceLock::new();
-    let lists = LISTS.get_or_init(|| {
-        ["LOOP", "WORK", "PATH", "RUNTIME"]
-            .map(|name| std::env::var(format!("UNDYING_CPUS_{name}")).ok().and_then(|v| cpu_list(&v)))
-    });
-    let index = match role {
-        Role::Loop => 0,
-        Role::Work => 1,
-        Role::Path => 2,
-        Role::Runtime => 3,
-    };
-    lists[index].as_deref()
-}
-
-/// A list such as `0,2-3`; `None` when empty or malformed.
-fn cpu_list(text: &str) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
-    for piece in text.split(',').map(str::trim).filter(|piece| !piece.is_empty()) {
-        if let Some((from, to)) = piece.split_once('-') {
-            let (from, to): (usize, usize) = (from.parse().ok()?, to.parse().ok()?);
-            out.extend(from..=to);
-        } else {
-            out.push(piece.parse().ok()?);
-        }
+impl Default for PartClock {
+    fn default() -> Self {
+        Self::new()
     }
-    (!out.is_empty()).then_some(out)
 }
 
-/// Pins the calling thread as `role` when its list is set; the path threads also get
-/// `UNDYING_PATH_NICE`.
-pub fn pin(role: Role) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(list) = cpus(role) {
-            let mut set = rustix::thread::CpuSet::new();
-            for cpu in list {
-                set.set(*cpu);
-            }
-            if let Err(error) = rustix::thread::sched_setaffinity(None, &set) {
-                tracing::warn!(%error, ?role, "thread not pinned");
-            }
-        }
-        if matches!(role, Role::Path) {
-            static NICE: OnceLock<Option<i32>> = OnceLock::new();
-            let nice = *NICE.get_or_init(|| {
-                // Undying (t-08): `UNDYING_PATH_SEARCH_NICE` is the same knob.
-                std::env::var("UNDYING_PATH_NICE")
-                    .or_else(|_| std::env::var("UNDYING_PATH_SEARCH_NICE"))
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-            });
-            if let Some(nice) = nice {
-                let tid = rustix::thread::gettid();
-                if let Err(error) = rustix::process::setpriority_process(Some(tid), nice) {
-                    tracing::warn!(%error, "path thread priority not set");
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cpus(role);
+/// The parts of one round, microseconds, and its counts: the parts inside the tick and the
+/// input parts between it and the tick before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InsideTick {
+    /// Mob steps, in [`MobPart::ALL`] order.
+    pub mob_us: [u64; MobPart::ALL.len()],
+    /// Gameplay groups, in [`PlayGroup::ALL`] order.
+    pub play_us: [u64; PlayGroup::ALL.len()],
+    /// Waits for the tick threads, in [`JoinSite::ALL`] order.
+    pub join_us: [u64; JoinSite::ALL.len()],
+    /// Input parts between the ticks, in [`InputPart::ALL`] order.
+    pub input_us: [u64; InputPart::ALL.len()],
+    /// Bundle parts of the tick, thread time, in [`BundlePart::ALL`] order.
+    pub bundle_us: [u64; BundlePart::ALL.len()],
+    /// Entity kinds of the bundles, thread time, in [`BundleEntity::ALL`] order.
+    pub entity_us: [u64; BundleEntity::ALL.len()],
+    /// Path answers given to the mobs.
+    pub paths: u64,
+    /// Input records the player bodies stepped between the ticks.
+    pub records: u64,
+    /// Awake mobs at the last mob tick.
+    pub awake: u64,
 }
 
-// ---- the loop thread's CPU ----
+fn take_micros<const N: usize>(counters: &[AtomicU64; N]) -> [u64; N] {
+    std::array::from_fn(|index| counters[index].swap(0, Ordering::Relaxed) / NANOS_PER_MICRO)
+}
 
-/// CPU and run-queue wait of the loop thread, nanoseconds.
-#[derive(Debug, Clone, Copy, Default)]
-struct Sched {
-    cpu: u64,
-    queued: u64,
+/// The parts inside the tick of the world of this thread since the last call; the counters start
+/// again from zero.
+pub fn take_inside() -> InsideTick {
+    world_scope::counts(|counts| {
+        let tick = &counts.tick;
+        InsideTick {
+            mob_us: take_micros(&tick.mob_ns),
+            play_us: take_micros(&tick.play_ns),
+            join_us: take_micros(&tick.join_ns),
+            input_us: take_micros(&tick.input_ns),
+            bundle_us: take_micros(&tick.bundle_ns),
+            entity_us: take_micros(&tick.entity_ns),
+            paths: tick.paths.swap(0, Ordering::Relaxed),
+            records: tick.records.swap(0, Ordering::Relaxed),
+            awake: tick.awake.load(Ordering::Relaxed),
+        }
+    })
 }
 
 /// Reads the loop thread's `schedstat`, kept open.
@@ -220,7 +621,7 @@ struct SchedFile(Option<std::fs::File>);
 
 impl SchedFile {
     fn open() -> Self {
-        Self(std::fs::File::open("/proc/thread-self/schedstat").ok())
+        Self(std::fs::File::open(THREAD_SCHEDSTAT).ok())
     }
 
     fn read(&self) -> Sched {
@@ -230,16 +631,14 @@ impl SchedFile {
             let Some(file) = &self.0 else {
                 return Sched::default();
             };
-            let mut buf = [0_u8; 96];
+            let mut buf = [0_u8; SCHEDSTAT_BYTES];
             let Ok(len) = file.read_at(&mut buf, 0) else {
                 return Sched::default();
             };
-            let text = std::str::from_utf8(&buf[..len]).unwrap_or_default();
-            let mut fields = text.split_whitespace().map(|f| f.parse::<u64>().unwrap_or(0));
-            Sched {
-                cpu: fields.next().unwrap_or(0),
-                queued: fields.next().unwrap_or(0),
-            }
+            std::str::from_utf8(&buf[..len])
+                .ok()
+                .and_then(schedstat)
+                .unwrap_or_default()
         }
         #[cfg(not(unix))]
         {
@@ -249,29 +648,23 @@ impl SchedFile {
     }
 }
 
-// ---- the trace ----
-
-/// What the loop did between two ticks, by count.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Counts {
-    /// Admits handled.
-    pub admits: u32,
-    /// Handoff offers and answers handled.
-    pub handoffs: u32,
-    /// Saves started.
-    pub saves_started: u32,
-    /// Saves that ended.
-    pub saves_done: u32,
-    /// Save rounds (every player).
-    pub save_rounds: u32,
-    /// Input batches.
-    pub batches: u32,
-    /// Inputs in them.
-    pub inputs: u32,
-    /// Ghost rounds of other sims.
-    pub ghost_rounds: u32,
-    /// Loop rounds (`select!` turns).
-    pub rounds: u32,
+/// What the end of a tick hands over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickFacts {
+    /// The world tick's wall time, us.
+    pub world_us: u64,
+    /// Its parts (ghosts, mobs, gameplay, cards, bundles), us.
+    pub parts_us: [u64; 5],
+    /// The parts inside it.
+    pub inside: InsideTick,
+    /// Players in the world.
+    pub players: u64,
+    /// Messages of the tick.
+    pub messages: u64,
+    /// Bundle members.
+    pub members: u64,
+    /// Handoffs offered.
+    pub handoffs_out: u64,
 }
 
 /// One tick's line.
@@ -284,31 +677,18 @@ struct Record {
     missed: u64,
     gap_us: u64,
     prev_work_us: u64,
-    /// Between the last tick's end and this start: wall, loop CPU, run-queue wait.
+    /// Between the last tick's end and this start: wall, loop CPU and run-queue wait.
     between_us: u64,
     between_cpu_us: u64,
     between_queued_us: u64,
-    between_join_us: u64,
-    /// The loop parts in between (inputs, handoffs, ghosts, half, saves, admits), us.
-    loop_parts: [u64; 6],
-    counts: Counts,
+    /// The loop's parts in between.
+    loop_parts: LoopTally,
+    /// The loop rounds (`select!` turns) in between.
+    rounds: u32,
     work_us: u64,
-    world_us: u64,
     work_cpu_us: u64,
     work_queued_us: u64,
-    join_us: u64,
-    spawn_us: u64,
-    join_sites_us: [u64; 3],
-    parts_us: [u64; 5],
-    mob_parts_us: [u64; 8],
-    play_parts_us: [u64; PLAY_GROUPS],
-    players: u64,
-    awake: u64,
-    paths: u64,
-    cards: u64,
-    messages: u64,
-    members: u64,
-    handoffs_out: u64,
+    facts: TickFacts,
     written: bool,
 }
 
@@ -316,65 +696,40 @@ struct Record {
 pub struct TickMark {
     started: Instant,
     sched: Sched,
-    join_ns: u64,
-    spawn_ns: u64,
 }
 
-/// What the end of a tick hands over.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TickFacts {
-    /// The world tick's wall time, us.
-    pub world_us: u64,
-    /// Its parts (ghosts, mobs, gameplay, cards, bundles), us.
-    pub parts_us: [u64; 5],
-    /// Players in the world.
-    pub players: u64,
-    /// Messages of the tick.
-    pub messages: u64,
-    /// Bundle members.
-    pub members: u64,
-    /// Handoffs offered.
-    pub handoffs_out: u64,
-}
-
-/// The tail trace of the loop thread; make it on the loop thread.
+/// The late tick trace of the loop thread; make it on the loop thread.
 pub struct TailTrace {
     out: Option<std::sync::mpsc::Sender<String>>,
     sched: SchedFile,
     ring: VecDeque<Record>,
     ticks: u64,
     last_start: Option<Instant>,
-    last_end: Option<(Instant, Sched, u64)>,
+    last_end: Option<(Instant, Sched)>,
     last_work_us: u64,
     current: Record,
-    every: u64,
-    /// Counts since the last tick.
-    pub counts: Counts,
-}
-
-impl Default for TailTrace {
-    fn default() -> Self {
-        Self::new()
-    }
+    rounds: u32,
 }
 
 impl TailTrace {
-    /// The trace; writes only with `UNDYING_TAIL_TRACE` set.
-    pub fn new() -> Self {
-        let out = std::env::var("UNDYING_TAIL_TRACE").ok().and_then(|path| {
-            let file = std::fs::OpenOptions::new()
+    /// The trace; it writes only to a `file` given (the config key `tail_trace`).
+    #[must_use]
+    pub fn new(file: Option<&Path>) -> Self {
+        let out = file.and_then(|path| {
+            let opened = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&path)
-                .map_err(|error| tracing::warn!(%error, %path, "tail trace off"))
+                .open(path)
+                .map_err(|error| tracing::warn!(%error, path = %path.display(), "tail trace off"))
                 .ok()?;
             let (send, lines) = std::sync::mpsc::channel::<String>();
-            let to = path.clone();
+            let to = path.to_path_buf();
             std::thread::Builder::new()
                 .name("tail-trace".to_owned())
-                .spawn(move || write_lines(&to, file, &lines))
+                .spawn(move || write_lines(&to, opened, &lines))
+                .map_err(|error| tracing::warn!(%error, "tail trace off"))
                 .ok()?;
-            tracing::info!(%path, "tail trace on");
+            tracing::info!(path = %path.display(), "tail trace on");
             Some(send)
         });
         Self {
@@ -386,29 +741,32 @@ impl TailTrace {
             last_end: None,
             last_work_us: 0,
             current: Record::default(),
-            every: SAMPLE_EVERY,
-            counts: Counts::default(),
+            rounds: 0,
         }
     }
 
-    /// Whether lines are written.
-    pub fn on(&self) -> bool {
-        self.out.is_some()
+    /// One more loop round.
+    pub fn round(&mut self) {
+        self.rounds = self.rounds.saturating_add(1);
     }
 
-    /// A tick starts now, `late_us` after its deadline, with `missed` ticks skipped;
-    /// `loop_parts` is the loop's busy time by part since the last tick.
-    pub fn tick_start(&mut self, at_ms: u64, late_us: u64, missed: u64, loop_parts: [u64; 6]) -> Option<TickMark> {
-        if self.out.is_none() {
-            return None;
-        }
+    /// A tick at `at_ms` starts now, `late_us` after its deadline, with `missed` ticks run late;
+    /// `loop_parts` is the loop's work since the last tick. `None` when the trace is off.
+    pub fn tick_start(
+        &mut self,
+        at_ms: u64,
+        late_us: u64,
+        missed: u64,
+        loop_parts: LoopTally,
+    ) -> Option<TickMark> {
+        self.out.as_ref()?;
         let started = Instant::now();
         let sched = self.sched.read();
-        let join_ns = JOIN_WAIT_NS.load(Ordering::Relaxed);
-        let spawn_ns = SPAWN_NS.load(Ordering::Relaxed);
         let unix_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0));
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
         let mut record = Record {
             tick: self.ticks,
             at_ms,
@@ -416,74 +774,43 @@ impl TailTrace {
             late_us,
             missed,
             loop_parts,
-            counts: std::mem::take(&mut self.counts),
+            rounds: std::mem::take(&mut self.rounds),
             prev_work_us: self.last_work_us,
             ..Record::default()
         };
         if let Some(last) = self.last_start {
             record.gap_us = micros(started.duration_since(last).as_nanos());
         }
-        if let Some((end, end_sched, end_join)) = self.last_end {
+        if let Some((end, end_sched)) = self.last_end {
             record.between_us = micros(started.duration_since(end).as_nanos());
-            record.between_cpu_us = sched.cpu.saturating_sub(end_sched.cpu) / 1_000;
-            record.between_queued_us = sched.queued.saturating_sub(end_sched.queued) / 1_000;
-            record.between_join_us = join_ns.saturating_sub(end_join) / 1_000;
+            record.between_cpu_us = sched.cpu_ns.saturating_sub(end_sched.cpu_ns) / NANOS_PER_MICRO;
+            record.between_queued_us =
+                sched.queued_ns.saturating_sub(end_sched.queued_ns) / NANOS_PER_MICRO;
         }
         self.ticks += 1;
         self.last_start = Some(started);
         self.current = record;
-        // The parts of the last tick's work start from zero.
-        for part in MOB_PARTS.iter().chain(PLAY_PARTS.iter()).chain(JOIN_SITE_NS.iter()) {
-            part.store(0, Ordering::Relaxed);
-        }
-        take(&PATHS_APPLIED);
-        take(&CARDS);
-        Some(TickMark {
-            started,
-            sched,
-            join_ns,
-            spawn_ns,
-        })
+        Some(TickMark { started, sched })
     }
 
-    /// The tick of `mark` ended now.
+    /// The tick of `mark` ended now with `facts`.
     pub fn tick_end(&mut self, mark: TickMark, facts: TickFacts) {
         let Some(out) = &self.out else {
             return;
         };
         let now = Instant::now();
         let sched = self.sched.read();
-        let join_ns = JOIN_WAIT_NS.load(Ordering::Relaxed);
         let mut record = self.current;
         record.work_us = micros(now.duration_since(mark.started).as_nanos());
-        record.work_cpu_us = sched.cpu.saturating_sub(mark.sched.cpu) / 1_000;
-        record.work_queued_us = sched.queued.saturating_sub(mark.sched.queued) / 1_000;
-        record.join_us = join_ns.saturating_sub(mark.join_ns) / 1_000;
-        record.spawn_us = SPAWN_NS.load(Ordering::Relaxed).saturating_sub(mark.spawn_ns) / 1_000;
-        record.world_us = facts.world_us;
-        record.parts_us = facts.parts_us;
-        record.players = facts.players;
-        record.messages = facts.messages;
-        record.members = facts.members;
-        record.handoffs_out = facts.handoffs_out;
-        record.awake = AWAKE.load(Ordering::Relaxed);
-        record.paths = PATHS_APPLIED.load(Ordering::Relaxed);
-        record.cards = CARDS.load(Ordering::Relaxed);
-        for (to, from) in record.mob_parts_us.iter_mut().zip(MOB_PARTS.iter()) {
-            *to = from.load(Ordering::Relaxed) / 1_000;
-        }
-        for (to, from) in record.play_parts_us.iter_mut().zip(PLAY_PARTS.iter()) {
-            *to = from.load(Ordering::Relaxed) / 1_000;
-        }
-        for (to, from) in record.join_sites_us.iter_mut().zip(JOIN_SITE_NS.iter()) {
-            *to = from.load(Ordering::Relaxed) / 1_000;
-        }
+        record.work_cpu_us = sched.cpu_ns.saturating_sub(mark.sched.cpu_ns) / NANOS_PER_MICRO;
+        record.work_queued_us =
+            sched.queued_ns.saturating_sub(mark.sched.queued_ns) / NANOS_PER_MICRO;
+        record.facts = facts;
         self.last_work_us = record.work_us;
-        self.last_end = Some((now, sched, join_ns));
-        let flagged = record.missed > 0
-            || record.work_us > LONG_WORK_US
-            || record.late_us > LATE_START_US;
-        let sampled = record.tick % self.every == 0;
+        self.last_end = Some((now, sched));
+        let flagged =
+            record.missed > 0 || record.work_us > LONG_WORK_US || record.late_us > LATE_START_US;
+        let sampled = record.tick.is_multiple_of(SAMPLE_EVERY);
         if flagged {
             // The ticks before it, not yet written, show the chain that led here.
             for earlier in self.ring.iter_mut().filter(|earlier| !earlier.written) {
@@ -504,78 +831,153 @@ impl TailTrace {
 
 /// Writes the lines to `path`; past [`ROTATE_BYTES`] the file becomes `<path>.1` (the older
 /// `.1` goes) and a new one starts, so the trace holds at most about twice that.
-fn write_lines(path: &str, file: std::fs::File, lines: &std::sync::mpsc::Receiver<String>) {
+/// The name a full trace file takes before a new one starts: `<file>.1`.
+fn rolled_name(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+fn write_lines(path: &Path, file: std::fs::File, lines: &std::sync::mpsc::Receiver<String>) {
     let mut size = file.metadata().map_or(0, |meta| meta.len());
     let mut file = std::io::BufWriter::new(file);
     while let Ok(first) = lines.recv() {
         let mut next = Some(first);
         while let Some(line) = next {
-            size += line.len() as u64;
-            let _ = file.write_all(line.as_bytes());
+            size += u64::try_from(line.len()).unwrap_or(u64::MAX);
+            if let Err(error) = file.write_all(line.as_bytes()) {
+                tracing::warn!(%error, "tail trace line not written");
+            }
             next = lines.try_recv().ok();
         }
-        let _ = file.flush();
+        if let Err(error) = file.flush() {
+            tracing::warn!(%error, "tail trace not flushed");
+        }
         if size >= ROTATE_BYTES {
-            let _ = std::fs::rename(path, format!("{path}.1"));
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            if let Err(error) = std::fs::rename(path, rolled_name(path)) {
+                tracing::warn!(%error, "tail trace not rotated");
+            }
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
                 Ok(fresh) => {
                     file = std::io::BufWriter::new(fresh);
                     size = 0;
                 }
-                Err(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "tail trace stopped");
+                    return;
+                }
             }
         }
     }
 }
 
 fn micros(nanos: u128) -> u64 {
-    u64::try_from(nanos / 1_000).unwrap_or(u64::MAX)
+    u64::try_from(nanos / u128::from(NANOS_PER_MICRO)).unwrap_or(u64::MAX)
 }
 
-/// One line: `kind tick=.. key=value ...`, times in microseconds.
+/// One line: `kind n=.. key=value ...`, times in microseconds.
 fn line(record: &Record, kind: &str) -> String {
-    let mut text = String::with_capacity(640);
+    let mut text = String::with_capacity(LINE_BYTES);
     let r = record;
-    let c = &r.counts;
     let _ = write!(
         text,
-        "{kind} n={} t={} u={} late={} missed={} gap={} prev={} btw={} btw_cpu={} btw_q={} btw_join={}",
-        r.tick, r.at_ms, r.unix_ms, r.late_us, r.missed, r.gap_us, r.prev_work_us, r.between_us,
-        r.between_cpu_us, r.between_queued_us, r.between_join_us
+        "{kind} n={} t={} u={} late={} missed={} gap={} prev={} btw={} btw_cpu={} btw_q={} rounds={}",
+        r.tick,
+        r.at_ms,
+        r.unix_ms,
+        r.late_us,
+        r.missed,
+        r.gap_us,
+        r.prev_work_us,
+        r.between_us,
+        r.between_cpu_us,
+        r.between_queued_us,
+        r.rounds
     );
-    for (name, value) in ["l_in", "l_hand", "l_ghost", "l_half", "l_save", "l_admit"]
-        .iter()
-        .zip(r.loop_parts)
-    {
-        let _ = write!(text, " {name}={value}");
+    for part in LoopPart::ALL {
+        let index = part.index();
+        let _ = write!(
+            text,
+            " l_{}={}/{}",
+            part.label(),
+            r.loop_parts.busy_us[index],
+            r.loop_parts.calls[index]
+        );
     }
+    let facts = &r.facts;
     let _ = write!(
         text,
-        " work={} world={} cpu={} q={} join={} spawn={}",
-        r.work_us, r.world_us, r.work_cpu_us, r.work_queued_us, r.join_us, r.spawn_us
+        " work={} world={} cpu={} q={}",
+        r.work_us, facts.world_us, r.work_cpu_us, r.work_queued_us
     );
-    for (name, value) in JOIN_SITES.iter().zip(r.join_sites_us) {
-        let _ = write!(text, " j_{name}={value}");
+    for site in JoinSite::ALL {
+        let _ = write!(
+            text,
+            " j_{}={}",
+            site.label(),
+            facts.inside.join_us[site.index()]
+        );
     }
     for (name, value) in ["p_ghost", "p_mob", "p_play", "p_card", "p_bundle"]
         .iter()
-        .zip(r.parts_us)
+        .zip(facts.parts_us)
     {
         let _ = write!(text, " {name}={value}");
     }
-    for (name, value) in MOB_PART_NAMES.iter().zip(r.mob_parts_us) {
-        let _ = write!(text, " m_{name}={value}");
+    for part in MobPart::ALL {
+        let _ = write!(
+            text,
+            " m_{}={}",
+            part.label(),
+            facts.inside.mob_us[part.index()]
+        );
     }
-    for (name, value) in PLAY_PART_NAMES.iter().zip(r.play_parts_us) {
-        let _ = write!(text, " g_{name}={value}");
+    for group in PlayGroup::ALL {
+        let _ = write!(
+            text,
+            " g_{}={}",
+            group.label(),
+            facts.inside.play_us[group.index()]
+        );
+    }
+    for part in InputPart::ALL {
+        let _ = write!(
+            text,
+            " i_{}={}",
+            part.label(),
+            facts.inside.input_us[part.index()]
+        );
+    }
+    for part in BundlePart::ALL {
+        let _ = write!(
+            text,
+            " b_{}={}",
+            part.label(),
+            facts.inside.bundle_us[part.index()]
+        );
+    }
+    for kind in BundleEntity::ALL {
+        let _ = write!(
+            text,
+            " e_{}={}",
+            kind.label(),
+            facts.inside.entity_us[kind.index()]
+        );
     }
     let _ = writeln!(
         text,
-        " players={} awake={} paths={} cards={} msgs={} members={} hand_out={} admits={} hand_in={} \
-         saves={} saved={} save_rounds={} batches={} inputs={} ghost_in={} rounds={}",
-        r.players, r.awake, r.paths, r.cards, r.messages, r.members, r.handoffs_out, c.admits,
-        c.handoffs, c.saves_started, c.saves_done, c.save_rounds, c.batches, c.inputs,
-        c.ghost_rounds, c.rounds
+        " players={} awake={} paths={} records={} msgs={} members={} hand_out={}",
+        facts.players,
+        facts.inside.awake,
+        facts.inside.paths,
+        facts.inside.records,
+        facts.messages,
+        facts.members,
+        facts.handoffs_out
     );
     text
 }
@@ -585,19 +987,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cpu_list_reads_ranges_and_single_cpus() {
-        assert_eq!(cpu_list("0"), Some(vec![0]));
-        assert_eq!(cpu_list("1-3"), Some(vec![1, 2, 3]));
-        assert_eq!(cpu_list("0, 2-3"), Some(vec![0, 2, 3]));
-        assert_eq!(cpu_list(""), None);
-        assert_eq!(cpu_list("x"), None);
-    }
-
-    #[test]
     fn a_line_holds_every_part() {
         let text = line(&Record::default(), "late");
         assert!(text.starts_with("late n=0 "));
+        for part in LoopPart::ALL {
+            assert!(text.contains(&format!(" l_{}=0/0", part.label())), "{text}");
+        }
         assert!(text.contains(" m_think=0 ") && text.contains(" g_misc=0 "));
-        assert!(text.ends_with(" rounds=0\n"));
+        assert!(text.contains(" j_think=0 ") && text.contains(" j_bundles=0 "));
+        for part in InputPart::ALL {
+            assert!(text.contains(&format!(" i_{}=0 ", part.label())), "{text}");
+        }
+        assert!(text.contains(" records=0 "), "{text}");
+        assert!(text.contains(" b_entities=0 "), "{text}");
+        assert!(text.contains(" e_mobs=0 "), "{text}");
+        assert!(text.ends_with(" hand_out=0\n"));
+    }
+
+    #[test]
+    fn every_inside_part_has_its_own_label_and_place() {
+        let mut labels: Vec<&str> = MobPart::ALL.iter().map(|part| part.label()).collect();
+        labels.extend(PlayGroup::ALL.iter().map(|group| group.label()));
+        let count = labels.len();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), count);
+        assert!(
+            MobPart::ALL
+                .iter()
+                .enumerate()
+                .all(|(at, part)| part.index() == at)
+        );
+        assert!(
+            PlayGroup::ALL
+                .iter()
+                .enumerate()
+                .all(|(at, group)| group.index() == at)
+        );
+        assert!(
+            JoinSite::ALL
+                .iter()
+                .enumerate()
+                .all(|(at, site)| site.index() == at)
+        );
+        assert!(
+            InputPart::ALL
+                .iter()
+                .enumerate()
+                .all(|(at, part)| part.index() == at)
+        );
+        let mut input_labels: Vec<&str> = InputPart::ALL.iter().map(|part| part.label()).collect();
+        input_labels.sort_unstable();
+        input_labels.dedup();
+        assert_eq!(input_labels.len(), InputPart::ALL.len());
+    }
+
+    #[test]
+    fn a_trace_without_a_file_writes_nothing_and_marks_no_tick() {
+        let mut trace = TailTrace::new(None);
+        assert!(trace.tick_start(0, 0, 0, LoopTally::default()).is_none());
+    }
+
+    #[test]
+    fn a_full_trace_file_rolls_over_to_a_name_with_one_more_part() {
+        let path = Path::new("/var/log/load test/sim-1.trace");
+        assert_eq!(
+            rolled_name(path),
+            Path::new("/var/log/load test/sim-1.trace.1")
+        );
     }
 }

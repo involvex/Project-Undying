@@ -73,6 +73,9 @@ pub struct Song {
     pub sheets: Vec<String>,
     /// `CompletionGameEvent`: the event a finished song fires (`SongCompletedEasy`).
     pub completion_event: String,
+    /// Whether its post show takes tips: every song but the one whose `TippingDurationMs` is 0
+    /// (`WaltzEasy`; the other rows leave it empty).
+    pub takes_tips: bool,
 }
 
 impl Song {
@@ -86,6 +89,9 @@ impl Song {
         u16::try_from(index + 1).ok()
     }
 }
+
+/// The `TippingDurationMs` of a song with no tipping pool.
+const NO_TIPPING_MS: i64 = 0;
 
 /// One sheet (`SongBookSheets`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +187,7 @@ impl MusicRules {
                         duration_s: row.duration,
                         sheets,
                         completion_event: row.completion_game_event.clone(),
+                        takes_tips: row.tipping_duration_ms != Some(NO_TIPPING_MS),
                     },
                 )
             })
@@ -324,11 +331,6 @@ impl MusicRules {
         pages.dedup();
         pages
     }
-
-    /// Every instrument paperdoll slot.
-    pub fn instrument_slots(&self) -> impl Iterator<Item = u32> + '_ {
-        self.instruments.values().copied()
-    }
 }
 
 #[cfg(test)]
@@ -452,6 +454,11 @@ mod tests {
         assert!((song.duration_s - 56.536).abs() < f64::EPSILON);
         assert_eq!(song.sheet_column("poundhammer_guitar_part2_easy"), Some(2));
         assert_eq!(song.sheet_column("Other"), None);
+        assert!(song.takes_tips, "its TippingDurationMs is empty");
+        let mut waltz = tables();
+        waltz.song_book_data[0].rows[0].tipping_duration_ms = Some(0);
+        let no_tips = MusicRules::from_tables(&waltz);
+        assert!(!no_tips.song(0x16d9_564e).expect("song").takes_tips);
         let sheet = rules.sheet(0x7742_927a).expect("retail 4879 sheet");
         assert_eq!(rules.instrument_slot(&sheet.instrument), Some(40));
         let reward = rules.reward(0xb908_2ee0).expect("retail 5022 MusicBuff_03");
@@ -464,7 +471,6 @@ mod tests {
                 missed: 0,
             }
         );
-        assert_eq!(rules.instrument_slots().collect::<Vec<_>>(), [40]);
         assert_eq!(
             rules.page_achievements(),
             [

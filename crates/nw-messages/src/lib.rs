@@ -14,11 +14,13 @@ pub mod alc;
 pub mod appearance;
 pub mod arena;
 pub mod attributes;
+pub mod beam_attack;
 pub mod buildables;
 pub mod bundle;
 pub mod categorical;
 pub mod client_add_entry;
 pub mod client_input;
+pub mod client_keys;
 pub mod client_options;
 pub mod combat;
 pub mod combat_effects;
@@ -27,11 +29,13 @@ pub mod connected;
 pub mod containers;
 pub mod contracts;
 pub mod cooldowns;
+pub mod correction;
 pub mod crafting_state;
 pub mod day_phase;
 pub mod door;
 pub mod dungeon_entrance_state;
 pub mod economy;
+pub mod encounter_state;
 pub mod entitlement_state;
 pub mod entity_ids;
 pub mod entity_slots;
@@ -44,7 +48,6 @@ pub mod gathering;
 pub mod gde;
 pub mod gear;
 pub mod generic_invite;
-pub mod global_map_data;
 pub mod gm_client;
 pub mod guild_lookup;
 pub mod house_data_state;
@@ -67,6 +70,7 @@ pub mod objectives;
 pub mod p2p_trade;
 pub mod paperdoll;
 pub mod payload;
+pub mod platform_account;
 pub mod player_components;
 pub mod player_data;
 pub mod points_client;
@@ -74,7 +78,10 @@ pub mod position;
 pub mod progression;
 pub mod progression_points;
 pub mod projectile_state;
+pub mod public_states;
+pub mod quest_calls;
 pub mod quick_course_state;
+pub mod reward_track;
 pub mod seasons;
 pub mod self_ident;
 pub mod server;
@@ -84,6 +91,7 @@ pub mod social;
 pub mod spawn_point;
 pub mod spell_state;
 pub mod spreadshot;
+pub mod stat_multipliers;
 pub mod store;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_support;
@@ -92,9 +100,11 @@ pub mod time_synch;
 pub mod timeline_state;
 pub mod title_choice;
 pub mod titles;
+pub mod transform_links;
 pub mod travel;
 pub mod travel_states;
 pub mod turrets;
+pub mod variation_state;
 pub mod vitals;
 pub mod war;
 pub mod war_roster;
@@ -104,8 +114,9 @@ pub mod warboard_stats;
 pub mod wire;
 
 pub use abilities::{
-    ABILITY_COMPONENT, ABILITY_KEYS, ABILITY_TYPE_INDEX, AbilityState, MAX_MAPPED_SLOTS,
-    MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PersistentAbilities,
+    ABILITY_COMPONENT, ABILITY_HOLD_KEYS, ABILITY_KEYS, ABILITY_TYPE_INDEX, AbilityState,
+    MAX_MAPPED_SLOTS, MappedSlot, MappedTable, MasteryTreeRespecResponseMsg, PairVersions,
+    PersistentAbilities,
 };
 pub use achievements::{
     ACHIEVEMENT_COMPONENT, ACHIEVEMENT_TYPE_INDEX, AchievementBits, AchievementState, ByteChange,
@@ -115,15 +126,18 @@ pub use afflictions::{
     MeterLine,
 };
 pub use alc::{
-    ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, CardPlace, DATA_BITS_ACTIVE,
-    FRAG_TAGS_LEN, KnownStamp, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation, MobStep,
-    NO_SLAYER_SEQUENCE,
-    OWN_SPEED, POS_REL_CHILD, POS_REL_STEP_M, POS3_LEN, POS10_CHILD, RemoteMoveFlags,
+    ALC_TYPE_INDEX, AlcChild, AlcPosture, AlcStamp, AlcState, Anchor, CARRIED_SLAYER_LAYERS,
+    CardPlace, DATA_BITS_ACTIVE, DATA_BITS_THROTTLED, ENCUMBERED_QUANTIZATION, FRAG_TAGS_LEN,
+    FirstTurn, KnownStamp, LayerChange, LayerEntry, LookDir, MAX_STAMINA_SEGMENTS, MobAnimation,
+    MobStep, NORMAL_QUANTIZATION, OWN_MIGRATION_EXTRAS, OWN_SPAWN_EXTRAS, OWN_SPEED, OwnMigration,
+    OwnTurn, POS_REL_CHILD, POS_REL_STEP_M, POS3_LEN, POS10_CHILD, PlayerExtras, RemoteMoveFlags,
     RemoteSequenceClock, RemoteStep, RemoteUpper, RemoteUpperClocks, SEQUENCE_TIME_REL_ZERO,
-    SLOT0_CHILDREN, SLOT1_CHILDREN, SPAWN_MOVEMENT, SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT,
-    STAMINA_SEGMENT_POINTS, ScopeEntry, SecondSlayerState, SequenceClock, SequenceTime,
-    SlayerState, SlotChange, StepPlace, StepScope, TeleportStep, UPPER_SLOTS, UpperSequenceTimes,
-    UpperSlots, offset_from, offset_metres, stamina_segments,
+    SLAYER_LAYERS, SLOT0_CHILDREN, SLOT1_CHILDREN, SPAWN_MOVEMENT, SPAWN_STANCE_ACCURACY,
+    SPAWN_STATE_ID, SPAWN_STATE_MS, SPAWN_TELEPORT, STAMINA_SEGMENT_POINTS, ScopeEntry,
+    SecondSlayerState, SequenceClock, SequenceTime, SlayerState, Slot0Fields, SlotChange,
+    StepPlace, StepScope, TeleportStep, UPPER_SLOTS, UpperSequenceTimes, UpperSlots, offset_from,
+    offset_from_metres, offset_metres, relative_metres, stamina_segments,
+    teleport_and_migration_id, with_floor_bit,
 };
 pub use appearance::{
     LOOK_CHOICES, PLAYER_APPEARANCE_TYPE_INDEX, PlayerAppearanceState, PlayerIconData, PlayerLook,
@@ -133,7 +147,8 @@ pub use arena::{
     PLAYER_ARENA_FACET, PLAYER_ARENA_TYPE_INDEX, PlayerArenaState,
 };
 pub use attributes::{
-    ATTRIBUTE_COMPONENT, ATTRIBUTE_TYPE_INDEX, AttributeState, AttributeValue, PersistentAttributes,
+    ATTRIBUTE_COMPONENT, ATTRIBUTE_TARGET, ATTRIBUTE_TYPE_INDEX, AttributeState, AttributeValue,
+    PersistentAttributes,
 };
 pub use buildables::{
     BUILDABLE_CONTROLLER_TYPE_INDEX, BUILDABLE_GRID_TYPE_INDEX, BuildableControllerState,
@@ -152,24 +167,27 @@ pub use categorical::{
 };
 pub use client_add_entry::{CLIENT_ADD_ENTRY_MSG_TYPE_INDEX, ClientAddEntryMsg};
 pub use client_input::{
-    AttackKeyBits, Bit8, ClientInputMsg, FrameKey, FrameMove, HeadStep9, INPUT_Z_MAX, INPUT_Z_MIN,
-    InputHead, InputPosition, InputRecord, InputSlots, InteractionAction, InteractionRequest,
-    MoveKeys, QUICK_SLOT_KEYS, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, SlayerInput,
+    AttackKeyBits, Bit8, ClientInputMsg, HeadStep9, INPUT_Z_MAX, INPUT_Z_MIN, InputHead,
+    InputPosition, InputRecord, InputSlots, InteractionAction, InteractionRequest, MoveKeys,
+    QUICK_SLOT_KEYS, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, SlayerInput,
 };
+pub use client_keys::{ClientActivity, ClientControls, ClientKey, InputDevice, KeyPhase, KeySets};
 pub use client_options::{ClientOptionMsg, FULL_CULL_LIMIT_PERCENT};
 pub use combat::{
     DAMAGE_DEALT_TYPE_INDEX, DEATH_RECAP_TYPE_INDEX, DamageDealtMsg, DamageItem, DeathRecapMsg,
     HIT_TAG, MAX_RESPAWN_PAYLOAD, MELEE_HIT_TYPE_INDEX, MeleeDamage, MeleeHitMsg, NEUTRAL_SCALE,
     ON_DAMAGE_TYPE_INDEX, OnDamageMsg, OnHealedMsg, REQUEST_RESPAWN_TYPE_INDEX, RequestRespawnMsg,
 };
-pub use combat_effects::{CombatEffectMsg, HitScanEffects, MobHitScan};
+pub use combat_effects::{CombatEffectMsg, HitScanEffects};
 pub use components::{
-    BOSS_PHASE_TYPE_INDEX, COMBAT_STATUS_TYPE_INDEX, CURRENCY_COMPONENT, CURRENCY_TYPE_INDEX,
-    CombatStatusState, CurrencyState, DAMAGE_RECEIVER_TYPE_INDEX, DELAYED_EVENT_TYPE_INDEX,
-    DEPLETED_GATHERABLE, DamageReceiverState, DelayedEventState, GATHERABLE_CONTROLLER_TYPE_INDEX,
+    ACTIVE_MAIN_HAND_WEAPON_ALIAS, ACTIVE_OFF_HAND_WEAPON_ALIAS, BOSS_PHASE_TYPE_INDEX,
+    COMBAT_STATUS_TYPE_INDEX, CURRENCY_COMPONENT, CURRENCY_TYPE_INDEX, CombatStatusState,
+    CurrencyState, DAMAGE_RECEIVER_TYPE_INDEX, DELAYED_EVENT_TYPE_INDEX, DEPLETED_GATHERABLE,
+    DamageReceiverState, DelayedEventState, GATHERABLE_CONTROLLER_TYPE_INDEX,
     GatherableControllerState, HEALTHY_GATHERABLE, INTERACT_TYPE_INDEX, InteractCooldown,
-    InteractCooldownState, InteractState, LOOK_TARGETING_TYPE_INDEX, LookTargetingState,
-    MANA_TYPE_INDEX, ManaState, STAMINA_TYPE_INDEX, StaminaState, boss_phase_change,
+    InteractCooldownState, InteractState, LOCKED_GATHERABLE, LOOK_TARGETING_TYPE_INDEX,
+    LookTargetingState, MANA_TYPE_INDEX, ManaState, PlayerBlock, STAMINA_TYPE_INDEX, StaminaState,
+    boss_phase_change,
 };
 pub use connected::{
     Block1415acc30, CALENDAR_CONNECTED_MSG_TYPE_INDEX, CalendarConnectedMsg, ConnectedBody,
@@ -181,7 +199,7 @@ pub use containers::{
 };
 pub use cooldowns::{
     AbilityCooldown, COOLDOWNS_COMPONENT, COOLDOWNS_TYPE_INDEX, ConsumableCooldown, CooldownChange,
-    CooldownMap, CooldownsState,
+    CooldownMap, CooldownsState, GeneralCooldown, RETAIL_GENERAL_COUNT,
 };
 pub use day_phase::{
     DAY_PHASE, DayCycle, NIGHT_PHASE, SYNC_DAY_PHASE_MSG_TYPE_INDEX, SyncDayPhaseMsg,
@@ -195,8 +213,8 @@ pub use entitlement_state::{
 pub use entity_ids::number_of_facet;
 pub use entity_ids::{
     Adopted, IdHolder, RawIdError, adopt_raw_id, as_dynamic_raw_id, entity_of_facet,
-    facet_of_raw_id, hold_raw_id, holds_raw_id, is_dynamic_raw_id, number_of_seen_raw_id,
-    raw_id_count, release_raw_id, renew_raw_id,
+    facet_of_raw_id, hold_raw_id, holds_raw_id, is_dynamic_raw_id, new_dynamic_raw_id,
+    number_of_seen_raw_id, raw_id_count, release_raw_id, renew_raw_id,
 };
 pub use entity_slots::{EntitySlots, SlotRead, SlotUpdate};
 pub use facet::{
@@ -214,8 +232,9 @@ pub use gde::{
     GdeMetadataReplicatedState, PLAYER_SLICE_ASSET,
 };
 pub use gear::{
-    EquippedItem, GearExtras, GearItem, Hands, ItemLook, OpenContainer, PlayerGear,
-    STARTER_BAG_SLOTS, ShownItem, is_visible_slot,
+    EquippedItem, GearExtras, GearItem, Hands, ItemLook, MAX_CONTAINER_SLOTS, OpenContainer,
+    PlayerGear, STARTER_BAG_SLOTS, ShownItem, is_mount_attachment_slot, is_visible_slot,
+    loadout_swaps_sent,
 };
 pub use gm_client::GmClientMsg;
 pub use guild_lookup::{GuildsRequest, OtherGuildData, SiegeWindow, UnorderedGuildsMsg};
@@ -228,7 +247,8 @@ pub use items::{FullList, ItemRecord};
 pub use kick::{KickClientMsg, PlayerManagerRejectedMsg, RETAIL_KICK_REASON};
 pub use level_info::{
     LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LEVELS, LOGIN_CLIENT_CONTEXT, LevelInfoChangedMsg,
-    LevelSpec, OPEN_WORLD_LEVEL, PhasingEntry, TUTORIAL_LEVEL,
+    LevelSpec, MONARCHS_BLUFFS_BEACH_AREA, OPEN_WORLD_LEVEL, PhasingEntry, TUTORIAL_LEVEL,
+    WINDSWARD_BEACH_AREA, level_name_of,
 };
 pub use list_delta::{ListChange, ReplicatedList, list_change};
 pub use lookups::{
@@ -237,7 +257,7 @@ pub use lookups::{
 pub use loot::{
     GLOBAL_STORAGE_COMPONENT, GLOBAL_STORAGE_TYPE_INDEX, GlobalStorageState, LOOT_CREATURE,
     LOOT_DROPPED, LOOT_QUEST_OBJECT, LOOT_ROLLED, LOOT_TAKEN, LOOT_TRACKER_COMPONENT,
-    LOOT_TRACKER_TYPE_INDEX, LootTrackerState, StoredItems, TrackedLoot,
+    LOOT_TRACKER_TYPE_INDEX, LootTrackerState, StorageCounts, StorageMap, TrackedLoot,
 };
 pub use meta_achievements::{
     MetaAchievementProgressMsg, MetaAchievementRequest, MetaAchievementSummaryMsg, MetaProgress,
@@ -258,12 +278,13 @@ pub use paperdoll::{
 };
 pub use payload::{BundleGroup, BundleMember, BundlePayload, KnownMembers, MemberState};
 pub use player_components::{
-    EmptyState, HealthChange, PLAYER_COMPONENT_COMPONENT, PLAYER_COMPONENT_TYPE_INDEX,
-    PLAYER_EMPTY_COMPONENTS, PLAYER_VITALS_COMPONENT, PlayerComponentState, PlayerIdentity,
-    PlayerStates, REMOTE_PLAYER_CARD_CLASSES, RESPAWNED_COOLDOWN_S, SessionStart, change_members,
-    empty_state, gear_members, player_members, put_account_in_probation, put_is_changing_mount,
-    put_is_in_store, put_looking_through_loadout, put_member, put_respawn_cooldown,
-    put_session_start, remote_player_members,
+    ALIGN_TO_TERRAIN_NONE, ALIGN_TO_TERRAIN_PRONE, EmptyState, HealthChange,
+    PLAYER_COMPONENT_COMPONENT, PLAYER_COMPONENT_TYPE_INDEX, PLAYER_EMPTY_COMPONENTS,
+    PLAYER_VITALS_COMPONENT, PlayerComponentState, PlayerIdentity, PlayerStates,
+    REMOTE_PLAYER_CARD_CLASSES, SessionStart, align_to_terrain_member, change_members, empty_state,
+    gear_members, interact_member, player_members, put_account_in_probation, put_is_changing_mount,
+    put_is_in_store, put_looking_through_loadout, put_member, put_player_connected,
+    put_session_start, remote_player_members, stealth_member, water_level_member,
 };
 pub use player_data::{
     NO_GUILD, NO_PLATFORM, NO_PLATFORM_PRESENCE, PlayerDataRequest, PlayerDataResponseMsg,
@@ -286,15 +307,16 @@ pub use server::{LOGIN_MESSAGE_TYPES, SERVER_MESSAGE_TYPES, ServerMessage};
 pub use spawn_point::{RECEIVE_PLAYER_SPAWN_POINT_MSG_TYPE_INDEX, ReceivePlayerSpawnPointMsg};
 pub use spreadshot::{
     SPREADSHOT_PROCESSED_TYPE_INDEX, SPREADSHOT_REQUEST_TYPE_INDEX, SpreadHit,
-    SpreadshotProcessedMsg, SpreadshotRequestMsg, direction_of,
+    SpreadshotProcessedMsg, SpreadshotRequestMsg,
 };
 pub use time_change::{
     OBSERVED_TIME_CHANGE_F32S_AT_16, OBSERVED_TIME_CHANGE_F32S_AT_60,
     OBSERVED_TIME_CHANGE_U32S_AT_28, SYNC_TIME_CHANGE_MSG_TYPE_INDEX, SyncTimeChangeMsg,
 };
-pub use time_synch::{NS_PER_MS, TimeSynchMsg};
+pub use time_synch::{NS_PER_MS, SERVER_EPOCH_UNIX_MS, TimeSynchMsg};
 pub use title_choice::{
-    PRONOUN_TYPE_COUNT, SOCIAL_COMPONENT, SetPronounRequest, SetTitleRequest, ShownSocial,
+    NOT_CHATTING, PRONOUN_TYPE_COUNT, SET_CHATTING_STATE_TYPE_INDEX, SOCIAL_COMPONENT,
+    SetChattingStateRequest, SetPronounRequest, SetTitleRequest, ShownSocial, chatting_state,
     pronoun_state, title_state,
 };
 pub use titles::{AvailableTitlesMsg, TitleRequest};
@@ -311,8 +333,8 @@ pub use travel_states::{
     home_point_kind,
 };
 pub use vitals::{
-    FIRST_DAMAGE_FLAGS, PLAYER_VITALS_ID, VITALS_TYPE_INDEX, VitalsData, VitalsSlot0, VitalsSlot1,
-    VitalsState,
+    FIRST_DAMAGE_FLAGS, NO_HEALTH_CHANGE_FLAGS, PLAYER_VITALS_ID, Shields, VITALS_TYPE_INDEX,
+    VitalsData, VitalsSlot0, VitalsSlot1, VitalsState,
 };
 pub use war::{WarClientMsg, WarServerMsg, WarboardManifest};
 pub use war_roster::{
@@ -376,6 +398,10 @@ pub mod mutation_scheduler;
 pub use mutation_scheduler::{
     MUTATION_SCHEDULER_COMPONENT, MUTATION_SCHEDULER_INTEREST, MUTATION_SCHEDULER_TYPE_INDEX,
     MutationSchedulerState, MutationSetEntry,
+};
+pub mod global_map_data;
+pub use global_map_data::{
+    GLOBAL_MAP_DATA_COMPONENT, GLOBAL_MAP_DATA_TYPE_INDEX, GlobalMapDataState, MapPoint,
 };
 pub mod land_claim;
 pub use land_claim::{

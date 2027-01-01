@@ -105,10 +105,16 @@ impl Rewards {
             .map_or(0, |(reward, _)| reward.experience)
     }
 
+    /// The fixed part of event `id`'s (any case) reward: its item and whisper as the data names
+    /// them, its coins at the low end of their range (unrolled); `None` for an unknown event.
+    pub fn reward_of(&self, id: &str) -> Option<&Reward> {
+        self.by_id.get(&id.to_lowercase()).map(|(reward, _)| reward)
+    }
+
     /// The item that event `id` (any case) gives (`ItemReward`); `None` for an event without
     /// one.
     pub fn item_of(&self, id: &str) -> Option<&str> {
-        let (reward, _) = self.by_id.get(&id.to_lowercase())?;
+        let reward = self.reward_of(id)?;
         reward.item.as_ref().map(|(item, _)| item.as_str())
     }
 
@@ -166,22 +172,60 @@ pub struct EventGrant {
     /// success events, 50 for `PVPFaction-V2_*`, 100 for `PVPFactionV2_*`, 200 for
     /// `PVPFaction+V2_*`, each of `FactionInfluenceSrc` `Missions`). 0 for an event without one.
     pub faction_influence: u64,
-    /// Undying (T125): `GameEventType` (`RidingObjectiveCompletion`), for the effects that raise
-    /// the progression of a type (`GameEventTypeTradeskillExpMod`).
-    pub event_type: Option<String>,
-    /// `StatusEffectId`: the effect one firing puts on the player (Observed: retail
-    /// `MusicReward_Amazing_Buff_03` gave `MusicBuff_GroupXPSharing_T4_Amazing`, activities
-    /// report).
+    /// `AzothReward` rounded down, paid once on each firing when `AzothRewardChance` is above
+    /// 0; 0 otherwise.
+    pub azoth: f64,
+    /// `PvpXp`: the PvP experience (`PvP_XP`) one firing gives. Observed (retail
+    /// `fort_capping_pvp_flagged` 572.179 s): the fort take's `PvP_FortTakeover` (1,000) raised
+    /// `PvP_XP` from 1,811 to 2,911 under the player's multiplier, in the bundle of its log entry.
+    pub pvp_xp: f64,
+    /// `AzothSalt`: the azoth salt (`AzothSalt_Currency`) one firing gives. Observed (the same
+    /// bundle): `PvP_FortTakeover` (300, `AzothSaltChance` empty) raised it from 57,479 to 57,779.
+    pub azoth_salt: f64,
+    /// `StatusEffectId`: the status effect one firing puts on the player. Observed (retail
+    /// `20261010-113829-464` 134.328 s): the song's grade event `MusicPerformance_Amazing_Result`
+    /// added `MusicPerformance_Amazing_Celebration` (3 s) and the picked reward event added
+    /// `MusicBuff_GatheringYield_T4_Amazing` (3,600 s) to the performer.
     pub status_effect: Option<String>,
-    /// `RemoveStatusEffectCategories`, lowercase: held effects of these end first
-    /// (`MusicReward_*`: `MusicBuff`).
-    pub remove_categories: Vec<String>,
+    /// `RemoveStatusEffectCategories`, lowercase: the categories of the player's held effects a
+    /// firing ends. Observed (the same ledger, 223.289 s): the next song's reward event added
+    /// `MusicBuff_GatheringSpeed_T4_Amazing` and ended the `MusicBuff` effect of the song before.
+    pub removes_categories: Vec<String>,
 }
 
 impl EventGrant {
     /// Its coins, with `below(n)` a random number below `n`.
     pub fn coins_rolled(&self, below: &mut impl FnMut(u32) -> u32) -> u64 {
         rolled_coins(self.coins, below)
+    }
+}
+
+/// The `AzothRewardChance` at or below which an event pays no azoth.
+const NO_AZOTH_CHANCE: f64 = 0.0;
+/// The azoth of an event that pays none.
+const NO_AZOTH: f64 = 0.0;
+
+/// Whether a `GameEventData` row pays azoth, by its `AzothRewardChance` `chance`: a chance
+/// above 0 does, an empty cell or 0 does not. The chance is a gate, not a roll: the `KillEvent`
+/// entry (chance 0.07) of the kill of retail `CTF01` 82.1 s listed azoth 15 (Observed). Every
+/// quest gain of the run 15 quest captures came from a row of chance 1 (Observed; 37.5 gave 37
+/// in 3 cases). Inferred: an empty cell pays none (no catacombs kill, `CatacombsKillEvent_*`
+/// with an empty cell, showed azoth). Unknown: no retail capture holds a turn-in of a row with an
+/// empty cell and a reward (the faction `S_*quest*_success` rows, `Mission_Success_*_T1`) or of
+/// chance 0 (`9901_MSQ_TheHermit_success`, 12.5).
+pub fn pays_azoth(chance: Option<f64>) -> bool {
+    chance.is_some_and(|chance| chance > NO_AZOTH_CHANCE)
+}
+
+/// The azoth an event pays from its `AzothReward` cell `reward` and `AzothRewardChance`
+/// `chance`: the reward rounded down when it pays ([`pays_azoth`]), up to the wallet's cap
+/// (Observed, run 15 quest captures: `Azoth_Currency` rose by the floor of `AzothReward`, 37 for
+/// 37.5; datasheet row `99B_MSQ_01_searchwalsham_success`: 50 with chance 1).
+fn azoth_of(reward: Option<&str>, chance: Option<f64>) -> f64 {
+    if pays_azoth(chance) {
+        number_of::<f64>(reward).floor()
+    } else {
+        NO_AZOTH
     }
 }
 
@@ -255,15 +299,15 @@ impl EventGrants {
                                 .faction_influence_amount
                                 .and_then(|amount| u64::try_from(amount).ok())
                                 .unwrap_or_default(),
-                            event_type: row
-                                .game_event_type
-                                .clone()
-                                .filter(|kind| !kind.trim().is_empty()),
+                            azoth: azoth_of(row.azoth_reward.as_deref(), row.azoth_reward_chance),
+                            // PvP experience and salt of a few thousand.
+                            pvp_xp: row.pvp_xp.unwrap_or_default() as f64,
+                            azoth_salt: row.azoth_salt.unwrap_or_default() as f64,
                             status_effect: row
                                 .status_effect_id
                                 .clone()
                                 .filter(|id| !id.trim().is_empty()),
-                            remove_categories: crate::status_effects::names(
+                            removes_categories: crate::status_effects::names(
                                 row.remove_status_effect_categories.as_deref(),
                             ),
                         },
@@ -389,6 +433,13 @@ mod tests {
             Some("QuestReward_MB_Meat_Pouch")
         );
         assert_eq!(rewards.item_of("other"), None);
+        assert_eq!(
+            rewards
+                .reward_of("01_SkinningKnife_SUCCESS")
+                .map(|reward| reward.experience),
+            Some(275)
+        );
+        assert!(rewards.reward_of("other").is_none());
     }
 
     #[test]
@@ -448,6 +499,52 @@ mod tests {
         assert_eq!(bag.territory_standing, 1.0);
         assert_eq!(mining.territory_standing, 0.0);
         assert!(grants.get("other").is_none());
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_retail_take_and_song_events_grant_pvp_salt_and_effects() {
+        let bundle =
+            crate::bundle::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
+        let grants = EventGrants::from_tables(&bundle.tables);
+        let fort = grants.get("PvP_FortTakeover").expect("fort");
+        assert_eq!((fort.pvp_xp, fort.azoth_salt), (1_000.0, 300.0));
+        assert_eq!(fort.loot_limit.as_deref(), Some("PvP_FortTakeover_Limit"));
+        let tower = grants.get("PvP_InfluenceTowerTakeover").expect("tower");
+        assert_eq!((tower.pvp_xp, tower.azoth_salt), (500.0, 150.0));
+        let buff = grants.get("MusicReward_Amazing_Buff_05").expect("buff");
+        assert_eq!(
+            buff.status_effect.as_deref(),
+            Some("MusicBuff_GatheringYield_T4_Amazing")
+        );
+        assert_eq!(buff.removes_categories, ["musicbuff"]);
+        let grade = grants
+            .get("MusicPerformance_Amazing_Result")
+            .expect("grade");
+        assert_eq!(
+            grade.status_effect.as_deref(),
+            Some("MusicPerformance_Amazing_Celebration")
+        );
+        assert!(grade.removes_categories.is_empty());
+    }
+
+    #[test]
+    fn a_chance_above_0_pays_azoth_and_an_empty_or_0_chance_does_not() {
+        // `KillEvent` 0.07 listed azoth (retail `CTF01` 82.1 s); chance 1 quest rows paid (run 15).
+        assert!(pays_azoth(Some(0.07)));
+        assert!(pays_azoth(Some(1.0)));
+        // `CatacombsKillEvent_*` (empty, Inferred); `9901_MSQ_TheHermit_success` (0, Unknown).
+        assert!(!pays_azoth(None));
+        assert!(!pays_azoth(Some(0.0)));
+    }
+
+    #[test]
+    fn an_event_pays_its_azoth_rounded_down_only_with_a_chance() {
+        assert_eq!(azoth_of(Some("50"), Some(1.0)), 50.0);
+        assert_eq!(azoth_of(Some("37.5"), Some(1.0)), 37.0);
+        assert_eq!(azoth_of(Some("12.5"), Some(0.0)), 0.0);
+        assert_eq!(azoth_of(Some("25"), None), 0.0);
+        assert_eq!(azoth_of(None, Some(1.0)), 0.0);
     }
 
     #[test]

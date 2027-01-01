@@ -1,6 +1,6 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
-# Start Project Undying game processes for a local LAN world (no Docker).
-# Does not start UndyingLauncher or NewWorld.exe.
+# Start Cursed Mists game processes for a local LAN world (no Docker).
+# Does not start CursedMistsLauncher or NewWorld.exe.
 [CmdletBinding()]
 param(
     [int]$ReadyTimeoutSec = 180
@@ -20,6 +20,7 @@ if (-not (Test-Path $EdgeConfig)) { throw "Missing $EdgeConfig — run scripts\l
 
 # Prefer a dedicated Undying build dir (avoids shared CARGO_TARGET_DIR locks / OpenSSL fights).
 $candidates = @()
+if ($env:CURSED_MISTS_BIN_DIR) { $candidates += $env:CURSED_MISTS_BIN_DIR }
 if ($env:UNDYING_BIN_DIR) { $candidates += $env:UNDYING_BIN_DIR }
 $candidates += (Join-Path $Root 'target-lan\release')
 if ($env:CARGO_TARGET_DIR) { $candidates += (Join-Path $env:CARGO_TARGET_DIR 'release') }
@@ -48,6 +49,17 @@ Get-Content $EnvFile | ForEach-Object {
     $i = $line.IndexOf('=')
     if ($i -lt 1) { return }
     Set-Item -Path ("Env:" + $line.Substring(0, $i)) -Value $line.Substring($i + 1)
+}
+
+# Older LAN env files still name the missing C: Steam path. Prefer a live install.
+$gameExe = if ($env:NW_GAME_DIR) { Join-Path $env:NW_GAME_DIR 'Bin64\NewWorld.exe' } else { '' }
+if (-not $gameExe -or -not (Test-Path $gameExe)) {
+    $fallback = 'F:\SteamLibrary\steamapps\common\New World'
+    if (Test-Path (Join-Path $fallback 'Bin64\NewWorld.exe')) {
+        $env:NW_GAME_DIR = $fallback
+        $env:NW_SOCIAL_GAME_DIR = $fallback
+        Write-Host "NW_GAME_DIR -> $fallback"
+    }
 }
 
 function Test-LocalPort([int]$Port) {
@@ -124,6 +136,18 @@ if ($downPorts.Count -gt 0) {
     & (Join-Path $PSScriptRoot 'lan-infra-up.ps1')
 }
 
+# New schema needs the contact key and applied migrations before serve.
+$edgeExe = Join-Path $BinDir 'edge-http.exe'
+$contactKey = Join-Path $Root 'local-data\secrets\contact.key'
+if (-not (Test-Path $contactKey)) {
+    Write-Host 'Creating local-data\secrets\contact.key...'
+    & $edgeExe --config $EdgeConfig make-contact-key
+    if ($LASTEXITCODE -ne 0) { throw "edge-http make-contact-key failed with $LASTEXITCODE" }
+}
+Write-Host 'Running edge-http migrate...'
+& $edgeExe --config $EdgeConfig migrate
+if ($LASTEXITCODE -ne 0) { throw "edge-http migrate failed with $LASTEXITCODE" }
+
 Write-Host "Binaries from $BinDir"
 $started = @()
 
@@ -159,8 +183,8 @@ Write-Host 'Starting sim-1...'
 $sim = Start-Server 'sim' 'sim.exe' @()
 $started += $sim
 Wait-LogReady $sim.Log 'serving' $ReadyTimeoutSec 'sim'
-Wait-LogReady $dir.Log 'cells assigned' $ReadyTimeoutSec 'world-director'
-Write-Host 'sim serving; cells assigned'
+Wait-LogReady $dir.Log 'blocks assigned' $ReadyTimeoutSec 'world-director'
+Write-Host 'sim serving; blocks assigned'
 
 Write-Host 'Starting rep-gateway...'
 $gw = Start-Server 'rep-gateway' 'rep-gateway.exe' @('serve')
@@ -170,5 +194,5 @@ Write-Host 'rep-gateway serving UDP'
 
 $started | Select-Object Name, Pid, Log | ConvertTo-Json | Set-Content $PidFile -Encoding utf8
 Write-Host "Wrote $PidFile"
-Write-Host 'LAN stack is up. Start UndyingLauncher yourself; use Create account then Play.'
+Write-Host 'LAN stack is up. Start CursedMistsLauncher yourself; use Create account then Play.'
 Write-Host 'Stop with: powershell -File scripts\lan-down.ps1'

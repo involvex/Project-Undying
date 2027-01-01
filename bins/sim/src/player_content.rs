@@ -5,21 +5,25 @@
 use nw_bus::MISSION_BOARD_ID_LEN;
 use nw_content::attribute_bonuses::AttributeBonuses;
 use nw_content::attribute_damage::AttributeDamage;
+use nw_content::buff_buckets::BuffBuckets;
 use nw_content::camps::CampRules;
+use nw_content::carry_bonus::CarryBonuses;
 use nw_content::charms::ItemNames;
 use nw_content::chest_lockouts::EliteChests;
 use nw_content::crafting::{Recipes, StructureCosts};
-use nw_content::creature_animations::CreatureAnimations;
+use nw_content::creature_animations::{CreatureAnimation, CreatureAnimations};
 use nw_content::deaths_door::DeathsDoorRules;
 use nw_content::drop_rolls::DropRolls;
 use nw_content::dungeon_entrances::{EntranceDoor, entrance_rest};
+use nw_content::dungeon_gates::DungeonGates;
+use nw_content::emotes::EmoteTable;
 use nw_content::equip_load::EquipLoads;
 use nw_content::fishing::FishingRules;
 use nw_content::game_mode_rewards::ModeRewards;
 use nw_content::gameplay_config::GameplayConfig;
 use nw_content::gathering::{
-    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRules, Gatherables,
-    InstancedGathers, ToolEfficiencies,
+    CrateLoot, CrateVariant, CyclicGatherables, DetectionSpheres, GatherRadii, GatherRules,
+    Gatherables, InstancedGathers, ToolEfficiencies,
 };
 use nw_content::instances::InstanceCatalog;
 use nw_content::interact_tags::{InteractTags, gatherable_tags, variant_tags};
@@ -30,6 +34,7 @@ use nw_content::kill_rewards::KillRewards;
 use nw_content::leaderboards::LeaderboardStats;
 use nw_content::loot::{LootTables, MobLoot, PlayerLootLevels};
 use nw_content::loot_limits::{LootLimitRules, LootLimits};
+use nw_content::lore::{self, LoreNote, plain_title};
 use nw_content::meta_achievements::MetaAchievementRules;
 use nw_content::mission_weights::MissionWeights;
 use nw_content::mounts::MountRules;
@@ -54,41 +59,47 @@ use nw_content::tradeskill_xp::{BonusChances, TradeskillCurves};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_login::config::ShopConfig;
 use nw_protocol::store_api::StoreTable;
-use nw_sim_core::{EquipLoad, EquipLoadLimits, Position};
+use nw_sim_core::{EquipLoad, Position};
+use nw_world::alias_spawners::SpawnLooks;
 use nw_world::camps::CampSlices;
+use nw_world::child_slices::PlacedGroup;
 use nw_world::claim_plots::PlacedClaimPlot;
+use nw_world::cocoons::Cocoon;
 use nw_world::collision::QuestVolume;
 use nw_world::dungeon_areas::DungeonAreas;
 use nw_world::dungeon_scripts::DungeonScripts;
 use nw_world::interact_tags::TagOwner;
 use nw_world::quick_courses::QuickCoursePaths;
+use nw_world::random_encounters::WaitingScene;
 use nw_world::records::{Capital, GatherablePoint, VitalsSpawn, WorldFile};
+use nw_world::refresh_zones::RefreshZone;
+use nw_world::sign_boards::SignBoard;
+use nw_world::spawner_buckets::SpawnBuckets;
 use nw_world::stations::CraftingStation;
+use nw_world::tutorial_level::TutorialLevel;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nw_content::Tables;
 use nw_content::achievements::AchievementIndexes;
-use nw_content::ftue_entities::FtueLevel;
 use nw_content::mob_prefabs::{ASSET_ID_LEN, MobPrefabs, PrefabKey, PrefabMember, PrefabPlace};
 use nw_content::starter::StarterKits;
-use nw_messages::{
-    AlcState, AssetId, BundleMember, MemberState, PositionInTheWorldReplicatedState, VitalsState,
-};
+use nw_messages::{AlcState, AssetId, BundleMember, MemberState, VitalsState};
 
 use crate::asset_solids::{AssetSolids, SliceSolids};
 use crate::charting::ChartRules;
-use crate::control_point_rules::ControlPointRules;
 use crate::invite_rules::InviteRules;
+use crate::mob_ai::SpawnAi;
 use crate::objectives::{
     KillTypes, ObjectiveTree, TaskBook, TaskRow, counted_game_events, quest_drop_sources, task_rows,
 };
 use crate::placed_points::PlacedPoints;
-use crate::shop::ShopCatalog;
 use crate::trading_post::{Settlements, TradingCatalog, TradingPostConfig};
 use crate::travel_rules::TravelRules;
 use crate::world::day_night::TimedPlaces;
-use nw_world::capitals::capital_id;
+use nw_content::shop::ShopCatalog;
+use nw_world::capitals::{PLOT_SLICE, capital_id};
+use nw_world::control_point_rules::ControlPointRules;
 
 /// The tutorial quest's objective id (`Objectives`).
 pub const TUTORIAL_OBJECTIVE: &str = "01_SoleSurvivor2";
@@ -141,6 +152,8 @@ pub struct QuestDef {
     /// `ShouldResetInProgressQuestOnScheduleEnd`: it leaves the journal when its schedule
     /// closes.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`: it leaves the journal when its player changes faction.
+    pub resets_on_faction_change: bool,
 }
 
 /// An objective's `ProgressionReward` cell, `<CategoricalProgressionId> <rank> [<points>]`
@@ -175,6 +188,10 @@ impl ProgressionReward {
 
 /// `Type` of an objective that a town board or a faction board gives.
 const MISSION_TYPE: &str = "Mission";
+/// `Type` of a town board's community goal objective (`CM_procurer_acquire_X_items`): retail
+/// takes one by the CRC of its `MissionData` row (3819 `OnCommunityGoalSelectionRequest`,
+/// `Hivetownboardmissions` 24.045 s), as a board takes a mission.
+const COMMUNITY_GOAL_TYPE: &str = "CommunityGoal";
 
 /// The `Objectives` cells a quest needs.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -207,10 +224,16 @@ pub struct ObjectiveRow {
     pub next_objective: Option<String>,
     /// `PushObjectiveOnReqMet`: the game gives it to a player who meets its requirement.
     pub pushed: bool,
+    /// `PushObjectiveOnReqRetrigger`: may be given again after a drop
+    pub push_again: bool,
+    /// `RequiredLevel`: shown level the push waits for
+    pub required_level: Option<i64>,
     /// `ScheduleId`.
     pub schedule: Option<String>,
     /// `ShouldResetInProgressQuestOnScheduleEnd`.
     pub resets_at_schedule_end: bool,
+    /// `ShouldResetOnFactionChange`.
+    pub resets_on_faction_change: bool,
 }
 
 /// One `MissionData` row (finding "mission board"): an objective template (`ObjectiveID`)
@@ -222,8 +245,9 @@ pub struct MissionRow {
     pub id: String,
     /// `ObjectiveID`: the template.
     pub objective: String,
-    /// `AvailableTerritoryID`: the record's `m_originTerritoryId` (Inferred: retail
-    /// `FM_C_16_*` missions had 16, `FM_98_03_*` 3).
+    /// `AvailableTerritoryID`: the territory whose town project the mission's points raise
+    /// (Inferred: retail `FM_C_16_*` missions had 16, `FM_98_03_*` 3). The record's origin is
+    /// the claim of the board it was taken at ([`crate::world`] missions).
     pub territory: u16,
     /// `SuccessGameEventIdOverride`.
     pub success_event: Option<String>,
@@ -404,6 +428,9 @@ pub struct QuestBook {
     mission_by_crc: HashMap<u32, String>,
 }
 
+/// The cell text of a set flag in a text column (`ShouldResetOnFactionChange`: `1`, else `false`).
+const FLAG_SET: &str = "1";
+
 /// A cell that is empty or missing as `None`.
 fn cell(value: Option<&String>) -> Option<String> {
     value.filter(|text| !text.is_empty()).cloned()
@@ -432,10 +459,14 @@ impl QuestBook {
                     progression_reward: cell(row.progression_reward.as_ref()),
                     next_objective: cell(row.objective_reward.as_ref()),
                     pushed: row.push_objective_on_req_met.unwrap_or_default(),
+                    push_again: row.push_objective_on_req_retrigger.unwrap_or_default(),
+                    required_level: row.required_level,
                     schedule: cell(row.schedule_id.as_ref()),
                     resets_at_schedule_end: row
                         .should_reset_in_progress_quest_on_schedule_end
                         .unwrap_or_default(),
+                    resets_on_faction_change: row.should_reset_on_faction_change.as_deref()
+                        == Some(FLAG_SET),
                 }),
             TaskBook::new(rows),
         )
@@ -458,6 +489,25 @@ impl QuestBook {
             self.missions.entry(id).or_insert(mission);
         }
         self
+    }
+
+    /// Every objective id, as the data writes it.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.objectives.values().map(|row| row.id.as_str())
+    }
+
+    /// The id of the objective whose end sets achievement `achievement` (any case,
+    /// `AchievementId`); of several, the first by id.
+    pub fn ending_with(&self, achievement: &str) -> Option<&str> {
+        self.objectives
+            .values()
+            .filter(|row| {
+                row.achievement
+                    .as_deref()
+                    .is_some_and(|set| set.eq_ignore_ascii_case(achievement))
+            })
+            .map(|row| row.id.as_str())
+            .min()
     }
 
     /// Mission `id` (any case).
@@ -495,15 +545,25 @@ impl QuestBook {
         }
     }
 
-    /// Whether objective `id` (any case) is a board mission (`Type` `Mission`) that no data
-    /// starts ([`Self::started_by_data`]): a board gives a mission only by a `MissionData`
-    /// row, so no board gives this one (content bundle 25810808: `FM_0202_objective`, which
-    /// only its own `Objectives` row names).
+    /// the `PushObjectiveOnReqMet` objectives, by id
+    pub(crate) fn pushed(&self) -> Vec<&ObjectiveRow> {
+        let mut pushed: Vec<&ObjectiveRow> =
+            self.objectives.values().filter(|row| row.pushed).collect();
+        pushed.sort_by(|a, b| a.id.cmp(&b.id));
+        pushed
+    }
+
+    /// Whether objective `id` (any case) is a board mission (`Type` `Mission` or
+    /// `CommunityGoal`) that no data starts ([`Self::started_by_data`]): a board gives a mission
+    /// only by a `MissionData` row, so no board gives this one (content bundle 25810808:
+    /// `FM_0202_objective` and the courier template `CM_merchant_transport_item`, which only
+    /// their own `Objectives` rows name).
     pub(crate) fn mission_without_start(&self, id: &str) -> bool {
-        self.objectives
-            .get(&id.to_lowercase())
-            .is_some_and(|row| row.kind.eq_ignore_ascii_case(MISSION_TYPE))
-            && !self.started_by_data(id)
+        self.objectives.get(&id.to_lowercase()).is_some_and(|row| {
+            [MISSION_TYPE, COMMUNITY_GOAL_TYPE]
+                .iter()
+                .any(|kind| row.kind.eq_ignore_ascii_case(kind))
+        }) && !self.started_by_data(id)
     }
 
     /// Whether the game data starts objective `id` (any case) without an NPC's offer: it is a
@@ -622,6 +682,7 @@ impl QuestBook {
             next_objective: row.next_objective.clone(),
             schedule: row.schedule.clone(),
             resets_at_schedule_end: row.resets_at_schedule_end,
+            resets_on_faction_change: row.resets_on_faction_change,
         }
     }
 }
@@ -662,34 +723,119 @@ fn tokens(expression: &str) -> Option<Vec<Token<'_>>> {
     Some(tokens)
 }
 
+/// What a part of an achievement expression is for a player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reading<'a> {
+    /// It holds now.
+    holds: bool,
+    /// The names whose achievements would make it hold, no more than its first way needs
+    /// (empty when it holds); `None` when no new achievement makes it hold (a `!` before a
+    /// name the player has: an unlock never clears one).
+    to_give: Option<Vec<&'a str>>,
+}
+
+impl<'a> Reading<'a> {
+    /// A part that holds.
+    const HOLDS: Self = Self {
+        holds: true,
+        to_give: Some(Vec::new()),
+    };
+
+    /// Name `name`, which the player has when `has` says so.
+    fn name(name: &'a str, has: bool) -> Self {
+        if has {
+            Self::HOLDS
+        } else {
+            Self {
+                holds: false,
+                to_give: Some(vec![name]),
+            }
+        }
+    }
+
+    /// `!` before this part.
+    fn not(self) -> Self {
+        if self.holds {
+            Self {
+                holds: false,
+                to_give: None,
+            }
+        } else {
+            Self::HOLDS
+        }
+    }
+
+    /// This part `&&` `other`: both need theirs.
+    fn and(self, other: Self) -> Self {
+        let to_give = match (self.to_give, other.to_give) {
+            (Some(mut mine), Some(theirs)) => {
+                for name in theirs {
+                    if !mine.contains(&name) {
+                        mine.push(name);
+                    }
+                }
+                Some(mine)
+            }
+            _ => None,
+        };
+        Self {
+            holds: self.holds && other.holds,
+            to_give,
+        }
+    }
+
+    /// This part `||` `other`: the first way that can hold.
+    fn or(self, other: Self) -> Self {
+        if self.holds || other.holds {
+            return Self::HOLDS;
+        }
+        Self {
+            holds: false,
+            to_give: self.to_give.or(other.to_give),
+        }
+    }
+}
+
 /// Reads an expression of `tokens` from `at`: terms joined by `||`.
-fn any_of(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn any_of<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let mut value = all_of(tokens, at, has)?;
     while tokens.get(*at) == Some(&Token::Or) {
         *at += 1;
         // Every term is read, so a bad one later fails the whole expression.
-        value |= all_of(tokens, at, has)?;
+        value = value.or(all_of(tokens, at, has)?);
     }
     Some(value)
 }
 
 /// Reads a term: factors joined by `&&`.
-fn all_of(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn all_of<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let mut value = factor(tokens, at, has)?;
     while tokens.get(*at) == Some(&Token::And) {
         *at += 1;
-        value &= factor(tokens, at, has)?;
+        value = value.and(factor(tokens, at, has)?);
     }
     Some(value)
 }
 
 /// Reads a factor: a name, a `!` factor or a bracketed expression.
-fn factor(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> Option<bool> {
+fn factor<'a>(
+    tokens: &[Token<'a>],
+    at: &mut usize,
+    has: &dyn Fn(&str) -> bool,
+) -> Option<Reading<'a>> {
     let token = *tokens.get(*at)?;
     *at += 1;
     match token {
-        Token::Name(name) => Some(has(name)),
-        Token::Not => factor(tokens, at, has).map(|value| !value),
+        Token::Name(name) => Some(Reading::name(name, has(name))),
+        Token::Not => factor(tokens, at, has).map(Reading::not),
         Token::Open => {
             let value = any_of(tokens, at, has)?;
             (tokens.get(*at) == Some(&Token::Close)).then(|| {
@@ -701,18 +847,32 @@ fn factor(tokens: &[Token<'_>], at: &mut usize, has: &dyn Fn(&str) -> bool) -> O
     }
 }
 
+/// The reading of the whole achievement expression `expression` for a player who has the
+/// achievements that `has` names; `None` when it does not read.
+fn read_requirement<'a>(expression: &'a str, has: &dyn Fn(&str) -> bool) -> Option<Reading<'a>> {
+    let tokens = tokens(expression)?;
+    if tokens.is_empty() {
+        return Some(Reading::HOLDS);
+    }
+    let mut at = 0;
+    any_of(&tokens, &mut at, has).filter(|_| at == tokens.len())
+}
+
 /// Whether the achievement expression `expression` (`RequiredAchievementID`: names joined by
 /// `&&` and `||`, `!` before a name or a bracket) holds for a player who has the achievements
 /// that `has` names. An expression this cannot read does not hold.
 pub fn requirement_met(expression: &str, has: impl Fn(&str) -> bool) -> bool {
-    let Some(tokens) = tokens(expression) else {
-        return false;
-    };
-    if tokens.is_empty() {
-        return true;
-    }
-    let mut at = 0;
-    any_of(&tokens, &mut at, &has).is_some_and(|value| value && at == tokens.len())
+    read_requirement(expression, &has).is_some_and(|reading| reading.holds)
+}
+
+/// The achievements that make the achievement expression `expression` hold for a player who has
+/// the achievements that `has` names, in expression order: of `||` ways, the first that can
+/// hold. Empty when it holds; `None` when it does not read, or when only a cleared achievement
+/// would make it hold (a `!` before a name the player has).
+pub fn requirement_to_meet(expression: &str, has: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    read_requirement(expression, &has)?
+        .to_give
+        .map(|names| names.into_iter().map(str::to_owned).collect())
 }
 
 /// What a client needs to show one mob prefab (mob-cards note, section 2).
@@ -725,14 +885,17 @@ pub struct MobLook {
     pub place: PrefabPlace,
     /// The component of its vitals state.
     pub vitals_component: u64,
-    /// Its retail first `ALCReplicatedState`, moved to each spawn point; `None` when the table
+    /// The component of its status effects state, when it shows effects.
+    pub effects_component: Option<u64>,
+    /// The component of its stat multipliers state; none in an older table.
+    pub stats_component: Option<u64>,
+    /// the component of its look target, when it looks at anybody
+    pub look_component: Option<u64>,
+    /// Its first `ALCReplicatedState`, moved to each spawn point; `None` when the table
     /// has none.
     pub alc: Option<AlcState>,
-    /// Its retail first vitals state, with each mob's health written in; `None` when the table
-    /// has none.
+    /// The vitals state of an object; `None` for a mob, whose vitals the sim writes.
     pub vitals: Option<VitalsState>,
-    /// Its retail first position state (a mob that stands), with each mob's place written in.
-    pub position: Option<PositionInTheWorldReplicatedState>,
     /// Its other states when it comes into view.
     pub first: Vec<BundleMember>,
     /// Its other states when it dies.
@@ -740,20 +903,55 @@ pub struct MobLook {
     /// The paperdoll states that draw its weapon right after a fresh spawn (retail sailor 1:
     /// with its first states, 102 to 136 ms after its card).
     pub drawn: Vec<BundleMember>,
-    /// Whether retail showed it as an object, not a mob
-    /// ([`nw_content::mob_prefabs::MobPrefab::is_object`]).
+    /// Whether it is an object, not a mob ([`nw_content::mob_prefabs::MobPrefab::object`]).
     pub object: bool,
+    /// How long its body stands after its death, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::body_s`]).
+    pub body_s: Option<f32>,
+    /// How long its body stands after it is skinned, s
+    /// ([`nw_content::mob_prefabs::MobPrefab::skinned_body_s`]).
+    pub skinned_body_s: Option<f32>,
 }
 
 /// The look of every mob prefab, by vitals id and slice asset.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MobLooks {
     by_key: HashMap<PrefabKey, MobLook>,
-    /// The asset of each vitals id's most seen prefab.
+    /// The asset of each vitals id's default prefab.
     default_asset: HashMap<u32, [u8; ASSET_ID_LEN]>,
     /// For a vitals id without a prefab of its own, the prefab of the creature slice its
     /// spawners spawn ([`MobLooks::with_spawned_slices`]).
     spawned: HashMap<u32, PrefabKey>,
+    /// The prefab of each slice asset that a vitals id without a prefab of that asset borrows:
+    /// the one of the lowest vitals id that is no object.
+    of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey>,
+    /// The vitals ids whose prefabs are all objects ([`MobLook::object`]).
+    object_rows: HashSet<u32>,
+}
+
+/// `part` when it holds something.
+fn some_of<T: Clone>(part: &[T]) -> Option<Arc<[T]>> {
+    (!part.is_empty()).then(|| part.into())
+}
+
+/// What `part` gives of each creature of `creatures` that has some, by its slice asset and by
+/// each of `vitals_ids` through the asset of its own look (`look_asset`).
+fn by_look<T: Clone>(
+    creatures: &CreatureAnimations,
+    part: impl Fn(&CreatureAnimation) -> Option<T>,
+    vitals_ids: &std::collections::BTreeSet<u32>,
+    look_asset: impl Fn(u32) -> Option<[u8; ASSET_ID_LEN]>,
+) -> crate::mobs::ByLook<T> {
+    let of_asset: HashMap<[u8; ASSET_ID_LEN], T> = creatures
+        .iter()
+        .filter_map(|(asset, creature)| Some((*asset, part(creature)?)))
+        .collect();
+    crate::mobs::ByLook::new(
+        of_asset.iter().map(|(asset, own)| (*asset, own.clone())),
+        vitals_ids
+            .iter()
+            .filter_map(|id| Some((*id, of_asset.get(&look_asset(*id)?)?.clone()))),
+    )
 }
 
 impl MobLooks {
@@ -775,24 +973,18 @@ impl MobLooks {
                 })
                 .collect()
         };
-        let by_key = prefabs
+        let by_key: HashMap<PrefabKey, MobLook> = prefabs
             .iter()
             .map(|(key, prefab)| {
-                // The ALC and vitals states of the first group are taken apart: each mob gets
-                // them with its own place and health.
+                // The ALC and vitals states of the first group are taken apart: a mob gets its
+                // ALC with its own place.
                 let mut alc = None;
                 let mut vitals = None;
-                let mut position = None;
                 let mut first = Vec::new();
                 for member in members(&prefab.first_members) {
                     match member.state {
                         MemberState::Alc(state) => alc = Some(state),
                         MemberState::Vitals(state) => vitals = Some(state),
-                        MemberState::Position(state)
-                            if prefab.place == PrefabPlace::Position(member.component) =>
-                        {
-                            position = Some(state);
-                        }
                         state => first.push(BundleMember {
                             component: member.component,
                             state,
@@ -806,27 +998,129 @@ impl MobLooks {
                     },
                     place: prefab.place,
                     vitals_component: prefab.vitals_component,
+                    effects_component: prefab.effects_component,
+                    stats_component: prefab.stats_component,
+                    look_component: prefab.look_component,
                     alc,
                     vitals,
-                    position,
                     first,
                     death: members(&prefab.death_members),
                     drawn: members(&prefab.drawn_members),
-                    object: prefab.is_object(),
+                    object: prefab.object,
+                    body_s: prefab.body_s,
+                    skinned_body_s: prefab.skinned_body_s,
                 };
                 (key, look)
             })
+            .collect();
+        let mut of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey> = HashMap::new();
+        for key in by_key
+            .iter()
+            .filter(|(_, look)| !look.object)
+            .map(|(key, _)| *key)
+        {
+            of_asset
+                .entry(key.1)
+                .and_modify(|known| *known = (*known).min(key))
+                .or_insert(key);
+        }
+        let mobs: HashSet<u32> = by_key
+            .iter()
+            .filter(|(_, look)| !look.object)
+            .map(|((vitals_id, _), _)| *vitals_id)
+            .collect();
+        let object_rows = by_key
+            .keys()
+            .map(|(vitals_id, _)| *vitals_id)
+            .filter(|vitals_id| !mobs.contains(vitals_id))
             .collect();
         let looks = Self {
             by_key,
             default_asset: prefabs.default_assets().collect(),
             spawned: HashMap::new(),
+            of_asset,
+            object_rows,
         };
         (looks, skipped)
     }
 
+    /// The bodies of the creatures of `creatures`, and of each vitals id's own look
+    /// ([`MobLooks::look`] without an asset).
+    pub fn bodies(&self, creatures: &CreatureAnimations) -> crate::mobs::MobBodies {
+        let body = |asset: &[u8; ASSET_ID_LEN]| {
+            let creature = creatures.get(asset)?;
+            if creature.passes_players() {
+                // its slice's radius stops nobody. hits stay on the default one
+                return Some(crate::mobs::CreatureBody {
+                    passes_players: true,
+                    ..crate::mobs::DEFAULT_MOB_BODY.into()
+                });
+            }
+            Some(crate::mobs::CreatureBody {
+                own: crate::mobs::MobBody {
+                    radius_m: creature.collider_radius_m()?,
+                    offset_m: creature.collider_offset_m(),
+                    half_line_m: creature.collider_half_line_m(),
+                    heights_m: creature.collider_heights_m(),
+                },
+                named: creature
+                    .named_bodies()
+                    .iter()
+                    .map(|named| {
+                        let body = crate::mobs::MobBody {
+                            radius_m: named.radius_m(),
+                            offset_m: named.offset_m(),
+                            half_line_m: named.half_line_m(),
+                            heights_m: Some(named.heights_m()),
+                        };
+                        (named.name.clone(), body)
+                    })
+                    .collect(),
+                passes_players: false,
+            })
+        };
+        let vitals_ids: std::collections::BTreeSet<u32> = self
+            .by_key
+            .keys()
+            .map(|(vitals_id, _)| *vitals_id)
+            .chain(self.spawned.keys().copied())
+            .collect();
+        let look_asset = |vitals_id: u32| Some(self.look(vitals_id, None)?.asset.id);
+        crate::mobs::MobBodies::new(
+            creatures
+                .iter()
+                .filter_map(|(asset, _)| Some((*asset, body(asset)?))),
+            vitals_ids
+                .iter()
+                .filter_map(|vitals_id| Some((*vitals_id, body(&look_asset(*vitals_id)?)?))),
+        )
+        .with_hit_volumes(by_look(
+            creatures,
+            |creature| some_of(creature.hit_volumes()),
+            &vitals_ids,
+            look_asset,
+        ))
+        .with_repulsors(by_look(
+            creatures,
+            |creature| some_of(creature.repulsors()),
+            &vitals_ids,
+            look_asset,
+        ))
+        .with_poses(by_look(
+            creatures,
+            |creature| creature.pose().cloned(),
+            &vitals_ids,
+            look_asset,
+        ))
+    }
+
     /// The look of vitals id `vitals_id` with slice asset `asset`; without an asset, or when the
-    /// table has no prefab of it, the vitals id's most seen look.
+    /// table has no prefab of it, the vitals id's default look, else the look of its
+    /// spawners' slice ([`MobLooks::with_spawned_slices`]), else a look of slice `asset` of
+    /// another vitals id, with its own vitals written in at its card. Observed (data): the
+    /// spawner of `Totem_Pirate_Cursed_59` spawns `totem_pirate_cursed.dynamicslice`, a slice
+    /// without animations (so no spawned slice), which retail showed 58 times with
+    /// `Totem_Pirate_Cursed_60`.
     pub fn look(&self, vitals_id: u32, asset: Option<[u8; ASSET_ID_LEN]>) -> Option<&MobLook> {
         asset
             .and_then(|asset| self.by_key.get(&(vitals_id, asset)))
@@ -835,6 +1129,14 @@ impl MobLooks {
                 self.by_key.get(&(vitals_id, *asset))
             })
             .or_else(|| self.by_key.get(self.spawned.get(&vitals_id)?))
+            .or_else(|| self.by_key.get(self.of_asset.get(&asset?)?))
+    }
+
+    /// Whether vitals id `vitals_id` shows slice asset `asset` ([`MobLooks::look`]): the look of
+    /// a slice placed on its spawn ([`SpawnLooks::add_placed_looks`]).
+    pub fn shows(&self, vitals_id: u32, asset: [u8; ASSET_ID_LEN]) -> bool {
+        self.look(vitals_id, Some(asset))
+            .is_some_and(|look| look.asset.id == asset)
     }
 
     /// The look of the object with slice asset `asset` (a boss's attack object, a hazard:
@@ -850,8 +1152,8 @@ impl MobLooks {
     /// These looks with the creature slices `spawned` (vitals id, slice asset) that the level's
     /// spawners spawn ([`nw_content::creature_animations::CreatureAnimations::spawned`]): a
     /// vitals id without a prefab of its own shows a prefab of its slice (the one of the lowest
-    /// vitals id), with its own vitals written in at its card. Observed: the capture-made table
-    /// holds no `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`; retail sent
+    /// vitals id), with its own vitals written in at its card. Observed: a look table
+    /// without `Barbary_Lion_61`, whose spawner spawns `barbary_lion.dynamicslice`: retail sent
     /// that slice (asset `0b7ea009...`) as the card of `Barbary_Lion_60`, `_62`, `_63` and `_66`,
     /// each with its own vitals id. Without a look the sim sent the lion as a bare place (no
     /// vitals, no death), which neither a client nor the bot could see die (bot ledger
@@ -861,23 +1163,11 @@ impl MobLooks {
         mut self,
         spawned: impl IntoIterator<Item = (u32, [u8; ASSET_ID_LEN])>,
     ) -> Self {
-        let mut of_asset: HashMap<[u8; ASSET_ID_LEN], PrefabKey> = HashMap::new();
-        for key in self
-            .by_key
-            .iter()
-            .filter(|(_, look)| !look.object)
-            .map(|(key, _)| key)
-        {
-            of_asset
-                .entry(key.1)
-                .and_modify(|known| *known = (*known).min(*key))
-                .or_insert(*key);
-        }
         for (vitals_id, asset) in spawned {
             if self.default_asset.contains_key(&vitals_id) {
                 continue;
             }
-            if let Some(key) = of_asset.get(&asset) {
+            if let Some(key) = self.of_asset.get(&asset) {
                 self.spawned.insert(vitals_id, *key);
             }
         }
@@ -904,15 +1194,41 @@ impl MobLooks {
         self
     }
 
-    /// The vitals ids of `spawns` that no look shows, each with its number of spawns and the
-    /// place of its first: a client shows such a mob as nothing.
+    /// Whether a look shows `spawn`: each of its own looks (`looks`: an alias spawner's
+    /// entries, the slice placed on it) when it has some, else its vitals id's look.
+    pub fn shows_spawn(&self, spawn: &VitalsSpawn, looks: &SpawnLooks) -> bool {
+        let shown = |asset| self.look(spawn.vitals_id, asset).is_some();
+        looks.looks(spawn).map_or_else(
+            || shown(None),
+            |own| own.iter().all(|look| shown(Some(look.asset))),
+        )
+    }
+
+    /// Whether `spawn` is an object (a vitals id whose prefabs are all objects) that no slice of
+    /// its own shows ([`MobLooks::shows_spawn`]). An object is its slice: the level lists the
+    /// slice's vitals entity as a spawn, and retail sends the vitals as a state of that slice's
+    /// entity, never as an entity of its own. Observed (data and captures, build 25810808): at
+    /// the 32 `Holdout_Laser_Case` spawns, on `sm_laser_vis` slices the holdout world event
+    /// places, retail sent `sm_laser_vis` in 160 of 224 visits within 40 m; the open world's
+    /// `Structure_LaserBeam` spawns of the laser capitals (`SM_Laser_*`) are the vitals of
+    /// those capitals, which retail sends as level cards with the vitals as their member
+    /// (capture `99a_msq_09_gethaft`, 159.096 s: the five `SM_Laser_NoMove` capitals, no other
+    /// entity at their places). The capitals stand from the level beams file
+    /// ([`nw_content::level_beams`]).
+    pub fn is_lone_object(&self, spawn: &VitalsSpawn, looks: &SpawnLooks) -> bool {
+        self.object_rows.contains(&spawn.vitals_id) && !self.shows_spawn(spawn, looks)
+    }
+
+    /// The vitals ids of `spawns` that no look shows ([`MobLooks::shows_spawn`]), each with its
+    /// number of spawns and the place of its first: a client shows such a mob as nothing.
     pub fn without_look<'a>(
         &self,
         spawns: impl IntoIterator<Item = &'a VitalsSpawn>,
+        looks: &SpawnLooks,
     ) -> BTreeMap<u32, (usize, nw_world::records::Position)> {
         let mut missing: BTreeMap<u32, (usize, nw_world::records::Position)> = BTreeMap::new();
         for spawn in spawns {
-            if self.look(spawn.vitals_id, None).is_none() {
+            if !self.shows_spawn(spawn, looks) {
                 missing
                     .entry(spawn.vitals_id)
                     .or_insert((0, spawn.position))
@@ -940,54 +1256,10 @@ impl MobLooks {
     }
 }
 
-/// Starts a localized name, such as a `LoreData` title and the title a client reads.
-const LOCALIZED_MARK: char = '@';
-/// Starts the achievement of a lore note whose `LoreData` row names none; the rest is its title
-/// without the [`LOCALIZED_MARK`] (Inferred: the client names `@00_Aeternum_Title_31_01`, the
-/// ship's manifest task of Lessons of a Pirate's Life waits for
-/// `Lore_unlock_00_Aeternum_Title_31_01`, and every `Lore_unlock_` achievement has the game event
-/// `Read_LoreItem`).
-const LORE_ACHIEVEMENT_PREFIX: &str = "Lore_unlock_";
-
 /// The key of a lore title in [`LoreNotes`]: lowercase, without the localized mark `@` the
 /// client and `LoreData` start it with.
-fn lore_title_key(title: &str) -> String {
-    title.trim_start_matches(LOCALIZED_MARK).to_lowercase()
-}
-
-/// A `LoreData` note: what a read of it sets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoreNote {
-    /// The lore id: the CRC-32 of the lowercase `LoreID`, as the level's lore points name it.
-    pub id: u32,
-    /// The title without its localized mark, in the case of the row.
-    pub title: String,
-    /// The achievement a read sets: the row's `AchievementId` (Observed, bundle 25810808: the
-    /// plaque `@99A_MSQ_SoulwardenIntro_Title_01_01` names
-    /// `Lore_unlock_99A_MSQ_SoulwardenIntro_01_01`, the achievement
-    /// `99A_MSQ_01_LearnSoulwardens` waits for), or [`LORE_ACHIEVEMENT_PREFIX`] and the title
-    /// when the row names none.
-    pub achievement: String,
-}
-
-impl LoreNote {
-    /// The note of lore id `lore_id` and title `title`, whose row names achievement
-    /// `achievement_id` (`None` or blank: none).
-    pub fn of(lore_id: &str, title: &str, achievement_id: Option<&str>) -> Self {
-        let title = title.trim_start_matches(LOCALIZED_MARK).to_owned();
-        let achievement = achievement_id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map_or_else(
-                || format!("{LORE_ACHIEVEMENT_PREFIX}{title}"),
-                str::to_owned,
-            );
-        Self {
-            id: lowercase_crc32(lore_id),
-            title,
-            achievement,
-        }
-    }
+pub(crate) fn lore_title_key(title: &str) -> String {
+    plain_title(title).to_lowercase()
 }
 
 /// The `LoreData` notes, by title and by the achievement a read sets.
@@ -1029,54 +1301,13 @@ impl LoreNotes {
     }
 }
 
-/// A level record's position (x, y, z metres).
-const fn point_position([x, y, z]: nw_world::records::Position) -> Position {
-    Position { x, y, z }
-}
-
-/// How near a world gatherable point of a cyclic's gatherable stands to the capital of that
-/// cyclic for it to be the capital's own point, metres.
-const CYCLIC_ON_POINT_M: f32 = 0.5;
-
-/// The gather points of `level`: its gatherable points, then one point for each gatherable that
-/// a cyclic capital shows (a `Master_Cyclic_Gatherable_Instanced` capital whose variant is a
-/// cyclic of `cyclics`) where the level has no point of it. Observed: the world file holds no
-/// point for the Sirius puzzle stones of `06A_MSQ_18_ReturnSiriusJewel` or the cart of
-/// `99D_MSQ_01_RescueWarden`, only their capitals; retail gathered stone 1 by its gatherable
-/// `Cyclic_06A_MSQ_puzzle2_stone1` (capture `06a_msq_18_returnsiriusjewel`, 100.788 s). The
-/// sim and the play bot both index the level's gather nodes in this order.
-pub fn level_gather_points(
-    level: &WorldFile,
-    cyclics: &CyclicGatherables,
-) -> Vec<nw_world::records::GatherablePoint> {
-    let near = |point: &nw_world::records::GatherablePoint, crc: u32, at: [f32; 3]| {
-        point.gatherable_id == crc
-            && point
-                .position
-                .iter()
-                .zip(at)
-                .all(|(axis, other)| (axis - other).abs() <= CYCLIC_ON_POINT_M)
-    };
-    let mut points = level.gatherables.clone();
-    for capital in &level.capitals {
-        let Some(variant) = &capital.variant_name else {
-            continue;
-        };
-        for gatherable in cyclics.gatherables_of(variant) {
-            let crc = lowercase_crc32(gatherable);
-            if !points
-                .iter()
-                .any(|point| near(point, crc, capital.position))
-            {
-                points.push(nw_world::records::GatherablePoint {
-                    gatherable_id: crc,
-                    position: capital.position,
-                    ..nw_world::records::GatherablePoint::default()
-                });
-            }
-        }
-    }
-    points
+/// A spider cocoon or a scorpion nest of the sim's level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LevelCocoon {
+    /// The cocoon and the spawn of its mob.
+    pub cocoon: Cocoon,
+    /// The design overrides of its mob, resolved.
+    pub mob_ai: Option<SpawnAi>,
 }
 
 /// The player content of one content bundle and mob prefab table.
@@ -1093,22 +1324,23 @@ pub struct PlayerContent {
     /// The achievement each archetype pick unlocks: (backstory id, achievement id), from
     /// `BackstoryDefinition.AchievementUnlockOverride`.
     pub archetype_unlocks: Vec<(String, String)>,
-    /// The achievement each conversation topic sets when the player picks it, by CRC-32 of the
-    /// lowercase `ConversationTopicId` (`ConversationTopicData.AchievementUnlock`).
-    pub topic_unlocks: HashMap<u32, String>,
+    /// Each `PlayerMilestoneModalStaticData` row's achievement conditional, keyed by the CRC-32
+    /// of its lowercase `PlayerMilestoneModalId` (used by `RequestUnlockMilestoneModal`, 5929).
+    pub milestone_modals: HashMap<u32, String>,
     /// The vitals id and categories of every mob type, for quest kill tasks.
     pub kill_types: KillTypes,
     /// The task tree of the tutorial quest; `None` when the content lacks it.
     pub tutorial_quest: Option<Arc<ObjectiveTree>>,
     /// Every quest; the first open-world quest is one of them.
     pub quests: QuestBook,
-    /// The tutorial level's entities: its static entities, its asset entities and the retail
-    /// causes of their groups.
-    pub tutorial_level: FtueLevel,
+    /// The tutorial level: its entities, what they do and the creatures they spawn.
+    pub tutorial_level: Arc<TutorialLevel>,
     /// The gatherables.
     pub gatherables: Gatherables,
     /// The gatherable points of the sim's level, by gatherable: a gather needs one in reach.
     pub gather_points: PlacedPoints,
+    /// The gather radius and the up way of the objects on those points.
+    pub gather_spots: GatherSpots,
     /// The lore points of the sim's level, by lore id: a lore read needs one in reach.
     pub lore_points: PlacedPoints,
     /// The time of day of the sim level's spawns, gatherable points and encounter slices.
@@ -1134,9 +1366,22 @@ pub struct PlayerContent {
     pub instanced_gathers: InstancedGathers,
     /// The interact tags of the level's objects, for `TaskInteract`.
     pub interact_tags: InteractTags,
+    /// The NPC ids of each talk name: a talk request names its NPC by the name the NPC's
+    /// variants share ([`nw_content::npc_talk_names`]).
+    pub npc_talk_names: nw_content::npc_talk_names::NpcTalkNames,
+    /// The start fragment of the interaction animation of each of the level's objects (its
+    /// bed, chair, rug or pet), for the player script runner's `Interaction` source
+    /// ([`nw_world::interaction_animations`]); set with [`SliceAnimations`] after
+    /// [`PlayerContent::new`].
+    ///
+    /// [`SliceAnimations`]: nw_world::interaction_animations::SliceAnimations
+    pub interaction_animations: nw_world::interaction_animations::ObjectAnimations,
     /// The level's quest trigger volumes, for `TaskTriggerArea` (their `m_targetTag` is a place
     /// the player is in while its body is inside); set with [`Self::set_quest_volumes`].
     pub quest_volumes: Vec<QuestVolume>,
+    /// The level's zone, area and point of interest shapes and discovery circles: the player is
+    /// in a territory while its body is inside one of its polygons.
+    pub territory_map: crate::territory_map::TerritoryMap,
     /// The level's zone capital plots: each one's place and raw id, the provider a mission board
     /// in its zone names.
     pub zone_plots: Vec<([f32; 3], [u8; MISSION_BOARD_ID_LEN])>,
@@ -1151,7 +1396,21 @@ pub struct PlayerContent {
     pub camp_slices: CampSlices,
     /// The alias spawners laid over the level's vitals spawns: one spawn per spawner, with its
     /// looks; none until the sim loads their file.
-    pub spawn_looks: Arc<nw_world::alias_spawners::SpawnLooks>,
+    pub spawn_looks: Arc<SpawnLooks>,
+    /// The buff buckets of the sim level's spawns ([`crate::mobs::Mobs::set_spawn_buckets`]).
+    pub spawn_buckets: Arc<SpawnBuckets>,
+    /// The refresh zones of the sim's level ([`crate::mobs::Mobs::set_refresh_zones`]).
+    pub refresh_zones: Arc<[RefreshZone]>,
+    /// The buff buckets of the vitals rows and spawners.
+    pub buff_buckets: BuffBuckets,
+    /// The seasonal spawn groups of the open world; empty until the sim loads their file.
+    pub seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns,
+    /// The hit boxes of the open world's damageable structures; empty until the sim loads their
+    /// file.
+    pub structure_boxes: nw_world::structure_boxes::StructureBoxes,
+    /// The mobs that the creatures of the level keep around them; empty until the sim loads the
+    /// alias spawners.
+    pub mob_groups: Vec<PlacedGroup>,
     /// The catacombs tiles, for the tile entities of a run; empty until the sim loads the
     /// catacombs tile file.
     pub catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles,
@@ -1172,6 +1431,8 @@ pub struct PlayerContent {
     pub effect_tokens: EffectTokens,
     /// The bit of each entitlement in the client's entitlement state.
     pub entitlement_indexes: EntitlementIndexes,
+    /// The emotes a player may play, by the emote id of its input records.
+    pub emotes: EmoteTable,
     /// The quick course paths; empty until the sim loads the quick course file.
     pub quick_course_paths: QuickCoursePaths,
     /// The settlement and fort props the server spawns; empty until the sim loads their file.
@@ -1179,6 +1440,8 @@ pub struct PlayerContent {
     /// The settlements' crafting and refining station slots and slices; empty until the sim
     /// loads their file.
     pub town_stations: nw_content::town_stations::TownStations,
+    /// The building each settlement station slice spawns; empty until the sim loads their file.
+    pub station_buildings: nw_world::station_buildings::StationBuildings,
     /// The solids of the level's deferred slices, the settlement stations' among them; empty
     /// until the sim sets them from the level collision.
     pub slice_solids: SliceSolids,
@@ -1188,19 +1451,32 @@ pub struct PlayerContent {
     /// The start objects of the open world's encounters, in the town props table form; empty
     /// until the sim loads their file.
     pub encounter_objects: nw_content::town_props::TownProps,
+    /// The spider cocoons and scorpion nests of the sim's level; empty until the sim loads the held
+    /// spawners.
+    pub cocoons: Vec<LevelCocoon>,
+    /// The random encounter scenes of the sim's level that wait for a player; empty until the sim
+    /// loads the masters.
+    pub waiting_scenes: Vec<WaitingScene>,
     /// The dungeon entrances of the level that are network entities ([`entrance_entities`]);
     /// empty until the sim loads the entrance table.
     pub entrance_entities: Vec<EntranceEntity>,
     /// The door capitals of the level ([`nw_content::level_doors`]); empty until the sim loads
     /// their file.
     pub level_doors: nw_content::level_doors::LevelDoors,
-    /// Where a pass of each level door lands ([`crate::world::door_frames`]); empty until the
+    /// The beam object capitals of the level, the world lasers ([`nw_content::level_beams`]);
+    /// empty until the sim loads their file.
+    pub level_beams: nw_content::level_beams::LevelBeams,
+    /// The loot locks of the level ([`nw_content::loot_locks`]); empty until the sim loads their
+    /// file.
+    pub loot_locks: nw_content::loot_locks::LootLocks,
+    /// Where a pass of each level door lands ([`nw_world::door_frames`]); empty until the
     /// sim loads the door capitals.
-    pub level_door_frames: crate::world::door_frames::DoorFrames,
-    /// The war boards of the level's towns ([`sign_boards`]); empty until the sim loads the level.
+    pub level_door_frames: nw_world::door_frames::DoorFrames,
+    /// The war boards of the level's towns ([`nw_world::sign_boards`]); empty until the sim
+    /// loads the level.
     pub war_boards: Vec<SignBoard>,
-    /// The town project boards of the level's towns ([`sign_boards`]); empty until the sim loads
-    /// the level.
+    /// The town project boards of the level's towns ([`nw_world::sign_boards`]); empty until the
+    /// sim loads the level.
     pub town_boards: Vec<SignBoard>,
     /// The forts of the territory wars ([`nw_content::war_forts`]); empty until the sim loads
     /// their file.
@@ -1217,7 +1493,7 @@ pub struct PlayerContent {
     pub outpost_blueprints: nw_content::outpost_structures::OutpostBlueprints,
     /// The stats of the Outpost Rush war board ([`nw_content::warboard_stats`]).
     pub outpost_rush_board: nw_content::warboard_stats::BoardStats,
-    /// Undying(T250): the stats of the arena war board.
+    /// The stats of the 3v3 arena war board.
     pub arena_board: nw_content::warboard_stats::BoardStats,
     /// The slice each spell spawns; empty until the sim loads the spell slice file.
     pub spell_slices: nw_content::spell_slices::SpellSlices,
@@ -1231,8 +1507,9 @@ pub struct PlayerContent {
     pub shot_entities: nw_content::shot_entities::ShotEntities,
     /// The gates of each instance level ([`nw_content::dungeon_gates`]).
     pub dungeon_gates: nw_content::dungeon_gates::DungeonGates,
-    /// The mined rules that open and close them.
-    pub dungeon_gate_rules: nw_content::dungeon_gates::GateRules,
+    /// The scripts of the instance levels, which open and close them; `None` outside an
+    /// instance sim.
+    pub level_scripts: Option<&'static nw_content::level_scripts::LevelScripts>,
     /// The loot value of a player's level by its experience.
     pub player_loot_levels: PlayerLootLevels,
     /// The point-of-interest tags of each territory, for go-to and exit tasks.
@@ -1260,6 +1537,8 @@ pub struct PlayerContent {
     pub meta_achievements: MetaAchievementRules,
     /// The live season's pass: reward track, journey, activity card and tracked stats.
     pub seasons: nw_content::seasons::SeasonCatalog,
+    /// The PvP reward track; empty until the content gives it.
+    pub pvp_track: nw_content::pvp_track::PvpTrackCatalog,
     /// The lowercase ids of the items that `javelin.disabled-item-classes` disables.
     pub disabled_items: HashSet<String>,
     /// The artifact objective that equipping each artifact starts.
@@ -1270,7 +1549,7 @@ pub struct PlayerContent {
     pub progression: Progression,
     /// The player titles and what earns each.
     pub titles: TitleRules,
-    /// The solids of the tutorial's asset entities; empty until the sim sets them from the
+    /// The solids of the tutorial's entities; empty until the sim sets them from the
     /// level collision.
     pub asset_solids: AssetSolids,
     /// The fishing rules and the level's fishing hotspots.
@@ -1280,9 +1559,6 @@ pub struct PlayerContent {
     /// The note chart of each music sheet (`content-tool music-charts`): a played note is a hit
     /// only when it fits its chart note.
     pub music_charts: MusicCharts,
-    /// Undying: which emote a line of the emote channel names (the run fills it from the
-    /// bundle's text).
-    pub emote_lines: nw_content::emote_lines::EmoteLines,
     /// The item weights and the player's equip load limits.
     pub equip_loads: EquipLoads,
     /// How level and attributes scale a weapon's damage ([`nw_content::attribute_damage`]).
@@ -1297,11 +1573,13 @@ pub struct PlayerContent {
     /// What each cursed item becomes when its holder's free-for-all flag goes off: item id to
     /// `MasterItemDefinitions.FFAConvertedItemId` (the cursed resources and doubloons).
     pub ffa_conversions: HashMap<String, String>,
+    /// The tiers of the unique items: a higher tier given replaces the lower ones the player
+    /// holds ([`nw_content::unique_tiers`]).
+    pub unique_tiers: nw_content::unique_tiers::UniqueTiers,
     /// The status effects worn perks hold ([`nw_content::perk_effects`]).
     pub perk_effects: PerkEffects,
-    /// Undying (T190): the attribute points worn perks add
-    /// ([`nw_content::gear_attributes`]).
-    pub gear_attributes: nw_content::gear_attributes::GearAttributes,
+    /// The carry weight that worn bags and their perks add ([`nw_content::carry_bonus`]).
+    pub carry_bonuses: CarryBonuses,
     /// The abilities attribute values hold and their mana and cooldown shares
     /// ([`nw_content::attribute_bonuses`]).
     pub attribute_bonuses: AttributeBonuses,
@@ -1318,8 +1596,10 @@ pub struct PlayerContent {
     pub mounts: MountRules,
     /// The landmarks, discoverable territories, spawn points and timings of travel.
     pub travel: TravelRules,
-    /// The influence towers ([`crate::control_point_rules`]).
+    /// The influence towers ([`nw_world::control_point_rules`]).
     pub control_points: ControlPointRules,
+    /// The respawn points of an expedition's level ([`crate::world::dungeon_respawns`]).
+    pub dungeon_landmarks: Vec<[f32; 3]>,
     /// The chartable areas, the territory of each area and what a chart and a standing rank
     /// give.
     pub charting: ChartRules,
@@ -1342,6 +1622,9 @@ pub struct PlayerContent {
     pub gather_rules: GatherRules,
     /// The cyclic states each gatherable shows.
     pub cyclic_gatherables: CyclicGatherables,
+    pub(crate) stones: crate::world::cyclic::Stones,
+    /// Master_Quest and Master_Quest_Instanced share the nodule's controller id.
+    pub(crate) quest_gather_controllers: HashSet<u64>,
     /// The gathering efficiency of each tool item.
     pub tools: ToolEfficiencies,
     /// What the salvage of each item gives.
@@ -1390,16 +1673,6 @@ pub struct PlayerContent {
     pub dungeon_scripts: DungeonScripts,
     /// What the level holds that the quests' steps need, for `!questplan` and the quest walk.
     pub quest_guide: crate::world::QuestGuide,
-}
-
-/// Undying (perks1): the perk effects of `tables`, with one warning per `EquipAbility` entry
-/// whose ability no table has (it is left out).
-fn perk_effects(tables: &Tables) -> PerkEffects {
-    let effects = PerkEffects::from_tables(tables);
-    for (perk, ability) in effects.unknown() {
-        tracing::warn!(perk, ability, "perk ability not in the ability tables: left out");
-    }
-    effects
 }
 
 /// The catacombs generation rules of `tables`; `None` (with a warning) when they do not read.
@@ -1483,37 +1756,6 @@ pub fn entrance_entities(
         .collect()
 }
 
-/// The spawned slice of a town's war board (39 in the open world of build 25810808; retail's
-/// boards of `sign_up_for_invasion`, `everfall_war` and `aasdf` are of it).
-pub const WAR_BOARD_SLICE: &str = "slices/pois/signage/war_board";
-/// The spawned slice of a town's project board (13 in the open world of build 25810808; retail's
-/// boards of `Hivetownboardmissions` and `SQ-Monarchs-Bluffs` are of it).
-pub const TOWN_BOARD_SLICE: &str = "slices/pois/signage/town_project_board";
-
-/// A sign board of a town (a war board, a town project board): a level entity whose card and
-/// territory interface state a player near it gets (town board and war board note, 2026-11-14;
-/// [`crate::world`]'s level boards).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SignBoard {
-    /// Its entity id (the `GdeRef` of its card and the facet entity of its use).
-    pub id: u64,
-    /// Where it stands.
-    pub position: Position,
-}
-
-/// The boards of spawned slice `slice` among the spawned slices of `level`.
-pub fn sign_boards(level: &WorldFile, slice: &str) -> Vec<SignBoard> {
-    level
-        .spawned
-        .iter()
-        .filter(|spawned| spawned.slice == slice)
-        .map(|spawned| SignBoard {
-            id: spawned.id,
-            position: point_position(spawned.position),
-        })
-        .collect()
-}
-
 /// The phasing areas of `tables`: the `TerritoryID` of each row with a `PhasingBoundsMargin` (10
 /// rows in build 25810808: the start beaches 9009 and 9011, the settlements 30155, 40186 and
 /// 20333, 30112, 40102, 9196, 10330 and 30082). Retail's area phasing entries named only these
@@ -1572,15 +1814,59 @@ pub struct QuestObject {
     /// capitals `IO_Custom_MSQ_CorruptedNodule_A` to `_D` on their points, by these ids).
     pub id: Option<u64>,
     /// Its capital is the object's own entity with a damage receiver: the client gets its card
-    /// and damage receiver. Only a capital of a slice that weapon hits break is one.
+    /// and damage receiver ([`crate::world`]'s quest object group). Only a capital of a slice
+    /// that weapon hits break ([`HIT_OBJECT_SLICE_MARKS`]) is one. Every other capital on a
+    /// point keeps its id and gets no group: its component at the damage receiver's number is
+    /// Unknown, and on a spawner slice it is a spawner's. Live 2026-11-30 and 2026-12-01: a game
+    /// client that got the group for the capital
+    /// `Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master` (the point of
+    /// `Gimmick_BreakingWallsCannon` at 6766.87, 2175.18) closed in
+    /// `SpawnerComponentClientFacet` (client function `0x143c13cd0`): the state it took was a
+    /// `DamageReceiverComponentReplicatedState` (vtable `0x1485528c0`), and its second field
+    /// read is not a field there. Retail sent no group of that capital's own id in the capture
+    /// of the same camp (`retail-2026-11-30-monarchs-pirate-camp-sleeping-navigator`).
     pub takes_hits: bool,
     /// The radius of its gatherable's detection sphere ([`DetectionSpheres`]) times its
     /// capital's scale, in metres: a player inside it sets off its game event (Observed:
-    /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere).
+    /// GothicTorch capitals scale 1.5, entries at 9.1-11.4 m of a 7 m sphere), else the plate
+    /// radius of its gatherable ([`QuestObjects::with_plates`]).
     pub detection_m: Option<f32>,
-    /// The quest tags of its damageable quest variants: a hit breaks it while an active task
-    /// names one of them.
+    /// The quest tags of its gatherable's damageable variants
+    /// ([`nw_content::interact_tags::damageable_quest_tags`]): a hit breaks it while an active
+    /// task of the player names one, whether or not a task counts its game event.
     pub quest_tags: Vec<String>,
+}
+
+impl QuestObject {
+    /// Whether weapon hits break it: its capital is a slice that hits break
+    /// ([`Self::takes_hits`]) or its gatherable has damageable quest variants
+    /// ([`Self::quest_tags`]). Every other quest object is gathered by its interaction or set
+    /// off by its detection sphere.
+    ///
+    /// Observed (the 1,476 retail ledgers of the capture index): the 480 retail hits on level
+    /// objects (2071) named 141 capitals, all of a `*_Damageable_*` slice, a corruption nodule,
+    /// a plot on a nodule's point or a gong; each of the 104 of them that is a quest object of
+    /// the open world is damageable here. The 3743 interactions named 523 quest objects, 389 of
+    /// them `Master_Quest_Instanced` capitals. `06a_msq_05_fixwindmills`: windmill B, windmill A
+    /// and the cart were gathers (kind 14 at 216.5, 260.7 and 303.7 s, each task done with
+    /// its 3746 3 s later), and no 2071 named them.
+    pub fn is_damageable(&self) -> bool {
+        self.takes_hits || !self.quest_tags.is_empty()
+    }
+}
+
+/// The parts of a slice name (lower case) that mark an object with a damage receiver at its
+/// component 1: the `*_Damageable_*` quest slices ([`DAMAGEABLE_SLICE_MARK`]; retail's hits
+/// named their ids) and the corruption nodules (Observed: retail newchar 2026-09-18 sent the
+/// card and damage receiver of the capitals `IO_Custom_MSQ_CorruptedNodule_A` to `_D`).
+const HIT_OBJECT_SLICE_MARKS: [&str; 2] = [DAMAGEABLE_SLICE_MARK, "io_custom_msq_corruptednodule"];
+
+/// Whether slice `name` is an object that weapon hits break ([`HIT_OBJECT_SLICE_MARKS`]).
+fn is_hit_object_slice(name: &str) -> bool {
+    let name = name.to_lowercase();
+    HIT_OBJECT_SLICE_MARKS
+        .iter()
+        .any(|mark| name.contains(mark))
 }
 
 /// The slices of the zone capital plots (`Darkness/Zone_CapitalPlot_SouthWindsward`), one per
@@ -1724,6 +2010,71 @@ impl<'a> CapitalsOnPoints<'a> {
     }
 }
 
+/// The way up of an object that stands straight.
+pub(crate) const UP: [f32; 3] = [0.0, 0.0, 1.0];
+
+/// The objects on the gatherable points of a level, as their gatherers go to them, by the index
+/// of the point.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherSpots {
+    /// The gather radius of each, m; 0 for a point of no known radius (Inferred: the class's own
+    /// first value, `FUN_143361f40`).
+    radii_m: Vec<f32>,
+    /// The way up of each capital that does not stand straight.
+    tilted: HashMap<usize, [f32; 3]>,
+    /// The radii of the variants.
+    radii: GatherRadii,
+}
+
+impl GatherSpots {
+    /// The objects on `points`: a point's own radius, or else that of the variant of the capital
+    /// on it, or else the one that all variants of its gatherable have.
+    fn of(points: &[GatherablePoint], capitals: &[Capital], radii: GatherRadii) -> Self {
+        let on_points = CapitalsOnPoints::of(capitals);
+        let mut tilted = HashMap::new();
+        let radii_m = points
+            .iter()
+            .enumerate()
+            .map(|(index, point)| {
+                if let Some(radius_m) = point.radius_m {
+                    return radius_m;
+                }
+                let capitals = on_points.on(point.position);
+                if let Some(capital) = capitals.first() {
+                    let up = nw_formats::rigid::rotate(capital.rotation, UP);
+                    if up != UP {
+                        tilted.insert(index, up);
+                    }
+                }
+                capitals
+                    .iter()
+                    .find_map(|capital| radii.of_variant(capital.variant_name.as_deref()?))
+                    .or_else(|| radii.of_kind(point.gatherable_id))
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self {
+            radii_m,
+            tilted,
+            radii,
+        }
+    }
+
+    /// The gather radius, m, and the way up of an object of the gatherable whose lowercase id has
+    /// the CRC-32 `crc` on no point of the level.
+    pub fn of_kind(&self, crc: u32) -> (f32, [f32; 3]) {
+        (self.radii.of_kind(crc).unwrap_or_default(), UP)
+    }
+
+    /// The gather radius, m, and the way up of the object on point `index`.
+    pub fn at(&self, index: usize) -> (f32, [f32; 3]) {
+        (
+            self.radii_m.get(index).copied().unwrap_or_default(),
+            self.tilted.get(&index).copied().unwrap_or(UP),
+        )
+    }
+}
+
 /// The [`CAPITAL_ON_POINT_M`] cell of `position`.
 fn on_point_cell(position: [f32; 3]) -> [i64; 3] {
     // A world coordinate over a centimetre fits an i64.
@@ -1737,16 +2088,6 @@ fn on_point_cell(position: [f32; 3]) -> [i64; 3] {
 /// the 162 `Master_Quest_Damageable_Instanced` capitals of the open world and the other
 /// `*_Damageable_*` quest slices).
 const DAMAGEABLE_SLICE_MARK: &str = "damageable";
-/// The slices whose capitals weapon hits break.
-const HIT_OBJECT_SLICE_MARKS: [&str; 2] = [DAMAGEABLE_SLICE_MARK, "io_custom_msq_corruptednodule"];
-
-/// Whether slice `name` is an object that weapon hits break.
-fn is_hit_object_slice(name: &str) -> bool {
-    let name = name.to_lowercase();
-    HIT_OBJECT_SLICE_MARKS
-        .iter()
-        .any(|mark| name.contains(mark))
-}
 /// The folder of the generated spawn masters (`CoatGen\\<hash>\\WorldEvent_SpawnGroup_…_Master_…`,
 /// `Master_Plants_…`). Such a capital spawns the object on its point as an entity of its own; it
 /// is a spawner, not the object (Observed: the tutorial's spawn group at (484.5, 218.9); carding
@@ -1767,7 +2108,7 @@ pub struct QuestObjects {
 
 impl QuestObjects {
     /// The quest objects among the level's gatherable `points` whose game event is one of
-    /// `counted` ([`Self::with_drops`] with no drop sources).
+    /// `counted` ([`Self::with_drops`] with no drop sources and no quest tags).
     pub fn build(
         points: &[GatherablePoint],
         gatherables: &Gatherables,
@@ -1816,8 +2157,9 @@ impl QuestObjects {
     }
 
     /// The quest objects among the level's gatherable `points`: those of a gatherable in
-    /// `gatherables` whose game event is one of `counted` (lowercase ids), and those of a
-    /// gatherable of `drop_sources` (lowercase ids) on a damageable capital, each with the GDE id
+    /// `gatherables` whose game event is one of `counted` (lowercase ids), those of a gatherable
+    /// of `drop_sources` (lowercase ids) on a damageable capital, and those of a gatherable with
+    /// tags in `quest_tags` (by lowercase id, [`QuestObject::quest_tags`]), each with the GDE id
     /// of the capital of `capitals` on its point and its sphere of `spheres`.
     pub fn with_drops(
         points: &[GatherablePoint],
@@ -1843,7 +2185,18 @@ impl QuestObjects {
                         .to_lowercase()
                         .contains(DAMAGEABLE_SLICE_MARK)
                 });
-                let capital = damageable.or_else(|| on_point.first().copied());
+                // A plot on the point is not the object: its own capital is (Observed: the
+                // point of a corruption nodule of `12_survivors` at 7131.53, 3258.50 holds a
+                // plot and the nodule's capital, and retail's card, 2071 and loot tracker
+                // entry name the nodule's, `1bd1f62a3e1373b0`).
+                let capital = damageable
+                    .or_else(|| {
+                        on_point
+                            .iter()
+                            .copied()
+                            .find(|capital| capital.slice_name != PLOT_SLICE)
+                    })
+                    .or_else(|| on_point.first().copied());
                 let drops =
                     damageable.is_some() && drop_sources.contains(&gatherable.id.to_lowercase());
                 let tags = quest_tags
@@ -1872,6 +2225,39 @@ impl QuestObjects {
                 })
             })
             .collect();
+        Self::indexed(objects)
+    }
+
+    /// These objects, each without a detection sphere taking the plate radius of its gatherable
+    /// in `gates` ([`DungeonGates::plate_radius_m`]) as its sphere: a player who comes onto a
+    /// plate sets off its game event.
+    ///
+    /// Observed (build 25810808, `instances/dungeon-gates.json`): 50 of the 52
+    /// `PressurePlate_Ancient` parts of the gate slices are plates (`m_isProximityGatherable`,
+    /// detection radius 0.75 to 3 m), and no retail hit (2071, 1,476 ledgers) named a plate.
+    /// Estimate (our choice): the level data of an open world point of a plate gatherable names
+    /// no slice, so the point is a plate of the largest radius of its gatherable (3 m, the plain
+    /// `interactobject_pressureplate_ancient`). Known play: in the Yonas cave the walk up to
+    /// the fog wall sets off the next step (`99E_MSQ_10_d_04_04_02_02_ApproachFogwall`, the
+    /// only task that counts `PressurePlate_Ancient_interact`; its plate point stands 2.9 m
+    /// from the cave's `BossFogwall`).
+    #[must_use]
+    pub fn with_plates(self, gates: &DungeonGates) -> Self {
+        let objects = self
+            .objects
+            .into_iter()
+            .map(|mut object| {
+                object.detection_m = object
+                    .detection_m
+                    .or_else(|| gates.plate_radius_m(&object.gatherable));
+                object
+            })
+            .collect();
+        Self::indexed(objects)
+    }
+
+    /// `objects` with the squares of their detection spheres.
+    fn indexed(objects: Vec<QuestObject>) -> Self {
         let detection_cell_m = objects
             .iter()
             .filter_map(|object| object.detection_m)
@@ -1927,22 +2313,6 @@ impl QuestObjects {
             .filter(move |(_, object)| object.position.horizontal_distance(at) <= radius_m)
     }
 
-    /// The nearest object within `reach_m` of `at` that `wanted` takes, with its index.
-    pub fn nearest(
-        &self,
-        at: Position,
-        reach_m: f32,
-        wanted: impl Fn(usize, &QuestObject) -> bool,
-    ) -> Option<(usize, &QuestObject)> {
-        self.objects
-            .iter()
-            .enumerate()
-            .map(|(index, object)| (index, object, object.position.horizontal_distance(at)))
-            .filter(|(index, object, distance)| *distance <= reach_m && wanted(*index, object))
-            .min_by(|(_, _, a), (_, _, b)| a.total_cmp(b))
-            .map(|(index, object, _)| (index, object))
-    }
-
     /// The object of index `index`.
     pub fn get(&self, index: usize) -> Option<&QuestObject> {
         self.objects.get(index)
@@ -1950,12 +2320,8 @@ impl QuestObjects {
 
     /// The indexes of the objects with a GDE id within `radius_m` of `at`.
     pub fn known_near(&self, at: Position, radius_m: f32) -> impl Iterator<Item = usize> + '_ {
-        self.objects
-            .iter()
-            .enumerate()
-            .filter(move |(_, object)| {
-                object.id.is_some() && object.position.horizontal_distance(at) <= radius_m
-            })
+        self.within(at, radius_m)
+            .filter(|(_, object)| object.id.is_some())
             .map(|(index, _)| index)
     }
 
@@ -1991,13 +2357,14 @@ impl PlayerContent {
         tables: &Tables,
         mob_looks: MobLooks,
         creature_animations: CreatureAnimations,
-        tutorial_level: FtueLevel,
+        tutorial_level: TutorialLevel,
         level: &WorldFile,
         gameplay: GameplayConfig,
         resets: ResetClock,
     ) -> Self {
         let cyclic_gatherables = CyclicGatherables::from_tables(tables);
-        let level_gatherables = &level_gather_points(level, &cyclic_gatherables);
+        let level_gatherables =
+            &nw_world::gather_points::level_gather_points(level, &cyclic_gatherables);
         let rows = task_rows(tables);
         let gatherables = Gatherables::from_tables(tables);
         let quest_objects = QuestObjects::with_drops(
@@ -2027,33 +2394,44 @@ impl PlayerContent {
                     Some((row.backstory_id.clone(), unlock))
                 })
                 .collect(),
-            topic_unlocks: topic_unlocks(tables),
+            milestone_modals: tables
+                .player_milestone_modal_static_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter(|row| {
+                    !row.player_milestone_modal_id.is_empty()
+                        && !row.modal_milestone_conditional.is_empty()
+                })
+                .map(|row| {
+                    (
+                        lowercase_crc32(&row.player_milestone_modal_id),
+                        row.modal_milestone_conditional.clone(),
+                    )
+                })
+                .collect(),
             kill_types: KillTypes::from_tables(tables),
             tutorial_quest: ObjectiveTree::build(&rows, TUTORIAL_QUEST_ROOT).map(Arc::new),
             quests: QuestBook::from_tables(tables, rows),
-            tutorial_level,
+            tutorial_level: Arc::new(tutorial_level),
             gatherables,
             gather_points: PlacedPoints::of(
                 level_gatherables
                     .iter()
-                    .map(|point| (point.gatherable_id, point_position(point.position))),
+                    .map(|point| (point.gatherable_id, Position::of_point(point.position))),
+            ),
+            gather_spots: GatherSpots::of(
+                level_gatherables,
+                &level.capitals,
+                GatherRadii::from_tables(tables),
             ),
             time_of_day: TimedPlaces::of(level),
             lore_points: PlacedPoints::of(
                 level
                     .lore
                     .iter()
-                    .map(|point| (point.lore_id, point_position(point.position))),
+                    .map(|point| (point.lore_id, Position::of_point(point.position))),
             ),
-            lore_notes: LoreNotes::build(
-                tables
-                    .lore_data
-                    .iter()
-                    .flat_map(|table| &table.rows)
-                    .map(|row| {
-                        LoreNote::of(&row.lore_id, &row.title, row.achievement_id.as_deref())
-                    }),
-            ),
+            lore_notes: LoreNotes::build(lore::notes(tables)),
             recipes: Recipes::from_tables(tables),
             rewards: Rewards::from_tables(tables),
             loot: LootTables::from_tables(tables),
@@ -2070,13 +2448,23 @@ impl PlayerContent {
                     .map(|slice| (slice.id, slice.variant.as_str())),
             ),
             interact_tags: level_interact_tags(tables, level),
+            npc_talk_names: nw_content::npc_talk_names::NpcTalkNames::from_tables(tables),
+            interaction_animations: nw_world::interaction_animations::ObjectAnimations::default(),
             instanced_gathers: level_instanced_gathers(level),
             quest_volumes: Vec::new(),
+            territory_map: crate::territory_map::TerritoryMap::default(),
             zone_plots: zone_plots(level),
             stations: level.stations.clone(),
             structure_costs: StructureCosts::from_tables(tables),
             camps: CampRules::from_tables(tables),
             camp_slices: CampSlices::default(),
+            spawn_looks: Arc::default(),
+            spawn_buckets: Arc::default(),
+            refresh_zones: Arc::default(),
+            buff_buckets: BuffBuckets::from_tables(tables),
+            seasonal_spawns: nw_world::seasonal_spawns::SeasonalSpawns::default(),
+            structure_boxes: nw_world::structure_boxes::StructureBoxes::default(),
+            mob_groups: Vec::new(),
             catacomb_tiles: nw_world::catacomb_tiles::CatacombTiles::default(),
             catacomb_solids: nw_world::catacomb_tiles::CatacombSolids::default(),
             claim_plots: Vec::new(),
@@ -2085,16 +2473,21 @@ impl PlayerContent {
             shop: ShopConfig::default(),
             effect_tokens: EffectTokens::from_tables(tables),
             entitlement_indexes: EntitlementIndexes::from_tables(tables),
+            emotes: EmoteTable::from_tables(tables),
             quick_course_paths: QuickCoursePaths::default(),
             town_props: nw_content::town_props::TownProps::default(),
             town_stations: nw_content::town_stations::TownStations::default(),
+            station_buildings: nw_world::station_buildings::StationBuildings::default(),
             slice_solids: SliceSolids::default(),
-            spawn_looks: Arc::new(nw_world::alias_spawners::SpawnLooks::default()),
             encounter_roots: nw_content::town_props::TownProps::default(),
             encounter_objects: nw_content::town_props::TownProps::default(),
+            cocoons: Vec::new(),
+            waiting_scenes: Vec::new(),
             entrance_entities: Vec::new(),
             level_doors: nw_content::level_doors::LevelDoors::default(),
-            level_door_frames: crate::world::door_frames::DoorFrames::default(),
+            level_beams: nw_content::level_beams::LevelBeams::default(),
+            loot_locks: nw_content::loot_locks::LootLocks::default(),
+            level_door_frames: nw_world::door_frames::DoorFrames::default(),
             war_boards: Vec::new(),
             town_boards: Vec::new(),
             war_forts: nw_content::war_forts::WarForts::default(),
@@ -2110,14 +2503,14 @@ impl PlayerContent {
             ),
             arena_board: nw_content::warboard_stats::BoardStats::from_tables(
                 tables,
-                nw_content::warboard_stats::PVP_ARENA_TABLE,
+                nw_content::warboard_stats::ARENA_TABLE,
             ),
             spell_slices: nw_content::spell_slices::SpellSlices::default(),
             effect_areas: nw_world::effect_areas::EffectAreas::default(),
             ability_instances: nw_content::ability_instances::AbilityInstanceTable::default(),
             shot_entities: nw_content::shot_entities::ShotEntities::default(),
             dungeon_gates: nw_content::dungeon_gates::DungeonGates::default(),
-            dungeon_gate_rules: nw_content::dungeon_gates::GateRules::default(),
+            level_scripts: None,
             player_loot_levels: PlayerLootLevels::from_tables(tables),
             poi_tags: PoiTags::from_tables(tables),
             upkeep_costs: nw_content::territory_upkeep::UpkeepCosts::from_tables(tables),
@@ -2135,6 +2528,7 @@ impl PlayerContent {
             afflictions: nw_content::afflictions::AfflictionRules::of_tables(tables),
             meta_achievements: MetaAchievementRules::from_tables(tables),
             seasons: nw_content::seasons::SeasonCatalog::from_tables(tables),
+            pvp_track: nw_content::pvp_track::PvpTrackCatalog::from_tables(tables),
             disabled_items: disabled_items(
                 tables
                     .master_item_definitions
@@ -2175,8 +2569,9 @@ impl PlayerContent {
                     Some((row.item_id.clone(), into.clone()))
                 })
                 .collect(),
-            perk_effects: perk_effects(tables),
-            gear_attributes: nw_content::gear_attributes::GearAttributes::from_tables(tables),
+            unique_tiers: nw_content::unique_tiers::UniqueTiers::from_tables(tables),
+            perk_effects: PerkEffects::from_tables(tables),
+            carry_bonuses: CarryBonuses::from_tables(tables),
             attribute_bonuses: AttributeBonuses::from_tables(tables),
             cooldown_abilities: tables
                 .cooldown_data
@@ -2203,6 +2598,7 @@ impl PlayerContent {
             invites: InviteRules::from_tables(tables),
             travel,
             control_points: ControlPointRules::of(tables, level),
+            dungeon_landmarks: crate::world::dungeon_respawns::respawn_landmarks(level),
             charting,
             phasing_areas: phasing_areas(tables),
             event_grants: EventGrants::from_tables(tables),
@@ -2212,6 +2608,20 @@ impl PlayerContent {
             starting_ranks: StartingRanks::from_tables(tables),
             elite_chests: EliteChests::from_tables(tables),
             gather_rules: GatherRules::from_tables(tables),
+            stones: crate::world::cyclic::Stones::build(
+                tables,
+                &level.capitals,
+                &cyclic_gatherables,
+            ),
+            quest_gather_controllers: level
+                .capitals
+                .iter()
+                .filter(|c| {
+                    c.slice_name.eq_ignore_ascii_case("Master_Quest")
+                        || c.slice_name.eq_ignore_ascii_case("Master_Quest_Instanced")
+                })
+                .filter_map(|c| capital_id(&c.id))
+                .collect(),
             cyclic_gatherables,
             tools: ToolEfficiencies::from_tables(tables),
             salvage: Salvage::from_tables(tables),
@@ -2225,7 +2635,6 @@ impl PlayerContent {
             music: MusicRules::from_tables(tables),
             // The chart file comes apart from the tables: the run loads it.
             music_charts: MusicCharts::default(),
-            emote_lines: nw_content::emote_lines::EmoteLines::default(),
             instances: InstanceCatalog::from_tables(tables),
             catacombs: catacomb_rules(tables),
             mutations: MutationCatalog::from_tables(tables),
@@ -2235,21 +2644,13 @@ impl PlayerContent {
         }
     }
 
-    /// The equip load category of a character wearing `items`; `None` without the player's
-    /// limits.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "equip loads and limits of a few hundred"
-    )]
-    pub fn equip_load<'a>(&self, items: impl IntoIterator<Item = &'a str>) -> Option<EquipLoad> {
-        let ratios = self.equip_loads.limits?;
-        let limits = EquipLoadLimits {
-            base_max: ratios.base_max as f32,
-            normal_percent: ratios.normal_percent as f32,
-            slow_percent: ratios.slow_percent as f32,
-            overburdened_percent: ratios.overburdened_percent as f32,
-        };
-        Some(limits.category(self.equip_loads.load(items) as f32))
+    /// The equip load category of a character wearing `items` (item ids and their perks);
+    /// `None` without the player's limits ([`nw_sim_core::equip_load::category_of`]).
+    pub fn equip_load<'a>(
+        &self,
+        items: impl IntoIterator<Item = (&'a str, &'a [String])>,
+    ) -> Option<EquipLoad> {
+        nw_sim_core::equip_load::category_of(&self.equip_loads, items)
     }
 
     /// The share the equip load category `load` adds to the damage of a player's hits
@@ -2264,14 +2665,6 @@ impl PlayerContent {
                 EquipLoad::Overburdened => mods.overburdened,
             }
         })
-    }
-
-    /// Undying (T452): whether item `item_id` (any case) binds when it is equipped
-    /// (`BindOnEquip`).
-    pub fn binds_on_equip(&self, item_id: &str) -> bool {
-        self.item_rolls
-            .item(item_id)
-            .is_some_and(|row| row.bind_on_equip)
     }
 
     /// Whether item `item_id` (any case) is disabled.
@@ -2302,21 +2695,6 @@ fn disabled_items<'a>(
         .collect()
 }
 
-/// `ConversationTopicData.AchievementUnlock` by CRC-32 of the lowercase topic id.
-pub(crate) fn topic_unlocks(tables: &Tables) -> HashMap<u32, String> {
-    tables
-        .conversation_topic_data
-        .iter()
-        .flat_map(|table| &table.rows)
-        .filter_map(|row| {
-            let topic = row.conversation_topic_id.as_deref()?.trim();
-            let unlock = row.achievement_unlock.as_deref()?.trim();
-            (!topic.is_empty() && !unlock.is_empty())
-                .then(|| (lowercase_crc32(topic), unlock.to_owned()))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use nw_content::gathering::InstancedObject;
@@ -2341,7 +2719,7 @@ mod tests {
             "{:?}",
             totem.place
         );
-        assert!(totem.alc.is_none() && totem.position.is_some());
+        assert!(totem.alc.is_none());
         assert_eq!(
             hex::encode(totem.asset.id),
             "dfca856db79554028007299f865ece4c"
@@ -2382,6 +2760,7 @@ mod tests {
         const NEXT: &str = "98_C_0102_RankUp";
         const TRACKED: &str = "0402_0401_factionhandoff";
         const LEGACY: &str = "FM_0202_objective";
+        const COURIER: &str = "CM_merchant_transport_item";
         let row = |id: &str| ObjectiveRow {
             id: id.to_owned(),
             root: "root".to_owned(),
@@ -2403,6 +2782,10 @@ mod tests {
                 ObjectiveRow {
                     kind: MISSION_TYPE.to_owned(),
                     ..row(LEGACY)
+                },
+                ObjectiveRow {
+                    kind: COMMUNITY_GOAL_TYPE.to_owned(),
+                    ..row(COURIER)
                 },
                 ObjectiveRow {
                     kind: MISSION_TYPE.to_owned(),
@@ -2435,6 +2818,10 @@ mod tests {
         assert!(!book.started_by_data(FIRST), "an NPC offers it");
         assert!(!book.started_by_data(LEGACY), "nothing names it");
         assert!(book.mission_without_start(LEGACY));
+        assert!(
+            book.mission_without_start(COURIER),
+            "a town board goal no mission row names"
+        );
         assert!(
             !book.mission_without_start(TEMPLATE),
             "a mission row's template"
@@ -2505,9 +2892,10 @@ mod tests {
             loot_container: true,
             tradeskill: Some("None".to_owned()),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let point = GatherablePoint {
             gatherable_id: lowercase_crc32(GONG),
@@ -2539,7 +2927,7 @@ mod tests {
             y: GONG_AT[1],
             z: GONG_AT[2],
         };
-        let (_, gong) = objects.nearest(at, 1.0, |_, _| true).expect("the gong");
+        let (_, gong) = objects.within(at, 1.0).next().expect("the gong");
         assert_eq!(gong.id, Some(GONG_ID));
     }
 
@@ -2570,83 +2958,6 @@ mod tests {
         assert_eq!(instanced.at(PYLON_AT, CAPITAL_ON_POINT_M), Some(QUEST));
         let [x, y, z] = PYLON_AT;
         assert_eq!(instanced.at([x + 1.0, y, z], CAPITAL_ON_POINT_M), None);
-    }
-
-    #[test]
-    fn a_cyclic_capital_without_a_point_gets_one_point_per_gatherable_it_shows() {
-        // The world file of build 25810808: the Sirius stone 1 of `06A_MSQ_18` is a capital
-        // (`Master_Cyclic_Gatherable_Instanced`, variant `Cyclic_06A_MSQ_puzzle2_stone1`) with
-        // no gatherable point; the 99C stone here has its point already.
-        const STONE: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
-        const STONE_AT: [f32; 3] = [9796.031, 3202.2456, 134.8833];
-        const POINTED: &str = "Cyclic_99C_MSQ_puzzle1_stone1";
-        const POINTED_AT: [f32; 3] = [11372.986, 5554.2817, 108.72286];
-        const RITUAL: &str = "Cyclic_09A_M13_ArcaneRitual";
-        const RITUAL_AT: [f32; 3] = [100.0, 200.0, 30.0];
-        let capital = |variant: &str, position| nw_world::records::Capital {
-            variant_name: Some(variant.to_owned()),
-            position,
-            ..nw_world::records::Capital::default()
-        };
-        let level = WorldFile {
-            capitals: vec![
-                capital(STONE, STONE_AT),
-                capital(POINTED, POINTED_AT),
-                capital(RITUAL, RITUAL_AT),
-                capital("NoCyclic", [0.0, 0.0, 0.0]),
-            ],
-            gatherables: vec![nw_world::records::GatherablePoint {
-                gatherable_id: lowercase_crc32(POINTED),
-                position: [11372.9, 5554.3, 108.7],
-                ..nw_world::records::GatherablePoint::default()
-            }],
-            ..WorldFile::default()
-        };
-        let cyclics = CyclicGatherables::build([
-            (STONE.to_owned(), vec![Some(STONE.to_owned()); 4]),
-            (POINTED.to_owned(), vec![Some(POINTED.to_owned()); 4]),
-            (
-                RITUAL.to_owned(),
-                vec![
-                    Some("09A_M13_ArcaneRitual_0".to_owned()),
-                    Some("09A_M13_ArcaneRitual_1".to_owned()),
-                ],
-            ),
-        ]);
-        let points: Vec<(u32, [f32; 3])> = level_gather_points(&level, &cyclics)
-            .into_iter()
-            .map(|point| (point.gatherable_id, point.position))
-            .collect();
-        assert_eq!(
-            points,
-            [
-                (lowercase_crc32(POINTED), [11372.9, 5554.3, 108.7]),
-                (lowercase_crc32(STONE), STONE_AT),
-                (lowercase_crc32("09A_M13_ArcaneRitual_0"), RITUAL_AT),
-                (lowercase_crc32("09A_M13_ArcaneRitual_1"), RITUAL_AT),
-            ],
-            "the world's points first, in their order; a stone with its own point gets none"
-        );
-    }
-
-    /// Every mutable expedition names a difficulty progression the content ranks up to the third
-    /// difficulty (retail ranks 1 to 3 in 410 of 830 ledgers' own states, none above).
-    #[test]
-    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
-    fn every_mutable_expedition_has_a_difficulty_progression_up_to_three() {
-        let bundle =
-            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
-        let progression = Progression::of_tables(&bundle.tables);
-        let instances = InstanceCatalog::from_tables(&bundle.tables);
-        let mut mutable = 0;
-        for mode in instances.modes().filter(|mode| mode.mutable) {
-            mutable += 1;
-            let id = mode.difficulty_progression.as_deref().expect("progression id");
-            let mastery = progression.categorical(id).expect("its categorical progression");
-            assert_eq!(mastery.max_rank, 3, "{}", mode.id);
-            assert_eq!(mastery.rank_of(mastery.experience_for_rank(1)).0, 1, "{}", mode.id);
-        }
-        assert!(mutable >= 10, "{mutable} mutable expeditions");
     }
 
     #[test]
@@ -2785,6 +3096,13 @@ mod tests {
         const EVENT: &str = "MSQ_CorruptedNodule_1_interact";
         const PLACED: &str = "aaaaaaaa-0000-0000-0000-000000000001";
         const MASTER: &str = "bbbbbbbb-0000-0000-0000-000000000002";
+        const PLOT: &str = "cccccccc-0000-0000-0000-000000000003";
+        const ON_PLOT: &str = "dddddddd-0000-0000-0000-000000000004";
+        const SPAWNER_PLOT: &str = "eeeeeeee-0000-0000-0000-000000000005";
+        const SPAWNER: &str = "ffffffff-0000-0000-0000-000000000006";
+        const BOAT_GROUP: &str = "abababab-0000-0000-0000-000000000007";
+        const TABLET_PLOT: &str = "cdcdcdcd-0000-0000-0000-000000000008";
+        const TABLET: &str = "efefefef-0000-0000-0000-000000000009";
         let gatherables = Gatherables::build([nw_content::gathering::Gatherable {
             id: NODULE.to_owned(),
             gather_ms: 0,
@@ -2793,9 +3111,10 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(EVENT.to_owned()),
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         let point = |x| GatherablePoint {
             gatherable_id: lowercase_crc32(NODULE),
@@ -2809,12 +3128,30 @@ mod tests {
             ..Capital::default()
         };
         let objects = QuestObjects::build(
-            &[point(0.0), point(10.0)],
+            &[
+                point(0.0),
+                point(10.0),
+                point(20.0),
+                point(30.0),
+                point(40.0),
+                point(50.0),
+            ],
             &gatherables,
             &DetectionSpheres::default(),
             &HashSet::from([EVENT.to_lowercase()]),
             &[
+                capital(PLOT, PLOT_SLICE, 20.0),
+                capital(ON_PLOT, "slices/IO_Custom_MSQ_CorruptedNodule_A", 20.0),
                 capital(PLACED, "slices/IO_Custom_MSQ_CorruptedNodule_A", 0.0),
+                capital(SPAWNER_PLOT, PLOT_SLICE, 30.0),
+                capital(SPAWNER, "Master_Quest_Instanced", 30.0),
+                capital(
+                    BOAT_GROUP,
+                    "WorldEvents/Universal/BoatLanding/POI/Nautilez_of_Nunez_Boat_Encounter_SpawnGroup_Master",
+                    40.0,
+                ),
+                capital(TABLET_PLOT, PLOT_SLICE, 50.0),
+                capital(TABLET, "Master_Quest_Damageable_Instanced", 50.0),
                 capital(
                     MASTER,
                     "CoatGen\\831a57a1\\WorldEvent_SpawnGroup_Single_Master_bbbbbbbb",
@@ -2831,6 +3168,26 @@ mod tests {
             None,
             "a spawn master is not the object"
         );
+        assert_eq!(
+            objects.get(2).and_then(|object| object.id),
+            capital_id(ON_PLOT),
+            "a plot on the point is not the object"
+        );
+        assert!(
+            objects.get(2).is_some_and(|object| object.takes_hits),
+            "a nodule's own capital takes hits"
+        );
+        // A capital that is no hit object keeps its id (the loot tracker names it), and the
+        // client gets no damage receiver for it: a master spawner and a spawn group of a world
+        // event are spawners.
+        for (index, guid) in [(3, SPAWNER), (4, BOAT_GROUP)] {
+            let object = objects.get(index).expect("the object");
+            assert_eq!(object.id, capital_id(guid));
+            assert!(!object.takes_hits, "object {index} is no hit object");
+        }
+        let tablet = objects.get(5).expect("the sixth object");
+        assert_eq!(tablet.id, capital_id(TABLET));
+        assert!(tablet.takes_hits, "a damageable slice takes hits");
     }
 
     #[test]
@@ -2884,10 +3241,11 @@ mod tests {
             "SwordsmanArchetypeLegs",
             "SwordsmanArchetypeFeet",
             "1hSwordT2_FTUE",
-        ];
+        ]
+        .map(|item| (item, &[][..]));
         assert_eq!(content.equip_load(worn), Some(EquipLoad::Slow));
         assert_eq!(
-            content.equip_load(["1hSwordT2_FTUE"]),
+            content.equip_load([("1hSwordT2_FTUE", &[][..])]),
             Some(EquipLoad::Fast)
         );
         assert_eq!(PlayerContent::default().equip_load(worn), None);
@@ -2950,6 +3308,43 @@ mod tests {
     }
 
     #[test]
+    fn a_requirement_names_the_achievements_that_meet_it() {
+        // Retail `16_Side_01_Glyphs` (content bundle 25810808) requires `16_BSMSQ_06`.
+        const GLYPHS: &str = "16_BSMSQ_06";
+        let nobody = |_: &str| false;
+        let owned = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        assert_eq!(requirement_to_meet(GLYPHS, nobody), owned(&[GLYPHS]));
+        assert_eq!(
+            requirement_to_meet(GLYPHS, |name| name == GLYPHS),
+            owned(&[])
+        );
+        assert_eq!(
+            requirement_to_meet("(A || B) && C && A", nobody),
+            owned(&["A", "C"]),
+            "the first way of an or, each name once"
+        );
+        assert_eq!(
+            requirement_to_meet("(A || B) && C", |name| name == "B"),
+            owned(&["C"]),
+            "a way that holds needs nothing"
+        );
+        assert_eq!(
+            requirement_to_meet("S_skinningknife_mb && !Archetype_Mercenary", nobody),
+            owned(&["S_skinningknife_mb"])
+        );
+        assert_eq!(
+            requirement_to_meet("A && !B", |name| name == "B"),
+            None,
+            "an unlock clears no achievement"
+        );
+        assert_eq!(
+            requirement_to_meet("A &&", nobody),
+            None,
+            "a cut expression"
+        );
+    }
+
+    #[test]
     fn a_quest_is_found_by_the_crc_of_its_id() {
         // Retail 3772 of 12_skinningknife.
         const SKINNING_KNIFE: u32 = 0xf523_32f7;
@@ -2976,11 +3371,11 @@ mod tests {
         let text = format!(
             r#"[{{"vitals_id":{SAILOR},"vitals_name":null,
                 "asset":"b7e33b294bcf57b8a476abdc3a31fae7","sub_id":2,
-                "alc_component":5,"vitals_component":9,
+                "alc_component":5,"vitals_component":9,"look_component":null,
                 "first_members":[{{"component":6,"class":12,"body":"010104"}},
                                  {{"component":3,"class":1528,"body":"01"}}],
                 "death_members":[{{"component":20,"class":3139,"body":"010201"}}],
-                "seen":1}}]"#
+                "drawn_members":[]}}]"#
         );
         let prefabs = MobPrefabs::parse(&text).expect("table");
         let (looks, skipped) = MobLooks::of(&prefabs);
@@ -3000,12 +3395,12 @@ mod tests {
             0xc05f_c957_8487_5559_afe8_74a7_8f95_fb64_u128.to_be_bytes();
         const SIGNIFIER: [u8; ASSET_ID_LEN] =
             0x87a3_35e7_6b86_50d5_a465_fe08_10bd_a5df_u128.to_be_bytes();
-        let row = |asset: [u8; ASSET_ID_LEN], sub_id: u32, seen: u32| {
+        let row = |asset: [u8; ASSET_ID_LEN], sub_id: u32, spawners: u32| {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{LEGIONNAIRE},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":{seen}}}"#
+                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,"look_component":null,
+                    "first_members":[],"death_members":[],"drawn_members":[],"spawners":{spawners}}}"#
             )
         };
         let text = format!("[{},{}]", row(DOOR, 1, 2), row(SIGNIFIER, 2, 3));
@@ -3013,11 +3408,51 @@ mod tests {
         let sub_id = |asset| looks.look(LEGIONNAIRE, asset).map(|look| look.asset.sub_id);
         assert_eq!(sub_id(Some(DOOR)), Some(1));
         assert_eq!(sub_id(Some(SIGNIFIER)), Some(2));
-        assert_eq!(sub_id(None), Some(2), "the most seen look without an asset");
+        assert_eq!(
+            sub_id(None),
+            Some(2),
+            "the most spawned look without an asset"
+        );
         assert_eq!(
             sub_id(Some([0; ASSET_ID_LEN])),
             Some(2),
             "and for an asset not in the table"
+        );
+    }
+
+    /// A kind's look has the ALC of its slice at rest and no vitals state (the sim writes it), and it is
+    /// no kind without a look.
+    #[test]
+    fn a_kind_only_its_slice_shows_has_a_look() {
+        const SLICE: [u8; ASSET_ID_LEN] = [0x0d; ASSET_ID_LEN];
+        // The content tool's ALC template of 2026-12-20 and the retail first delayed event.
+        const ALC_TEMPLATE: &str = "01fe031c00be7fff260000ffffff6e3a0000000000000000000017460a000101000000000000000000000000000000000000000000000000000000000000d313000000f77b26fc0200000040000000";
+        const DELAYED_EVENT: &str = "0103000000";
+        let kind = nw_formats::objectstream::lowercase_crc32("test_slice_only_kind");
+        let asset: String = SLICE.iter().map(|byte| format!("{byte:02x}")).collect();
+        let text = format!(
+            r#"[{{"vitals_id":{kind},"vitals_name":null,"asset":"{asset}","sub_id":2,
+                "alc_component":4,"vitals_component":5,"look_component":null,
+                "first_members":[{{"component":4,"class":11,"body":"{ALC_TEMPLATE}"}},
+                                 {{"component":8,"class":3139,"body":"{DELAYED_EVENT}"}}],
+                "death_members":[],"drawn_members":[],"spawners":1}}]"#
+        );
+        let (looks, skipped) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        assert_eq!(skipped, 0);
+        let look = looks.look(kind, None).expect("a look");
+        assert_eq!((look.asset.id, look.asset.sub_id), (SLICE, 2));
+        assert!(look.alc.is_some(), "a timeline mob");
+        assert!(look.vitals.is_none(), "the sim's own vitals");
+        assert_eq!(look.first.len(), 1);
+        assert!(!look.object);
+        let spawn = VitalsSpawn {
+            vitals_id: kind,
+            ..VitalsSpawn::default()
+        };
+        assert!(
+            looks
+                .without_look(&[spawn], &SpawnLooks::default())
+                .is_empty()
         );
     }
 
@@ -3034,8 +3469,8 @@ mod tests {
             let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
             format!(
                 r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
-                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,
-                    "first_members":[],"death_members":[],"seen":1}}"#
+                    "sub_id":{sub_id},"alc_component":5,"vitals_component":9,"look_component":null,
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
             )
         };
         let text = format!("[{},{}]", row(lion_62, LION, 2), row(base, WOLF, 3));
@@ -3060,9 +3495,108 @@ mod tests {
             ..VitalsSpawn::default()
         };
         assert_eq!(
-            looks.without_look(&[spawn(lion_61, 1.0), spawn(stranger, 2.0), spawn(stranger, 3.0)]),
+            looks.without_look(
+                &[
+                    spawn(lion_61, 1.0),
+                    spawn(stranger, 2.0),
+                    spawn(stranger, 3.0)
+                ],
+                &SpawnLooks::default()
+            ),
             BTreeMap::from([(stranger, (2, [2.0, 0.0, 0.0]))]),
             "a kind without a look, counted once with its first place"
+        );
+    }
+
+    #[test]
+    fn a_placed_slice_lends_its_look_to_a_kind_without_a_prefab_of_it() {
+        // Retail showed `totem_pirate_cursed.dynamicslice` with `Totem_Pirate_Cursed_60`; the
+        // spawner of `_59` spawns that slice, which has no animations. Made-up asset bytes.
+        let crc = nw_formats::objectstream::lowercase_crc32;
+        let (totem_60, totem_59) = (crc("totem_pirate_cursed_60"), crc("totem_pirate_cursed_59"));
+        let wolf = crc("test_wolf_40");
+        const TOTEM: [u8; ASSET_ID_LEN] = [0x1d; ASSET_ID_LEN];
+        const WOLF: [u8; ASSET_ID_LEN] = [0x0c; ASSET_ID_LEN];
+        const NONE: [u8; ASSET_ID_LEN] = [0x0e; ASSET_ID_LEN];
+        let row = |vitals: u32, asset: [u8; ASSET_ID_LEN]| {
+            let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
+                    "sub_id":2,"alc_component":5,"vitals_component":9,"look_component":null,
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
+            )
+        };
+        let text = format!("[{},{}]", row(totem_60, TOTEM), row(wolf, WOLF));
+        let (looks, _) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        let asset = |vitals, slice| looks.look(vitals, Some(slice)).map(|look| look.asset.id);
+        assert_eq!(asset(totem_59, TOTEM), Some(TOTEM), "the slice's own look");
+        assert!(looks.shows(totem_59, TOTEM));
+        assert_eq!(asset(totem_59, NONE), None, "a slice without a prefab");
+        assert_eq!(
+            asset(wolf, TOTEM),
+            Some(WOLF),
+            "a kind's own look goes first"
+        );
+        assert!(!looks.shows(wolf, TOTEM));
+        assert!(looks.look(totem_59, None).is_none(), "no slice, no look");
+    }
+
+    #[test]
+    fn an_object_stands_only_on_a_slice_of_its_own() {
+        // `Structure_LaserBeam` prefabs all stand and take no hits: objects. Made-up asset
+        // bytes.
+        let crc = nw_formats::objectstream::lowercase_crc32;
+        let (beam, wolf, stranger) = (
+            crc("structure_laserbeam"),
+            crc("test_wolf_40"),
+            crc("ghost_9"),
+        );
+        const BEAM: [u8; ASSET_ID_LEN] = [0x03; ASSET_ID_LEN];
+        const WOLF: [u8; ASSET_ID_LEN] = [0x0c; ASSET_ID_LEN];
+        const PLACE: [f32; 3] = [1.0, 2.0, 3.0];
+        let row = |vitals: u32, asset: [u8; ASSET_ID_LEN], place: &str| {
+            let asset: String = asset.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!(
+                r#"{{"vitals_id":{vitals},"vitals_name":null,"asset":"{asset}",
+                    "sub_id":2,{place},"vitals_component":9,"look_component":null,
+                    "first_members":[],"death_members":[],"drawn_members":[]}}"#
+            )
+        };
+        let text = format!(
+            "[{},{}]",
+            row(beam, BEAM, r#""object":true,"position_component":3"#),
+            row(wolf, WOLF, r#""alc_component":5"#)
+        );
+        let (looks, _) = MobLooks::of(&MobPrefabs::parse(&text).expect("table"));
+        let spawn = |vitals_id| VitalsSpawn {
+            vitals_id,
+            position: PLACE,
+            ..VitalsSpawn::default()
+        };
+        let none = SpawnLooks::default();
+        assert!(
+            looks.is_lone_object(&spawn(beam), &none),
+            "a beam without a slice"
+        );
+        assert!(!looks.is_lone_object(&spawn(wolf), &none), "a mob");
+        assert!(
+            !looks.is_lone_object(&spawn(stranger), &none),
+            "a kind without a prefab is no object: the look check counts it"
+        );
+        let mut placed = SpawnLooks::default();
+        let slice = nw_world::records::ChildSlice {
+            slice: "slices/beam.dynamicslice".to_owned(),
+            asset: BEAM,
+            position: PLACE,
+        };
+        let shows = |vitals_id, asset| looks.shows(vitals_id, asset);
+        assert_eq!(
+            placed.add_placed_looks(&[spawn(beam)], &[], &[slice], shows),
+            1
+        );
+        assert!(
+            !looks.is_lone_object(&spawn(beam), &placed),
+            "a beam on its slice"
         );
     }
 }

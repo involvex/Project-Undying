@@ -17,7 +17,7 @@ pub const WORLD_MAGIC: [u8; 4] = *b"NWWF";
 pub const WORLD_FORMAT_VERSION: u16 = 1;
 /// Version of the record types. Raise it when any type in `records` changes; the golden test
 /// in this module fails until it is raised.
-pub const WORLD_SCHEMA_VERSION: u32 = 9;
+pub const WORLD_SCHEMA_VERSION: u32 = 17;
 /// Header fields of the world file.
 pub const WORLD_CONTAINER: ContainerSpec = ContainerSpec {
     magic: WORLD_MAGIC,
@@ -74,11 +74,13 @@ mod tests {
     use super::*;
     use crate::instanced_loot::InstancedGather;
     use crate::interact_tags::{InteractTagged, TagOwner};
+    use crate::level_script::{SpawnLuck, SpawnerKind};
     use crate::records::*;
-    use crate::slice_data::SpawnedSlice;
+    use crate::refresh_zones::{RefreshTimes, RefreshZone, ZoneShape, ZoneUse};
+    use crate::slice_data::{GUID_LEN, SpawnedSlice};
     use crate::stations::{CraftingStation, StationGridSide, StationSlice};
     use crate::time_of_day::{TimeOfDay, TimeOfDayPoints, TimedPoint, TimedSlicePath};
-    use crate::travel_slices::{HousingPlot, Teleporter};
+    use crate::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
     const BUILD: &str = "22469132";
     /// A spawned slice id with every byte set.
@@ -90,23 +92,29 @@ mod tests {
         2, 108, 118, 128, 16, 140, 1, 141, 1, 0, 0, 32, 66, 1, 1, 130, 1, 131, 1, 1, 4, 144, 1,
         145, 1, 1, 129, 128, 128, 128, 8, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 200, 1, 172, 2,
         1, 130, 128, 128, 128, 8, 131, 128, 128, 128, 8, 150, 1, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0,
-        64, 64, 1, 1, 172, 2, 1, 132, 128, 128, 128, 8, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
-        0, 1, 172, 2, 1, 133, 128, 128, 128, 8, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 172,
-        2, 1, 201, 1, 100, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 192, 63, 1, 172, 2, 1,
-        1, 101, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 172, 2, 1, 1, 99, 0, 0, 128, 63, 0, 0,
-        0, 64, 0, 0, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 63, 1, 0, 0, 0, 63, 1,
-        115, 1, 1, 118, 1, 97, 1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 1, 120, 1, 119,
-        0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 135, 131, 134, 140, 152, 176, 224, 192, 129,
-        1, 1, 120, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 116, 1, 110, 1, 1, 5, 1, 115, 1, 9,
-        1, 1, 109, 1, 8, 1, 1, 3, 1, 7, 1, 1, 1, 1, 1, 6, 1, 1, 110, 1, 1, 107, 1, 1, 112, 1, 0, 1,
-        0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 114, 1, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
-        1, 5, 1, 1, 1, 14, 80, 79, 73, 95, 71, 114, 97, 122, 101, 95, 76, 79, 79, 80, 0, 0, 112,
-        65, 0, 0, 52, 66, 0, 1, 1, 1, 112, 1, 1, 114, 1, 135, 131, 134, 140, 152, 176, 224, 192,
-        129, 1, 1, 120, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 104, 1, 1, 99, 0, 0, 128, 63,
-        0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 192, 63, 200, 1, 2, 0, 1, 103, 1, 1, 116, 1, 135, 131,
-        134, 140, 152, 176, 224, 192, 129, 1, 1, 1, 117, 1, 134, 128, 128, 128, 8, 1, 0, 1, 0, 1,
-        1, 135, 128, 128, 128, 8, 1, 0, 1, 0, 1, 1, 1, 113, 1, 0, 1, 0, 1, 2, 0, 1, 103, 128, 1, 1,
-        0, 0, 160, 66, 1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 129, 1, 1, 0, 0, 200, 66,
+        64, 64, 0, 0, 192, 63, 1, 1, 172, 2, 1, 1, 0, 0, 112, 65, 0, 0, 180, 67, 2, 1, 136, 128,
+        128, 128, 8, 1, 0, 0, 128, 63, 0, 0, 97, 69, 1, 132, 128, 128, 128, 8, 0, 0, 128, 63, 0, 0,
+        0, 64, 0, 0, 64, 64, 0, 1, 172, 2, 1, 0, 0, 192, 63, 1, 133, 128, 128, 128, 8, 0, 0, 128,
+        63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 172, 2, 1, 201, 1, 100, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0,
+        64, 64, 0, 0, 192, 63, 1, 172, 2, 1, 1, 101, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1,
+        172, 2, 1, 1, 99, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 128, 63, 1, 0, 0, 0, 63, 1, 115, 1, 1, 118, 1, 97, 1, 135, 131, 134, 140, 152,
+        176, 224, 192, 129, 1, 1, 120, 1, 119, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 135,
+        131, 134, 140, 152, 176, 224, 192, 129, 1, 1, 120, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64,
+        64, 1, 116, 1, 110, 1, 1, 5, 1, 115, 1, 9, 1, 1, 109, 1, 8, 1, 1, 3, 1, 7, 1, 1, 1, 1, 1,
+        6, 1, 1, 110, 1, 1, 107, 1, 1, 112, 1, 0, 1, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 1, 1, 114,
+        1, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 1, 5, 1, 1, 1, 14, 80, 79, 73, 95, 71, 114,
+        97, 122, 101, 95, 76, 79, 79, 80, 0, 0, 112, 65, 0, 0, 52, 66, 0, 1, 1, 1, 112, 1, 1, 114,
+        1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 1, 120, 0, 0, 128, 63, 0, 0, 0, 64, 0,
+        0, 64, 64, 1, 104, 1, 1, 99, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64, 0, 0, 192, 63, 200,
+        1, 2, 0, 1, 103, 1, 1, 116, 1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 1, 1, 117,
+        1, 134, 128, 128, 128, 8, 1, 0, 1, 0, 1, 1, 135, 128, 128, 128, 8, 1, 0, 1, 0, 1, 1, 1,
+        113, 1, 0, 1, 0, 1, 2, 0, 1, 103, 128, 1, 1, 0, 0, 160, 66, 1, 135, 131, 134, 140, 152,
+        176, 224, 192, 129, 1, 129, 1, 1, 0, 0, 200, 66, 1, 1, 104, 129, 129, 129, 129, 129, 129,
+        129, 129, 129, 129, 129, 129, 129, 129, 129, 129, 0, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64,
+        1, 135, 131, 134, 140, 152, 176, 224, 192, 129, 1, 11, 1, 110, 0, 0, 128, 63, 0, 0, 0, 64,
+        0, 0, 64, 64, 0, 0, 192, 63, 1, 1, 114, 0, 0, 150, 67, 0, 0, 180, 66, 0, 0, 240, 66, 1, 0,
+        0, 128, 63, 0, 0, 0, 64, 0, 0, 0, 64, 0, 0, 64, 64, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
 
     /// One record of every kind. Every integer is 128 or more and every optional field is set,
@@ -148,14 +156,26 @@ mod tests {
                 category_id: 0x8000_0003,
                 level: 150,
                 position,
+                yaw_rad: 1.5,
                 is_encounter: true,
                 territory_ids: territory_ids.clone(),
+                respawn: Some(SpawnerRespawn {
+                    kind: SpawnerKind::Point,
+                    range_s: [15.0, 360.0],
+                    zone_use: ZoneUse::Limited,
+                    zones: vec![0x8000_0008],
+                }),
+                luck: Some(SpawnLuck {
+                    percent: 1.0,
+                    again_s: 3_600.0,
+                }),
             }],
             gatherables: vec![GatherablePoint {
                 gatherable_id: 0x8000_0004,
                 position,
                 is_encounter: false,
                 territory_ids: territory_ids.clone(),
+                radius_m: Some(1.5),
             }],
             lore: vec![LorePoint {
                 lore_id: 0x8000_0005,
@@ -292,6 +312,32 @@ mod tests {
                     },
                 },
             ],
+            child_slices: vec![ChildSlice {
+                slice: "h".to_owned(),
+                asset: [0x81; GUID_LEN],
+                position,
+            }],
+            respawn_points: vec![RespawnPoint {
+                entity: SPAWNED_ID,
+                kind: 11,
+                name: "n".to_owned(),
+                position,
+                cooldown_s: 1.5,
+            }],
+            refresh_zones: vec![RefreshZone {
+                config: "r".to_owned(),
+                times: RefreshTimes {
+                    respawn_s: 300.0,
+                    limited_s: 90.0,
+                    empty_s: 120.0,
+                },
+                spawners: ZoneShape {
+                    corners: vec![[1.0, 2.0]],
+                    heights: [2.0, 3.0],
+                    ignores_height: true,
+                },
+                players: ZoneShape::default(),
+            }],
         }
     }
 

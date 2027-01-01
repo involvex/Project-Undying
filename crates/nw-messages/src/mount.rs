@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Mounts: the player's mount state (`MB::MountComponentReplicatedState`, type 5620, player
 //! component 39) and the facet calls of the mount component (mounts study, run 15:
-//! `local-data/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with mounts, 1,071,158
-//! captured 5620 bodies, all of which this reader takes).
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with
+//! mounts, 1,071,158 captured 5620 bodies, all of which this reader takes).
 //!
 //! The state has three slots (client constructor `FUN_1438d8100`, children in registration
 //! order):
@@ -302,33 +302,41 @@ impl SummonCancelReason {
     }
 }
 
-/// `mountRemoteFlags`: what other players see of a rider (bits in the order of the client's
-/// remote listeners `OnIsDashingChanged`, `OnDashVfxChanged`, `OnRemoteStaminaFullChanged`,
-/// `OnRemoteStaminaEmptyChanged`, `FUN_144dd1050`; retail values 0x04 for 8,211 bodies, 0x05 at
-/// a dash start at full stamina, then 0x07 and 0x03 once the mount ran, 0x09 at empty).
+/// `mountRemoteFlags`: what other players see of a rider. The client's state reader
+/// (`FUN_1438edeb0`, Observed in both sweeps) gives bit 0 to `FUN_143903b90`, the setter of the
+/// ride (`+0x360`) that `m_isMounted` goes to too (through `FUN_143903ca0`): it shows the mount
+/// under the rider or takes it away. Bit 1 goes to the dash (slot `0xa8` of the mount interface),
+/// bits 2 and 3 to the stamina full and empty listeners. Retail values: 0x04 for 8,211 bodies (on
+/// foot), 0x05 after a mount-up at full stamina, then 0x07 and 0x03 once the mount ran, 0x09 at
+/// empty: every rider's value holds bit 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RemoteFlags(pub u8);
 
 impl RemoteFlags {
-    /// It dashes.
-    pub const DASHING: u8 = 0x01;
-    /// The dash effect shows: it dashes on the move.
-    pub const DASH_VFX: u8 = 0x02;
+    /// It rides: the other players' clients show its mount.
+    pub const RIDING: u8 = 0x01;
+    /// Its mount dashes.
+    pub const DASHING: u8 = 0x02;
     /// Its stamina is full.
     pub const STAMINA_FULL: u8 = 0x04;
     /// Its stamina is empty.
     pub const STAMINA_EMPTY: u8 = 0x08;
 
-    /// The flags of a rider that `dashing`, shows the dash effect when `vfx`, with stamina
+    /// The flags of a player that is `riding` or on foot, whose mount is `dashing`, with stamina
     /// `stamina` of `max`.
-    pub fn of(dashing: bool, vfx: bool, stamina: f32, max: f32) -> Self {
+    pub fn of(riding: bool, dashing: bool, stamina: f32, max: f32) -> Self {
         let bit = |on: bool, bit: u8| if on { bit } else { 0 };
         Self(
-            bit(dashing, Self::DASHING)
-                | bit(vfx, Self::DASH_VFX)
+            bit(riding, Self::RIDING)
+                | bit(dashing, Self::DASHING)
                 | bit(stamina >= max, Self::STAMINA_FULL)
                 | bit(stamina <= 0.0, Self::STAMINA_EMPTY),
         )
+    }
+
+    /// Whether the flags show a rider.
+    pub const fn riding(self) -> bool {
+        self.0 & Self::RIDING != 0
     }
 }
 
@@ -1328,12 +1336,21 @@ mod tests {
     }
 
     #[test]
-    fn remote_flags_follow_the_dash_and_the_stamina() {
+    fn remote_flags_follow_the_ride_the_dash_and_the_stamina() {
+        // Retail: 0x04 on foot, 0x05 after a mount-up at full stamina, 0x03 on the dash, 0x09 at
+        // empty.
         assert_eq!(RemoteFlags::of(false, false, 100.0, 100.0).0, 0x04);
         assert_eq!(RemoteFlags::of(true, false, 100.0, 100.0).0, 0x05);
         assert_eq!(RemoteFlags::of(true, true, 50.0, 100.0).0, 0x03);
         assert_eq!(RemoteFlags::of(true, false, 0.0, 100.0).0, 0x09);
         assert_eq!(RemoteFlags::of(false, false, 0.0, 100.0).0, 0x08);
+        assert!(!RemoteFlags(0x04).riding());
+        for rider in [0x05, 0x07, 0x03, 0x09] {
+            assert!(
+                RemoteFlags(rider).riding(),
+                "retail rider flags {rider:#04x}"
+            );
+        }
     }
 
     #[test]

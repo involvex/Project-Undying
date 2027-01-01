@@ -4,8 +4,7 @@
 //! uses the type-index prefix code of the envelope (not LEB128).
 
 use nw_reflect::{
-    TypeId, TypeIndexError, decode_type_index_prefix, encode_type_id_into,
-    encode_type_index_prefix_into,
+    TypeId, TypeIndexError, decode_type_index_prefix, write_type_id, write_type_index_prefix,
 };
 use thiserror::Error;
 
@@ -375,21 +374,17 @@ impl Writer {
     ///
     /// Returns [`MessageError::Prefix`] when `value` does not fit the prefix code.
     pub fn prefixed(&mut self, value: u64) -> Result<&mut Self, MessageError> {
-        // Undying (T389): written straight into the body (a list for each prefix was the
-        // largest single source of the bundle step's allocations, profile of 150 players
-        // 2026-12-03).
-        encode_type_index_prefix_into(value, &mut self.body)?;
+        write_type_index_prefix(value, &mut self.body)?;
         Ok(self)
     }
 
-    /// Undying (T389): adds a type id ([`nw_reflect::encode_type_id`]), written straight into
-    /// the body.
+    /// Adds a type id.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::Prefix`] when the id does not fit the prefix code.
+    /// Returns [`MessageError::Prefix`] when the type id cannot be encoded.
     pub fn type_id(&mut self, type_id: &TypeId) -> Result<&mut Self, MessageError> {
-        encode_type_id_into(type_id, &mut self.body)?;
+        write_type_id(type_id, &mut self.body)?;
         Ok(self)
     }
 

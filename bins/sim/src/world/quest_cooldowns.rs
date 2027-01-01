@@ -1,8 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The cooldowns of the finished repeatable objectives whose `ScheduleId` is a reset point
-//! ([`nw_content::schedules::ResetPoint`]). Such an objective's cooldown starts at its
+//! ([`nw_content::schedules::ResetPoint`]: 104 `Daily`, 2 `Weekly` and 129 `Hourly` repeatable
+//! objectives in content bundle 25810808). Such an objective's cooldown starts at its
 //! completion and ends at the next reset of its schedule: until then the player may not take it
 //! again, and at the end its `AchievementId` clears.
+//!
+//! **Observed**: the client registers `enable-repeatable-quest-cooldowns` on (finding
+//! `2026-10-02-quest-journal-limits.md`), and 37 `Daily` and 2 `Weekly` rows have an
+//! `ObjectiveOnCooldownResponse`, the NPC's line while the cooldown runs
+//! (`@0699_0101_Barkimedes_cooldown`). The `AchievementId` bit of the 39 such objectives with
+//! one, in the first state and the changes of each retail ledger
+//! (`local-data/scratch-work/quest-recheck/groupC/daily_done_bits.py`): set at the completion
+//! (39 sets, none cleared in a ledger), clear in the first state after the reset
+//! (`0699_0101_Barkimedes_v2`, `0699_0102_Barkimedes2_v2` and `1599_1513_Nekumanesh_v2`, set on
+//! 2026-06-13 up to 18:07 UTC in `HiveNormaleExpedition` to `HiveNormaleTheDepths`, all clear at
+//! 2026-06-14 06:28 in `HiveChangeSkins`, an EU Central server), and a `Weekly` one kept over
+//! the daily resets (`Quest_02802` from Wednesday 10-14 to Sunday 10-18). Bug before: the
+//! achievement stayed set, so the client never offered such a quest again, and the sim let the
+//! player take it again at once. **Inferred**: the end clears it while the player is in the
+//! world too (the client message that asks for it, 6100, is in no capture).
 
 use bevy_ecs::entity::Entity;
 
@@ -70,7 +86,7 @@ impl SimWorld {
                 if let Some(achievement) = content
                     .quests
                     .quest(&objective)
-                    .and_then(|def| def.achievement.clone())
+                    .and_then(|def| def.achievement)
                 {
                     player
                         .flow

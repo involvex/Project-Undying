@@ -19,6 +19,7 @@ use nw_messages::social::{SocialFacet, SocialPush};
 use nw_reflect::{LoginToken, REGISTRATION_STATUS_AUTHORIZED};
 use reqwest::Client;
 
+use crate::bot_error::BotError;
 use crate::pair::{Check, PairError, session_with};
 use crate::rep::{Received, RepClient, RepError};
 use crate::udp::RepOutcome;
@@ -191,7 +192,7 @@ impl Voicer {
         client: &mut RepClient,
         outcome: &RepOutcome,
         since_registration: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let new = &outcome.messages[self.read..];
         for received in new {
             // A message that does not decode fails nothing here: the checks read the answers.
@@ -206,9 +207,9 @@ impl Voicer {
             return Ok(());
         };
         let header = SocialFacet::VoiceChat.header(own);
-        let mut send = |call: VoiceCall| -> Result<(), RepError> {
+        let mut send = |call: VoiceCall| -> Result<(), BotError> {
             let body = call.encode(header)?;
-            client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)
+            Ok(client.send_message(MESSAGE_CHANNEL, true, call.type_index(), body)?)
         };
         if let Some((name, _)) = channel.filter(|_| !self.joined) {
             send(VoiceCall::JoinToken {

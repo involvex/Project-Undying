@@ -6,8 +6,10 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::conflicts::treasury_change;
 use crate::error::{DbError, is_unique_violation};
 use crate::player_raids::{PlayerRaidRecord, load_player_raids};
+use crate::progression::from_column;
 use crate::territory::move_upkeep_due;
 
 /// Bytes of a stored crest.
@@ -369,10 +371,6 @@ pub(crate) fn fixed<const N: usize>(
     bytes.try_into().map_err(|_| DbError::OutOfRange { field })
 }
 
-pub(crate) fn narrow<T: TryFrom<i64>>(value: i64, field: &'static str) -> Result<T, DbError> {
-    T::try_from(value).map_err(|_| DbError::OutOfRange { field })
-}
-
 fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
     let (
         id,
@@ -393,7 +391,7 @@ fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
         SocialSettings {
             profanity_filter: filter,
             language: language
-                .map(|value| narrow(value, LANGUAGE_FIELD))
+                .map(|value| from_column(value, LANGUAGE_FIELD))
                 .transpose()?,
             streamer_mode: fixed(streamer, STREAMER_MODE_FIELD)?,
             crossplay: crossplay
@@ -401,9 +399,9 @@ fn settings_of(row: SettingsRow) -> Result<(Uuid, SocialSettings), DbError> {
                 .transpose()?,
             voice_active: voice,
             icon: icon.map(|bytes| fixed(bytes, ICON_FIELD)).transpose()?,
-            level: narrow(level, LEVEL_FIELD)?,
-            faction: narrow(i64::from(faction), FACTION_FIELD)?,
-            pronoun: narrow(i64::from(pronoun), PRONOUN_FIELD)?,
+            level: from_column(level, LEVEL_FIELD)?,
+            faction: from_column(i64::from(faction), FACTION_FIELD)?,
+            pronoun: from_column(i64::from(pronoun), PRONOUN_FIELD)?,
             last_online_ms: ms_of(online),
             company_left_at_ms: ms_of(left),
         },
@@ -416,18 +414,18 @@ fn company_of(row: CompanyRow) -> Result<Company, DbError> {
     Ok(Company {
         id,
         name,
-        faction: narrow(i64::from(faction), FACTION_FIELD)?,
+        faction: from_column(i64::from(faction), FACTION_FIELD)?,
         crest: fixed(crest, CREST_FIELD)?,
         motd,
         motd_author: author,
         motd_at_ms: ms_of(motd_at),
         siege_hour: siege,
-        treasury: narrow(treasury, TREASURY_FIELD)?,
+        treasury: from_column(treasury, TREASURY_FIELD)?,
         withdrawal_limit: limit
-            .map(|limit| narrow(limit, TREASURY_FIELD))
+            .map(|limit| from_column(limit, TREASURY_FIELD))
             .transpose()?,
-        renames: narrow(i64::from(renames), COUNT_FIELD)?,
-        crest_changes: narrow(i64::from(crests), COUNT_FIELD)?,
+        renames: from_column(i64::from(renames), COUNT_FIELD)?,
+        crest_changes: from_column(i64::from(crests), COUNT_FIELD)?,
     })
 }
 
@@ -512,7 +510,7 @@ pub async fn load_social(world: &PgPool) -> Result<SocialRecords, DbError> {
         Ok(CompanyMember {
             character,
             company,
-            rank: narrow(i64::from(rank), RANK_FIELD)?,
+            rank: from_column(i64::from(rank), RANK_FIELD)?,
         })
     })
     .collect::<Result<_, DbError>>()?;
@@ -574,7 +572,7 @@ pub async fn load_social(world: &PgPool) -> Result<SocialRecords, DbError> {
             id,
             character,
             company,
-            amount: narrow(amount, AMOUNT_FIELD)?,
+            amount: from_column(amount, AMOUNT_FIELD)?,
         })
     })
     .collect::<Result<_, DbError>>()?;
@@ -625,10 +623,10 @@ pub async fn company_listings(
                     id,
                     name,
                     governor,
-                    faction: narrow(i64::from(faction), FACTION_FIELD)?,
+                    faction: from_column(i64::from(faction), FACTION_FIELD)?,
                     crest: fixed(crest, CREST_FIELD)?,
-                    members: narrow(members, COUNT_FIELD)?,
-                    claims: narrow(claims, COUNT_FIELD)?,
+                    members: from_column(members, COUNT_FIELD)?,
+                    claims: from_column(claims, COUNT_FIELD)?,
                     siege_hour,
                 })
             },
@@ -965,30 +963,11 @@ pub async fn change_treasury(
     {
         return Ok(None);
     }
-    let balance: Option<i64> = sqlx::query_scalar(
-        "UPDATE company SET treasury = treasury + $2 \
-         WHERE company_id = $1 AND treasury + $2 >= 0 RETURNING treasury",
-    )
-    .bind(company)
-    .bind(change)
-    .fetch_optional(&mut *transaction)
-    .await?;
-    let Some(balance) = balance else {
-        return Ok(None);
-    };
-    sqlx::query(
-        "INSERT INTO company_treasury_log (company_id, character_id, change, balance, reason) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(company)
-    .bind(character)
-    .bind(change)
-    .bind(balance)
-    .bind(reason.name())
-    .execute(&mut *transaction)
-    .await?;
-    transaction.commit().await?;
-    narrow(balance, TREASURY_FIELD).map(Some)
+    let balance = treasury_change(&mut transaction, company, character, change, reason).await?;
+    if balance.is_some() {
+        transaction.commit().await?;
+    }
+    Ok(balance)
 }
 
 /// Stores coin owed to a character (world migration 0031). A second store of the same id changes
@@ -1423,5 +1402,95 @@ mod infra_tests {
             );
         })
         .await;
+    }
+
+    /// The last world migration before 0095 (`dynamic_group_ids`).
+    const BEFORE_DYNAMIC_GROUP_IDS: i64 = 94;
+    /// Bit 0 of the first byte of an id: set on a level (offline) object (`FUN_146167060`).
+    const OFFLINE_BIT: u8 = 1;
+    /// A made-up raid id and voice channel of the stored players' raid.
+    const RAID: i64 = 0x1_0004;
+    const CHANNEL: &str = "made-up-raid-channel";
+
+    /// A made-up id with bit 0 of its first byte set, as half of the old random ids were.
+    fn level_form_id(number: u128) -> Uuid {
+        let mut id = *Uuid::from_u128(number).as_bytes();
+        id[0] |= OFFLINE_BIT;
+        Uuid::from_bytes(id)
+    }
+
+    /// `id` with bit 0 of its first byte cleared.
+    fn dynamic_form_id(id: Uuid) -> Uuid {
+        let mut id = *id.as_bytes();
+        id[0] &= !OFFLINE_BIT;
+        Uuid::from_bytes(id)
+    }
+
+    /// Migration 0095 clears bit 0 of the first byte of every stored group id and raid group id,
+    /// keeps the members with their group and the raid groups in order. Observed: the 377
+    /// distinct group entity ids of the retail group cards all have the bit clear, and
+    /// `FUN_146167060` takes an id with it set as a level (offline) object.
+    #[tokio::test]
+    async fn the_migration_gives_stored_group_ids_the_dynamic_form() {
+        let (records, group, raid_groups) = with_test_schema(async |pool| {
+            WORLD_MIGRATOR
+                .run_to(BEFORE_DYNAMIC_GROUP_IDS, pool)
+                .await
+                .expect("old schema");
+            let ann = character(pool, "Ann").await;
+            let group = level_form_id(0x51);
+            sqlx::query(
+                "INSERT INTO social_group (group_id, leader_id, voice_channel) VALUES ($1, $2, '')",
+            )
+            .bind(group)
+            .bind(ann)
+            .execute(pool)
+            .await
+            .expect("old group");
+            sqlx::query("INSERT INTO social_group_member (character_id, group_id) VALUES ($1, $2)")
+                .bind(ann)
+                .bind(group)
+                .execute(pool)
+                .await
+                .expect("old member");
+            let raid_groups = vec![
+                level_form_id(0x61),
+                Uuid::from_u128(0x62),
+                level_form_id(0x63),
+                Uuid::from_u128(0x64),
+            ];
+            sqlx::query(
+                "INSERT INTO player_raid (raid_entity, raid_id, group_ids, voice_channel) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(Uuid::from_u128(0x70))
+            .bind(RAID)
+            .bind(&raid_groups)
+            .bind(CHANNEL)
+            .execute(pool)
+            .await
+            .expect("old raid");
+            WORLD_MIGRATOR.run(pool).await.expect("migrate");
+            let records = load_social(pool).await.expect("load");
+            (records, group, raid_groups)
+        })
+        .await;
+        let groups: Vec<(Uuid, usize)> = records
+            .groups
+            .iter()
+            .map(|group| (group.id, group.members.len()))
+            .collect();
+        assert_eq!(
+            groups,
+            vec![(dynamic_form_id(group), 1)],
+            "the member kept its group"
+        );
+        let stored: Vec<Vec<Uuid>> = records
+            .player_raids
+            .iter()
+            .map(|raid| raid.groups.clone())
+            .collect();
+        let expected: Vec<Uuid> = raid_groups.into_iter().map(dynamic_form_id).collect();
+        assert_eq!(stored, vec![expected], "the raid groups in their order");
     }
 }

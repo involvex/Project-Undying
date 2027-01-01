@@ -41,19 +41,24 @@
 //! the class; `nw_social` raids module doc). The other bits seen (`0x40` of the first byte,
 //! `0x04` and `0x08` of the second) are not sent.
 //!
-//! The other children are kept as their bytes (read over 2.8 M retail bodies of 128 ledgers,
-//! soc2 scan): the positions (member 0 and 1, raid 28 to 32), the waypoint (5), the game-mode
-//! index (2: a flag byte, the index only after a 1; 413 bodies carry a lone 0), the ping (6), the
-//! ping target (7) and the house list (8). Slot 0 children 0, 1 and 27 are in no retail body.
+//! A member's ping (member slot child 6, `groupMemberPingData`, [`GroupMemberPing`]) is its
+//! last 2407 ([`PingData`]) and a count (Observed, see [`GroupMemberPing`]); its ping target
+//! (child 7, `groupMemberPingTargetPosition`, [`GroupMemberPingTarget`]) is its last 3490 and a
+//! count.
 //!
-//! A member's ping (child 6, [`MEMBER_PING_LEN`] bytes): the 14 bytes of its last 2407 and a
-//! count of its 2407 calls (Observed: `raid_group_influence_race` 23 of 24 calls, each in the
-//! pinger's slot 0.25 to 1.1 s later with the call's bytes and the count one higher, the
-//! all-zero calls too; the count carries over into later groups, 1,407 join bodies).
+//! A member's place (member slot children 0 and 1, `groupMemberWorldPositionRelative` and
+//! `groupMemberWorldPositionAbsolute`, [`GroupPlace`]) uses an absolute position followed by
+//! offsets from it (Observed, see [`GroupPlace`]).
+//!
+//! The leader's positions, the leader's ping, waypoints and houses are not sent by this server
+//! and read as [`MessageError::Unsized`].
 
+use crate::alc::POS3_LEN;
 use crate::appearance::PlayerIconData;
+use crate::client_input::{INPUT_Z_MAX, INPUT_Z_MIN, InputPosition};
 use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
 use crate::payload::{BundleMember, MemberState};
+use crate::position::height_from_raw;
 use crate::slots::{read_children_64, read_slot_byte, write_children_64};
 use crate::social::text::{CharacterRef, read_text, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
@@ -101,33 +106,6 @@ pub const CHOOSABLE_ROLES: core::ops::RangeInclusive<u8> = 2..=4;
 pub const NO_GROUP_INDEX: u8 = u8::MAX;
 /// Health or mana in full, in percent.
 pub const FULL_PERCENT: u8 = 100;
-/// A member's ping child: the 2407 bytes and the call count.
-pub const MEMBER_PING_LEN: usize = 15;
-/// Bytes of a relative position (slot 0 child 0, member child 0).
-pub const RELATIVE_POSITION_LEN: usize = 3;
-/// Bytes of an absolute position: `f32` x and y, `u16` height (big-endian).
-pub const ABSOLUTE_POSITION_LEN: usize = 10;
-/// The lowest height of an absolute position (its `u16` 0), metres.
-pub const ABSOLUTE_HEIGHT_MIN: f32 = -100.0;
-/// The highest height of an absolute position (its `u16::MAX`), metres.
-pub const ABSOLUTE_HEIGHT_MAX: f32 = 1000.0;
-/// Metres of a relative position's full step range on each side of its anchor: a byte is
-/// `RELATIVE_CENTRE + round(offset * 127 / RELATIVE_RANGE_M)`.
-pub const RELATIVE_RANGE_M: f32 = 50.0;
-/// The byte of a relative position at its anchor.
-pub const RELATIVE_CENTRE: u8 = 127;
-/// The leader's ping (slot 0 child 27).
-pub const LEADER_PING_LEN: usize = 16;
-/// A raid position (slot 0 children 28 to 32).
-pub const RAID_POSITION_LEN: usize = 6;
-/// A member's waypoint.
-pub const WAYPOINT_LEN: usize = 8;
-/// A member's ping target.
-pub const PING_TARGET_LEN: usize = 9;
-/// One house of the house list (full form).
-const HOUSE_LEN: usize = 56;
-/// House list entries per delta group.
-const HOUSE_GROUP: u64 = 8;
 
 /// Slots: slot 0 and one per member.
 const SLOTS: u8 = 6;
@@ -159,20 +137,13 @@ const ICON_INDEX: usize = 2;
 /// Index of the colour among the indexes.
 const COLOR_INDEX: usize = 3;
 const JOIN_QUEUE_THROTTLE: u8 = 48;
-const LEADER_RELATIVE: u8 = 0;
-const LEADER_ABSOLUTE: u8 = 1;
-const LEADER_PING: u8 = 27;
-const FIRST_RAID_POSITION: u8 = 28;
 /// Member slot children.
+const MEMBER_PLACE_RELATIVE: u8 = 0;
+const MEMBER_PLACE_ABSOLUTE: u8 = 1;
 const MEMBER_FACTION: u8 = 3;
 const MEMBER_LEVEL: u8 = 4;
-const MEMBER_RELATIVE: u8 = 0;
-const MEMBER_ABSOLUTE: u8 = 1;
-const MEMBER_GAME_MODE: u8 = 2;
-const MEMBER_WAYPOINT: u8 = 5;
 const MEMBER_PING: u8 = 6;
 const MEMBER_PING_TARGET: u8 = 7;
-const MEMBER_HOUSES: u8 = 8;
 const FIELD: &str = "GroupDataComponentReplicatedState";
 
 /// A member card (`groupMemberBaseData`, `FUN_145ce7c40`).
@@ -203,165 +174,245 @@ pub struct GroupMemberBlock {
     pub card: Option<GroupMemberCard>,
 }
 
-/// One member slot (slots 1 to 5).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A ping as the client sends it (the 14 bytes after the header of a 2407) and as the group
+/// data holds it: the client's debug print `FUN_1433dd860` (Observed) prints `PingType` (byte at
+/// `+0x10`), `WorldPos` (`+0x20`) and `Shout?` (bool at `+0x30`) in this order. Retail 2407
+/// bodies with data (Observed): `opr_match_4` 874.784 s type 6, `genesis_and_lazarus`
+/// 721.288 s type 2, `nightaven` 5705.742 s type 1, each a big-endian `f32` world position and
+/// shout 0. Every other retail 2407 is all zero (Observed: 573 of 580 in the owned captures).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PingData {
+    /// `PingType`.
+    pub kind: u8,
+    /// The `f32` bits of `WorldPos` (east, north, up), so the state compares by its bytes.
+    pub position_bits: [u32; 3],
+    /// `Shout?`.
+    pub shout: bool,
+}
+
+impl PingData {
+    /// The world position in metres (east, north, up).
+    #[must_use]
+    pub fn position(&self) -> [f32; 3] {
+        self.position_bits.map(f32::from_bits)
+    }
+
+    /// Reads a ping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the bytes end early or the shout byte is not a boolean.
+    pub fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        let kind = reader.u8()?;
+        let mut position_bits = [0; 3];
+        for bits in &mut position_bits {
+            *bits = reader.f32()?.to_bits();
+        }
+        Ok(Self {
+            kind,
+            position_bits,
+            shout: reader.boolean()?,
+        })
+    }
+
+    /// Writes the ping.
+    pub fn write(&self, writer: &mut Writer) {
+        writer.u8(self.kind);
+        for bits in self.position_bits {
+            writer.f32(f32::from_bits(bits));
+        }
+        writer.boolean(self.shout);
+    }
+}
+
+/// `groupMemberPingData` (member slot child 6, 15 bytes): the member's last ping, then its
+/// `Count` byte (`FUN_1433dd860` prints it after `Shout?`, byte at `+0x40`, Observed).
+///
+/// Retail (Observed, every 3451 body of `raid_group_influence_race`, `genesis_and_lazarus`
+/// and `dungeon_great_cleave-springs`): a member's count rises by one with each of its 2407
+/// calls, an all-zero call included, and the data is the call's (`raid_group_influence_race`
+/// slot 2: counts 2, 3 and 4 at 160.279 s, 311.239 s and 465.447 s after the calls of
+/// 159.315 s, 310.636 s and 464.875 s; the call of 1776.235 s with data gives count 13 at
+/// 1776.919 s, the next all-zero call count 14 at 1839.921 s). The last ping stays with no
+/// clear (`genesis_and_lazarus` slot 1: type 5 at count 21 from 155.092 s to 370.251 s).
+/// A member that never pinged shows zeros and count 0 (`raid_group_influence_race` 160.279 s).
+/// The count of `dungeon_great_cleave-springs` slot 3 fell from 4 (487.124 s) to 1
+/// (696.844 s): why is Unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPing {
+    /// The ping.
+    pub data: PingData,
+    /// `Count`: the member's pings so far, wrapping at 256 (Inferred: a byte).
+    pub count: u8,
+}
+
+impl GroupMemberPing {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            data: PingData::read(reader)?,
+            count: reader.u8()?,
+        })
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        self.data.write(writer);
+        writer.u8(self.count);
+    }
+
+    /// The ping after `data`: this data, the count one more.
+    #[must_use]
+    pub fn next(self, data: PingData) -> Self {
+        Self {
+            data,
+            count: self.count.wrapping_add(1),
+        }
+    }
+}
+
+/// `groupMemberPingTargetPosition` (member slot child 7, 9 bytes): the member's last ping
+/// target, then a count. Observed: the client's reader `FUN_145ce8ce0` (slot 6 of the child's
+/// vtable `0x1481cf4c0`, via `FUN_1433f6260`) reads a big-endian `u64`, then one byte, the same
+/// form as [`GroupMemberPing`] (data, then a count byte). No retail 3451 body read for
+/// [`GroupMemberPing`] sets the child. Inferred: the `u64` is the 3490's and the count rises by
+/// one with each 3490, as the ping's with each 2407; a member that never sent a 3490 sends no
+/// child.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPingTarget {
+    /// The target of the member's last 3490.
+    pub target: u64,
+    /// The member's ping targets so far, wrapping at 256.
+    pub count: u8,
+}
+
+impl GroupMemberPingTarget {
+    fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
+        Ok(Self {
+            target: reader.u64()?,
+            count: reader.u8()?,
+        })
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.u64(self.target).u8(self.count);
+    }
+
+    /// The ping target after `target`: this target, the count one more.
+    #[must_use]
+    pub fn next(self, target: u64) -> Self {
+        Self {
+            target,
+            count: self.count.wrapping_add(1),
+        }
+    }
+}
+
+/// What a member's slot shows of its pings: its ping and, once it sent a 3490, its ping target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMemberPings {
+    /// `groupMemberPingData`.
+    pub ping: GroupMemberPing,
+    /// `groupMemberPingTargetPosition`.
+    pub target: Option<GroupMemberPingTarget>,
+}
+
+/// A member's place on the group entity (`groupMemberWorldPositionRelative` and
+/// `groupMemberWorldPositionAbsolute`). The absolute part is the field kind of the own player's
+/// `worldPosAbs` (Observed: vtable `PTR_FUN_148100618` in both constructors, `FUN_1433d9c40` and
+/// `FUN_142a36d50`), the relative part 3 bytes (client layout table, class 3451).
+///
+/// Retail (Observed, `raid_group_influence_race`, 17,070 group data bodies): every member slot
+/// of the player's own group, its own slot too, gets places; a member's place changes about
+/// every 0.83 s; a body with the absolute part has the relative part `7f7f7f` (no offset, 575 of
+/// 575). Otherwise only the relative part changes. [`Self::moved_to`] keeps that rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GroupPlace {
+    /// `groupMemberWorldPositionRelative`: the offset from the absolute part.
+    pub relative: Option<[u8; POS3_LEN]>,
+    /// `groupMemberWorldPositionAbsolute`: x, y and the raw height, as `pos10`.
+    pub absolute: Option<InputPosition>,
+}
+
+/// Group member positions use 7f on each unchanged axis. Keep the group's
+/// inferred 4/255 m steps and height rounding independent of the ALC codec.
+fn group_offset(anchor: InputPosition, at: InputPosition) -> Option<[u8; POS3_LEN]> {
+    const ZERO: u8 = 0x7f;
+    const STEP_M: f32 = 4.0 / 255.0;
+    let step = |from: f32, to: f32| {
+        let steps = ((to - from) / STEP_M).round();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked to 127 steps either way"
+        )]
+        (steps.abs() <= f32::from(ZERO)).then(|| (f32::from(ZERO) + steps) as u8)
+    };
+    let height = |pos: InputPosition| height_from_raw(pos.z_raw, INPUT_Z_MIN, INPUT_Z_MAX);
+    Some([
+        step(anchor.x, at.x)?,
+        step(anchor.y, at.y)?,
+        step(height(anchor), height(at))?,
+    ])
+}
+
+impl GroupPlace {
+    /// The place at `at` after this one: the same absolute part with the offset to `at` while
+    /// `at` is in reach of it, else `at` as the new absolute part with no offset.
+    #[must_use]
+    pub fn moved_to(self, at: InputPosition) -> Self {
+        let kept = self.absolute.and_then(|anchor| {
+            Some(Self {
+                relative: Some(group_offset(anchor, at)?),
+                absolute: Some(anchor),
+            })
+        });
+        kept.unwrap_or(Self {
+            relative: group_offset(at, at),
+            absolute: Some(at),
+        })
+    }
+
+    /// The change from `sent` to this place: both parts after a new absolute part (retail sends
+    /// them together, see the type doc), else the relative part when it changed.
+    fn change_from(self, sent: Self) -> Self {
+        if self.absolute == sent.absolute {
+            Self {
+                relative: changed(&self.relative, &sent.relative),
+                absolute: None,
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The member slot children it sets.
+    fn children(self) -> u64 {
+        u64::from(self.relative.is_some()) << MEMBER_PLACE_RELATIVE
+            | u64::from(self.absolute.is_some()) << MEMBER_PLACE_ABSOLUTE
+    }
+}
+
+/// `now` when it differs from `sent`, else `None`: one child of a change.
+fn changed<T: Clone + PartialEq>(now: &Option<T>, sent: &Option<T>) -> Option<T> {
+    now.as_ref().filter(|_| now != sent).cloned()
+}
+
+/// One member slot (slots 1 to 5): the children this server sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GroupMemberPlace {
-    /// `groupMemberWorldPositionRelative`, as on the wire.
-    pub position_relative: Option<[u8; RELATIVE_POSITION_LEN]>,
-    /// `groupMemberWorldPositionAbsolute`, as on the wire.
-    pub position_absolute: Option<[u8; ABSOLUTE_POSITION_LEN]>,
-    /// `groupMemberGameModeIndex`: `Some(None)` for the lone 0 flag.
-    pub game_mode_index: Option<Option<u8>>,
+    /// `groupMemberWorldPositionRelative` and `groupMemberWorldPositionAbsolute`.
+    pub place: GroupPlace,
     /// `groupMemberFaction`.
     pub faction: Option<u8>,
     /// `groupMemberLevel`.
     pub level: Option<u8>,
-    /// `groupMemberWaypointPosition`, as on the wire.
-    pub waypoint: Option<[u8; WAYPOINT_LEN]>,
-    /// `groupMemberPingData` (module text).
-    pub ping: Option<[u8; MEMBER_PING_LEN]>,
-    /// `groupMemberPingTargetPosition`, as on the wire.
-    pub ping_target: Option<[u8; PING_TARGET_LEN]>,
-    /// `groupMemberHouseIds`, the list's bytes.
-    pub houses: Option<Vec<u8>>,
-}
-
-impl GroupMemberPlace {
-    fn children(&self) -> u64 {
-        [
-            (self.position_relative.is_some(), MEMBER_RELATIVE),
-            (self.position_absolute.is_some(), MEMBER_ABSOLUTE),
-            (self.game_mode_index.is_some(), MEMBER_GAME_MODE),
-            (self.faction.is_some(), MEMBER_FACTION),
-            (self.level.is_some(), MEMBER_LEVEL),
-            (self.waypoint.is_some(), MEMBER_WAYPOINT),
-            (self.ping.is_some(), MEMBER_PING),
-            (self.ping_target.is_some(), MEMBER_PING_TARGET),
-            (self.houses.is_some(), MEMBER_HOUSES),
-        ]
-        .into_iter()
-        .filter(|(present, _)| *present)
-        .fold(0, |children, (_, child)| children | 1 << child)
-    }
-
-    fn read_child(&mut self, reader: &mut Reader<'_>, child: u8) -> Result<(), MessageError> {
-        match child {
-            MEMBER_RELATIVE => self.position_relative = Some(reader.array()?),
-            MEMBER_ABSOLUTE => self.position_absolute = Some(reader.array()?),
-            MEMBER_GAME_MODE => {
-                let flag = reader.boolean()?;
-                self.game_mode_index = Some(if flag { Some(reader.u8()?) } else { None });
-            }
-            MEMBER_FACTION => self.faction = Some(reader.u8()?),
-            MEMBER_LEVEL => self.level = Some(reader.u8()?),
-            MEMBER_WAYPOINT => self.waypoint = Some(reader.array()?),
-            MEMBER_PING => self.ping = Some(reader.array()?),
-            MEMBER_PING_TARGET => self.ping_target = Some(reader.array()?),
-            MEMBER_HOUSES => {
-                let start = reader.rest();
-                skip_houses(reader)?;
-                self.houses = Some(start[..start.len() - reader.remaining()].to_vec());
-            }
-            _ => {
-                return Err(MessageError::Unsized {
-                    field: FIELD,
-                    byte: child,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn write_child(&self, writer: &mut Writer, child: u8) {
-        match child {
-            MEMBER_RELATIVE => self.position_relative.map(|bytes| writer.bytes(&bytes)),
-            MEMBER_ABSOLUTE => self.position_absolute.map(|bytes| writer.bytes(&bytes)),
-            MEMBER_GAME_MODE => self.game_mode_index.map(|index| match index {
-                Some(index) => writer.boolean(true).u8(index),
-                None => writer.boolean(false),
-            }),
-            MEMBER_FACTION => self.faction.map(|value| writer.u8(value)),
-            MEMBER_LEVEL => self.level.map(|value| writer.u8(value)),
-            MEMBER_WAYPOINT => self.waypoint.map(|bytes| writer.bytes(&bytes)),
-            MEMBER_PING => self.ping.map(|bytes| writer.bytes(&bytes)),
-            MEMBER_PING_TARGET => self.ping_target.map(|bytes| writer.bytes(&bytes)),
-            _ => self.houses.as_ref().map(|bytes| writer.bytes(bytes)),
-        };
-    }
-}
-
-/// Passes a house list: a count, 0 for the full form (a version, a count and the houses), else
-/// that many delta entries in groups of 8 (a mask byte, then per entry its wide key, its version
-/// and, when its mask bit is set, the house); the member layout of `member_layouts`.
-fn skip_houses(reader: &mut Reader<'_>) -> Result<(), MessageError> {
-    fn version(reader: &mut Reader<'_>) -> Result<(), MessageError> {
-        if reader.boolean()? {
-            reader.wide_prefixed()?;
-        }
-        Ok(())
-    }
-    let entries = reader.prefixed()?;
-    if entries == 0 {
-        version(reader)?;
-        let houses = usize::try_from(reader.prefixed()?).map_err(|_| MessageError::Unsized {
-            field: FIELD,
-            byte: MEMBER_HOUSES,
-        })?;
-        reader.bytes(houses.saturating_mul(HOUSE_LEN))?;
-        return Ok(());
-    }
-    let mut left = entries;
-    while left > 0 {
-        let group = left.min(HOUSE_GROUP);
-        let mask = reader.u8()?;
-        for entry in 0..group {
-            reader.wide_prefixed()?;
-            version(reader)?;
-            if mask & 1 << entry != 0 {
-                reader.bytes(HOUSE_LEN)?;
-            }
-        }
-        left -= group;
-    }
-    Ok(())
-}
-
-/// A member's absolute position child (`groupMemberWorldPositionAbsolute`) of `x` (east), `y`
-/// (north) and height `z` in metres: big-endian `f32` x and y, then the height as a big-endian
-/// `u16` over [`ABSOLUTE_HEIGHT_MIN`]..[`ABSOLUTE_HEIGHT_MAX`], clamped. `None` when a value is
-/// not finite.
-pub fn absolute_position(x: f32, y: f32, z: f32) -> Option<[u8; ABSOLUTE_POSITION_LEN]> {
-    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-        return None;
-    }
-    let height = crate::position::height_to_raw(z, ABSOLUTE_HEIGHT_MIN, ABSOLUTE_HEIGHT_MAX);
-    let mut bytes = [0; ABSOLUTE_POSITION_LEN];
-    bytes[..4].copy_from_slice(&x.to_be_bytes());
-    bytes[4..8].copy_from_slice(&y.to_be_bytes());
-    bytes[8..].copy_from_slice(&height.to_be_bytes());
-    Some(bytes)
-}
-
-/// A member's relative position child (`groupMemberWorldPositionRelative`): the offset of `at`
-/// from `anchor` (its last absolute position), east, north and height, one byte each,
-/// [`RELATIVE_CENTRE`] at the anchor and one step per `RELATIVE_RANGE_M / 127` metres. `None`
-/// when an axis is out of the byte's range or not finite: a new anchor is then due.
-pub fn relative_position(anchor: [f32; 3], at: [f32; 3]) -> Option<[u8; RELATIVE_POSITION_LEN]> {
-    let mut bytes = [0; RELATIVE_POSITION_LEN];
-    for (byte, (from, to)) in bytes.iter_mut().zip(anchor.into_iter().zip(at)) {
-        let step = ((to - from) * f32::from(RELATIVE_CENTRE) / RELATIVE_RANGE_M).round();
-        let value = f32::from(RELATIVE_CENTRE) + step;
-        if !(0.0..=f32::from(u8::MAX)).contains(&value) {
-            return None;
-        }
-        // In 0..=255 by the check above.
-        *byte = value as u8;
-    }
-    Some(bytes)
+    /// `groupMemberPingData`.
+    pub ping: Option<GroupMemberPing>,
+    /// `groupMemberPingTargetPosition`.
+    pub ping_target: Option<GroupMemberPingTarget>,
 }
 
 /// `Javelin::GroupDataComponentReplicatedState`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GroupDataState {
     /// The member blocks of slot 0.
     pub members: [GroupMemberBlock; GROUP_SIZE],
@@ -375,14 +426,6 @@ pub struct GroupDataState {
     pub indexes: [Option<u8>; INDEXES],
     /// `joinQueueThrottleActive`.
     pub join_queue_throttle: Option<bool>,
-    /// `groupLeaderWorldPositionRelative`, as on the wire.
-    pub leader_position_relative: Option<[u8; RELATIVE_POSITION_LEN]>,
-    /// `groupLeaderWorldPositionAbsolute`, as on the wire.
-    pub leader_position_absolute: Option<[u8; ABSOLUTE_POSITION_LEN]>,
-    /// `groupLeaderPingData`, as on the wire.
-    pub leader_ping: Option<[u8; LEADER_PING_LEN]>,
-    /// `raidMemberPosition` 0 to 4, as on the wire.
-    pub raid_positions: [Option<[u8; RAID_POSITION_LEN]>; GROUP_SIZE],
 }
 
 /// What the group entity shows of one member.
@@ -414,12 +457,6 @@ pub struct GroupMemberView {
     pub faction: u8,
     /// The level as the client's player data shows it.
     pub level: u8,
-    /// Its ping child; `None` before its first 2407.
-    pub ping: Option<[u8; MEMBER_PING_LEN]>,
-    /// Its absolute position child ([`absolute_position`]); `None` before its sim told one.
-    pub position: Option<[u8; ABSOLUTE_POSITION_LEN]>,
-    /// Its relative position child ([`relative_position`]); `None` before its sim told one.
-    pub relative: Option<[u8; RELATIVE_POSITION_LEN]>,
 }
 
 impl GroupMemberView {
@@ -477,9 +514,6 @@ impl GroupDataState {
             *place = GroupMemberPlace {
                 faction: Some(member.faction),
                 level: Some(member.level),
-                ping: member.ping,
-                position_absolute: member.position,
-                position_relative: member.relative,
                 ..GroupMemberPlace::default()
             };
         }
@@ -498,38 +532,77 @@ impl GroupDataState {
         self
     }
 
-    /// The change from `sent` (what the client has) to `self`: the member positions that changed
-    /// alone when nothing else did (retail sends a member's position child by itself), else the
-    /// whole state; `None` when nothing changed.
+    /// The state with the members' pings `pings`, in the order of [`Self::whole`]'s members:
+    /// one per member slot that holds a member (its level is set), `None` for a slot without
+    /// its ping children; more are left out. A member slot sends its ping, one that never pinged
+    /// zeros with count 0 (Observed:
+    /// `raid_group_influence_race` 160.279 s sends slots 1 and 3 so), and a ping that did not
+    /// change may be sent again (Observed: `genesis_and_lazarus` slot 1 at 156.494 s and
+    /// 306.733 s).
     #[must_use]
+    pub fn with_pings(mut self, pings: &[Option<GroupMemberPings>]) -> Self {
+        let members = self.places.iter_mut().filter(|place| place.level.is_some());
+        for (place, pings) in members.zip(pings) {
+            place.ping = pings.map(|pings| pings.ping);
+            place.ping_target = pings.and_then(|pings| pings.target);
+        }
+        self
+    }
+
+    /// The state with the members' places: each member slot whose block names a character gets
+    /// `place_of` it.
+    #[must_use]
+    pub fn with_places(mut self, place_of: impl Fn([u8; RAW_ID_LEN]) -> GroupPlace) -> Self {
+        for (block, slot) in self.members.iter().zip(&mut self.places) {
+            if let Some(character) = block.card.as_ref().and_then(|card| card.character.0) {
+                slot.place = place_of(character);
+            }
+        }
+        self
+    }
+
+    /// The change from `sent` (what the client has) to `self`: each child whose value differs,
+    /// a member's places as [`GroupPlace`] sends them; `None` when nothing changed (Observed:
+    /// retail bodies after the first carry the changed children alone, as the health and flag
+    /// changes of the tests).
     pub fn change_from(&self, sent: &Self) -> Option<Self> {
-        if self == sent {
-            return None;
-        }
-        let mut rest = self.clone();
-        for (place, old) in rest.places.iter_mut().zip(&sent.places) {
-            place.position_absolute = old.position_absolute;
-            place.position_relative = old.position_relative;
-        }
-        if rest != *sent {
-            return Some(self.clone());
-        }
         let mut change = Self::default();
-        for ((place, new), old) in change.places.iter_mut().zip(&self.places).zip(&sent.places) {
-            // A cleared child cannot be sent as a change: the whole state goes.
-            if (new.position_absolute.is_none() && old.position_absolute.is_some())
-                || (new.position_relative.is_none() && old.position_relative.is_some())
-            {
-                return Some(self.clone());
-            }
-            if new.position_absolute != old.position_absolute {
-                place.position_absolute = new.position_absolute;
-            }
-            if new.position_relative != old.position_relative {
-                place.position_relative = new.position_relative;
-            }
+        for ((block, now), was) in change
+            .members
+            .iter_mut()
+            .zip(&self.members)
+            .zip(&sent.members)
+        {
+            *block = GroupMemberBlock {
+                role: changed(&now.role, &was.role),
+                matchmaking_role: changed(&now.matchmaking_role, &was.matchmaking_role),
+                health: changed(&now.health, &was.health),
+                mana: changed(&now.mana, &was.mana),
+                flags: changed(&now.flags, &was.flags),
+                card: changed(&now.card, &was.card),
+            };
         }
-        Some(change)
+        for ((slot, now), was) in change.places.iter_mut().zip(&self.places).zip(&sent.places) {
+            *slot = GroupMemberPlace {
+                place: now.place.change_from(was.place),
+                faction: changed(&now.faction, &was.faction),
+                level: changed(&now.level, &was.level),
+                ping: changed(&now.ping, &was.ping),
+                ping_target: changed(&now.ping_target, &was.ping_target),
+            };
+        }
+        change.group_id = changed(&self.group_id, &sent.group_id);
+        change.dungeon_time_ns = changed(&self.dungeon_time_ns, &sent.dungeon_time_ns);
+        for ((index, now), was) in change
+            .indexes
+            .iter_mut()
+            .zip(&self.indexes)
+            .zip(&sent.indexes)
+        {
+            *index = changed(now, was);
+        }
+        change.join_queue_throttle = changed(&self.join_queue_throttle, &sent.join_queue_throttle);
+        (change != Self::default()).then_some(change)
     }
 
     /// Reads the state.
@@ -550,7 +623,25 @@ impl GroupDataState {
                 continue;
             }
             read_children_64(reader, FIELD, MEMBER_SLOT_CHILDREN, |reader, child| {
-                place.read_child(reader, child)
+                match child {
+                    MEMBER_PLACE_RELATIVE => place.place.relative = Some(reader.array()?),
+                    MEMBER_PLACE_ABSOLUTE => {
+                        place.place.absolute = Some(InputPosition::read(reader)?);
+                    }
+                    MEMBER_FACTION => place.faction = Some(reader.u8()?),
+                    MEMBER_LEVEL => place.level = Some(reader.u8()?),
+                    MEMBER_PING => place.ping = Some(GroupMemberPing::read(reader)?),
+                    MEMBER_PING_TARGET => {
+                        place.ping_target = Some(GroupMemberPingTarget::read(reader)?);
+                    }
+                    _ => {
+                        return Err(MessageError::Unsized {
+                            field: FIELD,
+                            byte: child,
+                        });
+                    }
+                }
+                Ok(())
             })?;
         }
         Ok(state)
@@ -593,15 +684,7 @@ impl GroupDataState {
             self.indexes[usize::from(child - FIRST_INDEX)] = Some(reader.u8()?);
             return Ok(());
         }
-        let raid_end = FIRST_RAID_POSITION + GROUP_SIZE as u8;
-        if (FIRST_RAID_POSITION..raid_end).contains(&child) {
-            self.raid_positions[usize::from(child - FIRST_RAID_POSITION)] = Some(reader.array()?);
-            return Ok(());
-        }
         match child {
-            LEADER_RELATIVE => self.leader_position_relative = Some(reader.array()?),
-            LEADER_ABSOLUTE => self.leader_position_absolute = Some(reader.array()?),
-            LEADER_PING => self.leader_ping = Some(reader.array()?),
             GROUP_ID => self.group_id = Some(reader.raw_id()?),
             DUNGEON_TIME => self.dungeon_time_ns = Some(reader.u64()?),
             JOIN_QUEUE_THROTTLE => self.join_queue_throttle = Some(reader.boolean()?),
@@ -633,15 +716,7 @@ impl GroupDataState {
                 children |= 1 << (u64::from(FIRST_MEMBER_CARD) + index as u64);
             }
         }
-        for (index, position) in self.raid_positions.iter().enumerate() {
-            if position.is_some() {
-                children |= 1 << (u64::from(FIRST_RAID_POSITION) + index as u64);
-            }
-        }
         for (present, child) in [
-            (self.leader_position_relative.is_some(), LEADER_RELATIVE),
-            (self.leader_position_absolute.is_some(), LEADER_ABSOLUTE),
-            (self.leader_ping.is_some(), LEADER_PING),
             (self.group_id.is_some(), GROUP_ID),
             (self.dungeon_time_ns.is_some(), DUNGEON_TIME),
             (self.join_queue_throttle.is_some(), JOIN_QUEUE_THROTTLE),
@@ -696,24 +771,7 @@ impl GroupDataState {
             self.indexes[usize::from(child - FIRST_INDEX)].map(|value| writer.u8(value));
             return Ok(());
         }
-        let raid_end = FIRST_RAID_POSITION + GROUP_SIZE as u8;
-        if (FIRST_RAID_POSITION..raid_end).contains(&child) {
-            self.raid_positions[usize::from(child - FIRST_RAID_POSITION)]
-                .map(|bytes| writer.bytes(&bytes));
-            return Ok(());
-        }
         match child {
-            LEADER_RELATIVE => {
-                self.leader_position_relative
-                    .map(|bytes| writer.bytes(&bytes));
-            }
-            LEADER_ABSOLUTE => {
-                self.leader_position_absolute
-                    .map(|bytes| writer.bytes(&bytes));
-            }
-            LEADER_PING => {
-                self.leader_ping.map(|bytes| writer.bytes(&bytes));
-            }
             GROUP_ID => {
                 self.group_id.map(|id| writer.bytes(&id));
             }
@@ -734,7 +792,17 @@ impl GroupDataState {
     /// Returns [`MessageError`] when a name is too long.
     pub fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         let slot_0 = self.slot_0_children();
-        let places: Vec<u64> = self.places.iter().map(GroupMemberPlace::children).collect();
+        let places: Vec<u64> = self
+            .places
+            .iter()
+            .map(|place| {
+                place.place.children()
+                    | u64::from(place.faction.is_some()) << MEMBER_FACTION
+                    | u64::from(place.level.is_some()) << MEMBER_LEVEL
+                    | u64::from(place.ping.is_some()) << MEMBER_PING
+                    | u64::from(place.ping_target.is_some()) << MEMBER_PING_TARGET
+            })
+            .collect();
         let mut slots = u8::from(slot_0 != 0);
         for (index, children) in places.iter().enumerate() {
             if *children != 0 {
@@ -756,7 +824,32 @@ impl GroupDataState {
                 children,
                 MEMBER_SLOT_CHILDREN,
                 |writer, child| {
-                    place.write_child(writer, child);
+                    match child {
+                        MEMBER_PLACE_RELATIVE => {
+                            place.place.relative.map(|offset| writer.bytes(&offset));
+                        }
+                        MEMBER_PLACE_ABSOLUTE => {
+                            if let Some(position) = place.place.absolute {
+                                position.write(writer);
+                            }
+                        }
+                        MEMBER_FACTION => {
+                            place.faction.map(|value| writer.u8(value));
+                        }
+                        MEMBER_LEVEL => {
+                            place.level.map(|value| writer.u8(value));
+                        }
+                        MEMBER_PING => {
+                            if let Some(ping) = place.ping {
+                                ping.write(writer);
+                            }
+                        }
+                        _ => {
+                            if let Some(target) = place.ping_target {
+                                target.write(writer);
+                            }
+                        }
+                    }
                     Ok(())
                 },
             )?;
@@ -862,133 +955,261 @@ mod tests {
         }
     }
 
-    /// Retail layouts of the children this server does not send (soc2 scan, 2,845,305 bodies of
-    /// 128 ledgers read and written back the same; values replaced): a member slot with its
-    /// positions, the lone game-mode flag, waypoint, ping and one house; slot 0 with the five
-    /// raid positions; a member slot with game-mode index 3 and a ping target.
-    #[test]
-    fn retail_position_ping_and_house_children_read_and_write_back() {
-        let member = concat!(
-            "02",
-            "ff",
-            "807f81",
-            "4545454545454545a0b0",
-            "00",
-            "01",
-            "3c",
-            "4646464646464646",
-            "02474747474747474747474747000d",
-            "02",
-            "000001",
-            "4848484848484848484848484848484848484848484848484848484848484848",
-            "484848484848484848484848484848484848484848484848"
-        );
-        let raid = concat!(
-            "01",
-            "808080801f",
-            "010203040506",
-            "111213141516",
-            "212223242526",
-            "313233343536",
-            "414243444546"
-        );
-        let target = concat!("04", "84", "0103", "01", "494949494949494902");
-        for body in [member, raid, target] {
-            let bytes = hex(body);
-            let mut reader = Reader::new(&bytes);
-            let state = GroupDataState::read(&mut reader).expect("reads");
-            reader.finish().expect("whole body");
-            let mut writer = Writer::new();
-            state.write(&mut writer).expect("writes");
-            assert_eq!(writer.finish(), bytes, "{body}");
-        }
-        let bytes = hex(member);
-        let state = GroupDataState::read(&mut Reader::new(&bytes)).expect("reads");
-        let place = &state.places[0];
-        assert_eq!(place.game_mode_index, Some(None));
-        assert_eq!(place.level, Some(0x3c));
-        assert_eq!(place.ping.map(|ping| (ping[0], ping[14])), Some((2, 13)));
-        assert_eq!(place.houses.as_ref().map(Vec::len), Some(3 + HOUSE_LEN));
-        let bytes = hex(target);
-        let state = GroupDataState::read(&mut Reader::new(&bytes)).expect("reads");
-        assert_eq!(state.places[1].game_mode_index, Some(Some(3)));
-        assert_eq!(state.places[1].ping_target.map(|t| t[8]), Some(2));
-    }
+    /// Retail `raid_group_influence_race` 1776.919 s: member slot 2 (slot byte `04`) with its
+    /// relative position (child 0) and its ping (child 6), 0.684 s after the player's 2407 of
+    /// 1776.235 s (`0245e7c8a44449337342240c1e00`).
+    const RETAIL_PING_BODY: &str = "0441ba4f7c0245e7c8a44449337342240c1e000d";
+    /// The same body without the position child, which this server does not send: child byte
+    /// `40` (child 6 only) and the retail ping child.
+    const RETAIL_PING_CHILD_BODY: &str = "04400245e7c8a44449337342240c1e000d";
 
     #[test]
-    fn a_member_position_is_the_retail_absolute_child_and_goes_alone() {
-        let bytes = absolute_position(8000.5, -12.25, 1000.0).expect("finite");
-        assert_eq!(&bytes[..4], &8000.5f32.to_be_bytes());
-        assert_eq!(&bytes[4..8], &(-12.25f32).to_be_bytes());
-        assert_eq!(&bytes[8..], &u16::MAX.to_be_bytes());
-        let low = absolute_position(0.0, 0.0, -500.0).expect("finite");
-        assert_eq!(&low[8..], &[0, 0], "clamped to the range");
-        let mid = absolute_position(0.0, 0.0, 450.0).expect("finite");
-        let raw = u16::from_be_bytes([mid[8], mid[9]]);
-        let back = f32::from(raw) / f32::from(u16::MAX) * 1100.0 - 100.0;
-        assert!((back - 450.0).abs() < 0.01, "{back}");
-        assert_eq!(absolute_position(f32::NAN, 0.0, 0.0), None);
-
-        let mut sent = GroupDataState::default();
-        sent.places[0].level = Some(5);
-        sent.places[1].position_absolute = Some(bytes);
-        assert_eq!(sent.change_from(&sent), None);
-        let mut moved = sent.clone();
-        moved.places[1].position_absolute = Some(low);
-        let change = moved.change_from(&sent).expect("a change");
-        let mut only = GroupDataState::default();
-        only.places[1].position_absolute = Some(low);
-        assert_eq!(change, only, "the position child alone");
+    fn a_retail_member_ping_reads_and_writes_back() {
+        let bytes = hex(RETAIL_PING_CHILD_BODY);
+        let mut reader = Reader::new(&bytes);
+        let state = GroupDataState::read(&mut reader).expect("reads");
+        reader.finish().expect("whole body");
+        let ping = state.places[1].ping.expect("slot 2 ping");
+        assert_eq!(ping.count, 13);
+        assert_eq!(ping.data.kind, 2);
+        assert!(!ping.data.shout);
+        assert_eq!(
+            ping.data.position(),
+            [
+                f32::from_be_bytes([0x45, 0xe7, 0xc8, 0xa4]),
+                f32::from_be_bytes([0x44, 0x49, 0x33, 0x73]),
+                f32::from_be_bytes([0x42, 0x24, 0x0c, 0x1e]),
+            ]
+        );
         let mut writer = Writer::new();
-        change.write(&mut writer).expect("writes");
-        assert_eq!(writer.finish().len(), 1 + 1 + ABSOLUTE_POSITION_LEN);
-        let mut healed = moved.clone();
-        healed.members[0].health = Some(50);
-        assert_eq!(
-            healed.change_from(&sent),
-            Some(healed.clone()),
-            "else the whole state"
+        state.write(&mut writer).expect("writes");
+        assert_eq!(writer.finish(), bytes);
+        assert!(
+            RETAIL_PING_BODY.ends_with(&RETAIL_PING_CHILD_BODY[4..]),
+            "the ping child is the retail one"
         );
-        let mut cleared = sent.clone();
-        cleared.places[1].position_absolute = None;
-        assert_eq!(cleared.change_from(&sent), Some(cleared.clone()));
+        let next = ping.next(PingData::default());
+        assert_eq!((next.data, next.count), (PingData::default(), 14));
+        let last = GroupMemberPing {
+            count: u8::MAX,
+            ..ping
+        };
+        assert_eq!(last.next(ping.data).count, 0, "the count byte wraps");
     }
 
     #[test]
-    fn a_relative_position_is_the_retail_step_from_its_anchor() {
-        let anchor = [100.0, 200.0, 30.0];
-        assert_eq!(relative_position(anchor, anchor), Some([127; 3]));
-        // Retail steps (dots1 scan): +2.86 m is 134, -49.04 m is 2, +48.95 m is 251.
-        let at = [102.86, 200.0 - 49.04, 30.0 + 48.95];
-        assert_eq!(relative_position(anchor, at), Some([134, 2, 251]));
+    fn a_retail_member_place_with_its_ping_reads_and_writes_back() {
+        /// The relative place of [`RETAIL_PING_BODY`].
+        const RETAIL_RELATIVE: [u8; POS3_LEN] = [0xba, 0x4f, 0x7c];
+        let bytes = hex(RETAIL_PING_BODY);
+        let mut reader = Reader::new(&bytes);
+        let state = GroupDataState::read(&mut reader).expect("reads");
+        reader.finish().expect("whole body");
         assert_eq!(
-            relative_position(anchor, [100.0, 200.0, 30.0 - 50.1]),
-            Some([127, 127, 0])
+            state.places[1].place,
+            GroupPlace {
+                relative: Some(RETAIL_RELATIVE),
+                absolute: None,
+            }
         );
-        assert_eq!(
-            relative_position(anchor, [100.0, 200.0, 30.0 - 50.5]),
-            None,
-            "out of range"
-        );
-        assert_eq!(
-            relative_position(anchor, [151.0, 200.0, 30.0]),
-            None,
-            "out of range"
-        );
-        assert_eq!(relative_position(anchor, [f32::NAN, 200.0, 30.0]), None);
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        assert_eq!(writer.finish(), bytes);
+    }
 
-        let mut sent = GroupDataState::default();
-        sent.places[2].position_absolute = absolute_position(1.0, 2.0, 3.0);
-        sent.places[2].position_relative = Some([127; 3]);
-        let mut moved = sent.clone();
-        moved.places[2].position_relative = Some([130, 127, 127]);
-        let mut only = GroupDataState::default();
-        only.places[2].position_relative = Some([130, 127, 127]);
+    /// A test place in metres.
+    fn test_position(x: f32, y: f32) -> InputPosition {
+        /// A test height in metres.
+        const HEIGHT_M: f32 = 30.0;
+        InputPosition::from_metres(x, y, HEIGHT_M).expect("finite")
+    }
+
+    #[test]
+    fn a_place_keeps_its_absolute_part_while_in_reach() {
+        /// Metres of a step in reach of the absolute part.
+        const NEAR_M: f32 = 1.0;
+        /// Metres of a step out of reach of the absolute part.
+        const FAR_M: f32 = 3.0;
+        let start = test_position(100.0, 200.0);
+        let first = GroupPlace::default().moved_to(start);
+        let zero = [0x7f; POS3_LEN];
         assert_eq!(
-            moved.change_from(&sent),
-            Some(only),
-            "the relative child alone"
+            first,
+            GroupPlace {
+                relative: Some(zero),
+                absolute: Some(start),
+            }
         );
+        let near = test_position(100.0 + NEAR_M, 200.0);
+        let walked = first.moved_to(near);
+        assert_eq!(walked.absolute, Some(start), "the same absolute part");
+        assert_eq!(walked.relative, Some([0xbf, 0x7f, 0x7f]));
+        let change = walked.change_from(first);
+        assert_eq!(change.absolute, None, "the relative part alone");
+        assert_eq!(change.relative, walked.relative);
+        let far = test_position(100.0 + FAR_M, 200.0);
+        let jumped = walked.moved_to(far);
+        assert_eq!(jumped.absolute, Some(far), "a new absolute part");
+        assert_eq!(jumped.relative, Some(zero));
+        assert_eq!(jumped.change_from(walked), jumped, "both parts together");
+        assert_eq!(walked.change_from(walked), GroupPlace::default());
+    }
+
+    #[test]
+    fn group_offsets_keep_their_signed_steps_and_height_rounding() {
+        let start = InputPosition {
+            x: 0.0,
+            y: 0.0,
+            z_raw: 39_552,
+        };
+        let first = GroupPlace::default().moved_to(start);
+        // The two raw heights straddle a rounding boundary for the ALC decoder.
+        let moved = first.moved_to(InputPosition {
+            x: -1.99,
+            y: 1.99,
+            z_raw: 39_659,
+        });
+        assert_eq!(moved.absolute, Some(start));
+        assert_eq!(moved.relative, Some([0x00, 0xfe, 0xf1]));
+    }
+
+    #[test]
+    fn member_places_round_trip_and_the_leader_places_stay_unsized() {
+        let member = |id: u8| GroupMemberView {
+            character: [id; RAW_ID_LEN],
+            name: format!("M{id}"),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: id == 1,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let first = GroupPlace::default().moved_to(test_position(10.0, 20.0));
+        let second = GroupPlace::default().moved_to(test_position(-30.0, 40.0));
+        let state = GroupDataState::whole([9; RAW_ID_LEN], &[member(1), member(2)]).with_places(
+            |character| {
+                if character == [1; RAW_ID_LEN] {
+                    first
+                } else {
+                    second
+                }
+            },
+        );
+        assert_eq!(state.places[0].place, first);
+        assert_eq!(state.places[1].place, second);
+        assert_eq!(
+            state.places[2].place,
+            GroupPlace::default(),
+            "no member, no place"
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(GroupDataState::read(&mut reader).expect("reads"), state);
+        reader.finish().expect("whole body");
+        // Slot 0 (slot byte 01) with child 0 or child 1 alone: the leader's places.
+        for body in ["0101", "0102"] {
+            let bytes = hex(body);
+            assert!(
+                matches!(
+                    GroupDataState::read(&mut Reader::new(&bytes)),
+                    Err(MessageError::Unsized { .. })
+                ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_carries_only_the_children_that_changed() {
+        let member = GroupMemberView {
+            character: [1; RAW_ID_LEN],
+            name: "M1".to_owned(),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: true,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let start = test_position(10.0, 20.0);
+        let place = GroupPlace::default().moved_to(start);
+        let sent = GroupDataState::whole([9; RAW_ID_LEN], std::slice::from_ref(&member))
+            .with_places(|_| place);
+        assert_eq!(sent.change_from(&sent), None, "nothing changed");
+        let walked = place.moved_to(test_position(10.5, 20.0));
+        let now = GroupDataState::whole(
+            [9; RAW_ID_LEN],
+            &[GroupMemberView {
+                health: FULL_PERCENT / 2,
+                ..member
+            }],
+        )
+        .with_places(|_| walked);
+        let change = now.change_from(&sent).expect("a change");
+        let mut expected = GroupDataState::default();
+        expected.members[0].health = Some(FULL_PERCENT / 2);
+        expected.places[0].place.relative = walked.relative;
+        assert_eq!(change, expected);
+    }
+
+    #[test]
+    fn pings_go_to_the_member_slots_in_order() {
+        let member = GroupMemberView {
+            character: [1; RAW_ID_LEN],
+            name: "M1".to_owned(),
+            icon: PlayerIconData::default(),
+            role: ROLE_NONE,
+            health: FULL_PERCENT,
+            mana: FULL_PERCENT,
+            connected: true,
+            dead: false,
+            leader: true,
+            raid_leader: false,
+            raid_assistant: false,
+            faction: 0,
+            level: 5,
+        };
+        let ping = GroupMemberPing {
+            data: PingData {
+                kind: 2,
+                ..PingData::default()
+            },
+            count: 1,
+        };
+        let target = GroupMemberPingTarget::default().next(0x0102_0304_0506_0708);
+        let pings = GroupMemberPings {
+            ping,
+            target: Some(target),
+        };
+        let state = GroupDataState::whole([9; RAW_ID_LEN], &[member])
+            .with_pings(&[Some(pings), Some(pings)]);
+        assert_eq!(state.places[0].ping, Some(ping));
+        assert_eq!(state.places[0].ping_target, Some(target));
+        assert_eq!(target.count, 1, "the first ping target counts one");
+        assert_eq!(state.places[1].ping, None, "no member, no ping");
+        assert_eq!(
+            state.places[1].ping_target, None,
+            "no member, no ping target"
+        );
+        let mut writer = Writer::new();
+        state.write(&mut writer).expect("writes");
+        let bytes = writer.finish();
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(GroupDataState::read(&mut reader).expect("reads"), state);
+        reader.finish().expect("whole body");
     }
 
     #[test]
@@ -1011,9 +1232,6 @@ mod tests {
             raid_assistant: false,
             faction: 0,
             level: 5,
-            ping: None,
-            position: absolute_position(1.0, 2.0, 0.0),
-            relative: Some([RELATIVE_CENTRE; 3]),
         };
         let group = [9; RAW_ID_LEN];
         let raid_assistant = GroupMemberView {

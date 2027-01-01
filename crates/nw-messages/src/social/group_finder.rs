@@ -14,6 +14,10 @@ use crate::items::FullList;
 use crate::lookups::{LOBBY_COUNT_SLOTS, LOBBY_COUNTS_TYPE_INDEX, REQUEST_LOBBY_COUNTS_TYPE_INDEX};
 use crate::payload::{BundleMember, MemberState};
 use crate::slots::{read_children_64, read_slot_byte, write_children_64};
+use crate::social::group_calls::{
+    ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX, FINDER_INVITE_DECLINED_TYPE_INDEX,
+};
+use crate::social::players::ICON_LEN;
 use crate::social::text::{CharacterRef, read_text, write_text};
 use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer};
 
@@ -58,6 +62,47 @@ pub const GET_GROUP_SUCCESS_TYPE_INDEX: u64 = 2010;
 pub const SUBMIT_APPLICATION_TYPE_INDEX: u64 = 3510;
 /// `GroupsComponentClientFacet_OnGroupFinderSubmitApplicationSuccess`.
 pub const SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX: u64 = 861;
+/// `GroupsComponentClientFacet_OnGroupFinderSubmitApplicationFailed` (reader `FUN_143098a90`: one
+/// `eGroupFinderError` byte after the header).
+pub const SUBMIT_APPLICATION_FAILED_TYPE_INDEX: u64 = 3463;
+/// The client's `eGroupFinderError` values: the byte of 3463. Observed: the client registers the
+/// names in `FUN_144f418b0` from 0x144f4a7de, each with a value helper whose value function
+/// returns the number (`NotFound` 2, `InvalidRequest` 6; no name has 9). `socialmenu.luac` shows
+/// `@ui_groupfinder_error_notfound` for `NotFound` and `@ui_groupfinder_error_invalidrequest` for
+/// `InvalidRequest`.
+pub const GROUP_FINDER_ERROR_NOT_FOUND: u8 = 2;
+/// See [`GROUP_FINDER_ERROR_NOT_FOUND`]: the request does not fit the player or the group.
+pub const GROUP_FINDER_ERROR_INVALID_REQUEST: u8 = 6;
+/// The client's `eGroupFinderDeclineReason` values: the byte of 3245 and of 5294 (Inferred: that
+/// 5294 carries this enum; retail sent 7 and 2, `CAP-0050`). Observed: the client registers the
+/// names in `FUN_144f418b0` from 0x144f495af with the value helpers of `eGroupFinderError`
+/// ([`GROUP_FINDER_ERROR_NOT_FOUND`]): `ManualReject` 0, `AlreadyInLobby` 1,
+/// `PVPFlagsNotIdentical` 2, `OnBlockedList` 3, `AtDungeonLimit` 4, `FactionsNotIdentical` 5,
+/// `MutationLevel` 6, `RequirementsNotMet` 7.
+pub const DECLINE_REASON_ALREADY_IN_LOBBY: u8 = 1;
+/// See [`DECLINE_REASON_ALREADY_IN_LOBBY`]: one of the two blocks the other.
+pub const DECLINE_REASON_ON_BLOCKED_LIST: u8 = 3;
+/// See [`DECLINE_REASON_ALREADY_IN_LOBBY`]: below what the listing asks for.
+pub const DECLINE_REASON_REQUIREMENTS_NOT_MET: u8 = 7;
+/// The names of `eGroupFinderDeclineReason` by number (see [`DECLINE_REASON_ALREADY_IN_LOBBY`]).
+const DECLINE_REASON_NAMES: [&str; 8] = [
+    "ManualReject",
+    "AlreadyInLobby",
+    "PVPFlagsNotIdentical",
+    "OnBlockedList",
+    "AtDungeonLimit",
+    "FactionsNotIdentical",
+    "MutationLevel",
+    "RequirementsNotMet",
+];
+
+/// The client's name of a decline reason; `None` for a number it has no name for.
+pub fn decline_reason_name(reason: u8) -> Option<&'static str> {
+    DECLINE_REASON_NAMES.get(usize::from(reason)).copied()
+}
+/// `eGroupFinderRole_Pending`: the member has not picked its role yet (Observed: registered in
+/// `FUN_144f418b0` at 0x144f49636 with the value helper of 1).
+pub const GROUP_FINDER_ROLE_PENDING: u8 = 1;
 /// `GroupsComponentServerFacet_RequestAcceptGroupFinderApplication`.
 pub const ACCEPT_APPLICATION_TYPE_INDEX: u64 = 3515;
 /// `GroupsComponentClientFacet_OnGroupFinderAcceptApplicationSuccess`.
@@ -108,15 +153,6 @@ pub const DECLINE_CONVERT_TO_GROUP_TYPE_INDEX: u64 = 4744;
 /// The `createSource` byte of `GroupsState` (`1994`) when a group was formed from Group Finder
 /// (Observed: `07-Tempests_Heart`, `09-The_Ennead`).
 pub const GROUP_FINDER_CREATE_SOURCE: u8 = 1;
-/// `platform_id_kind` when a member has no platform id (Observed: `0xffff_ffff` in
-/// `Playthrough_Part_01` 3032.841 s).
-pub const NO_PLATFORM_ID_KIND: u32 = u32::MAX;
-
-/// Bytes after the gear score of a Group Finder member card: 37 in every retail card (21 bodies
-/// of class 1091 in `07-Tempests_Heart` and `EXP-Mysteries-of-the-Deep-Get`, both cards of the
-/// 2010 in `Playthrough_Part_01`). Inferred from the values: five `u32` (5 to 500), two `u16`,
-/// two CRC-32 words, a `u16` and three zero bytes; meaning Unknown.
-pub const MEMBER_CARD_TAIL_LEN: usize = 37;
 
 /// Maximum role sets in `3509` (`FUN_1434084c0`: `uVar3 < 6`).
 const MAX_ROLE_SETS: usize = 5;
@@ -250,7 +286,8 @@ impl GroupFinderGroupMetadata {
 pub struct GroupFinderMemberBlob {
     /// Character id text (hyphenated UUID).
     pub character_id: String,
-    /// Platform id kind (`NO_PLATFORM_ID_KIND` when absent).
+    /// The member's platform ([`crate::platform_account`]; `0xffff_ffff` without one,
+    /// `Playthrough_Part_01` 3032.841 s).
     pub platform_id_kind: u32,
     /// Platform id text (empty when absent).
     pub platform_id: String,
@@ -260,8 +297,8 @@ pub struct GroupFinderMemberBlob {
     pub level: u32,
     /// Character gear score.
     pub gear_score: u32,
-    /// The bytes after the gear score, as on the wire ([`MEMBER_CARD_TAIL_LEN`]).
-    pub tail: [u8; MEMBER_CARD_TAIL_LEN],
+    /// `PlayerIconData` (37 bytes).
+    pub icon: [u8; ICON_LEN],
 }
 
 impl GroupFinderMemberBlob {
@@ -277,7 +314,8 @@ impl GroupFinderMemberBlob {
         let role = reader.u8()?;
         let level = reader.u32()?;
         let gear_score = reader.u32()?;
-        let tail = reader.array()?;
+        let mut icon = [0u8; ICON_LEN];
+        icon.copy_from_slice(reader.bytes(ICON_LEN)?);
         Ok(Self {
             character_id,
             platform_id_kind,
@@ -285,7 +323,7 @@ impl GroupFinderMemberBlob {
             role,
             level,
             gear_score,
-            tail,
+            icon,
         })
     }
 
@@ -302,7 +340,7 @@ impl GroupFinderMemberBlob {
             .u8(self.role)
             .u32(self.level)
             .u32(self.gear_score)
-            .bytes(&self.tail);
+            .bytes(&self.icon);
         Ok(())
     }
 }
@@ -1014,6 +1052,11 @@ pub enum GroupFinderPush {
     },
     /// 861: application submitted.
     SubmitApplicationSuccess,
+    /// 3463: the application was refused.
+    SubmitApplicationFailed {
+        /// [`GROUP_FINDER_ERROR_NOT_FOUND`] or [`GROUP_FINDER_ERROR_INVALID_REQUEST`].
+        error: u8,
+    },
     /// 3470: application accepted (sent to leader).
     AcceptApplicationSuccess,
     /// 3473: application rejected (sent to leader).
@@ -1029,7 +1072,16 @@ pub enum GroupFinderPush {
     RemoveApplicationSuccess,
     /// 3468: all applications removed.
     RemoveAllApplicationsSuccess,
-    /// 3485: the player's application to a Group Finder listing was accepted.
+    /// 3477: the direct invite of the leader (3517) was taken.
+    AddMemberSuccess,
+    /// 5294: the player the leader invited or accepted does not come into the listing (sent to
+    /// the leader).
+    InviteDeclined {
+        /// The reason ([`DECLINE_REASON_ALREADY_IN_LOBBY`]).
+        reason: u8,
+    },
+    /// 3485: the player's application to a Group Finder listing was accepted, or its leader
+    /// invited the player directly.
     ApplicationAccepted {
         /// Group Finder listing id.
         group_id: [u8; RAW_ID_LEN],
@@ -1065,11 +1117,14 @@ impl GroupFinderPush {
             Self::GetGroupListSuccess { .. } => GET_GROUP_LIST_SUCCESS_TYPE_INDEX,
             Self::GetGroupSuccess { .. } => GET_GROUP_SUCCESS_TYPE_INDEX,
             Self::SubmitApplicationSuccess => SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX,
+            Self::SubmitApplicationFailed { .. } => SUBMIT_APPLICATION_FAILED_TYPE_INDEX,
             Self::AcceptApplicationSuccess => ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX,
             Self::RejectApplicationSuccess => REJECT_APPLICATION_SUCCESS_TYPE_INDEX,
             Self::ApplicationRejected { .. } => APPLICATION_REJECTED_TYPE_INDEX,
             Self::RemoveApplicationSuccess => REMOVE_APPLICATION_SUCCESS_TYPE_INDEX,
             Self::RemoveAllApplicationsSuccess => REMOVE_ALL_APPLICATIONS_SUCCESS_TYPE_INDEX,
+            Self::AddMemberSuccess => ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX,
+            Self::InviteDeclined { .. } => FINDER_INVITE_DECLINED_TYPE_INDEX,
             Self::ApplicationAccepted { .. } => APPLICATION_ACCEPTED_TYPE_INDEX,
             Self::ConfirmApplicationInviteSuccess => CONFIRM_APPLICATION_INVITE_SUCCESS_TYPE_INDEX,
             Self::DeclineApplicationInviteSuccess => DECLINE_APPLICATION_INVITE_SUCCESS_TYPE_INDEX,
@@ -1117,6 +1172,9 @@ impl GroupFinderPush {
                 })
             })(),
             SUBMIT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::SubmitApplicationSuccess),
+            SUBMIT_APPLICATION_FAILED_TYPE_INDEX => reader
+                .u8()
+                .map(|error| Self::SubmitApplicationFailed { error }),
             ACCEPT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::AcceptApplicationSuccess),
             REJECT_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::RejectApplicationSuccess),
             APPLICATION_REJECTED_TYPE_INDEX => (|| {
@@ -1127,6 +1185,10 @@ impl GroupFinderPush {
             })(),
             REMOVE_APPLICATION_SUCCESS_TYPE_INDEX => Ok(Self::RemoveApplicationSuccess),
             REMOVE_ALL_APPLICATIONS_SUCCESS_TYPE_INDEX => Ok(Self::RemoveAllApplicationsSuccess),
+            ADD_FINDER_MEMBER_SUCCESS_TYPE_INDEX => Ok(Self::AddMemberSuccess),
+            FINDER_INVITE_DECLINED_TYPE_INDEX => {
+                reader.u8().map(|reason| Self::InviteDeclined { reason })
+            }
             APPLICATION_ACCEPTED_TYPE_INDEX => (|| {
                 Ok(Self::ApplicationAccepted {
                     group_id: reader.raw_id()?,
@@ -1177,7 +1239,12 @@ impl GroupFinderPush {
             | Self::DeclineApplicationInviteSuccess
             | Self::UpdateMemberSuccess
             | Self::RemoveMemberSuccess
+            | Self::AddMemberSuccess
             | Self::KickedFromGroup => {}
+            Self::SubmitApplicationFailed { error: code }
+            | Self::InviteDeclined { reason: code } => {
+                writer.u8(*code);
+            }
             Self::GetGroupListSuccess {
                 groups,
                 page_token,
@@ -1237,50 +1304,31 @@ impl GroupFinderPush {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gear::tests::hex;
     use crate::social::{SocialCall, SocialPush, assert_calls_round_trip};
-
-    /// The retail 2010 of `Playthrough_Part_01` (3032.841 s) with its ids, platform id and
-    /// title replaced: two member cards, each with the 37-byte tail after the gear score.
-    #[test]
-    fn the_retail_get_group_answer_reads_to_its_end_and_writes_back() {
-        let args = hex(concat!(
-            "42424242424242424242424242424242",
-            "0100006a64c798000000000000001900000064001c00",
-            "177878787878787878787878787878787878787878787878",
-            "18dfabe1a9bec4e8",
-            "02",
-            "2430303030303030302d303030302d343030302d383030302d303030303030303030303031",
-            "0000000e1331313131313131313131313131313131313131",
-            "030000001900000090",
-            "0000001400000005000000140000006b00000005000c000bc7ea8ff881575cbb0000000000",
-            "2430303030303030302d303030302d343030302d383030302d303030303030303030303032",
-            "ffffffff00",
-            "0300000046000001ee",
-            "0000006400000064000000ce0000006800000019000e0013c7ea8ff8af42a7f20002000000",
-        ));
-        assert_eq!(args.len(), 282 - 16);
-        let push = SocialPush::decode_args(GET_GROUP_SUCCESS_TYPE_INDEX, &args)
-            .expect("a group finder push")
-            .expect("reads to its end");
-        let SocialPush::GroupFinder(GroupFinderPush::GetGroupSuccess { members, .. }) = &push
-        else {
-            panic!("{push:?}");
-        };
-        assert_eq!(
-            members
-                .iter()
-                .map(|m| (m.level, m.gear_score))
-                .collect::<Vec<_>>(),
-            [(0x19, 0x90), (0x46, 0x1ee)]
-        );
-        assert_eq!(push.encode_args().expect("encode"), args);
-    }
 
     const HEADER: FacetHeader = FacetHeader {
         target: 0x0102_0304_0506_0708,
         entity: 0x1112_1314_1516_1718,
     };
+
+    #[test]
+    fn a_decline_reason_has_the_name_of_the_client() {
+        assert_eq!(
+            [
+                DECLINE_REASON_ALREADY_IN_LOBBY,
+                DECLINE_REASON_ON_BLOCKED_LIST,
+                DECLINE_REASON_REQUIREMENTS_NOT_MET,
+                DECLINE_REASON_REQUIREMENTS_NOT_MET + 1,
+            ]
+            .map(decline_reason_name),
+            [
+                Some("AlreadyInLobby"),
+                Some("OnBlockedList"),
+                Some("RequirementsNotMet"),
+                None,
+            ]
+        );
+    }
 
     fn sample_metadata() -> GroupFinderGroupMetadata {
         GroupFinderGroupMetadata {
@@ -1298,12 +1346,12 @@ mod tests {
     fn sample_member() -> GroupFinderMemberBlob {
         GroupFinderMemberBlob {
             character_id: "00000000-0000-0000-0000-000000000002".to_owned(),
-            platform_id_kind: NO_PLATFORM_ID_KIND,
+            platform_id_kind: crate::platform_account::NO_PLATFORM_TYPE,
             platform_id: String::new(),
             role: 3,
             level: 65,
             gear_score: 700,
-            tail: [0x11; MEMBER_CARD_TAIL_LEN],
+            icon: [0x11; ICON_LEN],
         }
     }
 
@@ -1401,6 +1449,13 @@ mod tests {
                 members: vec![sample_member()],
             }),
             SocialPush::GroupFinder(GroupFinderPush::SubmitApplicationSuccess),
+            SocialPush::GroupFinder(GroupFinderPush::SubmitApplicationFailed {
+                error: GROUP_FINDER_ERROR_NOT_FOUND,
+            }),
+            SocialPush::GroupFinder(GroupFinderPush::AddMemberSuccess),
+            SocialPush::GroupFinder(GroupFinderPush::InviteDeclined {
+                reason: DECLINE_REASON_REQUIREMENTS_NOT_MET,
+            }),
             SocialPush::GroupFinder(GroupFinderPush::AcceptApplicationSuccess),
             SocialPush::GroupFinder(GroupFinderPush::RejectApplicationSuccess),
             SocialPush::GroupFinder(GroupFinderPush::ApplicationRejected {

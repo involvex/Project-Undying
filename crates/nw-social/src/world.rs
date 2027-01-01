@@ -13,13 +13,18 @@ use nw_db::{
     WarRequest,
 };
 use nw_messages::FacetHeader;
-use nw_messages::social::group_data::ROLE_NONE;
+use nw_messages::platform_account::platform_account;
+use nw_messages::social::group_calls::GroupsCall;
+use nw_messages::social::group_data::{GroupMemberPings, GroupPlace, ROLE_NONE};
 use nw_messages::social::players::{ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE};
 use nw_messages::social::{ICON_LEN, PlayerPush, SocialCall, SocialFacet, SocialPush};
 use uuid::Uuid;
 
+use crate::abandon_votes::AbandonVote;
 use crate::companies::CompanyRules;
 use crate::effects::{Effect, StoreOp};
+use crate::kick_votes::KickVote;
+use crate::people::ListedVoiceChannel;
 use crate::player_raids::{RAID_LEADER_AFK_MOVE_M, RaidVote, stored_player_raids};
 use crate::privacy::PrivacyByAccount;
 use crate::profanity::ProfanityFilter;
@@ -43,10 +48,6 @@ const STRANGER: &str = "stranger";
 pub(crate) const REFUSED: &str = "refused";
 /// Metric: online players.
 const METRIC_ONLINE: &str = "social_online_players";
-/// Undying (T377): how long after a `Joined` a report of another sim is taken as stale: a
-/// giver's report sent before the handoff can come after the taker's `Joined`. Half a sim save
-/// round (10 s); a giver that kept the player (a late handoff) is placed by its next round.
-const JOIN_SETTLE_MS: u64 = 5_000;
 
 /// The rules of the world's social service.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +58,9 @@ pub struct SocialRules {
     pub voice: Option<VoiceService>,
     /// The company rules.
     pub companies: CompanyRules,
+    /// The name key of each territory (the content table `territory-names`), for the territory
+    /// lines of the system chat ([`crate::territory_news`]).
+    pub territory_names: BTreeMap<u16, String>,
 }
 
 /// What the service loaded at start.
@@ -94,23 +98,16 @@ pub(crate) struct Person {
     pub(crate) chat: RecentChat,
     /// The times of its recent player reports ([`crate::throttle::REPORT_LIMIT`]).
     pub(crate) reports: Throttle,
-    /// Undying (T383): the times of its recent group invites
-    /// ([`crate::throttle::GROUP_INVITE_LIMIT`]).
-    pub(crate) group_invites: Throttle,
     /// What its group shows of its health.
     pub(crate) vitals: GroupVitals,
     /// The role it chose for its groups (5390, [`crate::groups`]); kept for the service's run.
     pub(crate) group_role: u8,
-    /// Its group ping child (2407, [`crate::groups`]); kept for the service's run.
-    pub(crate) group_ping: Option<[u8; nw_messages::social::group_data::MEMBER_PING_LEN]>,
-    /// Its position anchor in metres and its absolute child from its sim
-    /// ([`crate::groups`]); `None` before one.
-    pub(crate) group_anchor: Option<(
-        [f32; 3],
-        [u8; nw_messages::social::group_data::ABSOLUTE_POSITION_LEN],
-    )>,
-    /// Its relative position child from that anchor.
-    pub(crate) group_relative: Option<[u8; nw_messages::social::group_data::RELATIVE_POSITION_LEN]>,
+    /// Its last group ping and ping target with their counts (2407, 3486, 3490,
+    /// [`crate::groups`]); kept for the service's run.
+    pub(crate) group_pings: GroupMemberPings,
+    /// Its place on its group's map ([`GroupPlace`]); kept for the service's run, so a handoff
+    /// keeps its absolute part.
+    pub(crate) group_place: GroupPlace,
     /// The raid it is in, by raid entity id ([`crate::raids`]).
     pub(crate) raid: Option<[u8; 16]>,
     /// When it last moved [`RAID_LEADER_AFK_MOVE_M`] from [`Self::moved_at`] or came online,
@@ -119,8 +116,12 @@ pub(crate) struct Person {
     pub(crate) moved_ms: u64,
     /// Where it was at [`Self::moved_ms`], metres (east, north).
     pub(crate) moved_at: [f32; 2],
-    /// Undying (T377): when its last `Joined` came, Unix milliseconds (0 before one).
-    pub(crate) joined_ms: u64,
+    /// Its account's Steam id, from its sim ([`SocialPlayer::steam_id`]); kept for the service's
+    /// run, so its chat mutes and invites show it while it is offline.
+    pub(crate) steam_id: Option<u64>,
+    /// The positional voice channels the service listed to it (405), by channel address, with
+    /// their layer and the time of the list ([`crate::people`]); kept for the service's run.
+    pub(crate) listed_voice_channels: HashMap<String, ListedVoiceChannel>,
 }
 
 impl Person {
@@ -143,16 +144,15 @@ impl Person {
             throttle: Throttle::default(),
             chat: RecentChat::default(),
             reports: Throttle::default(),
-            group_invites: Throttle::default(),
             vitals: GroupVitals::default(),
             group_role: ROLE_NONE,
-            group_ping: None,
-            group_anchor: None,
-            group_relative: None,
+            group_pings: GroupMemberPings::default(),
+            group_place: GroupPlace::default(),
             raid: None,
             moved_ms: 0,
             moved_at: [0.0; 2],
-            joined_ms: 0,
+            steam_id: None,
+            listed_voice_channels: HashMap::new(),
         }
     }
 }
@@ -240,17 +240,12 @@ pub struct SocialWorld {
     /// The phase of the instance each instance sim runs (its heartbeat); a sim without one is in
     /// the open world.
     pub(crate) sim_phases: HashMap<BusId, u64>,
-    /// Undying (T060, slice 4): the layer of each sim (its heartbeat); a sim not heard of is on
-    /// the first layer.
-    pub(crate) sim_layers: HashMap<BusId, u16>,
     /// The privacy settings of the accounts that set one ([`crate::privacy`]).
     pub(crate) privacy: PrivacyByAccount,
     pub(crate) next_ticket: u64,
     pub(crate) out: Vec<Effect>,
     /// Characters whose replicated states this input may have changed ([`crate::views`]).
     pub(crate) touched: BTreeSet<Uuid>,
-    /// Grouped characters whose position changed: only their group entity goes again.
-    pub(crate) moved: BTreeSet<Uuid>,
     /// The replicated states last sent to each online character.
     pub(crate) sent: HashMap<Uuid, SentViews>,
     /// Unix milliseconds of each company invite made since the start, by (company, invitee).
@@ -265,6 +260,15 @@ pub struct SocialWorld {
     pub(crate) raid_votes: HashMap<Uuid, RaidVote>,
     /// When each group last started a convert-to-raid vote, Unix milliseconds.
     pub(crate) raid_vote_starts: HashMap<Uuid, u64>,
+    /// The open kick votes by group id ([`crate::kick_votes`]).
+    pub(crate) kick_votes: HashMap<Uuid, KickVote>,
+    /// When each group last started a kick vote, Unix milliseconds.
+    pub(crate) kick_vote_starts: HashMap<Uuid, u64>,
+    /// The open votes to leave a match by raid entity id ([`crate::abandon_votes`]).
+    pub(crate) abandon_votes: HashMap<[u8; 16], AbandonVote>,
+    /// When each player that started a vote to leave a match may start its next one, Unix
+    /// milliseconds.
+    pub(crate) next_abandon_votes: HashMap<Uuid, u64>,
     /// The raid id of the next players' raid.
     pub(crate) next_player_raid: u64,
     /// The war declarations the database has now, by ticket ([`crate::war_declaration`]).
@@ -277,6 +281,9 @@ pub struct SocialWorld {
     pub(crate) group_finder_lobbies: HashMap<Uuid, crate::group_finder::GroupFinderLobby>,
     /// Characters subscribed to Group Finder application updates (`5355`).
     pub(crate) group_finder_subscribers: BTreeSet<Uuid>,
+    /// The Steam friend list of each Steam account, as Steam last gave it
+    /// ([`crate::start_beaches`]); kept for the service's run.
+    pub(crate) steam_friends: HashMap<u64, BTreeSet<u64>>,
 }
 
 impl SocialWorld {
@@ -398,12 +405,10 @@ impl SocialWorld {
             transfers: HashMap::new(),
             owed,
             sim_phases: HashMap::new(),
-            sim_layers: HashMap::new(),
             privacy: PrivacyByAccount::new(),
             next_ticket: 0,
             out: Vec::new(),
             touched: BTreeSet::new(),
-            moved: BTreeSet::new(),
             sent: HashMap::new(),
             company_invite_ms: HashMap::new(),
             claim_counts: HashMap::new(),
@@ -411,12 +416,17 @@ impl SocialWorld {
             raid_invites: HashMap::new(),
             raid_votes: HashMap::new(),
             raid_vote_starts: HashMap::new(),
+            kick_votes: HashMap::new(),
+            kick_vote_starts: HashMap::new(),
+            abandon_votes: HashMap::new(),
+            next_abandon_votes: HashMap::new(),
             next_player_raid,
             war_requests: HashMap::new(),
             project_starts: HashMap::new(),
             project_cancels: HashMap::new(),
             group_finder_lobbies: HashMap::new(),
             group_finder_subscribers: BTreeSet::new(),
+            steam_friends: HashMap::new(),
         }
     }
 
@@ -427,28 +437,21 @@ impl SocialWorld {
 
     /// Takes one input of sim `sim` at Unix milliseconds `now_ms`.
     pub fn input(&mut self, sim: &BusId, input: SocialInput, now_ms: u64) -> Vec<Effect> {
-        // Undying (T377): a sim reports only its own players; a report naming another sim is
-        // dropped, so it cannot move a player away from the sim that has it.
-        if let SocialInput::Joined(player) | SocialInput::Updated(player) = &input
-            && player.sim != *sim
-        {
-            tracing::warn!(%sim, named = %player.sim, "social report of another sim dropped");
-            return Vec::new();
-        }
         match input {
             SocialInput::Joined(player) => {
                 let character = player.character;
-                self.player_here(player, now_ms, true);
+                self.player_here(player, now_ms);
                 // The sim gave the player a new card: every state goes again.
                 self.forget_views(character);
             }
-            SocialInput::Updated(player) => self.player_here(player, now_ms, false),
+            SocialInput::Updated(player) => self.player_here(player, now_ms),
             SocialInput::Vitals(vitals) => {
                 if let Some(person) = self.people.get_mut(&vitals.character) {
                     person.vitals = vitals_of(&vitals);
                     self.touch(vitals.character);
                 }
             }
+            SocialInput::Place(place) => self.player_moved(&place),
             SocialInput::Left { character, reason } => {
                 let here = self
                     .people
@@ -477,13 +480,13 @@ impl SocialWorld {
                 group,
             } => self.join_raid(character, raid, group),
             SocialInput::RaidLeave { character, raid } => self.leave_raid(character, raid),
+            SocialInput::SoloRaid { character } => self.make_solo_raid(character),
             SocialInput::RaidInvite {
                 character,
                 raid,
                 group,
                 activity,
             } => self.invite_to_raid(sim, character, raid, group, activity, now_ms),
-            SocialInput::Position(position) => self.member_moved(position),
         }
         self.refresh_views(now_ms);
         std::mem::take(&mut self.out)
@@ -492,7 +495,6 @@ impl SocialWorld {
     /// Sim `sim` stopped beating: its players are offline.
     pub fn sim_lost(&mut self, sim: &BusId, now_ms: u64) -> Vec<Effect> {
         self.sim_phases.remove(sim);
-        self.sim_layers.remove(sim);
         let gone: Vec<Uuid> = self
             .people
             .iter()
@@ -519,8 +521,7 @@ impl SocialWorld {
             .count()
     }
 
-    /// `player` is on its sim: a `Joined` (`joined`) or an `Updated` report.
-    fn player_here(&mut self, player: SocialPlayer, now_ms: u64, joined: bool) {
+    fn player_here(&mut self, player: SocialPlayer, now_ms: u64) {
         let character = player.character;
         if !self.people.contains_key(&character) {
             self.names.insert(player.name.to_lowercase(), character);
@@ -534,18 +535,9 @@ impl SocialWorld {
         let Some(person) = self.people.get_mut(&character) else {
             return;
         };
-        // Undying (T377): a late report of the sim that handed the player off must not move it
-        // back there (that sim's stop would then mark it offline and its friends see it go and
-        // come back online).
-        let stale = person.online.as_ref().is_some_and(|online| online.sim != player.sim)
-            && now_ms < person.joined_ms.saturating_add(JOIN_SETTLE_MS);
-        if !joined && stale {
-            return;
-        }
-        if joined {
-            person.joined_ms = now_ms;
-        }
         let came_online = person.online.is_none();
+        person.steam_id = player.steam_id.or(person.steam_id);
+        let steam_id = person.steam_id;
         let (east, north) = (
             player.position[0] - person.moved_at[0],
             player.position[1] - person.moved_at[1],
@@ -571,32 +563,12 @@ impl SocialWorld {
             self.touch(character);
         }
         if came_online {
+            if let Some(steam_id) = steam_id {
+                self.out.push(Effect::FindSteamFriends { steam_id });
+            }
             metrics::gauge!(METRIC_ONLINE).set(self.online_count() as f64);
             self.tell_watchers(character, ONLINE_STATE_ONLINE);
             self.pay_debts(character);
-        }
-        if joined {
-            self.tell_of_watchers(character);
-        }
-    }
-
-    /// Undying: tells `character` which of its watchers are online (4128, once per sim join);
-    /// its sim answers its player look-ups (4140 presence) from them. Retail had no such burst
-    /// but knew the presence centrally.
-    fn tell_of_watchers(&mut self, character: Uuid) {
-        let online: Vec<Uuid> = self
-            .watchers(character)
-            .into_iter()
-            .filter(|watcher| self.is_online(*watcher) && self.sees_online(*watcher, character))
-            .collect();
-        for watcher in online {
-            self.push(
-                &[character],
-                SocialPush::Player(PlayerPush::OnlineState {
-                    character: watcher.hyphenated().to_string(),
-                    state: ONLINE_STATE_ONLINE,
-                }),
-            );
         }
     }
 
@@ -618,23 +590,6 @@ impl SocialWorld {
                 self.sim_phases.remove(sim);
             }
         }
-    }
-
-    /// Undying (T060, slice 4): sim `sim` is on `layer` (its heartbeat).
-    pub fn set_sim_layer(&mut self, sim: &BusId, layer: u16) {
-        if layer == nw_bus::FIRST_LAYER {
-            self.sim_layers.remove(sim);
-        } else {
-            self.sim_layers.insert(sim.clone(), layer);
-        }
-    }
-
-    /// Undying (T060, slice 4): the layer of sim `sim`.
-    pub(crate) fn layer_of_sim(&self, sim: &BusId) -> u16 {
-        self.sim_layers
-            .get(sim)
-            .copied()
-            .unwrap_or(nw_bus::FIRST_LAYER)
     }
 
     /// The phase `character` is in: its sim's instance, else the open world (also when offline).
@@ -659,7 +614,10 @@ impl SocialWorld {
         self.sent.remove(&character);
         self.touch(character);
         self.tell_watchers(character, ONLINE_STATE_OFFLINE);
-        self.drop_group_invites_of(character);
+        self.drop_group_invites_of(
+            character,
+            nw_messages::social::groups::INVITE_ENDED_DISCONNECTED,
+        );
         self.drop_raid_invites(character, None);
         self.group_finder_went_offline(character);
         // A players' raid keeps an offline member, as a group does ([`crate::player_raids`]).
@@ -723,10 +681,19 @@ impl SocialWorld {
             return;
         }
         match call {
-            SocialCall::Chat(call) => self.chat_call(character, call, now_ms),
+            SocialCall::Chat(call) => self.chat_call(character, header, call, now_ms),
             SocialCall::Player(call) => self.player_call(character, header, call, now_ms),
             SocialCall::Group(call) => self.group_call(character, call, now_ms),
             SocialCall::GroupFinder(call) => self.group_finder_call(character, call),
+            SocialCall::Groups(GroupsCall::AddFinderMember {
+                character: target, ..
+            }) => self.invite_into_group_finder_lobby(character, &target),
+            SocialCall::Groups(GroupsCall::StartAbandonVote { .. }) => {
+                self.start_abandon_vote(character, now_ms);
+            }
+            SocialCall::Groups(GroupsCall::CastAbandonVote { leave, .. }) => {
+                self.cast_abandon_vote(character, leave, now_ms);
+            }
             SocialCall::Guild(call) => self.guild_call(character, header, call, now_ms),
             SocialCall::Voice(call) => self.voice_call(character, header, call, now_ms),
             SocialCall::War(call) => self.war_call(character, call),
@@ -745,6 +712,16 @@ impl SocialWorld {
             .get(&name.to_lowercase())
             .copied()
             .filter(|character| self.is_online(*character))
+    }
+
+    /// The platform `u32` and id text that other players see of `character`
+    /// ([`nw_messages::platform_account`]).
+    pub(crate) fn platform_account_of(&self, character: Uuid) -> (u32, String) {
+        platform_account(
+            self.people
+                .get(&character)
+                .and_then(|person| person.steam_id),
+        )
     }
 
     /// The character of UUID text `text` that the world has.
@@ -777,11 +754,17 @@ impl SocialWorld {
 
     /// Sends `push` to `caller` as the answer of the call with header `header`.
     pub(crate) fn answer(&mut self, caller: Uuid, header: FacetHeader, push: SocialPush) {
+        self.push_on(&[caller], header, &push);
+    }
+
+    /// Sends `push` to the online characters of `recipients` (each once), all with the one
+    /// header `header`.
+    pub(crate) fn push_on(&mut self, recipients: &[Uuid], header: FacetHeader, push: &SocialPush) {
         let header = SocialHeader::Echo {
             target: header.target,
             entity: header.entity,
         };
-        self.deliver(&[caller], header, &push);
+        self.deliver(recipients, header, push);
     }
 
     fn deliver(&mut self, recipients: &[Uuid], header: SocialHeader, push: &SocialPush) {
@@ -838,6 +821,8 @@ pub(crate) const fn kind_of(facet: SocialFacet) -> SocialFacetKind {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_bus::LayerId;
+
     use super::*;
     use nw_messages::social::chat::{CHAT_MUTE_SET_TYPE_INDEX, SEND_CHAT_MESSAGE_TYPE_INDEX};
 
@@ -868,6 +853,8 @@ pub(crate) mod tests {
             faction: 1,
             position: [100.0, 100.0],
             instanced: false,
+            steam_id: None,
+            layer: LayerId::FIRST,
         }
     }
 
@@ -899,6 +886,7 @@ pub(crate) mod tests {
                 world_id: Uuid::from_u128(77),
                 voice: None,
                 companies: crate::companies::tests::RULES,
+                territory_names: BTreeMap::new(),
             },
             ProfanityFilter::of_lists(["_bad_\n".as_bytes()]),
             Loaded {
@@ -906,6 +894,25 @@ pub(crate) mod tests {
                 icons: HashMap::new(),
             },
         )
+    }
+
+    /// The layer with this number.
+    pub(crate) fn layer(number: u16) -> LayerId {
+        LayerId::try_from(number).expect("a layer number")
+    }
+
+    /// [`join`] on layer `on_layer`.
+    pub(crate) fn join_layer(
+        world: &mut SocialWorld,
+        (number, name): (u128, &str),
+        on: &str,
+        on_layer: LayerId,
+    ) {
+        let player = SocialPlayer {
+            layer: on_layer,
+            ..player(number, name, on)
+        };
+        world.input(&sim(on), SocialInput::Joined(player), NOW_MS);
     }
 
     pub(crate) fn join(world: &mut SocialWorld, number: u128, name: &str, on: &str) -> Vec<Effect> {
@@ -993,19 +1000,8 @@ pub(crate) mod tests {
             &effects,
             nw_messages::social::players::ONLINE_STATE_CHANGE_TYPE_INDEX,
         );
-        // Bob hears Ann; Ann hears that Bob is online (Undying, `tell_of_watchers`).
-        assert_eq!(notices.len(), 2);
+        assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].0, [character(2)]);
-        assert_eq!(
-            notices[1],
-            (
-                vec![character(1)],
-                SocialPush::Player(PlayerPush::OnlineState {
-                    character: character(2).hyphenated().to_string(),
-                    state: ONLINE_STATE_ONLINE,
-                })
-            )
-        );
         assert!(
             effects
                 .iter()
@@ -1033,116 +1029,6 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(world.online_count(), 1);
-    }
-
-    /// Undying (T377): Ann and Bob, friends, both online.
-    fn friends_online() -> SocialWorld {
-        let mut world = world();
-        for (one, other) in [(1, 2), (2, 1)] {
-            world
-                .people
-                .get_mut(&character(one))
-                .expect("person")
-                .friends
-                .insert(character(other));
-        }
-        join(&mut world, 2, "Bob", "sim-b");
-        join(&mut world, 1, "Ann", "inst-1");
-        world
-    }
-
-    /// The online notices about Ann (the joiner's own burst about Bob is not one).
-    fn online_notices(effects: &[Effect]) -> usize {
-        pushes(
-            effects,
-            nw_messages::social::players::ONLINE_STATE_CHANGE_TYPE_INDEX,
-        )
-        .iter()
-        .filter(|(to, _)| *to != [character(1)])
-        .count()
-    }
-
-    /// Undying (T377): the instance sim's save-round report of Ann, sent before her handoff and
-    /// read after the taker's `Joined`, does not put her back there; the instance's stop then
-    /// tells Bob nothing (it told him "offline", then the next report "online").
-    #[test]
-    fn a_late_report_of_the_giver_neither_moves_the_player_nor_flips_its_presence() {
-        let mut world = friends_online();
-        let joined = world.input(
-            &sim("sim-a"),
-            SocialInput::Joined(player(1, "Ann", "sim-a")),
-            NOW_MS + 100,
-        );
-        assert_eq!(online_notices(&joined), 0, "a handoff is no login");
-        let late = world.input(
-            &sim("inst-1"),
-            SocialInput::Updated(player(1, "Ann", "inst-1")),
-            NOW_MS + 110,
-        );
-        assert_eq!(online_notices(&late), 0);
-        let gone = world.sim_lost(&sim("inst-1"), NOW_MS + 16_000);
-        assert_eq!(online_notices(&gone), 0, "Ann is not on the lost sim");
-        let round = world.input(
-            &sim("sim-a"),
-            SocialInput::Updated(player(1, "Ann", "sim-a")),
-            NOW_MS + 20_000,
-        );
-        assert_eq!(online_notices(&round), 0);
-        assert!(world.is_online(character(1)));
-        assert_eq!(
-            world.people[&character(1)].online.as_ref().map(|online| online.sim.clone()),
-            Some(sim("sim-a"))
-        );
-    }
-
-    /// Undying (T377): a report that names another sim than its sender changes nothing.
-    #[test]
-    fn a_report_naming_another_sim_is_dropped() {
-        let mut world = friends_online();
-        let effects = world.input(
-            &sim("sim-b"),
-            SocialInput::Joined(player(1, "Ann", "sim-a")),
-            NOW_MS + JOIN_SETTLE_MS,
-        );
-        assert!(effects.is_empty());
-        assert_eq!(
-            world.people[&character(1)].online.as_ref().map(|online| online.sim.clone()),
-            Some(sim("inst-1"))
-        );
-    }
-
-    /// Undying (T377): a giver that kept the player (its taker's answer came late) places it
-    /// again with a report after the settle time, silently; a logout there then counts.
-    #[test]
-    fn a_report_after_the_settle_time_places_the_player_and_its_logout_counts() {
-        let mut world = friends_online();
-        world.input(
-            &sim("sim-a"),
-            SocialInput::Joined(player(1, "Ann", "sim-a")),
-            NOW_MS,
-        );
-        let kept = world.input(
-            &sim("inst-1"),
-            SocialInput::Updated(player(1, "Ann", "inst-1")),
-            NOW_MS + JOIN_SETTLE_MS,
-        );
-        assert_eq!(online_notices(&kept), 0);
-        assert_eq!(
-            world.people[&character(1)].online.as_ref().map(|online| online.sim.clone()),
-            Some(sim("inst-1"))
-        );
-        let logout = world.input(
-            &sim("inst-1"),
-            SocialInput::Left {
-                character: character(1),
-                reason: LeaveReason::Logout,
-            },
-            NOW_MS + JOIN_SETTLE_MS + 1,
-        );
-        assert_eq!(online_notices(&logout), 1, "Bob hears the logout");
-        assert!(!world.is_online(character(1)));
-        let login = join(&mut world, 1, "Ann", "sim-a");
-        assert_eq!(online_notices(&login), 1, "a real login still announces");
     }
 
     #[test]

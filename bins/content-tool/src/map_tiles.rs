@@ -77,10 +77,10 @@ pub fn parse_tile_name(path: &str, level_name: &str) -> Option<TileName> {
     })
 }
 
-/// A tile that cannot be written.
+/// A map tile or an item icon that cannot be written.
 #[derive(Debug, thiserror::Error)]
 pub enum MapTilesError {
-    /// The tile does not decode.
+    /// The image does not decode.
     #[error("{path}: {source}")]
     Dds {
         /// Tile.
@@ -121,22 +121,12 @@ pub fn write_tile(
 ) -> Result<DdsFormat, MapTilesError> {
     let (y, x) = name.grid_index();
     let label = format!("level {} tile {y}_{x}", name.level);
-    let (image, rgba) = decode_dds(bytes).map_err(|source| MapTilesError::Dds {
-        path: label,
-        source,
-    })?;
     let path = tile_file(level_dir, name.level, u32::from(y), u32::from(x));
-    let bytes =
-        encode_rgba_png(image.width, image.height, &rgba).map_err(|source| MapTilesError::Png {
-            path: path.clone(),
-            source,
-        })?;
-    nw_content::layout::write_atomic(&path, &bytes)
-        .map_err(|source| MapTilesError::Io { path, source })?;
-    Ok(image.format)
+    write_dds_png(path, label, bytes)
 }
 
-/// Decodes one DDS image and writes it as a PNG at `path`.
+/// Decodes the DDS `bytes` (named `label` in an error) and writes them as a PNG file at `path`;
+/// returns their format.
 ///
 /// # Errors
 ///

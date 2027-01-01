@@ -10,7 +10,9 @@ pub mod ai_data;
 mod ai_replay;
 pub mod ai_trace;
 pub mod alias_spawners;
-pub mod breach_tiers;
+mod body_times;
+mod boss_marks;
+mod breach_difficulty;
 pub mod build;
 pub mod camp_slices;
 pub mod capture;
@@ -22,41 +24,82 @@ pub mod collision;
 pub mod combat;
 pub mod content;
 pub mod creature_animations;
+mod creature_poses;
+mod creature_reactions;
 pub mod distribution;
+pub mod dungeon_entrances;
 pub mod dungeon_gates;
 pub mod dungeon_scripts;
-pub mod dungeon_trace; // Undying (dng-amrine)
+pub mod dungeon_trace;
 pub mod effect_areas;
-pub mod emote_texts;
+pub mod encounter_slices;
 pub mod error;
 pub mod extra_members;
-pub mod ftue_entities;
-pub mod leaderboards;
-pub mod level_doors;
+pub mod fight_report;
+mod gatherable_states;
+pub mod hit_volumes;
+pub mod install_build;
+pub mod interaction_animations;
+pub mod invasion_forts;
 pub mod item_icons;
+pub mod judge;
+pub mod later_tree_changes;
+pub mod leaderboards;
+pub mod level_beams;
+pub mod level_doors;
+pub mod loot_locks;
+pub mod map_cut;
 pub mod map_tiles;
+pub mod measured_fights;
 pub mod melee_shapes;
+mod minions;
 pub mod mob_prefabs;
-pub mod move_trace;
 pub mod music_charts;
-#[cfg(all(test, feature = "own-replay"))]
-mod own_replay;
+mod object_scripts;
+pub mod outpost_structures;
 pub mod plant_gatherables;
 pub mod player_abilities;
 pub mod player_attacks;
+pub mod player_builds;
+pub mod player_script;
+pub mod player_slayer;
+pub mod quest_guide;
 pub mod quest_volumes;
-pub mod random_encounters;
 pub mod quick_courses;
-pub mod realm_pack;
-pub mod reconstructed_trees; // Undying: rebuilt 1.460 mob trees
+pub mod random_encounters;
+mod refresh_zones;
 pub mod roads;
+pub mod seasonal_spawns;
+pub mod shot_entities;
+pub mod slayer_recipes;
+mod slice_events;
 pub mod slice_meta;
+pub mod slice_spawns;
+pub mod slice_states;
 pub mod source;
+pub mod spawner_buckets;
+pub mod spell_slices;
+mod spell_spawns;
+pub mod spell_throws;
+mod spell_volumes;
 pub mod stand_in_trees;
+pub mod station_buildings;
 pub mod store;
-pub mod table_check; // Undying(T260)
-pub mod walk_map; // Undying: the walk map built ahead of time
+pub mod structure_boxes;
+pub mod table_check;
+pub mod territory_areas;
+pub mod territory_names;
+pub mod territory_plots;
+pub mod tile_ways;
+pub mod town_stations;
+pub mod tutorial_entities;
+mod unseen_moves;
+pub mod war_forts;
 pub mod water;
+mod way_gaps;
+pub mod way_map;
+mod way_pads;
+mod wipes;
 pub mod world;
 
 #[cfg(all(test, feature = "local-data"))]
@@ -79,6 +122,7 @@ mod local_data_tests {
     use crate::source::{GameSource, SourceError};
     use crate::world::{LEVELS_PREFIX, run_world};
     use nw_content::client_build::load_client_build;
+    use nw_content::player_attacks::PlayerAttacks;
 
     const TIMELINE_EXTENSION: &str = ".timeline";
     const METADATA_EXTENSION: &str = ".metadata";
@@ -328,7 +372,7 @@ mod local_data_tests {
     }
 
     #[test]
-    fn the_player_attack_table_of_the_paks_is_the_committed_one() {
+    fn the_player_attack_table_of_the_paks_is_the_built_one() {
         let tables = nw_content::ContentBundle::load(&repo_layout())
             .unwrap()
             .tables;
@@ -357,14 +401,10 @@ mod local_data_tests {
                 .map(String::as_str),
             Some("righthandattach")
         );
-        let (stances, _) = crate::player_attacks::build_stances(&sources, &rows);
-        let committed: Vec<nw_content::player_attacks::Stance> = serde_json::from_str(
-            &std::fs::read_to_string(
-                repo_root().join("bins/sim/src/world/testdata/player-attacks-25810808.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stances, committed);
+        let (stances, _) = crate::player_attacks::build_stances(&sources, &rows, &tables);
+        assert_eq!(
+            PlayerAttacks::of_stances(stances),
+            PlayerAttacks::load(&repo_layout()).unwrap()
+        );
     }
 }

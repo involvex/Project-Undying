@@ -15,7 +15,7 @@
 use bevy_ecs::entity::Entity;
 use nw_messages::{DamageDealtMsg, OnDamageMsg, ServerMessage};
 
-use super::attack::Vitals;
+use super::attack::{MobHitStyle, Vitals};
 use super::{Player, SimWorld, send_now};
 
 /// The drop at which the fit's damage starts, metres.
@@ -38,16 +38,6 @@ pub(super) struct FallTrack {
 }
 
 impl FallTrack {
-    /// Undying: the top of the fall that runs, for a sim border.
-    pub(super) const fn apex(self) -> Option<f32> {
-        self.apex_z
-    }
-
-    /// Undying: the taker goes on with the giver's fall.
-    pub(super) const fn continued(apex_z: Option<f32>) -> Self {
-        Self { apex_z }
-    }
-
     /// The body is at height `z`, `grounded` or not, `swimming` or not: the drop of a landing,
     /// from the top of its fall. Water ends a fall without a landing.
     pub(super) fn step(&mut self, z: f32, grounded: bool, swimming: bool) -> Option<f32> {
@@ -67,6 +57,9 @@ impl FallTrack {
         self.apex_z = None;
     }
 }
+
+/// the row of a player's fall in the player damage table
+const FALL_ROW: &str = "Fall";
 
 /// The share of the max health a drop of `drop_m` takes.
 pub(super) fn fall_share(drop_m: f32) -> f64 {
@@ -108,8 +101,16 @@ impl SimWorld {
 
     /// Player `number` (`entity`) landed a fall that takes `share` of its max health at
     /// `now_ms`: the fall 3601, a rider's dismount, the fall 2071; a fall that takes the last
-    /// health is a hit that runs the death.
+    /// health is a hit that runs the death. A player in god mode takes no fall
+    /// ([`SimWorld::takes_no_damage`]); one in a shielding cutscene does when the row [`FALL_ROW`]
+    /// ignores shields, as retail's has it.
     fn fall_hurts(&mut self, entity: Entity, number: u64, share: f64, now_ms: u64) {
+        let row = self.combat.data.attack(FALL_ROW);
+        let ignores_shields = row.is_some_and(|row| row.ignores_shields);
+        let style = row.map(MobHitStyle::of_area);
+        if self.takes_no_damage(entity, ignores_shields) {
+            return;
+        }
         let Some(connection) = self
             .world
             .get::<Player>(entity)
@@ -135,7 +136,7 @@ impl SimWorld {
                 .world
                 .get::<Vitals>(entity)
                 .map_or(0, |vitals| vitals.health.current());
-            self.apply_hit(number, number, lethal, 0, now_ms);
+            self.apply_hit_with(number, number, lethal, 0, now_ms, style.as_ref());
             return;
         };
         // Health of a few thousand: f32 holds it.
@@ -195,20 +196,73 @@ mod tests {
     }
 
     #[test]
+    fn a_player_in_god_mode_takes_no_fall() {
+        use crate::world::admin::GodMode;
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let health = |world: &SimWorld| {
+            world
+                .world
+                .get::<Vitals>(entity)
+                .expect("vitals")
+                .health
+                .current()
+        };
+        let full = health(&world);
+        world.world.entity_mut(entity).insert(GodMode);
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        assert_eq!(health(&world), full, "god mode takes no fall");
+        world.world.entity_mut(entity).remove::<GodMode>();
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        assert!(health(&world) < full, "without it the fall hurts");
+    }
+
+    /// the player row `Fall` has `IgnoreInvulnerable`, for a small fall and for a deadly one
+    #[test]
+    fn a_deadly_fall_goes_through_the_shields_of_a_cutscene_and_a_dodge() {
+        use std::sync::Arc;
+
+        use nw_content::combat::AttackRow;
+
+        use crate::combat::test_support::{test_data_of, test_source};
+        use crate::world::tests::{NOW, join, world_with_spawns};
+        const PLAYER: u64 = 41;
+        const LEFT: u32 = 1;
+        let mut source = test_source();
+        let fall = AttackRow {
+            damage_id: FALL_ROW.to_owned(),
+            ignores_shields: true,
+            ..source.attacks[0].clone()
+        };
+        source.attacks.push(fall);
+        let mut world = world_with_spawns(Vec::new());
+        world.combat.data = Arc::new(test_data_of(source));
+        join(&mut world, PLAYER, 0.0);
+        let entity = world.player_by_number(PLAYER).expect("player");
+        {
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.cutscene_shielded = true;
+            player.action_shields = nw_messages::Shields::one(true);
+        }
+        {
+            let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+            let max = vitals.health.max();
+            vitals.health.take(max - LEFT);
+        }
+        world.fall_hurts(entity, PLAYER, FALL_MAX_SHARE, NOW);
+        let vitals = world.world.get::<Vitals>(entity).expect("vitals");
+        assert_eq!(vitals.health.current(), 0);
+    }
+
+    #[test]
     fn the_share_follows_the_retail_fit() {
         assert_eq!(fall_share(10.66), 0.0, "retail: no damage at 10.66 m");
         assert!(fall_share(10.99) > 0.0, "retail: damage at 10.99 m");
         let share = fall_share(30.0);
         assert!((share - (30.0 - 9.97) * FALL_SHARE_PER_M).abs() < 1e-6);
         assert_eq!(fall_share(80.0), FALL_MAX_SHARE, "at most half");
-    }
-
-    /// Undying: a fall over a sim border lands with its whole drop.
-    #[test]
-    fn a_crossing_keeps_the_fall() {
-        let mut old = FallTrack::default();
-        assert_eq!(old.step(30.0, false, false), None);
-        let mut new = FallTrack::continued(old.apex());
-        assert_eq!(new.step(20.0, true, false), Some(10.0));
     }
 }

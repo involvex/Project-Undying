@@ -35,9 +35,11 @@ use nw_world::claim_plots::PlacedClaimPlot;
 
 use super::SimWorld;
 use super::crafting::{
-    CARD_COMPONENT, NO_FACTION, NO_GUILD_ID, NO_RAID, Station, Stations, committed, gde_ref_of,
+    CARD_COMPONENT, NO_FACTION, NO_GUILD_ID, NO_RAID, Station, Stations, committed,
 };
-use super::land_claims::{CLAIM_POSITIONS, Territories};
+use super::land_claims::Territories;
+use nw_messages::entity_ids::gde_ref_of;
+use nw_messages::land_claim::CLAIM_POSITIONS;
 
 /// How far in the ground plane a claim plot capital may lie from its claim's position
 /// (Observed: 0.003 to 0.004 m for the plots of claims 2 and 10).
@@ -282,7 +284,8 @@ mod tests {
     }
 
     fn placed() -> (Stations, ClaimEntities) {
-        let mut stations = Stations::build(&[], &StructureCosts::default(), &TownProps::default());
+        let mut stations =
+            Stations::build(&[], &StructureCosts::default(), &[], &TownProps::default());
         let far = PlacedClaimPlot {
             position: [0.0, 0.0, 0.0],
             ..claim_10_plot()

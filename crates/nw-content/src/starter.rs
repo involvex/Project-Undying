@@ -96,6 +96,8 @@ pub struct ItemRow {
     pub durability: Option<u32>,
     /// `BindOnPickup` is set.
     pub bind_on_pickup: bool,
+    /// `BindOnEquip` is set: equipping the item binds it to the character.
+    pub bind_on_equip: bool,
     /// `MaxStackSize`.
     pub max_stack: Option<u32>,
     /// Its fixed perks (`Perk1..5`, swapped and in slot order).
@@ -134,6 +136,7 @@ impl StarterSource {
                                 .or_else(|| number(row.min_gear_score)),
                             durability: number(row.durability),
                             bind_on_pickup: row.bind_on_pickup.is_some_and(|bind| bind != 0),
+                            bind_on_equip: row.bind_on_equip.is_some_and(|bind| bind != 0),
                             max_stack: row
                                 .max_stack_size
                                 .as_deref()
@@ -223,6 +226,8 @@ pub struct KitItem {
     pub durability: u32,
     /// Whether it is bound to the character.
     pub bound: bool,
+    /// Whether equipping it binds it to the character (`BindOnEquip`).
+    pub bind_on_equip: bool,
     /// The most one stack holds (`MaxStackSize`); `None` when its row gives no number.
     pub max_stack: Option<u32>,
     /// Its fixed perks in slot order.
@@ -283,6 +288,7 @@ impl StarterKits {
                 gear_score: 0,
                 durability: 0,
                 bound: false,
+                bind_on_equip: false,
                 max_stack,
                 perk_ids: Vec::new(),
                 perks: [0; PERK_SLOTS],
@@ -318,6 +324,7 @@ impl StarterKits {
                     gear_score: row.gear_score.unwrap_or_default(),
                     durability: row.durability.unwrap_or_default(),
                     bound: row.bind_on_pickup,
+                    bind_on_equip: row.bind_on_equip,
                     max_stack: row.max_stack,
                     perk_ids: row.perks.clone(),
                     perks: perk_slots(&source.perk_indexes, &row.perks),
@@ -412,6 +419,7 @@ mod tests {
             gear_score: Some(gear_score),
             durability: Some(durability),
             bind_on_pickup: true,
+            bind_on_equip: false,
             max_stack: Some(1),
             perks: Vec::new(),
         }

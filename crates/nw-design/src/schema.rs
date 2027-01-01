@@ -58,7 +58,7 @@ pub(crate) type FieldSpec = (&'static str, FieldValue, bool);
 /// Behaviour names in files.
 pub(crate) const BEHAVIOURS: [&str; 4] = ["wander", "guard", "patrol", "idle"];
 /// Path mode names in files.
-pub(crate) const PATH_MODES: [&str; 4] = ["loop", "back_and_forth", "once", "random"];
+pub(crate) const PATH_MODES: [&str; 3] = ["loop", "back_and_forth", "once"];
 
 /// The fields of a point or own kind.
 pub(crate) fn record_fields(kind: Kind) -> &'static [FieldSpec] {

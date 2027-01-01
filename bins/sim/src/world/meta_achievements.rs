@@ -3,13 +3,15 @@
 //! counters its kills, gathers and deaths raise, the completed meta achievements in completion
 //! order, and the client's calls of the window: the summary (3092, answered by 1679), a tab's
 //! progress (3794, answered by 3800), the waiting rewards (843, answered by 3802) and their
-//! clearing (3227). A completion goes to the client as a 331 notice, and so does 75 % of a meta
-//! achievement whose `NotificationVerbosity` asks for it.
+//! clearing (3227, answered with an empty 3802). A completion goes to the client as a 331
+//! notice, and so does 75 % of a meta achievement whose `NotificationVerbosity` asks for it.
 //!
 //! What a meta achievement measures comes from `MetaAchievementData` ([`MetaKind`]): kills,
 //! gathers and deaths are counted here; the level, the categorical progression ranks, the
 //! achievements, the done quests, the titles and the completed meta achievements are read from
 //! the player. A measure of a system this server does not run never progresses.
+//!
+//! The same check finds the titles a player earned in play ([`TitleNews`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,12 +20,13 @@ use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
 use nw_content::meta_achievements::{MetaKind, MetaRule};
 use nw_content::progression::WEAPON_MASTERY_RANK_TABLE;
-use nw_content::titles::TitleProgress;
+use nw_messages::social::SocialFacet;
 use nw_messages::{
     FacetHeader, MetaAchievementProgressMsg, MetaAchievementRequest, MetaAchievementSummaryMsg,
     MetaProgress, MetaProgressChangedMsg, PendingMetaAchievementsMsg, ServerMessage,
 };
 
+use super::social::{EarnedTitles, TitleNews};
 use super::{Player, SimWorld, send_now};
 use crate::player_content::PlayerContent;
 
@@ -72,6 +75,9 @@ pub(super) struct MetaState {
     /// The state the meta achievements were last checked against; `None` checks at the next
     /// tick.
     checked: Option<Fingerprint>,
+    /// The titles earned up to the last check; `None` before the first check of this session,
+    /// which announces none (`javelin.suppress-player-title-notification-during-initialization`).
+    titles: Option<Vec<u32>>,
 }
 
 impl MetaState {
@@ -146,7 +152,7 @@ impl SimWorld {
 
     /// Checks the meta achievements of every player in the world whose state changed since
     /// the last check: a completion is kept and noticed (331), and so is the 75 % of one that
-    /// asks for it.
+    /// asks for it. Then the titles that change earned wait for [`Self::take_title_news`].
     pub(super) fn tick_meta_achievements(&mut self) {
         let content = Arc::clone(&self.content);
         let rules = content.meta_achievements.rules();
@@ -170,6 +176,20 @@ impl SimWorld {
                 ));
             }
             player.meta.checked = Some(fingerprint);
+            let earned = EarnedTitles::of(&content, &self.achievement_rules, &player);
+            let Some(known) = &mut player.meta.titles else {
+                player.meta.titles = Some(earned.all().collect());
+                continue;
+            };
+            let earned = earned.without(known);
+            if earned.count() > 0 {
+                known.extend(earned.all());
+                self.title_news.push(TitleNews {
+                    connection: player.connection.clone(),
+                    header: SocialFacet::Social.header(player.number),
+                    earned,
+                });
+            }
         }
         for (connection, notice) in notices {
             send_now(&mut self.combat_messages, &connection, &[notice]);
@@ -192,7 +212,7 @@ impl SimWorld {
         let answer = match *request {
             MetaAchievementRequest::Summary { header } => {
                 let summary = summary(&content, &self.achievement_rules, &player, header);
-                Some(ServerMessage::MetaAchievementSummary(summary))
+                ServerMessage::MetaAchievementSummary(summary)
             }
             MetaAchievementRequest::CategoryProgress { header, category } => {
                 let tab = content.meta_achievements.in_category(category);
@@ -213,24 +233,30 @@ impl SimWorld {
                     .filter(|rule| player.meta.is_completed(&rule.id))
                     .map(|rule| rule.crc)
                     .collect();
-                Some(ServerMessage::MetaAchievementProgress(
-                    MetaAchievementProgressMsg {
-                        header,
-                        progress,
-                        completed,
-                    },
-                ))
+                ServerMessage::MetaAchievementProgress(MetaAchievementProgressMsg {
+                    header,
+                    progress,
+                    completed,
+                })
             }
-            MetaAchievementRequest::ClearPending { .. } => {
+            MetaAchievementRequest::ClearPending { header, .. } => {
                 for (_, pending) in &mut player.meta.completed {
                     *pending = false;
                 }
-                None
+                // Observed, retail: each of the 18 retail 3227 calls (17 ledgers) got an
+                // empty 3802 on the call's header 20 to 155 ms later, before the 1679 of
+                // the 3092 sent with it (claim_achievement_titles, 2026-06-13 19:53:23.724
+                // UTC: +39 ms; Playthrough_Part_05: two clears 60 s apart, both answered).
+                // The client needs it: OnClaimRewards (client Lua metaachievements.lua)
+                // keeps pendingMetaAchievementData; OnReceiveRewardPendingMetaAchievements
+                // empties it on a list without title rewards.
+                ServerMessage::PendingMetaAchievements(PendingMetaAchievementsMsg {
+                    header,
+                    achievements: Vec::new(),
+                })
             }
         };
-        if let Some(answer) = answer {
-            send_now(&mut self.combat_messages, connection, &[answer]);
-        }
+        send_now(&mut self.combat_messages, connection, &[answer]);
     }
 
     /// The answer to 843: the completed meta achievements of player `entity` whose reward
@@ -342,7 +368,7 @@ fn progress_of(
             }))
         }
         MetaKind::MetaAchievementCount => count(player.meta.completed.len()),
-        MetaKind::TitleCount => title_count(content, achievements, player),
+        MetaKind::TitleCount => count(EarnedTitles::of(content, achievements, player).count()),
         MetaKind::Achievements(ids) => u64::from(!ids.is_empty() && ids.iter().all(|id| has(id))),
         MetaKind::AchievementCategory(category) => count(
             content
@@ -367,26 +393,6 @@ fn progress_of(
         }
         MetaKind::RankTableAny(_) | MetaKind::Untracked(_) => 0,
     }
-}
-
-/// The titles `player` earned: by its level, ranks and achievements, and by its completed meta
-/// achievements.
-fn title_count(
-    content: &PlayerContent,
-    achievements: &super::level_flow::AchievementRules,
-    player: &Player,
-) -> u64 {
-    let progression = &content.progression;
-    let rank = |id: &str| u32::from(player.masteries.rank(progression, id));
-    let achievement = |id: &str| player.flow.has_achievement(achievements, id);
-    let completed = |id: &str| player.meta.is_completed(id);
-    let progress = TitleProgress {
-        level: progression.level_of(player.experience),
-        rank: &rank,
-        achievement: &achievement,
-        meta_achievement: &completed,
-    };
-    count(content.titles.earned(&progress).count())
 }
 
 /// The summary (1679) of `player` on `header`.
@@ -544,6 +550,59 @@ mod tests {
     }
 
     #[test]
+    fn title_unlock_targets_the_player_even_outside_the_world_thread() {
+        // Observed in the 25810808 client log, 2026-12-28 19:58:56.535 UTC:
+        // RMIDispatch could not find the target of SocialComponentClientFacet_OnTitlesUnlock
+        // (3585). The account had already received the title.
+        use nw_messages::entity_ids::IdRealm;
+
+        let (news, target) = IdRealm::default().enter(|| {
+            let mut world = world();
+            world.tick_meta_achievements();
+            for _ in 0..2 {
+                kill(&mut world);
+                world.tick_meta_achievements();
+            }
+            let news = world.take_title_news().pop().expect("new title");
+            (news, SocialFacet::Social.header(PLAYER))
+        });
+        let Some(ServerMessage::TitlesUnlock(message)) =
+            news.announcement(news.earned.account.clone())
+        else {
+            panic!("missing title unlock");
+        };
+        assert_eq!(message.header, target);
+    }
+
+    #[test]
+    fn a_title_earned_in_play_is_news_once_and_not_again_after_a_relog() {
+        let title = lowercase_crc32("PlayerTitle_Killer");
+        let mut world = world();
+        world.tick_meta_achievements();
+        kill(&mut world);
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "1 of 2 kills");
+        kill(&mut world);
+        world.tick_meta_achievements();
+        let news = world.take_title_news();
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].header, SocialFacet::Social.header(PLAYER));
+        assert_eq!(news[0].earned.account, [title]);
+        kill(&mut world);
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "announced once");
+        // A login brings the saved completions and no titles from before.
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.meta = MetaState::of(
+            &player.meta.carried_counters(),
+            &player.meta.carried_completed(),
+        );
+        world.tick_meta_achievements();
+        assert!(world.take_title_news().is_empty(), "a relog has no news");
+    }
+
+    #[test]
     fn kills_complete_tiers_notice_them_and_fill_the_window() {
         let mut world = world();
         let (first, second) = (lowercase_crc32(FIRST), lowercase_crc32(SECOND));
@@ -618,13 +677,22 @@ mod tests {
                 achievements: vec![first],
             })
         );
-        world.meta_achievement_call(
-            &connection(PLAYER),
-            &MetaAchievementRequest::ClearPending {
-                header: HEADER,
-                flag: 0,
-            },
-        );
+        // Retail answers every clear, a second one too, with an empty 3802 on the call's
+        // header (Playthrough_Part_05: two 3227 calls 60 s apart, each got `<header>00`).
+        for _ in 0..2 {
+            world.meta_achievement_call(
+                &connection(PLAYER),
+                &MetaAchievementRequest::ClearPending {
+                    header: HEADER,
+                    flag: 0,
+                },
+            );
+            assert!(matches!(
+                &messages_to(&world.take_messages(), PLAYER)[..],
+                [ServerMessage::PendingMetaAchievements(none)]
+                    if none.header == HEADER && none.achievements.is_empty()
+            ));
+        }
         world.lookup(
             &connection(PLAYER),
             &LookupRequest::PendingMetaAchievements { header: HEADER },

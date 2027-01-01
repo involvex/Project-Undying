@@ -28,14 +28,23 @@
 //! - Before a war's move, the sim of a roster player asks the service to invite it into its
 //!   side's raid ([`SocialInput::RaidInvite`]); the service tells that sim the player's answer
 //!   ([`SocialDeliveries::raid_invite_answers`]), and the sim moves it in when it accepted.
+//! - The members of an expedition's raid vote to leave it; the service tells their sim when the
+//!   vote passed ([`SocialDeliveries::abandoned_runs`]), and the sim closes the run.
 //! - For a player report, the service asks the sims of the reporter and of the reported player
 //!   for the player's place and its last refused actions ([`ReportProofQuery`] on
 //!   [`crate::subject::sim_report_proof`], request/reply).
+//! - The tutorial sim asks the service for the friends and the players on each start beach of a
+//!   player who leaves the tutorial ([`StartBeachQuery`] on [`crate::subject::social_start_beaches`],
+//!   request/reply), and sends the player to the beach that [`nw_sim_core::choose_start_beach`]
+//!   picks.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use nw_sim_core::BeachLoad;
+
 use crate::id::BusId;
+use crate::layer::LayerId;
 
 /// Bytes of a player icon (`nw_messages::appearance::PlayerIconData`).
 pub const ICON_LEN: usize = 9;
@@ -53,6 +62,32 @@ pub enum SocialFacetKind {
     Guilds,
     /// `VoiceChatComponent`.
     VoiceChat,
+}
+
+/// One start beach a player who leaves the tutorial may go to: the beach's area on the layer
+/// whose sim would take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachSpot {
+    /// The beach's phasing area (`nw_sim_core::StartBeach::area`).
+    pub area: u32,
+    /// The layer.
+    pub layer: LayerId,
+}
+
+/// The tutorial sim asks the social service what each of `beaches` holds for `character`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachQuery {
+    /// The character that leaves the tutorial.
+    pub character: Uuid,
+    /// The candidate beaches.
+    pub beaches: Vec<StartBeachSpot>,
+}
+
+/// The answer to [`StartBeachQuery`]: the load of each of its beaches, in its order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartBeachLoads {
+    /// The loads.
+    pub loads: Vec<BeachLoad>,
 }
 
 /// What the service knows of an online player from its sim.
@@ -82,6 +117,21 @@ pub struct SocialPlayer {
     /// The player is in an instance (a dungeon, a trial, the tutorial), not the open world: its
     /// positional voice channels are the instance's own.
     pub instanced: bool,
+    /// Its account's Steam id ([`crate::Admit::steam_id`]): the platform account that chat
+    /// lines, player data and invites show of it.
+    #[serde(default)]
+    pub steam_id: Option<u64>,
+    /// The layer the player belongs to; in an instance, the one it comes back to.
+    pub layer: LayerId,
+}
+
+impl SocialPlayer {
+    /// Whether this player and `other`, on the same ground, can meet: an instance has players of
+    /// every layer, the open world those of one.
+    #[must_use]
+    pub fn meets(&self, other: &Self) -> bool {
+        self.level_name == other.level_name && (self.instanced || self.layer == other.layer)
+    }
 }
 
 /// Why a player left a sim.
@@ -109,6 +159,8 @@ pub enum SocialInput {
     },
     /// A player's health, mana or life changed (its group shows them).
     Vitals(PlayerVitals),
+    /// A player moved (its group's map shows it).
+    Place(PlayerPlace),
     /// A social call of a player's client: its type index and whole body (header first).
     Call {
         /// The character.
@@ -152,6 +204,13 @@ pub enum SocialInput {
         /// can repeat across them, the entity id names one raid in the world.
         raid: [u8; 16],
     },
+    /// A player in no group opens the menu of a raid while the server lets one player enter it
+    /// alone: the service makes a players' raid with that player as its only member and leader
+    /// (the client enters a raid only from a players' raid).
+    SoloRaid {
+        /// The character.
+        character: Uuid,
+    },
     /// The sim of a war's roster player asks the service to invite it into group `group` (from
     /// 0) of raid `raid` for activity `activity` (the war id): an invite without an inviter.
     RaidInvite {
@@ -164,9 +223,6 @@ pub enum SocialInput {
         /// The activity the invite is for (the war id).
         activity: Uuid,
     },
-    /// Where a grouped player is: its group entity shows it to the other members (compass and
-    /// map). Sent for grouped players only.
-    Position(PlayerPosition),
 }
 
 /// A raid as the sim that runs its war or match names it.
@@ -237,7 +293,7 @@ pub struct TownProjectStart {
     pub ends_ms: u64,
 }
 
-/// The buff a lifestyle town project gives.
+/// The buff a lifestyle project gives its territory at its points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TownProjectBuff {
     /// The CRC-32 of the lowercase `LifestyleBuffEffectId`.
@@ -318,13 +374,13 @@ pub struct PlayerVitals {
     pub dead: bool,
 }
 
-/// Where a player is, for its group.
+/// Where a player is, for its group's map.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct PlayerPosition {
+pub struct PlayerPlace {
     /// The character.
     pub character: Uuid,
-    /// East, north and height, metres.
-    pub at: [f32; 3],
+    /// The position in metres (east, north, up).
+    pub position: [f32; 3],
 }
 
 /// A sim's inputs of one tick, in order.
@@ -465,29 +521,16 @@ pub struct SocialDeliveries {
     /// The answers of this sim's players to the raid invites it asked for.
     #[serde(default)]
     pub raid_invite_answers: Vec<RaidInviteAnswer>,
+    /// The raid entity ids of the matches whose members voted to leave them; the sim that runs
+    /// one closes it.
+    #[serde(default)]
+    pub abandoned_runs: Vec<[u8; 16]>,
     /// The service's answers to the town project starts and cancels of this sim's players.
     #[serde(default)]
     pub project_answers: Vec<TownProjectAnswer>,
     /// The service's answers to the game master companies of this sim's players.
     #[serde(default)]
     pub company_answers: Vec<CompanyAnswer>,
-    /// Undying (T042): Group Finder lobbies that became a group; the sim activates their game
-    /// mode for each member.
-    #[serde(default)]
-    pub group_finder_starts: Vec<GroupFinderStart>,
-}
-
-/// A Group Finder lobby of `character` became a group after every member confirmed (4739):
-/// retail then queued each member for the lobby's game mode with no call of its own
-/// (6 of 6 retail ledgers of post 1566049684898713680).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupFinderStart {
-    /// The member.
-    pub character: Uuid,
-    /// The lobby's game mode (lowercase CRC-32 of its id).
-    pub game_mode_crc: u32,
-    /// The lobby's mutator CRC (0 for a normal run).
-    pub mutator_crc: u32,
 }
 
 /// Service to sim, request/reply: add `change` coins to a player (a negative change takes them).
@@ -580,6 +623,8 @@ mod tests {
                     faction: 1,
                     position: [10.0, 20.0],
                     instanced: true,
+                    steam_id: Some(0x0010_0001_0000_0001),
+                    layer: LayerId::FIRST,
                 }),
                 SocialInput::Call {
                     character,
@@ -592,14 +637,14 @@ mod tests {
                     mana_percent: 100,
                     dead: false,
                 }),
+                SocialInput::Place(PlayerPlace {
+                    character,
+                    position: [10.0, 20.0, 30.0],
+                }),
                 SocialInput::Left {
                     character,
                     reason: LeaveReason::Logout,
                 },
-                SocialInput::Position(PlayerPosition {
-                    character,
-                    at: [1.0, 2.0, 3.0],
-                }),
                 SocialInput::PayUpkeep(UpkeepPayment {
                     character,
                     territory: 6,
@@ -641,6 +686,7 @@ mod tests {
                     character,
                     raid: [7; 16],
                 },
+                SocialInput::SoloRaid { character },
                 SocialInput::RaidInvite {
                     character,
                     raid: RaidSpec {
@@ -712,6 +758,7 @@ mod tests {
                 activity: Uuid::from_u128(4),
                 accepted: true,
             }],
+            abandoned_runs: vec![[9; 16]],
             project_answers: vec![TownProjectAnswer {
                 character,
                 territory: 6,
@@ -721,11 +768,6 @@ mod tests {
                 character,
                 name: "Test Company".to_owned(),
                 result: CompanyCreated::NameTaken,
-            }],
-            group_finder_starts: vec![GroupFinderStart {
-                character,
-                game_mode_crc: 0x6a64_c798,
-                mutator_crc: 0,
             }],
         };
         assert_eq!(

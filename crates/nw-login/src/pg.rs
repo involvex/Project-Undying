@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nw_db::{
-    Account, AccountConsumable, AccountEntitlement, AnalyticsRecord, BoardEntry, BoardOrder,
-    BoardPage, Character, DbError, DiscordProfile, NewCharacter, PgPool, PrivacySetting,
-    StatValues, Wallet, account_by_id, account_consumables, account_entitlements, privacy_settings,
-    set_privacy_settings, wallet,
+    Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
+    BoardEntry, BoardOrder, BoardPage, Character, DbError, DiscordProfile, NewCharacter, PgPool,
+    PrivacySetting, Sealed, StatValues, SteamIdBind, Wallet, account_by_id, account_consumables,
+    account_entitlements, privacy_settings, set_privacy_settings, wallet,
 };
 use uuid::Uuid;
 
@@ -34,7 +34,6 @@ impl PgAccounts {
 fn store_error(error: DbError) -> StoreError {
     match error {
         DbError::DuplicateUsername => StoreError::DuplicateUsername,
-        DbError::DuplicateEmail => StoreError::DuplicateEmail,
         DbError::DuplicateCharacterName => StoreError::DuplicateCharacterName,
         other => StoreError::unavailable(other),
     }
@@ -127,11 +126,23 @@ impl CharacterStore for PgCharacters {
             .map_err(store_error)
     }
 
-    async fn account_banned(&self, account: Uuid) -> Result<bool, StoreError> {
-        Ok(account_by_id(&self.global, account)
+    async fn login_refused(&self, account: Uuid, address: &BanKey) -> Result<bool, StoreError> {
+        nw_db::account_login_refused(&self.global, account, address)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn bind_steam_id(&self, account: Uuid, steam_id: u64) -> Result<SteamIdBind, StoreError> {
+        nw_db::bind_steam_id(&self.global, account, steam_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn account_steam_id(&self, account: Uuid) -> Result<Option<u64>, StoreError> {
+        Ok(nw_db::account_by_id(&self.global, account)
             .await
             .map_err(store_error)?
-            .is_some_and(|found| found.banned))
+            .and_then(|found| found.steam_id))
     }
 
     /// Runs in its own task, so a dropped request cannot stop between the name reservation and
@@ -174,183 +185,6 @@ impl AccountStore for PgAccounts {
             .map_err(store_error)
     }
 
-    async fn create_password_account_with_email(
-        &self,
-        username: &str,
-        password_hash: &str,
-        email: &crate::pii::Sealed,
-    ) -> Result<Account, StoreError> {
-        let email = nw_db::SealedRef {
-            hash: &email.hash,
-            enc: &email.enc,
-        };
-        nw_db::create_password_account_with_email(&self.pool, username, password_hash, Some(email))
-            .await
-            .map_err(store_error)
-    }
-
-    async fn account_has_email(&self, account_id: Uuid) -> Result<bool, StoreError> {
-        nw_db::account_has_email(&self.pool, account_id)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn add_account_email(
-        &self,
-        account_id: Uuid,
-        email: &crate::pii::Sealed,
-    ) -> Result<bool, StoreError> {
-        let email = nw_db::SealedRef {
-            hash: &email.hash,
-            enc: &email.enc,
-        };
-        nw_db::add_account_email(&self.pool, account_id, email)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn record_ip(&self, account_id: Uuid, ip: &crate::pii::Sealed) -> Result<(), StoreError> {
-        let ip = nw_db::SealedRef {
-            hash: &ip.hash,
-            enc: &ip.enc,
-        };
-        nw_db::record_account_ip(&self.pool, account_id, ip)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn value_ban(
-        &self,
-        kind: nw_db::BanKind,
-        hash: [u8; 32],
-    ) -> Result<Option<String>, StoreError> {
-        Ok(nw_db::active_value_ban(&self.pool, kind, &hash)
-            .await
-            .map_err(store_error)?
-            .map(|ban| ban.reason))
-    }
-
-    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
-        account_by_id(&self.pool, account_id)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn second_factor(
-        &self,
-        account_id: Uuid,
-    ) -> Result<Option<nw_db::SecondFactorRow>, StoreError> {
-        nw_db::second_factor_state(&self.pool, account_id)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn set_enrol_secret(&self, account_id: Uuid, enc: &[u8]) -> Result<(), StoreError> {
-        nw_db::set_enrol_secret(&self.pool, account_id, enc)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn confirm_totp(
-        &self,
-        account_id: Uuid,
-        step: i64,
-        recovery_hashes: &[[u8; 32]],
-    ) -> Result<bool, StoreError> {
-        nw_db::confirm_totp(&self.pool, account_id, step, recovery_hashes)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn accept_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
-        nw_db::accept_totp_step(&self.pool, account_id, step)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn use_recovery_code(
-        &self,
-        account_id: Uuid,
-        hash: [u8; 32],
-    ) -> Result<bool, StoreError> {
-        nw_db::use_recovery_code(&self.pool, account_id, &hash)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn second_factor_failure(
-        &self,
-        account_id: Uuid,
-        max_failures: u32,
-        lock_seconds: u64,
-    ) -> Result<Option<i64>, StoreError> {
-        nw_db::second_factor_failure(&self.pool, account_id, max_failures, lock_seconds)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn create_pending_login(
-        &self,
-        token_hash: [u8; 32],
-        account_id: Uuid,
-        ip_hash: [u8; 32],
-        purpose: nw_db::PendingPurpose,
-        expires_at: i64,
-    ) -> Result<(), StoreError> {
-        nw_db::create_pending_login(
-            &self.pool,
-            &token_hash,
-            account_id,
-            &ip_hash,
-            purpose,
-            expires_at,
-        )
-        .await
-        .map_err(store_error)
-    }
-
-    async fn pending_login(
-        &self,
-        token_hash: [u8; 32],
-    ) -> Result<Option<nw_db::PendingLogin>, StoreError> {
-        nw_db::pending_login(&self.pool, &token_hash)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn take_pending_login(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
-        nw_db::take_pending_login(&self.pool, &token_hash)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn mark_session_verified(&self, token_hash: [u8; 32]) -> Result<(), StoreError> {
-        nw_db::mark_launcher_session_verified(&self.pool, &token_hash)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn session_verified(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
-        nw_db::launcher_session_verified(&self.pool, &token_hash)
-            .await
-            .map_err(store_error)
-    }
-
-    async fn security_event(
-        &self,
-        account_id: Uuid,
-        event: &str,
-        ip: Option<&crate::pii::Sealed>,
-    ) -> Result<(), StoreError> {
-        let ip = ip.map(|ip| nw_db::SealedRef {
-            hash: &ip.hash,
-            enc: &ip.enc,
-        });
-        nw_db::insert_security_event(&self.pool, account_id, event, ip)
-            .await
-            .map_err(store_error)
-    }
-
     async fn password_login(
         &self,
         username: &str,
@@ -360,8 +194,90 @@ impl AccountStore for PgAccounts {
             .map_err(store_error)
     }
 
-    async fn discord_account(&self, profile: &DiscordProfile) -> Result<Account, StoreError> {
-        nw_db::discord_account(&self.pool, profile)
+    async fn discord_account(
+        &self,
+        profile: &DiscordProfile,
+        email: Option<&Sealed>,
+    ) -> Result<Account, StoreError> {
+        nw_db::discord_account(&self.pool, profile, email)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
+        account_by_id(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn login_ban(
+        &self,
+        account: Option<Uuid>,
+        keys: &[BanKey],
+    ) -> Result<Option<BanKind>, StoreError> {
+        nw_db::login_ban_hit(&self.pool, account, keys)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn record_login_address(
+        &self,
+        account_id: Uuid,
+        address: &Sealed,
+    ) -> Result<(), StoreError> {
+        nw_db::record_login_address(&self.pool, account_id, address)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn totp(&self, account_id: Uuid) -> Result<Option<AccountTotp>, StoreError> {
+        nw_db::account_totp(&self.pool, account_id)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn begin_totp(&self, account_id: Uuid, secret_sealed: &[u8]) -> Result<bool, StoreError> {
+        nw_db::begin_totp(&self.pool, account_id, secret_sealed)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_code_keys: &[Vec<u8>],
+    ) -> Result<bool, StoreError> {
+        nw_db::confirm_totp(&self.pool, account_id, step, recovery_code_keys)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn use_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
+        nw_db::use_totp_step(&self.pool, account_id, step)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        code_key: &[u8],
+    ) -> Result<bool, StoreError> {
+        nw_db::use_recovery_code(&self.pool, account_id, code_key)
+            .await
+            .map_err(store_error)
+    }
+
+    async fn recovery_codes_left(&self, account_id: Uuid) -> Result<u32, StoreError> {
+        let left = nw_db::recovery_codes_left(&self.pool, account_id)
+            .await
+            .map_err(store_error)?;
+        u32::try_from(left).map_err(StoreError::unavailable)
+    }
+
+    async fn clear_totp(&self, account_id: Uuid) -> Result<bool, StoreError> {
+        nw_db::clear_totp(&self.pool, account_id)
             .await
             .map_err(store_error)
     }
@@ -418,13 +334,25 @@ mod tests {
     const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
     const LOCK_CHARACTERS: &str = "LOCK TABLE player_character IN ACCESS EXCLUSIVE MODE";
 
+    impl contract::BanLogin for PgAccounts {
+        async fn ban(&self, key: &BanKey, reason: &str) {
+            nw_db::add_login_ban(&self.pool, key, b"sealed", reason, None)
+                .await
+                .expect("ban");
+        }
+
+        async fn unban(&self, key: &BanKey) {
+            nw_db::remove_login_ban(&self.pool, key)
+                .await
+                .expect("unban");
+        }
+    }
+
     #[tokio::test]
     async fn pg_accounts_follow_the_contract() {
         with_test_schema(async |pool| {
             GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
             contract::accounts(PgAccounts::new(pool.clone())).await;
-            contract::second_factor(PgAccounts::new(pool.clone())).await;
-            contract::emails(PgAccounts::new(pool.clone())).await;
         })
         .await;
     }

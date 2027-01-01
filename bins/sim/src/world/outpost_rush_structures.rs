@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The structures of the Outpost Rush outposts (game mode helper B10, findings
-//! `2026-11-13-outpost-rush-structures.md`; the spawners and the retail members from
+//! `2026-11-13-outpost-rush-structures.md`; the spawners and the first members from
 //! [`nw_content::outpost_structures`], the costs from the blueprints'
 //! [`nw_content::crafting::StructureCosts`], the health and build time from
 //! [`nw_content::outpost_structures::OutpostBlueprints`]).
@@ -45,7 +45,9 @@
 //! status loses the bit when it is whole (5 to 1 at 1016.780 s; 7 to 3 in
 //! `OPR-Coral-Divide-2` 1009.255 s). Inferred: a hit takes the committed share its health lost,
 //! so a repair of a damaged or ruined structure costs that share again; a hit takes the level
-//! amount of the attack as on the war structures ([`super::turrets`]) at the turret body.
+//! amount of the attack as on the war structures ([`super::turrets`]) at the turret body. The
+//! repair option ([`REPAIR_BUILDABLE_KIND`]) commits resources as a build does (Inferred, as on
+//! the war structures: [`super::siege_structures`] module doc, **A repair with resources**).
 //!
 //! **A turret** (the repeater, ballista and cannon slices; [`super::turrets`] module doc): at
 //! its first build it becomes a turret of the match ([`OutpostStructures::turrets`]) of its
@@ -72,11 +74,11 @@ use bevy_ecs::entity::Entity;
 use nw_content::outpost_structures::{
     OUTPOSTS, StructureRole, StructureSlice, StructureSpawner, Template,
 };
-use nw_content::war_forts::FortStructure;
+use nw_content::war_forts::{FortStructure, NO_LANES, SpawnRule};
 use nw_messages::buildables::GUILD_ID_LEN;
+use nw_messages::client_input::REPAIR_BUILDABLE_KIND;
 use nw_messages::entity_ids::facet_of_raw_id;
 use nw_messages::facet::{InteractionEndedMsg, component};
-use nw_messages::items::SYNC_CRAFT_USED;
 use nw_messages::turrets::PROJECTILE_SPAWNER_TYPE_INDEX;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
@@ -90,7 +92,6 @@ use super::camps::APPLY_ALL_RESOURCES_KIND;
 use super::crafting::{Station, dynamic_ref};
 use super::encounter_roots::{card, place_member};
 use super::gates::merge_members;
-use super::gear::ItemReason;
 use super::outpost_rush::NO_TEAM;
 use super::outpost_rush_doors::{layout_placement, retail_half_yaw, team_ownership_on};
 use super::siege_areas::{SiegeUses, apply_ownership_change};
@@ -200,7 +201,7 @@ pub(super) struct OutpostStructures {
     pub(super) uses: SiegeUses,
 }
 
-/// The first retail member of class `class` in `template`, with its component.
+/// The first member of class `class` in `template`, with its component.
 fn template_member(template: &Template, class: u64) -> Option<BundleMember> {
     template.members.iter().find_map(|bytes| {
         let (member, _) = BundleMember::read_from(bytes).ok()?;
@@ -223,10 +224,10 @@ pub(super) fn template_members(template: &Template) -> Vec<BundleMember> {
 
 /// The members of `slice`'s built state whose components its foundation lacks.
 fn built_extras(slice: &StructureSlice) -> Vec<BundleMember> {
-    let (Some(foundation), Some(built)) = (&slice.foundation, &slice.built) else {
+    let Some(built) = &slice.built else {
         return Vec::new();
     };
-    let known: Vec<u64> = template_members(foundation)
+    let known: Vec<u64> = template_members(&slice.foundation)
         .iter()
         .map(|member| member.component)
         .collect();
@@ -239,10 +240,7 @@ fn built_extras(slice: &StructureSlice) -> Vec<BundleMember> {
 impl OutpostStructure {
     /// The structure of `spawner` made of `slice` at the world place `place` with id `gde_ref`:
     /// built when `built` (or when its slice has no buildable state), else a foundation with
-    /// health 0, of the health and build rate of its blueprint and of `cost`. A slice with a
-    /// built template alone (the armory tiers: no capture shows an armory foundation) makes its
-    /// foundation of that template in the foundation state (Inferred: as the command post's
-    /// upgrade, Observed, starts as a foundation of its next tier).
+    /// health 0, of the health and build rate of its blueprint and of `cost`.
     fn new(
         spawner: &StructureSpawner,
         slice: &StructureSlice,
@@ -250,12 +248,10 @@ impl OutpostStructure {
         gde_ref: [u8; RAW_ID_LEN],
         built: bool,
         values: (f32, f32, Vec<(String, u32)>),
-    ) -> Option<Self> {
-        let (template, phase) = match (&slice.foundation, &slice.built) {
-            (_, Some(whole)) if built => (whole.clone(), Phase::Built),
-            (Some(foundation), _) => (foundation.clone(), Phase::Foundation),
-            (None, Some(whole)) => (whole.clone(), Phase::Foundation),
-            (None, None) => return None,
+    ) -> Self {
+        let (template, phase) = match &slice.built {
+            Some(whole) if built => (whole.clone(), Phase::Built),
+            _ => (slice.foundation.clone(), Phase::Foundation),
         };
         let vitals = match template_member(&template, VITALS_TYPE_INDEX) {
             Some(BundleMember {
@@ -281,7 +277,7 @@ impl OutpostStructure {
             .iter()
             .map(|(_, whole)| if phase == Phase::Built { *whole } else { 0 })
             .collect();
-        Some(Self {
+        Self {
             number: 0,
             outpost: spawner.outpost,
             role: spawner.role,
@@ -316,7 +312,7 @@ impl OutpostStructure {
             raid: NO_TEAM_RAID,
             last_send_ms: 0,
             replaces: None,
-        })
+        }
     }
 
     /// Whether it has a buildable state.
@@ -522,6 +518,9 @@ impl OutpostStructure {
             generator_component: None,
             container_component: None,
             members,
+            major: None,
+            rule: SpawnRule::default(),
+            lanes: NO_LANES,
         })
     }
 
@@ -589,6 +588,16 @@ impl OutpostStructures {
         self.index_of(number).is_some()
     }
 
+    /// The health of the structure of slot key `number` as a share of its max.
+    pub(super) fn health_of(&self, number: u64) -> Option<f64> {
+        let structure = &self.structures[self.index_of(number)?];
+        Some(if structure.max_health > 0.0 {
+            f64::from(structure.health / structure.max_health)
+        } else {
+            1.0
+        })
+    }
+
     /// The structure of slot key `number`.
     fn index_of(&self, number: u64) -> Option<usize> {
         self.structures
@@ -612,18 +621,6 @@ impl OutpostStructures {
     ) -> Option<u64> {
         let structure = &self.structures[self.index_of_ref(gde_ref)?];
         (structure.role == role && structure.phase == Phase::Built).then_some(structure.raid)
-    }
-
-    /// Undying (T476): the place and facing of each gate that stands: built, or built while its
-    /// upgrade builds ([`super::area_blockers`]).
-    pub(super) fn standing_gates(&self) -> impl Iterator<Item = ([f32; 3], f32)> + '_ {
-        self.structures
-            .iter()
-            .filter(|structure| {
-                structure.role == StructureRole::Gate
-                    && matches!(structure.phase, Phase::Built | Phase::Replaced)
-            })
-            .map(|structure| (structure.place, structure.yaw))
     }
 
     /// The structures a player of the team of raid `raid` can hit: the whole built ones of the
@@ -693,12 +690,7 @@ impl SimWorld {
             let built = spawner.role == StructureRole::Armory;
             let gde_ref = dynamic_ref(namespace, index);
             let values = self.outpost_blueprint_values(slice.blueprint.as_deref());
-            let Some(structure) =
-                OutpostStructure::new(spawner, slice, place, gde_ref, built, values)
-            else {
-                tracing::warn!(spawner = %spawner.name, "outpost structure slice without members");
-                continue;
-            };
+            let structure = OutpostStructure::new(spawner, slice, place, gde_ref, built, values);
             set.structures.push(self.place_outpost_structure(structure));
         }
         set
@@ -848,7 +840,7 @@ impl SimWorld {
     /// The turret or vat dropper of `structure`, built now, in `set` (module doc): a new one at
     /// its first build, the broken one mended after a ruin. The members of `structure`'s built
     /// state with a turret's own turret, interact and spawner states in the place of the retail
-    /// ones, or with a dropper's use interact; the retail members for a structure that is
+    /// ones, or with a dropper's use interact; the members for a structure that is
     /// neither of a known kind.
     fn outpost_siege_built(
         &mut self,
@@ -924,7 +916,9 @@ impl SimWorld {
         for pending in due {
             let raid = raid_of(pending.number).unwrap_or(NO_TEAM_RAID);
             let accepted = match pending.request.kind {
-                APPLY_ALL_RESOURCES_KIND => self.apply_resources(set, &pending, raid),
+                APPLY_ALL_RESOURCES_KIND | REPAIR_BUILDABLE_KIND => {
+                    self.apply_resources(set, &pending, raid)
+                }
                 UPGRADE_BUILDABLE_KIND => self.upgrade_structure(set, &pending, raid),
                 _ => false,
             };
@@ -955,16 +949,9 @@ impl SimWorld {
             return false;
         }
         let needed = set.structures[index].needed();
-        let Some(mut player) = self.world.get_mut::<Player>(pending.entity) else {
-            return false;
-        };
-        let Some(gear) = player.gear.as_mut() else {
-            return false;
-        };
         let mut taken_any = false;
         for (slot, item, left) in needed {
-            let quantity = gear.bag_count(&item).min(left);
-            if quantity > 0 && gear.take_as(&item, (quantity, SYNC_CRAFT_USED), ItemReason::Pvp) {
+            if let Some(quantity) = self.give_resource(pending.entity, &item, left) {
                 set.structures[index].committed[slot] += quantity;
                 set.deposits.push((pending.number, item.clone(), quantity));
                 taken_any = true;
@@ -1016,11 +1003,7 @@ impl SimWorld {
         let values = self.outpost_blueprint_values(next.blueprint.as_deref());
         let namespace = STRUCTURE_NAMESPACE ^ self.me.generation;
         let gde_ref = dynamic_ref(namespace ^ old.number, usize::from(next.tier));
-        let Some(mut upgrade) =
-            OutpostStructure::new(&spawner, next, old.place, gde_ref, false, values)
-        else {
-            return false;
-        };
+        let mut upgrade = OutpostStructure::new(&spawner, next, old.place, gde_ref, false, values);
         upgrade.slot = old.slot;
         upgrade.yaw = old.yaw;
         upgrade.half_yaw = old.half_yaw;
@@ -1163,14 +1146,17 @@ pub(super) mod tests {
             encoded(&vitals),
             encoded(&buildable(FOUNDATION_STATE))
         );
-        let armory = format!(
-            r#"{{"card_component": 0, "place_component": 4, "ownership_component": 1, "members": ["{}"]}}"#,
-            encoded(&buildable(BUILT_STATE))
-        );
+        let armory = |state: u8| {
+            format!(
+                r#"{{"card_component": 0, "place_component": 4, "ownership_component": 1, "members": ["{}"]}}"#,
+                encoded(&buildable(state))
+            )
+        };
+        let (armory_foundation, armory) = (armory(FOUNDATION_STATE), armory(BUILT_STATE));
         let text = format!(
             r#"{{"kinds": [
             {{"asset": "{ARMORY}", "slice": "slices/outpostrush/structures/or_armory_t1.dynamicslice",
-             "blueprint": "OR_Armory_T1", "tier": 1, "foundation": null, "built": {armory}}},
+             "blueprint": "OR_Armory_T1", "tier": 1, "foundation": {armory_foundation}, "built": {armory}}},
             {{"asset": "{T1}", "slice": "slices/outpostrush/structures/or_outpost_gate_t1.dynamicslice",
              "blueprint": "OR_Outpost_Gate_T1", "tier": 1, "foundation": {gate}, "built": null}},
             {{"asset": "{T2}", "slice": "slices/outpostrush/structures/or_outpost_gate_t2.dynamicslice",
@@ -1261,7 +1247,6 @@ pub(super) mod tests {
                 vec![(WOOD.to_owned(), GATE_WOOD)],
             ),
         )
-        .expect("gate")
     }
 
     #[test]
@@ -1330,79 +1315,6 @@ pub(super) mod tests {
             table.next_tier(&structure.asset).map(|slice| slice.tier),
             Some(2)
         );
-    }
-
-    /// An armory tier with a built template alone (the inferred `or_armory_t2`).
-    fn armory_upgrade_table() -> Table {
-        let buildable = BundleMember {
-            component: 2,
-            state: MemberState::BuildableController(BuildableControllerState {
-                current_state: Some(BUILT_STATE),
-                ..BuildableControllerState::default()
-            }),
-        };
-        let built = format!(
-            r#"{{"card_component": 0, "place_component": 4, "ownership_component": 1, "members": ["{}"]}}"#,
-            hex::encode(buildable.encode().expect("encode"))
-        );
-        let text = format!(
-            r#"{{"kinds": [
-            {{"asset": "399d61467f4c58319ff86ebb79920a98", "slice": "slices/outpostrush/structures/or_armory_t2.dynamicslice",
-             "blueprint": "OR_Armory_T2", "tier": 2, "foundation": null, "built": {built}, "template_inferred": true}}],
-            "maps": []}}"#
-        );
-        Table::parse(&text).expect("table")
-    }
-
-    #[test]
-    fn an_upgrade_tier_with_a_built_template_alone_starts_as_a_foundation() {
-        let table = armory_upgrade_table();
-        let asset: [u8; 16] = hex::decode("399d61467f4c58319ff86ebb79920a98")
-            .expect("hex")
-            .try_into()
-            .expect("16 bytes");
-        let slice = table.slice(&asset).expect("the tier");
-        assert!(slice.template_inferred);
-        let spawner = StructureSpawner {
-            name: String::new(),
-            outpost: 0,
-            role: StructureRole::Armory,
-            number: 1,
-            asset: slice.asset,
-            place: [0.0; 3],
-            yaw: 0.0,
-        };
-        // `OR_Armory_T2`: 30,000 health, 4 s, 200 wood and 100 rawhide.
-        let values = (
-            30_000.0,
-            4.0,
-            vec![
-                (WOOD.to_owned(), 200),
-                ("OutpostRushRawhide".to_owned(), 100),
-            ],
-        );
-        let upgrade = OutpostStructure::new(
-            &spawner,
-            slice,
-            [0.0; 3],
-            [2; RAW_ID_LEN],
-            false,
-            values.clone(),
-        )
-        .expect("the inferred tier");
-        assert_eq!(upgrade.phase, Phase::Foundation, "an upgrade builds");
-        assert_eq!((upgrade.health, upgrade.shown_tier), (0.0, 0));
-        assert_eq!(upgrade.needed().len(), 2, "its whole cost");
-        let MemberState::BuildableController(state) =
-            upgrade.buildable_member().expect("a buildable state").state
-        else {
-            panic!("a buildable state");
-        };
-        assert_eq!(state.current_state, Some(FOUNDATION_STATE));
-        let spawned =
-            OutpostStructure::new(&spawner, slice, [0.0; 3], [3; RAW_ID_LEN], true, values)
-                .expect("the tier built");
-        assert_eq!(spawned.phase, Phase::Built);
     }
 
     /// The Outpost Rush turret tests ([`super::super::turrets`] module doc).
@@ -1621,8 +1533,7 @@ pub(super) mod tests {
                         TURRET_BUILD_MS as f32 / MS_PER_SECOND,
                         Vec::new(),
                     ),
-                )
-                .expect("a turret structure");
+                );
                 structure.raid = raid;
                 let structure = world.place_outpost_structure(structure);
                 made.push((structure.number, gde_ref));
@@ -2201,19 +2112,19 @@ pub(super) mod tests {
         const PLACE_PRECISION_M: f32 = 0.02;
         /// The user's faction (Observed 1 on the retail use).
         const USER_FACTION: u8 = 1;
-        /// The kind of the vat with the values of its slice (as the miner gives them: the use
+        /// The kind of the vat with the values of its slice (the use
         /// interact, the trigger and spawner facet rules, the pour, the war T1 barrel and its
         /// area).
         const VAT_KINDS: &str = r#"{"forts": [], "structure_kinds": [
             {"asset": "1326dd54e1345e24a15063bf88cfcff4", "slice": "slices/outpostrush/structures/or_turretfire.dynamicslice",
-             "template": null, "template_inferred": false, "use_interact": 16,
+             "template": null, "use_interact": 16,
              "trigger": {"xor": "0000022e8d2bb976", "component": "bfcf71e4ebd21074"}, "use_timers": [],
              "drop": {"projectile": {"asset": "05932228880d5bdf8fb1cc50513e7c62", "component": 2, "ranged_attack": 275,
                       "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
                       "spawner_facet": {"xor": "0000003700000000", "component": "603842316ab22336"},
-                      "pour": {"component": 18, "delay_s": 0.3}},
+                      "pour": {"component": 18, "delay_s": 0.3, "on_open": true}},
              "area": {"asset": "b488e3f31cb65871baaf312aa2a52dc4", "ownership_component": 3, "position_component": 1,
-                      "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                      "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                       "radius_m": 5.0, "once": false,
                       "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
                       "effects": []}}]}"#;
@@ -2317,8 +2228,7 @@ pub(super) mod tests {
                     TURRET_BUILD_MS as f32 / MS_PER_SECOND,
                     Vec::new(),
                 ),
-            )
-            .expect("a vat structure");
+            );
             structure.raid = raid;
             let structure = world.place_outpost_structure(structure);
             let number = structure.number;

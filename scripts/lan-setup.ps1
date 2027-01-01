@@ -1,5 +1,5 @@
 ﻿# SPDX-License-Identifier: AGPL-3.0-or-later
-# One-time LAN setup for Project Undying on Windows without Docker.
+# One-time LAN setup for Cursed Mists on Windows without Docker.
 # Writes secrets and edge config under local-data/, mkcert certs, launcher override.
 # Hosts + firewall need elevation: re-run with -ElevateNetwork or approve the UAC prompt.
 [CmdletBinding()]
@@ -14,7 +14,12 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $Root
 
 $Domain = 'lan.projectundying.com'
-$GameDir = 'C:\Program Files (x86)\Steam\steamapps\common\New World'
+$GameDirCandidates = @(
+    'F:\SteamLibrary\steamapps\common\New World',
+    'C:\Program Files (x86)\Steam\steamapps\common\New World'
+)
+$GameDir = $GameDirCandidates | Where-Object { Test-Path (Join-Path $_ 'Bin64\NewWorld.exe') } | Select-Object -First 1
+if (-not $GameDir) { throw "NewWorld.exe not found under: $($GameDirCandidates -join '; ')" }
 $ContentDir = Join-Path $Root 'local-data\content'
 $EdgeDir = Join-Path $Root 'local-data\edge-http'
 $EnvFile = Join-Path $Root 'local-data\m3-test.env'
@@ -95,10 +100,16 @@ function Ensure-Hosts([string]$Ip) {
 
 function Ensure-Firewall {
     $rules = @(
-        @{ Name = 'Project Undying LAN HTTPS 8443'; Proto = 'TCP'; Port = 8443 },
-        @{ Name = 'Project Undying LAN ping 8080'; Proto = 'TCP'; Port = 8080 },
-        @{ Name = 'Project Undying LAN gateway UDP'; Proto = 'UDP'; Port = 33435 }
+        @{ Name = 'Cursed Mists LAN HTTPS 8443'; Proto = 'TCP'; Port = 8443 },
+        @{ Name = 'Cursed Mists LAN ping 8080'; Proto = 'TCP'; Port = 8080 },
+        @{ Name = 'Cursed Mists LAN gateway UDP'; Proto = 'UDP'; Port = 33435 }
     )
+    $legacy = @(
+        'Project Undying LAN HTTPS 8443',
+        'Project Undying LAN ping 8080',
+        'Project Undying LAN gateway UDP'
+    )
+    foreach ($name in $legacy) { $null = netsh advfirewall firewall delete rule name="$name" 2>$null }
     foreach ($r in $rules) {
         $null = netsh advfirewall firewall delete rule name="$($r.Name)" 2>$null
         netsh advfirewall firewall add rule name="$($r.Name)" dir=in action=allow protocol=$($r.Proto) localport=$($r.Port) profile=private | Out-Null
@@ -175,6 +186,10 @@ $text = [regex]::Replace($text, '(?m)^https_listen\s*=\s*".*"', 'https_listen = 
 $text = [regex]::Replace($text, '(?m)^ping_listen\s*=\s*".*"', 'ping_listen = "0.0.0.0:8080"')
 $text = [regex]::Replace($text, '(?m)^public_https_port\s*=\s*\d+', 'public_https_port = 8443')
 $text = [regex]::Replace($text, '(?m)^public_ping_port\s*=\s*\d+', 'public_ping_port = 8080')
+$text = [regex]::Replace($text, '(?m)^#?\s*client_patch_bundle\s*=\s*".*"', 'client_patch_bundle = "local-data/client-patch/bundle.json"')
+if ($text -notmatch '(?m)^client_patch_bundle\s*=') {
+    $text = $text + "`nclient_patch_bundle = `"local-data/client-patch/bundle.json`"`n"
+}
 $utf8 = New-Object System.Text.UTF8Encoding $false
 [System.IO.File]::WriteAllText($dstEdge, $text, $utf8)
 Write-Host "Wrote $dstEdge (domain=$Domain, rep_address=${LanIp}:33435, https=8443, ping=8080)"
@@ -191,7 +206,7 @@ try {
 Write-Host 'Wrote mkcert fullchain.pem and privkey.pem'
 
 # Launcher override
-$launcherDir = Join-Path $env:APPDATA 'undying-launcher'
+$launcherDir = Join-Path $env:APPDATA 'cursed-mists-launcher'
 New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
 Set-Content -Path (Join-Path $launcherDir 'dev-server.txt') -Value "${Domain}:8443" -Encoding ascii
 Write-Host "Wrote $launcherDir\dev-server.txt (${Domain}:8443)"

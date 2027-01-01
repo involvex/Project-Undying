@@ -8,9 +8,21 @@
 //!
 //! The client shows a group from the `GroupsComponentReplicatedState` (`groupId`,
 //! `inboundGroupInvites`, `outboundGroupInvites`) and the group entity
-//! (`GroupDataComponentReplicatedState`), which [`crate::views`] sends. The kick vote (3498)
-//! stays refused: no capture holds a vote, and its messages (`OnKickVoteInitiated`,
-//! `OnKickVoteEnded`) have no captured layout.
+//! (`GroupDataComponentReplicatedState`), which [`crate::views`] sends. The kick vote (3498,
+//! 3499) is in [`crate::kick_votes`].
+//!
+//! A ping (2407) becomes the player's last ping in its member slot of the group entity, its count
+//! one more ([`nw_messages::social::group_data::GroupMemberPing`]); every member sees it there.
+//! A cancel (3486) is an all-zero ping, its count one more: the state of an all-zero 2407, the
+//! only ping retail sends with no type, place or shout (Observed in the ping's doc; what retail
+//! does on a 3486 is in no capture, Inferred). A target ping (3490) becomes the player's ping
+//! target in the same slot, its count one more
+//! ([`nw_messages::social::group_data::GroupMemberPingTarget`], Inferred).
+//! Retail sends no 2407 to a client (0 server 2407 in the captures): the call is a server-facet
+//! call only.
+//!
+//! A withdraw (3471) ends every group invite the player sent; the client sends it before a PvP
+//! flag change and waits for its outbound invites to be removed.
 //!
 //! A role choice (5390) sets the role child of the player's member block in its group entity
 //! (Observed, `raid_group_influence_race` 71.624 s and 75.675 s). A group grows into a players'
@@ -18,29 +30,23 @@
 //! permissions 2422, kicks 3500), a raid member's invites and leave are
 //! [`crate::player_raids`]; a plain group refuses the raid calls. The raids of wars and matches
 //! are [`crate::raids`].
-//!
-//! Member positions (dots1 scan of 128 retail ledgers, client use unproven): a member's slot
-//! carries an anchor (absolute child, set when the member is first seen and whenever its offset
-//! leaves the byte range, with the relative child at its centre: 9,800 of 10,512 new anchors) and
-//! the offset from it (relative child, one byte per axis, 127 at the anchor, 50/127 m a step:
-//! 11,310 of 12,514 changes within one step of the member's own entity). The relative child
-//! changes every 0.8 s (800 to 850 ms) while the member moves; a member gets the positions of the others,
-//! not its own, and also when they are far away. Each member's sim sends its position
-//! ([`nw_bus::SocialInput::Position`]); the other raid groups of a raid view carry none.
 
-use nw_bus::{GroupAnswer, PlayerPosition};
+use std::collections::BTreeMap;
+
+use nw_bus::{Companions, GroupAnswer, LayerCount, LayerId};
 use nw_db::SocialGroup;
-use nw_messages::social::group_data::{
-    CHOOSABLE_ROLES, MEMBER_PING_LEN, RELATIVE_CENTRE, absolute_position, relative_position,
-};
+use nw_messages::new_dynamic_raw_id;
+use nw_messages::social::group_data::{CHOOSABLE_ROLES, GroupMemberPings, PingData};
 use nw_messages::social::groups::{
-    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ANSWERED, REMOVED_LEFT, REPLY_ACCEPT,
+    ERROR_INVITEE_OFFLINE, INVITE_ENDED_ACCEPTED, INVITE_ENDED_REJECTED,
+    INVITE_ENDED_STREAMER_BLOCK, INVITE_ENDED_WITHDRAWN, REMOVED_KICKED, REMOVED_LEFT,
+    REPLY_ACCEPT,
 };
+use nw_messages::social::players::STREAMER_MODE_GROUP;
 use nw_messages::social::{CharacterRef, GroupCall, GroupPush, SocialPush};
 use uuid::Uuid;
 
 use crate::effects::StoreOp;
-use crate::throttle::GROUP_INVITE_LIMIT;
 use crate::voice::new_group_channel;
 use crate::world::{GroupInvite, METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld};
 
@@ -89,58 +95,38 @@ impl SocialWorld {
             })
     }
 
-    /// Undying (T060): the other online members of `character`'s group (or raid) and their
-    /// sims, for the director's layer of a join ([`nw_bus::GroupSimsQuery`]); slice 4: its
-    /// online friends and company members too.
-    pub fn group_sims(&self, character: Uuid) -> nw_bus::GroupSims {
-        let friends = self.friend_sims(character);
-        let GroupAnswer::Group {
-            leader, members, ..
-        } = self.group_of(character)
-        else {
-            return nw_bus::GroupSims {
-                friends,
-                ..nw_bus::GroupSims::default()
-            };
+    /// On which layers the online members of `character`'s group and its online friends play, for
+    /// the director's choice of its layer ([`nw_bus::CompanionsQuery`]).
+    #[must_use]
+    pub fn companions_of(&self, character: Uuid) -> Companions {
+        let group = match self.group_of(character) {
+            GroupAnswer::Group { members, .. } => members,
+            GroupAnswer::Alone => Vec::new(),
         };
-        let members = members
-            .into_iter()
-            .filter(|member| *member != character)
-            .filter_map(|member| {
-                let online = self.people.get(&member)?.online.as_ref()?;
-                Some((member, online.sim.clone()))
-            })
-            .collect();
-        nw_bus::GroupSims {
-            leader: Some(leader),
-            members,
-            friends,
+        let friends = self
+            .people
+            .get(&character)
+            .map(|person| person.friends.iter().copied().collect::<Vec<_>>())
+            .unwrap_or_default();
+        Companions {
+            group: self.layers_of(character, &group),
+            friends: self.layers_of(character, &friends),
         }
     }
 
-    /// Undying (T060, slice 4): the friends and company members of `character` online, with
-    /// their sims, each once.
-    fn friend_sims(&self, character: Uuid) -> Vec<(Uuid, nw_bus::BusId)> {
-        let Some(person) = self.people.get(&character) else {
-            return Vec::new();
-        };
-        let company = person.company.map(|(company, _)| company);
-        let mut others: std::collections::BTreeSet<Uuid> = person.friends.clone();
-        if let Some(company) = company {
-            others.extend(
-                self.people
-                    .iter()
-                    .filter(|(_, other)| other.company.map(|(id, _)| id) == Some(company))
-                    .map(|(other, _)| *other),
-            );
+    /// The layers of the online characters of `others`, without `character` itself.
+    fn layers_of(&self, character: Uuid, others: &[Uuid]) -> Vec<LayerCount> {
+        let mut players: BTreeMap<LayerId, u32> = BTreeMap::new();
+        for online in others
+            .iter()
+            .filter(|other| **other != character)
+            .filter_map(|other| self.people.get(other)?.online.as_ref())
+        {
+            *players.entry(online.layer).or_default() += 1;
         }
-        others.remove(&character);
-        others
+        players
             .into_iter()
-            .filter_map(|other| {
-                let online = self.people.get(&other)?.online.as_ref()?;
-                Some((other, online.sim.clone()))
-            })
+            .map(|(layer, players)| LayerCount { layer, players })
             .collect()
     }
 
@@ -160,11 +146,25 @@ impl SocialWorld {
                 }
             }
             GroupCall::SetLeader { character: leader } => self.set_leader(character, &leader),
-            GroupCall::KickVote { .. } => {
-                // The vote messages are not in the captures, so there is no vote.
-                metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            GroupCall::KickVote { character: target } => {
+                self.initiate_kick_vote(character, &target, now_ms);
             }
-            GroupCall::Ping { data } => self.group_ping(character, data),
+            GroupCall::Ping { ping } => {
+                self.change_group_pings(character, |pings| GroupMemberPings {
+                    ping: pings.ping.next(ping),
+                    ..pings
+                })
+            }
+            GroupCall::CancelPing => self.change_group_pings(character, |pings| GroupMemberPings {
+                ping: pings.ping.next(PingData::default()),
+                ..pings
+            }),
+            GroupCall::TargetPing { target } => {
+                self.change_group_pings(character, |pings| GroupMemberPings {
+                    target: Some(pings.target.unwrap_or_default().next(target)),
+                    ..pings
+                });
+            }
             GroupCall::MoveRaidMember {
                 character: member,
                 group,
@@ -183,9 +183,15 @@ impl SocialWorld {
                 permission,
             } => self.set_raid_permission(character, &member, permission),
             GroupCall::InitiateConvertToRaid => self.initiate_convert_to_raid(character, now_ms),
+            GroupCall::WithdrawInvites => {
+                self.end_group_invites(INVITE_ENDED_WITHDRAWN, |invite| {
+                    invite.inviter == character
+                });
+            }
             GroupCall::ConvertToRaidVote { accept } => {
                 self.vote_convert_to_raid(character, accept, now_ms);
             }
+            GroupCall::KickVoteAnswer { accept } => self.vote_kick(character, accept, now_ms),
         }
     }
 
@@ -205,87 +211,33 @@ impl SocialWorld {
         self.touch(character);
     }
 
-    /// A ping of `character`: its member slot's ping child takes the call's bytes and its call
-    /// count one higher; retail sends no 2407 to a client (583 calls in 99 ledgers;
-    /// `group_data` module text).
-    /// A grouped player's sim told where it is: its member slot carries the step from its
-    /// anchor (relative child), and a new anchor (absolute child, relative at the centre) when
-    /// the step is out of range (module doc); only its group entity goes again.
-    pub(crate) fn member_moved(&mut self, position: PlayerPosition) {
-        let Some(person) = self.people.get_mut(&position.character) else {
-            return;
-        };
-        let relative = person
-            .group_anchor
-            .and_then(|(anchor, _)| relative_position(anchor, position.at));
-        let (anchor, relative) = match relative {
-            Some(relative) => (person.group_anchor, relative),
-            None => {
-                let [x, y, z] = position.at;
-                let Some(child) = absolute_position(x, y, z) else {
-                    return;
-                };
-                (Some((position.at, child)), [RELATIVE_CENTRE; 3])
-            }
-        };
-        if person.group_anchor == anchor && person.group_relative == Some(relative) {
-            return;
-        }
-        person.group_anchor = anchor;
-        person.group_relative = Some(relative);
-        self.moved.insert(position.character);
-    }
-
-    fn group_ping(
+    /// The pings of `character` after `change` (module doc); its group entity (its raid group's
+    /// in a raid) shows them to every member. A ping becomes its last ping, its count one more.
+    /// Retail (Observed, `raid_group_influence_race`): the 2407 at 1776.235 s set the player's own
+    /// member slot ping child to its type, place and shout with count 13 from 1776.919 s; the one
+    /// at 2497.279 s to count 19 at 2497.563 s; the all-zero calls between raised the count with
+    /// zero data (slot 2 counts 2, 3 and 4 at 160.279 s, 311.239 s and 465.447 s).
+    fn change_group_pings(
         &mut self,
         character: Uuid,
-        data: [u8; nw_messages::social::groups::PING_DATA_LEN],
+        change: impl FnOnce(GroupMemberPings) -> GroupMemberPings,
     ) {
         let Some(person) = self.people.get_mut(&character) else {
+            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        let count = person
-            .group_ping
-            .map_or(0, |ping| ping[MEMBER_PING_LEN - 1])
-            .wrapping_add(1);
-        let mut ping = [0; MEMBER_PING_LEN];
-        ping[..data.len()].copy_from_slice(&data);
-        ping[MEMBER_PING_LEN - 1] = count;
-        person.group_ping = Some(ping);
+        person.group_pings = change(person.group_pings);
         self.touch(character);
     }
 
     /// The invite of `inviter` to the player of id text `invitee`; `raid_group` is the raid group
     /// id a players' raid member's invite names ([`GroupCall::Invite`]).
     fn invite_to_group(&mut self, inviter: Uuid, invitee: &str, raid_group: [u8; 16], now_ms: u64) {
-        // Undying (T383): a player's invites keep GROUP_INVITE_LIMIT; over it they are dropped
-        // quietly, as chat over its limit is.
-        let allowed = self
-            .people
-            .get_mut(&inviter)
-            .is_some_and(|person| person.group_invites.allow(now_ms, GROUP_INVITE_LIMIT));
-        if !allowed {
-            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
-            return;
-        }
         let Some(target) = self.known(invitee).filter(|target| *target != inviter) else {
-            // Undying: the group flow of a real client is followed in the log.
-            tracing::info!(%inviter, invitee, "group invite refused: unknown character");
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        // Undying (T383): one open invite from an inviter to one target; the second is
-        // dropped, so the target's replicated invite list cannot be filled.
-        if self
-            .group_invites
-            .values()
-            .any(|open| open.inviter == inviter && open.invitee == target)
-        {
-            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
-            return;
-        }
         if !self.is_online(target) {
-            tracing::info!(%inviter, %target, "group invite refused: invitee offline");
             let push = GroupPush::Error {
                 error: ERROR_INVITEE_OFFLINE,
                 character: reference(target),
@@ -293,8 +245,20 @@ impl SocialWorld {
             self.push(&[inviter], SocialPush::Group(push));
             return;
         }
+        if self.streamer_blocks(target, STREAMER_MODE_GROUP) {
+            // Retail ends it as blocked by streamer mode; the client shows the inviter alone a
+            // text ([`INVITE_ENDED_STREAMER_BLOCK`]).
+            metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+            let push = invite_removed(
+                *Uuid::new_v4().as_bytes(),
+                target,
+                INVITE_ENDED_STREAMER_BLOCK,
+                true,
+            );
+            self.push(&[inviter], push);
+            return;
+        }
         if self.player_raid_of(inviter).is_some() {
-            tracing::info!(%inviter, %target, "group invite goes to the inviter's raid");
             self.invite_to_player_raid(inviter, target, raid_group, now_ms);
             return;
         }
@@ -317,22 +281,12 @@ impl SocialWorld {
         // A raid member takes no group invite and sends none ([`crate::raids`]).
         let in_raid = self.raid_seat(inviter).is_some() || self.raid_seat(target).is_some();
         if blocked || target_grouped || full || in_raid {
-            tracing::info!(
-                %inviter,
-                %target,
-                blocked,
-                target_grouped,
-                full,
-                in_raid,
-                "group invite refused"
-            );
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             self.refuse_group(inviter, target);
             return;
         }
         let mut id = [0; 16];
         id.copy_from_slice(Uuid::new_v4().as_bytes());
-        tracing::info!(%inviter, %target, invite = %Uuid::from_bytes(id), "group invite sent");
         self.group_invites.insert(
             id,
             GroupInvite {
@@ -357,22 +311,15 @@ impl SocialWorld {
             .copied()
             .filter(|open| open.invitee == invitee)
         else {
-            tracing::info!(
-                %invitee,
-                invite = %Uuid::from_bytes(invite),
-                answer,
-                "group invite answer without an open invite"
-            );
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             return;
         };
-        tracing::info!(
-            inviter = %open.inviter,
-            %invitee,
-            answer,
-            "group invite answered"
-        );
-        self.end_group_invite(invite, open);
+        let kind = if answer == REPLY_ACCEPT {
+            INVITE_ENDED_ACCEPTED
+        } else {
+            INVITE_ENDED_REJECTED
+        };
+        self.end_group_invite(invite, open, kind);
         if answer == REPLY_ACCEPT {
             match open.raid_group {
                 Some(group) => self.join_player_raid(open.inviter, invitee, group),
@@ -381,8 +328,8 @@ impl SocialWorld {
         }
     }
 
-    /// Ends invite `id`: both sides get the retail 1677.
-    fn end_group_invite(&mut self, id: [u8; 16], invite: GroupInvite) {
+    /// Ends invite `id` for reason `kind`: both sides get the retail 1677.
+    fn end_group_invite(&mut self, id: [u8; 16], invite: GroupInvite, kind: u32) {
         self.group_invites.remove(&id);
         self.touch(invite.inviter);
         self.touch(invite.invitee);
@@ -390,28 +337,27 @@ impl SocialWorld {
             (invite.inviter, invite.invitee, true),
             (invite.invitee, invite.inviter, false),
         ] {
-            let push = GroupPush::InviteRemoved {
-                invite: id,
-                other: reference(other),
-                kind: INVITE_ENDED_ANSWERED,
-                second: CharacterRef(None),
-                outbound,
-                flag: INVITE_REMOVED_FLAG,
-            };
-            self.push(&[told], SocialPush::Group(push));
+            self.push(&[told], invite_removed(id, other, kind, outbound));
         }
     }
 
-    /// Ends the open invites of `character` (it went offline).
-    pub(crate) fn drop_group_invites_of(&mut self, character: Uuid) {
+    /// Ends the open invites of `character` for reason `kind`.
+    pub(crate) fn drop_group_invites_of(&mut self, character: Uuid, kind: u32) {
+        self.end_group_invites(kind, |invite| {
+            invite.inviter == character || invite.invitee == character
+        });
+    }
+
+    /// Ends every open invite that `ends` picks, for reason `kind`.
+    fn end_group_invites(&mut self, kind: u32, ends: impl Fn(&GroupInvite) -> bool) {
         let ended: Vec<([u8; 16], GroupInvite)> = self
             .group_invites
             .iter()
-            .filter(|(_, invite)| invite.inviter == character || invite.invitee == character)
+            .filter(|(_, invite)| ends(invite))
             .map(|(id, invite)| (*id, *invite))
             .collect();
         for (id, invite) in ended {
-            self.end_group_invite(id, invite);
+            self.end_group_invite(id, invite, kind);
         }
     }
 
@@ -437,14 +383,6 @@ impl SocialWorld {
             .is_some_and(|group| group.members.len() >= GROUP_MEMBER_LIMIT);
         let in_raid = self.raid_seat(inviter).is_some() || self.raid_seat(invitee).is_some();
         if invitee_grouped || inviter_group_full || in_raid {
-            tracing::info!(
-                %inviter,
-                %invitee,
-                invitee_grouped,
-                inviter_group_full,
-                in_raid,
-                "group join refused"
-            );
             metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             self.refuse_group(invitee, inviter);
             return;
@@ -453,7 +391,7 @@ impl SocialWorld {
             Some(group) => group,
             None => {
                 let group = SocialGroup {
-                    id: Uuid::new_v4(),
+                    id: Uuid::from_bytes(new_dynamic_raw_id()),
                     leader: inviter,
                     voice_channel: new_group_channel(),
                     members: vec![inviter],
@@ -470,13 +408,6 @@ impl SocialWorld {
             return;
         };
         group.members.push(invitee);
-        tracing::info!(
-            group = %group_id,
-            %inviter,
-            %invitee,
-            members = group.members.len(),
-            "group joined"
-        );
         let saved = group.clone();
         if let Some(person) = self.people.get_mut(&invitee) {
             person.group = Some(group_id);
@@ -485,6 +416,14 @@ impl SocialWorld {
     }
 
     pub(crate) fn leave_group(&mut self, character: Uuid) {
+        self.remove_from_group(character, REMOVED_LEFT);
+    }
+
+    /// `character` leaves its group for `reason`: one that left ([`REMOVED_LEFT`]) gets a 5283
+    /// for each other member and they one for it; a kicked one ([`REMOVED_KICKED`]) and the
+    /// others get one 5283 naming it (the form of the raid kick, `crate::player_raids`). A group
+    /// left with one member ends.
+    pub(crate) fn remove_from_group(&mut self, character: Uuid, reason: u32) {
         let Some(group_id) = self.people.get(&character).and_then(|person| person.group) else {
             return;
         };
@@ -504,18 +443,23 @@ impl SocialWorld {
         }
         // Its group entity goes and its group id clears.
         self.touch(character);
-        for other in &others {
-            let push = GroupPush::MemberRemoved {
-                character: reference(*other),
-                reason: REMOVED_LEFT,
-            };
-            self.push(&[character], SocialPush::Group(push));
-        }
-        let push = GroupPush::MemberRemoved {
+        let gone = GroupPush::MemberRemoved {
             character: reference(character),
-            reason: REMOVED_LEFT,
+            reason,
         };
-        self.push(&others, SocialPush::Group(push));
+        if reason == REMOVED_KICKED {
+            let everyone: Vec<Uuid> = others.iter().copied().chain([character]).collect();
+            self.push(&everyone, SocialPush::Group(gone));
+        } else {
+            for other in &others {
+                let push = GroupPush::MemberRemoved {
+                    character: reference(*other),
+                    reason,
+                };
+                self.push(&[character], SocialPush::Group(push));
+            }
+            self.push(&others, SocialPush::Group(gone));
+        }
         if others.len() <= 1 {
             for other in &others {
                 if let Some(person) = self.people.get_mut(other) {
@@ -550,6 +494,19 @@ impl SocialWorld {
     }
 }
 
+/// The 1677 that tells a player of invite `id` with `other` that it ended for reason `kind`;
+/// `outbound` for the inviter.
+fn invite_removed(id: [u8; 16], other: Uuid, kind: u32, outbound: bool) -> SocialPush {
+    SocialPush::Group(GroupPush::InviteRemoved {
+        invite: id,
+        other: reference(other),
+        kind,
+        second: CharacterRef(None),
+        outbound,
+        flag: INVITE_REMOVED_FLAG,
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use nw_messages::social::ChatChannel;
@@ -563,7 +520,9 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::Effect;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, text, world};
+    use crate::world::tests::{
+        NOW_MS, call, character, join, join_layer, layer, pushes, text, world,
+    };
 
     pub(crate) fn invite_args(number: u128) -> Vec<u8> {
         let mut args = text(&character(number).hyphenated().to_string());
@@ -572,31 +531,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_open_invite_per_pair_and_a_throttle_per_inviter() {
-        use crate::throttle::GROUP_INVITE_LIMIT;
+    fn the_companions_of_a_player_are_counted_per_layer_and_offline_ones_are_not() {
         let mut world = world();
-        join(&mut world, 1, "Ann", "sim-a");
-        join(&mut world, 2, "Bob", "sim-a");
-        join(&mut world, 3, "Cid", "sim-a");
-        let invite = |world: &mut SocialWorld, to: u128, at: u64| {
-            call(world, 1, "sim-a", GROUP_INVITE_TYPE_INDEX, &invite_args(to), at)
-        };
-        invite(&mut world, 2, NOW_MS);
-        invite(&mut world, 2, NOW_MS);
-        assert_eq!(world.group_invites.len(), 1, "the second to Bob is dropped");
-        invite(&mut world, 3, NOW_MS);
-        assert_eq!(world.group_invites.len(), 2, "Cid gets his own");
-        // Over the throttle: even a new target is dropped until the window moves on.
-        let used = 3;
-        for _ in used..GROUP_INVITE_LIMIT.most {
-            invite(&mut world, 2, NOW_MS);
-        }
-        // The open invites end (for the test, at once), so only the throttle is left.
-        world.group_invites.clear();
-        invite(&mut world, 2, NOW_MS);
-        assert!(world.group_invites.is_empty(), "throttled");
-        invite(&mut world, 2, NOW_MS + GROUP_INVITE_LIMIT.window_ms);
-        assert_eq!(world.group_invites.len(), 1, "the window moved on");
+        world
+            .people
+            .get_mut(&character(1))
+            .expect("Ann")
+            .friends
+            .extend([character(2), character(3)]);
+        assert_eq!(world.companions_of(character(1)), Companions::default());
+        join_layer(&mut world, (1, "Ann"), "sim-a", layer(1));
+        join_layer(&mut world, (2, "Bob"), "sim-b", layer(2));
+        assert_eq!(
+            world.companions_of(character(1)),
+            Companions {
+                group: Vec::new(),
+                friends: vec![LayerCount {
+                    layer: layer(2),
+                    players: 1
+                }],
+            }
+        );
     }
 
     #[test]
@@ -679,6 +634,55 @@ pub(crate) mod tests {
         );
         assert!(world.groups.is_empty());
         assert_eq!(world.people[&character(1)].group, None);
+    }
+
+    /// Groups made one after another.
+    const NEW_GROUPS: usize = 32;
+
+    /// Every new group's id has the dynamic form: it goes out as the `GdeRef` of the group
+    /// entity's card. Observed: the 377 distinct group entity ids of the retail group cards (127
+    /// ledgers) all have bit 0 of the first byte clear, and `FUN_146167060` takes an id with that
+    /// bit set as a level (offline) object, so the client shows no group of it.
+    #[test]
+    fn every_new_group_id_has_the_dynamic_form() {
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-b");
+        for _ in 0..NEW_GROUPS {
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(2),
+                NOW_MS,
+            );
+            let invite = *world.group_invites.keys().next().expect("an open invite");
+            let mut reply = invite.to_vec();
+            reply.extend(REPLY_ACCEPT.to_be_bytes());
+            call(
+                &mut world,
+                2,
+                "sim-b",
+                REPLY_TO_INVITE_TYPE_INDEX,
+                &reply,
+                NOW_MS,
+            );
+            let group = world.people[&character(2)].group.expect("Bob's group");
+            assert!(
+                nw_messages::is_dynamic_raw_id(group.as_bytes()),
+                "group {group} is no dynamic id"
+            );
+            call(
+                &mut world,
+                2,
+                "sim-b",
+                LEAVE_GROUP_TYPE_INDEX,
+                &[0; 4],
+                NOW_MS,
+            );
+            assert!(world.groups.is_empty());
+        }
     }
 
     fn group_error(effects: &[Effect]) -> Vec<(Vec<Uuid>, SocialPush)> {
@@ -791,197 +795,25 @@ pub(crate) mod tests {
         assert_eq!(world.group_of(character(1)), expected);
         assert_eq!(world.group_of(character(2)), expected);
         assert_eq!(world.group_of(character(3)), GroupAnswer::Alone);
-        // Undying (T060): the other online members with their sims, for the layer of a join.
-        let sim = |name: &str| nw_bus::BusId::try_from(name.to_owned()).expect("id");
-        assert_eq!(
-            world.group_sims(character(1)),
-            nw_bus::GroupSims {
-                leader: Some(character(1)),
-                members: vec![(character(2), sim("sim-b"))],
-                friends: Vec::new(),
-            }
-        );
-        assert_eq!(world.group_sims(character(3)), nw_bus::GroupSims::default());
-        // Undying (T060, slice 4): online friends and company members come with their sims.
-        join(&mut world, 3, "Cid", "sim-c");
-        world
-            .people
-            .get_mut(&character(3))
-            .expect("Cid")
-            .friends
-            .insert(character(1));
-        assert_eq!(
-            world.group_sims(character(3)).friends,
-            vec![(character(1), sim("sim-a"))]
-        );
-        let company = Uuid::from_u128(77);
-        for number in [2, 3] {
-            world
-                .people
-                .get_mut(&character(number))
-                .expect("person")
-                .company = Some((company, 0));
-        }
-        assert_eq!(
-            world.group_sims(character(3)).friends,
-            vec![(character(1), sim("sim-a")), (character(2), sim("sim-b"))]
-        );
-    }
-
-    /// Undying (T288): the director asks before the joining character is online; the stored
-    /// group, friends and company of an offline character still name the others' sims.
-    #[test]
-    fn a_join_finds_its_stored_group_friends_and_company_online() {
-        use crate::world::tests::{characters, sim, world_of};
-        let mut people = characters();
-        people.push(nw_db::SocialCharacter {
-            id: character(4),
-            account: Uuid::from_u128(1004),
-            name: "Dan".to_owned(),
-            appearance: serde_json::json!({}),
-        });
-        let company = Uuid::from_u128(77);
-        let group = Uuid::from_u128(88);
-        let mut world = world_of(nw_db::SocialRecords {
-            characters: people,
-            links: vec![
-                (character(1), character(2), nw_db::LinkKind::Friend),
-                (character(2), character(1), nw_db::LinkKind::Friend),
-            ],
-            companies: vec![nw_db::Company {
-                id: company,
-                name: "Co".to_owned(),
-                faction: 1,
-                crest: [0; nw_db::CREST_LEN],
-                motd: String::new(),
-                motd_author: None,
-                motd_at_ms: None,
-                siege_hour: 0.0,
-                treasury: 0,
-                withdrawal_limit: None,
-                renames: 0,
-                crest_changes: 0,
-            }],
-            members: [1, 3]
-                .into_iter()
-                .map(|number| nw_db::CompanyMember {
-                    character: character(number),
-                    company,
-                    rank: 3,
-                })
-                .collect(),
-            groups: vec![nw_db::SocialGroup {
-                id: group,
-                leader: character(4),
-                voice_channel: String::new(),
-                members: vec![character(4), character(1)],
-            }],
-            ..nw_db::SocialRecords::default()
-        });
-        assert_eq!(
-            world.group_sims(character(1)),
-            nw_bus::GroupSims {
-                leader: Some(character(4)),
-                ..nw_bus::GroupSims::default()
-            },
-            "nobody else online"
-        );
-        join(&mut world, 2, "Bob", "sim-b");
-        join(&mut world, 3, "Cid", "sim-c");
-        join(&mut world, 4, "Dan", "sim-d");
-        assert_eq!(
-            world.group_sims(character(1)),
-            nw_bus::GroupSims {
-                leader: Some(character(4)),
-                members: vec![(character(4), sim("sim-d"))],
-                friends: vec![(character(2), sim("sim-b")), (character(3), sim("sim-c"))],
-            },
-            "Ann, still offline, finds her group, friend and company mate"
-        );
     }
 
     #[test]
-    fn a_member_position_goes_to_its_group_entity_alone() {
-        use nw_bus::{BusId, SocialInput};
+    fn a_ping_shows_in_every_members_group_entity_and_a_plain_group_refuses_raid_moves() {
         use nw_messages::payload::MemberState;
-        use nw_messages::social::group_data::GROUP_DATA_TYPE_INDEX;
-
-        let mut world = world();
-        for (n, name) in [(1, "Ann"), (2, "Bob"), (3, "Cid")] {
-            join(&mut world, n, name, "sim-a");
-        }
-        world.join_group(character(1), character(2));
-        world.refresh_views(NOW_MS);
-        world.out.clear();
-        let sim = BusId::try_from("sim-a".to_owned()).expect("id");
-        let move_to = |world: &mut SocialWorld, at: [f32; 3]| {
-            world.input(
-                &sim,
-                SocialInput::Position(PlayerPosition {
-                    character: character(2),
-                    at,
-                }),
-                NOW_MS,
-            )
+        use nw_messages::social::group_data::{
+            GROUP_DATA_TYPE_INDEX, GroupMemberPing, GroupMemberPingTarget,
         };
-        type Seen = (Uuid, Option<[u8; 10]>, Option<[u8; 3]>);
-        let seen = |effects: &[Effect]| -> Vec<Seen> {
-            effects
-                .iter()
-                .map(|effect| match effect {
-                    Effect::GroupEntity { delivery, .. } => {
-                        let view = delivery.view.as_ref().expect("a group");
-                        match MemberState::decode(GROUP_DATA_TYPE_INDEX, &view.body).expect("reads")
-                        {
-                            MemberState::GroupData(state) => (
-                                delivery.character,
-                                state.places[1].position_absolute,
-                                state.places[1].position_relative,
-                            ),
-                            other => panic!("group data: {other:?}"),
-                        }
-                    }
-                    other => panic!("only group entities: {other:?}"),
-                })
-                .collect()
-        };
-        let at = [9000.0, 4000.0, 120.0];
-        let anchor = absolute_position(at[0], at[1], at[2]);
-        assert_eq!(
-            seen(&move_to(&mut world, at)),
-            [(character(1), anchor, Some([RELATIVE_CENTRE; 3]))],
-            "the other member alone: not the mover, not the outsider"
-        );
-        let step = [9010.0, 4000.0, 120.0];
-        assert_eq!(
-            seen(&move_to(&mut world, step)),
-            [(character(1), anchor, Some([152, 127, 127]))],
-            "10 m east: 25 steps from the anchor"
-        );
-        assert!(
-            move_to(&mut world, step).is_empty(),
-            "no move, nothing goes"
-        );
-        let far = [9060.0, 4000.0, 120.0];
-        assert_eq!(
-            seen(&move_to(&mut world, far)),
-            [(
-                character(1),
-                absolute_position(far[0], far[1], far[2]),
-                Some([RELATIVE_CENTRE; 3])
-            )],
-            "out of range: a new anchor"
-        );
-    }
-
-    #[test]
-    fn a_ping_shows_in_the_group_entity_and_a_plain_group_refuses_raid_moves() {
-        use nw_messages::payload::MemberState;
-        use nw_messages::social::group_data::GROUP_DATA_TYPE_INDEX;
         use nw_messages::social::groups::{
-            GROUP_PING_TYPE_INDEX, MOVE_RAID_MEMBER_TYPE_INDEX, PING_DATA_LEN,
-            SWAP_RAID_MEMBERS_TYPE_INDEX,
+            CANCEL_PING_TYPE_INDEX, GROUP_PING_TYPE_INDEX, MOVE_RAID_MEMBER_TYPE_INDEX,
+            SWAP_RAID_MEMBERS_TYPE_INDEX, TARGET_PING_TYPE_INDEX,
         };
+        use nw_messages::wire::Reader;
+
+        /// Retail `raid_group_influence_race` 1776.235 s: the 2407 after its header (type 2,
+        /// a world position, no shout).
+        const RETAIL_PING: [u8; 14] = [
+            0x02, 0x45, 0xe7, 0xc8, 0xa4, 0x44, 0x49, 0x33, 0x73, 0x42, 0x24, 0x0c, 0x1e, 0x00,
+        ];
 
         let mut world = world();
         join(&mut world, 1, "Ann", "sim-a");
@@ -1013,50 +845,125 @@ pub(crate) mod tests {
             world.groups[&group].members,
             [character(1), character(2), character(3)]
         );
-        // Retail call layout (`raid_group_influence_race`): kind 2, a position, a 0 byte.
-        let mut data = [0; PING_DATA_LEN];
-        data[0] = 2;
-        data[1..13].copy_from_slice(&[0x45; 12]);
-        let pings_of = |effects: &[Effect]| -> Vec<(Uuid, Option<[u8; MEMBER_PING_LEN]>)> {
-            effects
-                .iter()
-                .filter_map(|effect| match effect {
-                    Effect::GroupEntity { delivery, .. } => delivery
-                        .view
-                        .as_ref()
-                        .map(|view| (delivery.character, view)),
-                    _ => None,
-                })
-                .map(|(to, view)| {
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_PING_TYPE_INDEX,
+            &RETAIL_PING,
+            NOW_MS,
+        );
+        assert!(
+            pushes(&effects, GROUP_PING_TYPE_INDEX).is_empty(),
+            "retail sends no 2407 to a client"
+        );
+        let ping = PingData::read(&mut Reader::new(&RETAIL_PING)).expect("a retail ping");
+        let expected = GroupMemberPing {
+            data: ping,
+            count: 1,
+        };
+        let mut seen: Vec<Uuid> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::GroupEntity { delivery, .. } => {
+                    let view = delivery.view.as_ref()?;
                     match MemberState::decode(GROUP_DATA_TYPE_INDEX, &view.body).expect("reads") {
-                        MemberState::GroupData(state) => (to, state.places[0].ping),
+                        MemberState::GroupData(state) => {
+                            assert_eq!(state.places[0].ping, Some(expected), "the pinger's slot");
+                            // Slots by join order: Ann 0, Bob 1, Cid 2.
+                            let (own, other) = if delivery.character == character(2) {
+                                (1, 2)
+                            } else {
+                                (2, 1)
+                            };
+                            assert_eq!(state.places[own].ping, None, "no ping in its own slot");
+                            assert_eq!(
+                                state.places[other].ping,
+                                Some(GroupMemberPing::default()),
+                                "a member that never pinged"
+                            );
+                            Some(delivery.character)
+                        }
                         other => panic!("group data: {other:?}"),
                     }
-                })
-                .collect()
+                }
+                _ => None,
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [character(2), character(3)],
+            "the other members; the pinger's own entity does not change"
+        );
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_PING_TYPE_INDEX,
+            &[0; RETAIL_PING.len()],
+            NOW_MS,
+        );
+        assert_eq!(
+            world.people[&character(1)].group_pings.ping,
+            GroupMemberPing {
+                data: PingData::default(),
+                count: 2
+            },
+            "an all-zero call is a ping too"
+        );
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_PING_TYPE_INDEX,
+            &RETAIL_PING,
+            NOW_MS,
+        );
+        call(&mut world, 1, "sim-a", CANCEL_PING_TYPE_INDEX, &[], NOW_MS);
+        assert_eq!(
+            world.people[&character(1)].group_pings.ping,
+            GroupMemberPing {
+                data: PingData::default(),
+                count: 4
+            },
+            "a cancel is an all-zero ping"
+        );
+        const TARGET: u64 = 0x0102_0304_0506_0708;
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            TARGET_PING_TYPE_INDEX,
+            &TARGET.to_be_bytes(),
+            NOW_MS,
+        );
+        let expected_target = GroupMemberPingTarget {
+            target: TARGET,
+            count: 1,
         };
-        for (count, call_data) in [(1_u8, data), (2, [0; PING_DATA_LEN])] {
-            let effects = call(
-                &mut world,
-                1,
-                "sim-a",
-                GROUP_PING_TYPE_INDEX,
-                &call_data,
-                NOW_MS,
-            );
-            assert!(
-                pushes(&effects, GROUP_PING_TYPE_INDEX).is_empty(),
-                "no 2407 to a client"
-            );
-            let mut ping = [0; MEMBER_PING_LEN];
-            ping[..PING_DATA_LEN].copy_from_slice(&call_data);
-            ping[PING_DATA_LEN] = count;
-            let mut seen = pings_of(&effects);
-            seen.sort();
-            let mut want: Vec<_> = (1..=3).map(|n| (character(n), Some(ping))).collect();
-            want.sort();
-            assert_eq!(seen, want, "every member, the pinger too, call {count}");
-        }
+        assert_eq!(
+            world.people[&character(1)].group_pings.target,
+            Some(expected_target)
+        );
+        let targets: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::GroupEntity { delivery, .. } => {
+                    let view = delivery.view.as_ref()?;
+                    match MemberState::decode(GROUP_DATA_TYPE_INDEX, &view.body).expect("reads") {
+                        MemberState::GroupData(state) => Some(state.places[0].ping_target),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [Some(expected_target); 2],
+            "both other members see the pinger's target"
+        );
         let swap = [
             text(&character(2).hyphenated().to_string()),
             text(&character(3).hyphenated().to_string()),
@@ -1160,6 +1067,136 @@ pub(crate) mod tests {
             NOW_MS,
         );
         assert_eq!(world.people[&character(1)].group_role, ROLE_NONE, "refused");
+    }
+
+    #[test]
+    fn a_withdraw_ends_only_the_invites_the_player_sent() {
+        use nw_messages::social::groups::WITHDRAW_INVITES_TYPE_INDEX;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        join(&mut world, 3, "Cid", "sim-a");
+        for (inviter, invitee) in [(1, 2), (3, 1)] {
+            call(
+                &mut world,
+                inviter,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(invitee),
+                NOW_MS,
+            );
+        }
+        assert_eq!(world.group_invites.len(), 2);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            WITHDRAW_INVITES_TYPE_INDEX,
+            &[],
+            NOW_MS,
+        );
+        let removed = pushes(&effects, INVITE_REMOVED_TYPE_INDEX);
+        let mut told: Vec<Uuid> = removed.iter().flat_map(|(to, _)| to.clone()).collect();
+        told.sort();
+        assert_eq!(
+            told,
+            [character(1), character(2)],
+            "both sides of its invite"
+        );
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_WITHDRAWN; 2]);
+        let left: Vec<(Uuid, Uuid)> = world
+            .group_invites
+            .values()
+            .map(|invite| (invite.inviter, invite.invitee))
+            .collect();
+        assert_eq!(
+            left,
+            [(character(3), character(1))],
+            "the invite it got stays"
+        );
+    }
+
+    /// The `kind` of every 1677 in `effects`.
+    fn removed_kinds(effects: &[Effect]) -> Vec<u32> {
+        pushes(effects, INVITE_REMOVED_TYPE_INDEX)
+            .into_iter()
+            .filter_map(|(_, push)| match push {
+                SocialPush::Group(GroupPush::InviteRemoved { kind, .. }) => Some(kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn streamer_mode_with_the_group_bit_ends_an_invite_for_the_inviter_alone() {
+        use nw_messages::social::groups::INVITE_ENDED_STREAMER_BLOCK;
+        use nw_messages::social::players::{STREAMER_MODE_GROUP, STREAMER_MODE_MAIN};
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        world
+            .people
+            .get_mut(&character(2))
+            .expect("Bob")
+            .settings
+            .streamer_mode = (STREAMER_MODE_MAIN | STREAMER_MODE_GROUP).to_le_bytes();
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            GROUP_INVITE_TYPE_INDEX,
+            &invite_args(2),
+            NOW_MS,
+        );
+        assert!(world.group_invites.is_empty());
+        let removed = pushes(&effects, INVITE_REMOVED_TYPE_INDEX);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, [character(1)]);
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_STREAMER_BLOCK]);
+    }
+
+    #[test]
+    fn a_declined_invite_ends_as_rejected_and_an_offline_one_as_disconnected() {
+        use nw_messages::social::groups::{INVITE_ENDED_DISCONNECTED, INVITE_ENDED_REJECTED};
+        /// The retail 3495 answer of a decline (`MSQ22-lv67`).
+        const REPLY_DECLINE: u32 = 1;
+
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
+        let invite = |world: &mut SocialWorld| {
+            call(
+                world,
+                1,
+                "sim-a",
+                GROUP_INVITE_TYPE_INDEX,
+                &invite_args(2),
+                NOW_MS,
+            );
+            *world.group_invites.keys().next().expect("an open invite")
+        };
+        let open = invite(&mut world);
+        let mut reply = open.to_vec();
+        reply.extend(REPLY_DECLINE.to_be_bytes());
+        let effects = call(
+            &mut world,
+            2,
+            "sim-a",
+            REPLY_TO_INVITE_TYPE_INDEX,
+            &reply,
+            NOW_MS,
+        );
+        assert_eq!(removed_kinds(&effects), [INVITE_ENDED_REJECTED; 2]);
+        assert!(world.people[&character(1)].group.is_none(), "no group");
+        invite(&mut world);
+        let effects = world.sim_lost(&crate::world::tests::sim("sim-a"), NOW_MS);
+        assert!(
+            removed_kinds(&effects)
+                .iter()
+                .all(|kind| *kind == INVITE_ENDED_DISCONNECTED)
+        );
     }
 
     #[test]

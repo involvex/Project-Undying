@@ -14,6 +14,7 @@ hex.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus = { workspace = true, features = ["http-listener"] }
 nw-bus.workspace = true
+nw-capture.workspace = true
 nw-carrier.workspace = true
 nw-common.workspace = true
 nw-dtls.workspace = true
@@ -27,17 +28,19 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+client-bot.workspace = true
 nw-bus = { workspace = true, features = ["test-util"] }
 nw-content.workspace = true
 nw-db = { workspace = true, features = ["test-util"] }
 nw-login = { workspace = true, features = ["test-util"] }
 nw-messages.workspace = true
+nw-rep-client = { workspace = true, features = ["test-util"] }
 nw-sim-core = { workspace = true, features = ["test-util"] }
-nw-testclient.workspace = true
 reqwest.workspace = true
 sim = { workspace = true, features = ["test-util"] }
-world-director.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+world-director.workspace = true
 
 [features]
 # Tests on the Docker Compose PostgreSQL, Valkey and NATS (`just test-infra`).

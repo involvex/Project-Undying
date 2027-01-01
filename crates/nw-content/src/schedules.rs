@@ -324,4 +324,56 @@ mod tests {
             assert!(!schedules.is_open(event, CRASSUS_START_MS), "{event}");
         }
     }
+
+    /// Content bundle 25810808: the four reset point rows. Observed (the achievement bits of
+    /// the repeatable objectives in the first state of each retail ledger,
+    /// `local-data/scratch-work/quest-recheck/groupC/daily_done_bits.py`): the `AchievementId` of
+    /// `0699_0101_Barkimedes_v2` (`Daily`) was set at 2026-06-13 16:49:22 UTC
+    /// (`HiveNormaleExpedition` 1316.4 s, an EU Central server) and was clear in the first state
+    /// of `HiveChangeSkins` (2026-06-14 06:28), the next ledger of that capture set; that of
+    /// `Quest_02799` (`Weekly`), set by Saturday 2026-10-10 12:30 (`quest_18004`), was still
+    /// set on Sunday 10-11 19:14 (`EXP-Amrine-Excavation`). Inferred: `Hourly` and `Minutely`
+    /// at each UTC hour and minute, as their `StartDate` reads.
+    #[test]
+    fn a_reset_point_schedule_ends_a_cooldown_at_its_next_reset() {
+        use crate::resets::ServerRegion;
+        const DONE_MS: u64 = 1_781_369_362_000;
+        const DAILY_RESET_MS: u64 = 1_781_406_000_000;
+        const NEXT_MINUTE_MS: u64 = 1_781_369_400_000;
+        const NEXT_HOUR_MS: u64 = 1_781_370_000_000;
+        const WEEKLY_DONE_MS: u64 = 1_791_635_400_000;
+        /// Tuesday 2026-10-13 03:00 UTC.
+        const WEEKLY_RESET_MS: u64 = 1_791_860_400_000;
+        const DAY_MS: u64 = 86_400_000;
+        let weekly = ScheduleData {
+            start_weekday: Some(WEEKLY_COOLDOWN.to_owned()),
+            ..row("Weekly", None, None)
+        };
+        let rows = [
+            row("Minutely", Some(EACH_MINUTE), None),
+            row("Hourly", Some(EACH_HOUR), None),
+            row("Daily", Some(DAILY_COOLDOWN), None),
+            weekly,
+            row(
+                "EventSummer",
+                Some("2024-06-04T*:*:*"),
+                Some("2024-07-02T*:*:*"),
+            ),
+        ];
+        let schedules = Schedules::build(&rows, &[]);
+        let clock = ResetClock {
+            region: ServerRegion::EuCentral,
+        };
+        let next = |id: &str, now_ms| {
+            schedules
+                .reset_point(id)
+                .map(|point| point.next_ms(clock, now_ms))
+        };
+        assert_eq!(next("daily", DONE_MS), Some(DAILY_RESET_MS));
+        assert_eq!(next("Hourly", DONE_MS), Some(NEXT_HOUR_MS));
+        assert_eq!(next("Minutely", DONE_MS), Some(NEXT_MINUTE_MS));
+        assert_eq!(next("Weekly", WEEKLY_DONE_MS), Some(WEEKLY_RESET_MS));
+        assert_eq!(next("Daily", DAILY_RESET_MS), Some(DAILY_RESET_MS + DAY_MS));
+        assert_eq!(schedules.reset_point("EventSummer"), None);
+    }
 }

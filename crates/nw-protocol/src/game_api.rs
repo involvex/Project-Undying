@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Path part in front of the game session key: `/s/<session>`.
+pub const SESSION_PREFIX: &str = "/s";
 /// Stage path that the client appends to the auth stack endpoint (`https://%s/Prod`).
 pub const AUTH_STACK_STAGE: &str = "/Prod";
 /// Path that the client appends to the auth stack URL for the Steam ticket exchange.
@@ -88,6 +90,16 @@ pub struct PublicApi {
     pub aws_region: String,
 }
 
+/// Body of the auth stack `/steam` call (JSON note section 3): the client's Steam ticket as hex
+/// text; the app id and branch are not read.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SteamAuthRequest {
+    /// The Steam ticket text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_auth_ticket: Option<String>,
+}
+
 /// Reply of the auth stack `/steam` call (JSON note section 3). All four values are strings; the
 /// client signs later gateway calls with them, and the server ignores that signature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +161,13 @@ pub struct CharacterSummary {
     /// character has no saved settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_data: Option<String>,
+    /// Seconds since the character was last in the world. The select screen starts on the
+    /// character with the smallest value (Inferred: the menu script's
+    /// `GetLastPlayedCharacterIndex` walks the characters with `GetMaxNum` and
+    /// `publishedElapsedSeconds`). Observed: retail login lists gave the character played last
+    /// 18 to 91 seconds and the others thousands to millions.
+    #[serde(default)]
+    pub published_elapsed_seconds: i64,
 }
 
 /// One name record (JSON note section 5.1.2).
@@ -169,8 +188,8 @@ pub struct NameRecord {
 
 /// One world (JSON note section 5.2). A player can pick the world only when `WorldStatus` is
 /// [`WORLD_STATUS_ACTIVE`], `PublicStatusCode` passes (follow-up note section 8), and
-/// `WorldType` is [`WORLD_TYPE_OPEN_WORLD`]. `WorldMetrics` fills the Queue and Population
-/// columns ([`WorldMetrics`]).
+/// `WorldType` is [`WORLD_TYPE_OPEN_WORLD`]. `WorldMetrics` is left out: its
+/// `WorldPopulationStatus` values are Unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct WorldModel {
@@ -198,33 +217,6 @@ pub struct WorldModel {
     pub world_type: String,
     /// World version; see [`WORLD_VERSION`].
     pub world_version: String,
-    /// Queue and population; left out when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub world_metrics: Option<WorldMetrics>,
-}
-
-/// `WorldPopulationStatus` the client shows as HIGH (`lyshineui/_common/worldlistcommon.luac`
-/// compares the text; `@ui_population_high`).
-pub const POPULATION_HIGH: &str = "high";
-/// `WorldPopulationStatus` the client shows as MED (`@ui_population_med`).
-pub const POPULATION_MEDIUM: &str = "medium";
-/// `WorldPopulationStatus` of a quiet world; the client shows LOW for this and for any other
-/// text, so it can show no number.
-pub const POPULATION_LOW: &str = "low";
-
-/// `WorldMetrics` (JSON note section 5.2.1). The world list reads `queueSize` (Queue column,
-/// shown when above 0), `queueWaitTimeSec` (wait column behind `UIFeatures.showQueueTimes`) and
-/// `worldPopulationStatus` (Population column: [`POPULATION_HIGH`], [`POPULATION_MEDIUM`], else
-/// LOW).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct WorldMetrics {
-    /// Players waiting in the login queue.
-    pub queue_size: i64,
-    /// Estimated wait of a new queue entry, seconds.
-    pub queue_wait_time_sec: i64,
-    /// Population word.
-    pub world_population_status: String,
 }
 
 /// Reply of `ListWorlds` (JSON note section 5.3).
@@ -337,6 +329,7 @@ mod tests {
             persona_id: ACCOUNT_ID.to_owned(),
             world_id: WORLD_ID.to_owned(),
             published_data: None,
+            published_elapsed_seconds: 0,
         }
     }
 
@@ -354,26 +347,7 @@ mod tests {
             world_status: WORLD_STATUS_ACTIVE.to_owned(),
             world_type: WORLD_TYPE_OPEN_WORLD.to_owned(),
             world_version: WORLD_VERSION.to_owned(),
-            world_metrics: None,
         }
-    }
-
-    #[test]
-    fn world_metrics_have_the_client_keys() {
-        let mut model = world();
-        model.world_metrics = Some(WorldMetrics {
-            queue_size: 3,
-            queue_wait_time_sec: 90,
-            world_population_status: POPULATION_MEDIUM.to_owned(),
-        });
-        let value = json(&model);
-        assert_eq!(
-            keys(&value["WorldMetrics"]),
-            ["QueueSize", "QueueWaitTimeSec", "WorldPopulationStatus"]
-        );
-        assert_eq!(value["WorldMetrics"]["QueueSize"], 3);
-        assert_eq!(value["WorldMetrics"]["WorldPopulationStatus"], "medium");
-        assert!(json(&world()).get("WorldMetrics").is_none());
     }
 
     #[test]
@@ -460,6 +434,7 @@ mod tests {
                 "Name",
                 "NormalizedName",
                 "PersonaId",
+                "PublishedElapsedSeconds",
                 "WorldId"
             ]
         );

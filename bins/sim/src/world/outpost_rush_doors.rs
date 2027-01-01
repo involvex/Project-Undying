@@ -63,6 +63,7 @@ use nw_messages::buildables::{GuildCrest, OwnerIdentification};
 use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, Scale, WorldPosition};
 use nw_messages::{BundleMember, DoorComponentState, DoorState, MemberState, OwnershipState};
 use nw_sim_core::Position;
+pub(super) use nw_world::outpost_rush_maps::ISLAND_FOLDER;
 
 use super::SimWorld;
 use super::crafting::{Station, dynamic_ref};
@@ -76,8 +77,6 @@ const BARONESS_NAMESPACE: u64 = 0x6f70_7262_6172_6f6e;
 const BARONESS_DOOR_COMPONENT: u64 = 3;
 /// The permission rule of a baroness barrier's ownership (Observed: 1 on both).
 const BARONESS_PERMISSION_RULE: u8 = 1;
-/// The island's level folder: the open world's (its matches run on a frame of it).
-pub(super) const ISLAND_FOLDER: &str = nw_messages::level_info::OPEN_WORLD_LEVEL.folder;
 /// The placement of the island's layout slice: its open world capital (Observed).
 const ISLAND_PLACEMENT: [f32; 3] = [1272.7565, 11016.635, 68.716_61];
 /// The component of a barrier's ownership (Observed).
@@ -308,14 +307,10 @@ const BARONESS_SPAWNERS: [BaronessSpawner; 2] = [
 ];
 
 /// One placed barrier of the running match: its slot key and its team.
-/// Undying: also its id, place and yaw, the frame of its door pass.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct FortBarrier {
     pub(super) number: u64,
     pub(super) team: u8,
-    pub(super) gde_ref: [u8; nw_messages::RAW_ID_LEN],
-    pub(super) place: [f32; 3],
-    pub(super) yaw: f32,
 }
 
 /// The place of `spawner` in a level whose barrier slice stands at `placement`.
@@ -484,9 +479,6 @@ impl SimWorld {
                 FortBarrier {
                     number,
                     team: spawner.team,
-                    gde_ref,
-                    place: [x, y, z],
-                    yaw: spawner.yaw,
                 }
             })
             .collect()

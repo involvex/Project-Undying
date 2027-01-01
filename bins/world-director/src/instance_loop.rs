@@ -60,6 +60,8 @@ const SIM_ID_ENV: &str = "NW_SIM_SIM_ID";
 const SIM_LEVEL_ENV: &str = "NW_SIM_LEVEL";
 const SIM_ROLE_ENV: &str = "NW_SIM_ROLE";
 const SIM_METRICS_ENV: &str = "NW_SIM_METRICS_LISTEN";
+/// The sim's `admin.snapshot_interval_ms`.
+const SIM_SNAPSHOT_ENV: &str = "NW_SIM_ADMIN__SNAPSHOT_INTERVAL_MS";
 /// The role value of an instance sim.
 const INSTANCE_ROLE: &str = "instance";
 /// A started sim's metrics on a port the system picks, so many sims share one host.
@@ -129,6 +131,13 @@ struct Held {
     until: Instant,
 }
 
+/// An accepted match that found no free instance sim and waits for one the director started,
+/// until its deadline.
+struct HeldMatch {
+    opening: MatchOpening,
+    until: Instant,
+}
+
 /// The instances of the loop with their bus and processes.
 pub struct InstanceLoop {
     settings: Option<InstanceSettings>,
@@ -145,6 +154,8 @@ pub struct InstanceLoop {
     waiting: HashMap<Uuid, Vec<Waiting>>,
     /// The requests that wait for a starting instance sim.
     held: Vec<Held>,
+    /// The accepted matches that wait for a starting instance sim.
+    held_matches: Vec<HeldMatch>,
     /// The matchmaking queue of the arena.
     matchmaker: Matchmaker,
     /// The territory wars' instances; `None` when the loop reads no war.
@@ -186,6 +197,7 @@ impl InstanceLoop {
             events,
             waiting: HashMap::new(),
             held: Vec::new(),
+            held_matches: Vec::new(),
             matchmaker: Matchmaker::default(),
             wars: None,
         }
@@ -487,7 +499,7 @@ impl InstanceLoop {
         for outcome in outcomes {
             match outcome {
                 Outcome::News { sim, news } => self.publish_news(sim, news),
-                Outcome::Open(opening) => self.open_match(opening, sims),
+                Outcome::Open(opening) => self.open_match(opening, sims, None),
             }
         }
     }
@@ -501,8 +513,20 @@ impl InstanceLoop {
         });
     }
 
-    /// Opens the instance of the accepted match `opening` on a free instance sim of its level.
-    fn open_match(&mut self, opening: MatchOpening, sims: &SimRegistry) {
+    /// Opens the instance of the accepted match `opening` on a free instance sim of its level; a
+    /// match that finds none waits for one the director starts until `held_until` (a new one
+    /// from the launch settings when `None`), as an instance request does
+    /// ([`InstanceLoop::hold`]), and is cancelled after it.
+    ///
+    /// Bug, PC 2026-12-13 05:43:51 to 05:43:55: with no free instance sim, each match was
+    /// cancelled at once and its players queued again; the queue formed a new match each second
+    /// (five "match found" pops) until the started sim beat.
+    fn open_match(
+        &mut self,
+        opening: MatchOpening,
+        sims: &SimRegistry,
+        held_until: Option<Instant>,
+    ) {
         let Some(timeout) = self.settings.as_ref().map(|settings| settings.open_timeout) else {
             return;
         };
@@ -519,18 +543,26 @@ impl InstanceLoop {
         let opened = self.instances.open_match(
             opening.match_id,
             &request,
-            opening.members,
+            opening.members.clone(),
             &free,
             (Uuid::new_v4(), random_phase()),
             unix_ms(),
         );
         let open = match opened {
             Ok(open) => open,
+            Err(InstanceRefusal::NoInstanceSim)
+                if let Some(until) = self.start_wait_until(&opening.level, sims, held_until) =>
+            {
+                if held_until.is_none() {
+                    tracing::info!(match_id = %opening.match_id, level = %opening.level, "match waits for a starting sim");
+                }
+                self.held_matches.push(HeldMatch { opening, until });
+                return;
+            }
             Err(reason) => {
                 tracing::warn!(match_id = %opening.match_id, level = %opening.level, ?reason, "match not opened");
                 metrics::counter!(METRIC_MATCHES, RESULT_LABEL => NOT_OPENED).increment(1);
-                // Undying: the mode waits before it forms again (T347).
-                let outcomes = self.matchmaker.open_failed(opening.match_id, unix_ms());
+                let outcomes = self.matchmaker.opened(opening.match_id, None);
                 self.carry_out(outcomes, sims);
                 return;
             }
@@ -650,8 +682,8 @@ impl InstanceLoop {
     }
 
     /// `request` (group `group`) found no free instance sim: the director starts the sims its
-    /// level lacks at once, and the request waits until `held_until` (or the launch settings'
-    /// start wait from now) while one of them starts; else it is refused.
+    /// level lacks at once, and the request waits while one of them starts
+    /// ([`InstanceLoop::start_wait_until`]); else it is refused.
     fn hold(
         &mut self,
         request: Incoming<InstanceRequest>,
@@ -659,21 +691,9 @@ impl InstanceLoop {
         sims: &SimRegistry,
         held_until: Option<Instant>,
     ) {
-        let now = Instant::now();
-        let launch = self
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.launch.clone());
-        let until = launch.as_ref().and_then(|launch| {
-            self.launch(launch, sims);
-            held_until.or_else(|| now.checked_add(launch.start_wait))
-        });
-        let level = &request.message.level;
-        let starting = self
-            .launches
-            .starting(level, |id| sims.level_of(id).is_some());
-        match until {
-            Some(until) if starting && now < until => {
+        let level = request.message.level.clone();
+        match self.start_wait_until(&level, sims, held_until) {
+            Some(until) => {
                 if held_until.is_none() {
                     tracing::info!(%level, game_mode = %request.message.game_mode, "instance request waits for a starting sim");
                 }
@@ -683,12 +703,52 @@ impl InstanceLoop {
                     until,
                 });
             }
-            _ => self.reply(
+            None => self.reply(
                 request,
                 InstanceReply::Refused {
                     reason: InstanceRefusal::NoInstanceSim,
                 },
             ),
+        }
+    }
+
+    /// Until when something of `level` that found no free instance sim waits: the director
+    /// starts the sims the level lacks at once, and it waits until `held_until` (or the launch
+    /// settings' start wait from now) while one of them starts; `None` when no sim of the level
+    /// starts or the wait is over.
+    fn start_wait_until(
+        &mut self,
+        level: &str,
+        sims: &SimRegistry,
+        held_until: Option<Instant>,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        let launch = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.launch.clone())?;
+        self.launch(&launch, sims);
+        let until = held_until.or_else(|| now.checked_add(launch.start_wait))?;
+        let starting = self
+            .launches
+            .starting(level, |id| sims.level_of(id).is_some());
+        (starting && now < until).then_some(until)
+    }
+
+    /// Opens again the held matches whose level has a free instance sim now, or whose sim did
+    /// not come in time (they are cancelled); a match its queue gave up meanwhile (an accept
+    /// window that ended) is dropped.
+    fn release_held_matches(&mut self, sims: &SimRegistry) {
+        for held in std::mem::take(&mut self.held_matches) {
+            if !self.matchmaker.holds(held.opening.match_id) {
+                tracing::info!(match_id = %held.opening.match_id, "held match left its queue");
+                continue;
+            }
+            if self.free_sims(sims, &held.opening.level).is_empty() && Instant::now() < held.until {
+                self.held_matches.push(held);
+                continue;
+            }
+            self.open_match(held.opening, sims, Some(held.until));
         }
     }
 
@@ -743,6 +803,7 @@ impl InstanceLoop {
             self.launch(launch, sims);
         }
         self.release_held(sims);
+        self.release_held_matches(sims);
     }
 
     /// Tells every sim that the run of `instance` ended: its entrance drops it.
@@ -811,8 +872,9 @@ impl InstanceLoop {
         };
         let free = |level: &str| u32::try_from(idle(level).len()).unwrap_or(u32::MAX);
         let live = |id: &BusId| sims.level_of(id).is_some();
+        let snapshot_interval_ms = sims.admin_snapshot_interval_ms();
         for Launch { id, level } in self.launches.to_start(settings, free, live, now) {
-            match start_sim(settings, &id, &level) {
+            match start_sim(settings, &id, &level, snapshot_interval_ms) {
                 Ok(child) => {
                     tracing::info!(sim = %id, %level, "instance sim started");
                     self.children.insert(id, child);
@@ -916,17 +978,40 @@ async fn open_on_sim(
     ok
 }
 
-/// Starts one instance sim process of `level` with id `id`.
-fn start_sim(settings: &LaunchSettings, id: &BusId, level: &str) -> std::io::Result<Child> {
-    Command::new(&settings.program)
-        .args(&settings.args)
-        .env(SIM_ID_ENV, id.to_string())
-        .env(SIM_LEVEL_ENV, level)
-        .env(SIM_ROLE_ENV, INSTANCE_ROLE)
-        .env(SIM_METRICS_ENV, ANY_LOCAL_PORT)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+/// Starts one instance sim process of `level` with id `id`, with the admin snapshot interval of
+/// the open-map sims when they send snapshots
+/// ([`SimRegistry::admin_snapshot_interval_ms`]).
+fn start_sim(
+    settings: &LaunchSettings,
+    id: &BusId,
+    level: &str,
+    snapshot_interval_ms: Option<u64>,
+) -> std::io::Result<Child> {
+    let mut command = Command::new(&settings.program);
+    command.args(&settings.args);
+    for (name, value) in sim_env(id, level, snapshot_interval_ms) {
+        command.env(name, value);
+    }
+    command.stdin(Stdio::null()).kill_on_drop(true).spawn()
+}
+
+/// The environment the director gives an instance sim it starts: its id, level, role and a free
+/// metrics port, and the admin snapshot interval when one is known.
+fn sim_env(
+    id: &BusId,
+    level: &str,
+    snapshot_interval_ms: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut env = vec![
+        (SIM_ID_ENV, id.to_string()),
+        (SIM_LEVEL_ENV, level.to_owned()),
+        (SIM_ROLE_ENV, INSTANCE_ROLE.to_owned()),
+        (SIM_METRICS_ENV, ANY_LOCAL_PORT.to_owned()),
+    ];
+    if let Some(interval_ms) = snapshot_interval_ms {
+        env.push((SIM_SNAPSHOT_ENV, interval_ms.to_string()));
+    }
+    env
 }
 
 async fn answer(bus: &Bus, request: &Incoming<InstanceRequest>, reply: &InstanceReply) {
@@ -978,6 +1063,20 @@ mod tests {
             "group_timeout"
         );
         assert!(unix_ms() > 0);
+    }
+
+    #[test]
+    fn a_started_instance_sim_gets_the_snapshot_interval_when_one_is_known() {
+        const INTERVAL_MS: u64 = 250;
+        const LEVEL: &str = "newworld_vitaeeterna";
+        let id = BusId::try_from("inst-3".to_owned()).expect("a bus id");
+        let with = sim_env(&id, LEVEL, Some(INTERVAL_MS));
+        assert!(with.contains(&(SIM_SNAPSHOT_ENV, INTERVAL_MS.to_string())));
+        assert!(with.contains(&(SIM_ID_ENV, id.to_string())));
+        assert!(with.contains(&(SIM_ROLE_ENV, INSTANCE_ROLE.to_owned())));
+        let without = sim_env(&id, LEVEL, None);
+        assert!(without.iter().all(|(name, _)| *name != SIM_SNAPSHOT_ENV));
+        assert_eq!(without.len() + 1, with.len());
     }
 
     #[test]

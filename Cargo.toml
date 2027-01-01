@@ -10,10 +10,8 @@ publish = false
 
 [workspace.dependencies]
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
-age = { version = "0.13.0", default-features = false }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "tracing"] }
 axum-server = { version = "0.8.0", default-features = false, features = ["tls-rustls-no-provider"] }
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "env"] }
 crc32fast = { version = "1.5.2", default-features = false, features = ["std"] }
@@ -21,6 +19,8 @@ data-encoding = { version = "2.11.1", default-features = false, features = ["all
 # Launcher only: the news pictures go to its page as data addresses (the same major version as
 # tauri's own, so there is one copy).
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
+# Launcher only: the authenticator setup draws its otpauth link as a QR code.
+qrcode = { version = "0.14", default-features = false }
 figment = { version = "0.10.19", default-features = false, features = ["toml", "env"] }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 getrandom = { version = "0.3.4", default-features = false, features = ["std"] }
@@ -32,6 +32,10 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
 # The daily reset is a local hour of the server region's time zone (nw-content `resets`); the
 # zones are built in at compile time, so no system time zone files are needed.
 jiff = { version = "0.2.43", default-features = false, features = ["std", "static"] }
+# Windows launcher only: the launcher token in the Windows Credential Manager (the store API
+# and its Windows store, without the umbrella crate's Linux and macOS stores).
+keyring-core = { version = "1.1.0", default-features = false }
+windows-native-keyring-store = { version = "1.1.0", default-features = false }
 async-nats = { version = "0.50.0", default-features = false, features = ["ring"] }
 bcdec_rs = { version = "0.2.0", default-features = false }
 bevy_ecs = { version = "0.20.0", default-features = false, features = ["std"] }
@@ -40,6 +44,8 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 httpdate = { version = "1.0.3", default-features = false }
 hyper = { version = "1.12.0", default-features = false, features = ["client", "http2", "server"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["service", "tokio"] }
+# content-tool only: decodes the x86-64 code of the game program (the compiled player script).
+iced-x86 = { version = "1.21.0", default-features = false, features = ["std", "decoder"] }
 md-5 = { version = "0.11.0", default-features = false }
 lz4_flex = { version = "0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 metrics = { version = "0.24.6", default-features = false }
@@ -62,21 +68,21 @@ tauri-build = { version = "2.7.4" }
 tauri-plugin-updater = { version = "2.14.1" }
 # Windows launcher only: a message box for errors before its window opens (it has no console).
 rfd = { version = "0.18.0", default-features = false }
+# Windows launcher only: Steam's install folder from the registry (Find paths).
+windows-registry = { version = "0.6.1", default-features = false, features = ["std"] }
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["proc-macro"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42.0", default-features = false, features = ["serialize"] }
 quote = { version = "1.0.47", default-features = false, features = ["proc-macro"] }
 redis = { version = "1.7.1", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
-rayon = { version = "1", default-features = false }
 rustc-hash = { version = "2.1.3", default-features = false, features = ["std"] }
+# Sim only: the kept thread pool of the tick (mob trees and bundles).
+rayon = { version = "1.12.0" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls-no-provider"] }
 rustls = { version = "0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
-rpassword = { version = "7.5.5", default-features = false }
-rust_xlsxwriter = { version = "0.105.0", default-features = false }
 socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive", "rc"] }
 serde_json = { version = "1.0.145", default-features = false, features = ["std"] }
-sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "postgres", "tls-none"] }
 syn = { version = "3.0.9", default-features = false, features = ["full", "parsing", "printing"] }
@@ -89,7 +95,6 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "ansi", "env-filter", "std"] }
 uuid = { version = "1.28.0", default-features = false, features = ["std", "v4", "v5", "serde"] }
-zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 weezl = { version = "0.2.1", default-features = false, features = ["alloc"] }
 zip = { version = "9.0.2", default-features = false }
 
@@ -98,21 +103,24 @@ nw-bus = { path = "crates/nw-bus", version = "0.1.0" }
 nw-capture = { path = "crates/nw-capture", version = "0.1.0" }
 nw-carrier = { path = "crates/nw-carrier", version = "0.1.0" }
 nw-common = { path = "crates/nw-common", version = "0.1.0" }
+nw-client-patch = { path = "crates/nw-client-patch", version = "0.1.0" }
 nw-content = { path = "crates/nw-content", version = "0.1.0" }
 nw-db = { path = "crates/nw-db", version = "0.1.0" }
 nw-design = { path = "crates/nw-design", version = "0.1.0" }
 nw-dtls = { path = "crates/nw-dtls", version = "0.1.0" }
 nw-formats = { path = "crates/nw-formats", version = "0.1.0" }
 nw-login = { path = "crates/nw-login", version = "0.1.0" }
-nw-testclient = { path = "bins/nw-testclient", version = "0.1.0" }
+client-bot = { path = "bins/client-bot", version = "0.1.0" }
 nw-oodle = { path = "crates/nw-oodle", version = "0.1.0" }
 nw-protocol = { path = "crates/nw-protocol", version = "0.1.0" }
 nw-messages = { path = "crates/nw-messages", version = "0.1.0" }
 nw-reflect = { path = "crates/nw-reflect", version = "0.1.0" }
+nw-rep-client = { path = "crates/nw-rep-client", version = "0.1.0" }
 nw-sim-core = { path = "crates/nw-sim-core", version = "0.1.0" }
 nw-social = { path = "crates/nw-social", version = "0.1.0" }
 nw-world = { path = "crates/nw-world", version = "0.1.0" }
 rep-gateway = { path = "bins/rep-gateway", version = "0.1.0" }
+retail-bot = { path = "bins/retail-bot", version = "0.1.0" }
 sim = { path = "bins/sim", version = "0.1.0" }
 world-director = { path = "bins/world-director", version = "0.1.0" }
 
@@ -136,3 +144,23 @@ opt-level = 3
 # Heightmap tests encode and decode full 2048 x 2048 LZW images; unoptimised LZW is slow.
 [profile.dev.package.weezl]
 opt-level = 3
+
+# The sim tests' build (`scripts/sim-tests.sh`). The libraries at opt-level 2: the level and AI
+# data reads and the collision index build took most of the test time unoptimised. The sim crate
+# at 0: it is the one a movement change rebuilds. Measured 2026-12-15 (rebuild after a change
+# to nw-sim-core, then the fast group): the sim crates at 0 51 s + 54 s; opt-level 0 everywhere
+# 56 s + 172 s; 1 everywhere 117 s + 34 s; 2 everywhere 160 s + 36 s. nw-sim-core at 2 since
+# 2026-12-21: it runs the players' script, whose template took 41 s to build at 0 and takes 6 s
+# at 2, in each test process.
+[profile.sim-test]
+inherits = "test"
+opt-level = 2
+
+[profile.sim-test.package."*"]
+debug = false
+
+[profile.sim-test.package.sim]
+opt-level = 0
+
+[profile.sim-test.package.nw-sim-core]
+opt-level = 2

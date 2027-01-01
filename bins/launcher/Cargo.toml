@@ -1,33 +1,32 @@
 [package]
 name = "launcher"
-version = "0.3.1"
-description = "Project Undying launcher: logs in to the Project Undying server and starts the patched game directly."
+version = "0.1.1"
+description = "Player launcher: logs in to a community server and starts CursedMistsNewWorld.exe directly."
 edition.workspace = true
 rust-version.workspace = true
 license = "GPL-3.0-or-later"
 publish.workspace = true
 
-# the file name players get: UndyingLauncher (.exe on Windows)
+# the file name players get: CursedMistsLauncher (.exe on Windows)
 [[bin]]
-name = "UndyingLauncher"
+name = "CursedMistsLauncher"
 path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+hex.workspace = true
 image.workspace = true
-nw-client-patch = { path = "../../crates/nw-client-patch" }
+nw-client-patch.workspace = true
 nw-protocol.workspace = true
 open.workspace = true
-# QR code of the authenticator set-up link, drawn locally.
-qrcode = { version = "0.14", default-features = false }
+qrcode.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 rustls.workspace = true
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 tauri.workspace = true
-# Kept for the update code path (src/updates.rs), which is off until Project Undying has its own
-# update endpoint and signing key.
 tauri-plugin-updater.workspace = true
 thiserror.workspace = true
 # The loopback proxy (bins/launcher/src/aws_proxy.rs) needs an async runtime and TLS.
@@ -35,17 +34,18 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread", "io-util"] }
 tokio-rustls.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Launcher tokens go to Windows Credential Manager, not the settings file.
-keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+keyring-core.workspace = true
 rfd.workspace = true
+windows-native-keyring-store.workspace = true
+windows-registry.workspace = true
 
 [build-dependencies]
 tauri-build.workspace = true
 
 [dev-dependencies]
-# Test signing keys for client patch bundles.
-ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 axum.workspace = true
+# Same version nw-client-patch uses to seal a test bundle.
+ring = { version = "0.17.14", default-features = false, features = ["alloc"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "io-util"] }
 tokio-rustls.workspace = true

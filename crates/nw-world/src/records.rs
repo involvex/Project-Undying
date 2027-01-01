@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::instanced_loot::InstancedGather;
 use crate::interact_tags::InteractTagged;
-use crate::slice_data::SpawnedSlice;
+use crate::level_script::{SpawnLuck, SpawnerKind};
+use crate::refresh_zones::{RefreshZone, ZoneUse};
+use crate::slice_data::{GUID_LEN, SpawnedSlice};
 use crate::stations::CraftingStation;
 use crate::time_of_day::TimeOfDayPoints;
-use crate::travel_slices::{HousingPlot, Teleporter};
+use crate::travel_slices::{HousingPlot, RespawnPoint, Teleporter};
 
 /// A world position in metres: x, y, z (z up).
 pub type Position = [f32; 3];
@@ -64,6 +66,12 @@ pub struct WorldFile {
     /// gatherable controller with an instanced loot entity, with the loot type and area of
     /// interest radius of their slice ([`crate::instanced_loot::instanced_object`]).
     pub instanced_gathers: Vec<InstancedGather>,
+    /// The placed slices that stand on a vitals spawn ([`ChildSlice`]).
+    pub child_slices: Vec<ChildSlice>,
+    /// The respawn points of the capitals and spawned slices.
+    pub respawn_points: Vec<RespawnPoint>,
+    /// The refresh zones of the capitals ([`SpawnerRespawn::zones`] names them by index).
+    pub refresh_zones: Vec<RefreshZone>,
 }
 
 /// What an awake mob does without a target.
@@ -105,10 +113,10 @@ pub struct AiProfile {
     pub respawn_ms: Option<u64>,
 }
 
-/// How a path goes on after its last point.
+/// How a path goes on after a point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PathMode {
-    /// Back to the first point.
+    /// On to the next point, and from the last back to the first.
     #[default]
     Loop,
     /// Back along the points, then forward again.
@@ -215,10 +223,32 @@ pub struct VitalsSpawn {
     pub level: u32,
     /// World position.
     pub position: Position,
+    /// The way its spawner faces ([`crate::level_script::Transform::facing_rad`]); 0 when no
+    /// spawner entity was found on its place.
+    pub yaw_rad: f32,
     /// True when the spawn belongs to an encounter.
     pub is_encounter: bool,
     /// Territory ids that contain the point.
     pub territory_ids: Vec<u16>,
+    /// the respawn times of its spawner; `None`: no spawner entity found on its place
+    pub respawn: Option<SpawnerRespawn>,
+    /// The luck of its spawner; `None`: it always stands, or its luck is its scene's
+    /// ([`crate::random_encounters`]).
+    pub luck: Option<SpawnLuck>,
+}
+
+/// The respawn times of the spawner of a vitals spawn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpawnerRespawn {
+    /// The kind of its spawner.
+    pub kind: SpawnerKind,
+    /// The least and the most time, seconds ([`crate::level_script::SpawnerRules::respawn_s`]);
+    /// many a point spawner has 360 and 0.
+    pub range_s: [f32; 2],
+    /// What the refresh zones do to it.
+    pub zone_use: ZoneUse,
+    /// The refresh zones it belongs to, by index in [`WorldFile::refresh_zones`].
+    pub zones: Vec<u32>,
 }
 
 impl WorldFile {
@@ -242,6 +272,8 @@ pub struct GatherablePoint {
     pub is_encounter: bool,
     /// Territory ids that contain the point.
     pub territory_ids: Vec<u16>,
+    /// The gather radius of a plant's variant or slice, m; `None`: the point names none.
+    pub radius_m: Option<f32>,
 }
 
 /// A lore point (`loreData` section).
@@ -298,6 +330,20 @@ pub struct Capital {
     pub variant_name: Option<String>,
     /// Slice asset id text, `{GUID}:subIdHex`.
     pub slice_asset_id: String,
+}
+
+/// A slice placed on a vitals spawn that no capital stands for: a slice that the spawners or the
+/// encounter stages of a capital's slice place (through every level of nesting), the source
+/// slice of a flat copy capital, or a slice of the level's region slice data. The level lists
+/// the vitals entity of such a slice as a vitals spawn on the slice's place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChildSlice {
+    /// The pak path of the slice.
+    pub slice: String,
+    /// Its asset GUID as stored.
+    pub asset: [u8; GUID_LEN],
+    /// Its world position.
+    pub position: Position,
 }
 
 /// Number of records of each kind in a [`WorldFile`].

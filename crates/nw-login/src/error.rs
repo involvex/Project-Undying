@@ -7,7 +7,7 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use nw_protocol::launcher_api::ErrorBody;
+use nw_protocol::launcher_api::{ErrorBody, TOTP_OFF_CODE, TOTP_REQUIRED_CODE, TOTP_WRONG_CODE};
 use serde::de::DeserializeOwned;
 
 use crate::names::NameError;
@@ -28,9 +28,26 @@ pub enum ApiError {
     /// No valid launcher session.
     #[error("log in again")]
     NoSession,
-    /// The account is banned.
+    /// The account is banned, or a login ban refuses its address, email or Discord user. The
+    /// game routes answer it as a bare status: the retail text the client shows for it is
+    /// Unknown.
     #[error("this account is banned")]
     Banned,
+    /// The account has the authenticator on and the login gave no code.
+    #[error("enter the code of your authenticator app")]
+    TotpRequired,
+    /// The authenticator code or recovery code is wrong or was used.
+    #[error("the authenticator code is wrong or was used")]
+    TotpWrong,
+    /// Authenticator logins are off on this server.
+    #[error("this server does not use authenticator logins")]
+    TotpOff,
+    /// The account has the authenticator on already.
+    #[error("the authenticator is on already")]
+    TotpActive,
+    /// The account has no authenticator to confirm or to turn off.
+    #[error("set up the authenticator first")]
+    TotpNotStarted,
     /// Password sign-up is closed on this server.
     #[error("sign-up is closed on this server")]
     RegistrationClosed,
@@ -40,32 +57,6 @@ pub enum ApiError {
     /// The username is taken.
     #[error("username is already registered")]
     UsernameTaken,
-    /// Undying: the old sign-in paths while the server needs the authenticator step.
-    #[error(
-        "This server needs the new launcher with authenticator sign-in. Please update your launcher."
-    )]
-    UpdateLauncher,
-    /// Undying: wrong, too old or used authenticator or recovery code.
-    #[error("that code is wrong or was used already")]
-    InvalidCode,
-    /// Undying: the pending sign-in is unknown, expired, used, or from another address.
-    #[error("this sign-in expired; enter your password again")]
-    PendingExpired,
-    /// Undying: too many wrong codes.
-    #[error("too many wrong codes; try again in {minutes} minutes")]
-    SecondFactorLocked {
-        /// Minutes until the lock ends.
-        minutes: u64,
-    },
-    /// Undying: the email is not a valid address.
-    #[error("enter a valid email address")]
-    InvalidEmail,
-    /// Undying: the email is already registered.
-    #[error("that email address is already registered")]
-    EmailTaken,
-    /// Undying: the password is too easy to guess.
-    #[error("that password is too easy to guess; use a longer one with more different characters")]
-    WeakPassword,
     /// The character name is taken.
     #[error("that character name is taken")]
     CharacterNameTaken,
@@ -111,14 +102,10 @@ impl ApiError {
     /// HTTP status of the error.
     pub fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest | Self::InvalidName(_) | Self::InvalidEmail | Self::WeakPassword => {
-                StatusCode::BAD_REQUEST
+            Self::BadRequest | Self::InvalidName(_) => StatusCode::BAD_REQUEST,
+            Self::InvalidCredentials | Self::NoSession | Self::TotpRequired | Self::TotpWrong => {
+                StatusCode::UNAUTHORIZED
             }
-            Self::InvalidCredentials
-            | Self::NoSession
-            | Self::InvalidCode
-            | Self::PendingExpired => StatusCode::UNAUTHORIZED,
-            Self::UpdateLauncher => StatusCode::UPGRADE_REQUIRED,
             Self::Banned | Self::RegistrationClosed | Self::NotGuildMember | Self::NotAllowed => {
                 StatusCode::FORBIDDEN
             }
@@ -127,12 +114,14 @@ impl ApiError {
             | Self::UnknownWorld
             | Self::UnknownCharacter
             | Self::UnknownTicket
-            | Self::UnknownRoute => StatusCode::NOT_FOUND,
+            | Self::UnknownRoute
+            | Self::TotpOff => StatusCode::NOT_FOUND,
             Self::UsernameTaken
-            | Self::EmailTaken
             | Self::CharacterNameTaken
-            | Self::CharacterLimit => StatusCode::CONFLICT,
-            Self::RateLimited | Self::SecondFactorLocked { .. } => StatusCode::TOO_MANY_REQUESTS,
+            | Self::CharacterLimit
+            | Self::TotpActive
+            | Self::TotpNotStarted => StatusCode::CONFLICT,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::UnknownHost => StatusCode::MISDIRECTED_REQUEST,
             Self::Discord => StatusCode::BAD_GATEWAY,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -149,16 +138,14 @@ impl ApiError {
             Self::InvalidCredentials => "invalid_credentials",
             Self::NoSession => "no_session",
             Self::Banned => "banned",
+            Self::TotpRequired => TOTP_REQUIRED_CODE,
+            Self::TotpWrong => TOTP_WRONG_CODE,
+            Self::TotpOff => TOTP_OFF_CODE,
+            Self::TotpActive => "totp_active",
+            Self::TotpNotStarted => "totp_not_started",
             Self::RegistrationClosed => "registration_closed",
             Self::WrongMode => "wrong_mode",
             Self::UsernameTaken => "username_taken",
-            Self::InvalidEmail => "invalid_email",
-            Self::UpdateLauncher => "update_launcher",
-            Self::InvalidCode => "invalid_code",
-            Self::PendingExpired => "pending_expired",
-            Self::SecondFactorLocked { .. } => "second_factor_locked",
-            Self::EmailTaken => "email_taken",
-            Self::WeakPassword => "weak_password",
             Self::CharacterNameTaken => "character_name_taken",
             Self::CharacterLimit => "character_limit",
             Self::UnknownWorld => "unknown_world",
@@ -185,7 +172,6 @@ impl From<StoreError> for ApiError {
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::DuplicateUsername => Self::UsernameTaken,
-            StoreError::DuplicateEmail => Self::EmailTaken,
             StoreError::DuplicateCharacterName => Self::CharacterNameTaken,
             StoreError::UnknownWorld => Self::UnknownWorld,
             StoreError::Unavailable(source) => {
@@ -221,13 +207,6 @@ mod tests {
             ApiError::RegistrationClosed,
             ApiError::WrongMode,
             ApiError::UsernameTaken,
-            ApiError::InvalidEmail,
-            ApiError::UpdateLauncher,
-            ApiError::InvalidCode,
-            ApiError::PendingExpired,
-            ApiError::SecondFactorLocked { minutes: 15 },
-            ApiError::EmailTaken,
-            ApiError::WeakPassword,
             ApiError::CharacterNameTaken,
             ApiError::CharacterLimit,
             ApiError::UnknownWorld,
@@ -241,6 +220,11 @@ mod tests {
             ApiError::NotGuildMember,
             ApiError::NotAllowed,
             ApiError::Unavailable,
+            ApiError::TotpRequired,
+            ApiError::TotpWrong,
+            ApiError::TotpOff,
+            ApiError::TotpActive,
+            ApiError::TotpNotStarted,
         ];
         let codes: std::collections::HashSet<&str> = errors.iter().map(ApiError::code).collect();
         assert_eq!(codes.len(), errors.len());

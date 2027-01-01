@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What a character had at its last save besides its progression (world migration 0034): its
-//! vitals, running ability cooldowns, PvP flag wish, puzzle-stone turns and fishing bait. It is
+//! vitals, running ability cooldowns, PvP flag wish, puzzle-stone turns, fishing bait and
+//! selected weapon option (world migration 0055). It is
 //! part of the progression ([`crate::SavedProgression`]): it loads and saves with it, in the
 //! same transaction.
 
@@ -10,11 +11,10 @@ use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, small_column, to_column};
 
-/// The column of the selected weapon option (world migration 0057).
+/// The column of the selected weapon option (world migration 0055).
 const HELD_WEAPON_OPTION: &str = "held_weapon_option";
 
 /// The field name of a cooldown's end in errors.
@@ -90,7 +90,7 @@ pub struct SavedLogOutState {
     /// The bait on its fishing pole: its item id.
     pub fishing_bait: Option<String>,
     /// The main-hand option slot it had selected; `None` for a character saved before
-    /// migration 0057.
+    /// migration 0055.
     pub held_weapon_option: Option<u32>,
 }
 
@@ -186,31 +186,58 @@ pub(crate) async fn save_character_log_out_state(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let rows = state
-        .ability_cooldowns
-        .iter()
-        .map(|cooldown| {
-            Ok((
-                i64::from(cooldown.ability),
-                i16::from(cooldown.key),
-                to_column(cooldown.start_us, "ability cooldown start")?,
-                cooldown_end_column(cooldown.end_us)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_ability_cooldown \
-         (character_id, ability, press_key, start_us, end_us) ",
-        &rows,
-        |row, (ability, key, start_us, end_us)| {
-            row.push_bind(character_id)
-                .push_bind(*ability)
-                .push_bind(*key)
-                .push_bind(*start_us)
-                .push_bind(*end_us);
-        },
-    )
-    .await?;
+    for cooldown in &state.ability_cooldowns {
+        sqlx::query(
+            "INSERT INTO character_ability_cooldown \
+             (character_id, ability, press_key, start_us, end_us) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(character_id)
+        .bind(i64::from(cooldown.ability))
+        .bind(i16::from(cooldown.key))
+        .bind(to_column(cooldown.start_us, "ability cooldown start")?)
+        .bind(cooldown_end_column(cooldown.end_us)?)
+        .execute(&mut **transaction)
+        .await?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cooldown end of a retail save, microseconds since 2000-01-01.
+    const RETAIL_END_US: u64 = 846_118_015_000_000;
+
+    #[test]
+    fn an_endless_cooldown_end_fits_its_column_and_comes_back_endless() {
+        let column = cooldown_end_column(ENDLESS_COOLDOWN_END_US).expect("endless end saves");
+        assert_eq!(
+            cooldown_end_from_column(column).ok(),
+            Some(ENDLESS_COOLDOWN_END_US)
+        );
+        let column = cooldown_end_column(RETAIL_END_US).expect("a real end saves");
+        assert_eq!(cooldown_end_from_column(column).ok(), Some(RETAIL_END_US));
+    }
+
+    #[test]
+    fn a_finite_end_past_the_column_is_refused() {
+        for end_us in [ENDLESS_COOLDOWN_END_COLUMN.unsigned_abs(), u64::MAX - 1] {
+            assert!(
+                matches!(
+                    cooldown_end_column(end_us),
+                    Err(DbError::OutOfRange {
+                        field: COOLDOWN_END
+                    })
+                ),
+                "{end_us}"
+            );
+        }
+        assert!(matches!(
+            cooldown_end_from_column(-1),
+            Err(DbError::OutOfRange {
+                field: COOLDOWN_END
+            })
+        ));
+    }
 }

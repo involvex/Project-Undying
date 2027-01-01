@@ -10,18 +10,21 @@
 use std::collections::VecDeque;
 use std::time::SystemTime;
 
+use nw_capture::{CLIENT_TO_SERVER, SERVER_TO_CLIENT};
 use nw_carrier::{
-    CarrierError, Connection, ConnectionState, Event, MESSAGE_CHANNEL, Message, ReceiveLimits,
+    CarrierError, Connection, ConnectionState, Event, LinkCounts, MESSAGE_CHANNEL, Message,
+    ReceiveLimits, SendCounts,
 };
 use nw_dtls::{DtlsError, DtlsSession};
 use nw_reflect::{
-    Envelope, EnvelopeError, FramingError, PING_MSG_TYPE_INDEX,
+    Envelope, EnvelopeError, EnvelopeView, FramingError, PING_MSG_TYPE_INDEX,
     REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX, REGISTRATION_RESPONSE_MSG_TYPE_INDEX,
     REGISTRATION_STATUS_AUTHORIZED, REGISTRATION_STATUS_REFUSED, RegistrationError,
     RegistrationRequestV3Msg, TypeId, decode_client_message, encode_server_messages,
 };
 use thiserror::Error;
 
+use crate::ledger::ConnectionLedger;
 use crate::registration::{Admission, Refusal, TicketClaims, response};
 
 /// Length of the rate window.
@@ -40,8 +43,6 @@ pub struct PeerSettings {
     pub mtu: u32,
     /// Time from the first datagram to the registration response.
     pub registration_timeout_ms: u64,
-    /// Undying (T383): time from the end of the DTLS handshake to the ticket.
-    pub ticket_timeout_ms: u64,
     /// Time without a received datagram before the connection is dropped.
     pub silence_timeout_ms: u64,
     /// Time between server pings after registration.
@@ -66,6 +67,13 @@ pub enum PeerEvent {
     RoundTrip {
         /// Milliseconds.
         ms: u64,
+    },
+    /// The client raised a connection warning: what the client's pop-up counts.
+    ConnectionWarning {
+        /// Warnings the client raised on this connection, this one included.
+        count: u32,
+        /// The link as the gateway saw it up to now.
+        link: LinkCounts,
     },
 }
 
@@ -153,10 +161,10 @@ pub struct Peer {
     settings: PeerSettings,
     dtls: DtlsSession,
     carrier: Connection,
+    /// The link counts of the last [`Peer::take_link_change`].
+    reported_link: LinkCounts,
     phase: Phase,
     created_ms: u64,
-    /// When DTLS was first seen done (for `ticket_timeout_ms`).
-    established_ms: Option<u64>,
     last_received_ms: u64,
     last_ping_ms: u64,
     /// Send times of the pings without an echo yet, oldest first.
@@ -166,6 +174,8 @@ pub struct Peer {
     window_start_ms: u64,
     window_count: u32,
     held: Vec<HeldMessages>,
+    /// The client ledger of this connection, when the switch is on.
+    ledger: Option<ConnectionLedger>,
 }
 
 impl Peer {
@@ -177,9 +187,9 @@ impl Peer {
             settings,
             dtls,
             carrier: Connection::server(now_ms),
+            reported_link: LinkCounts::default(),
             phase: Phase::AwaitingRegistration,
             created_ms: now_ms,
-            established_ms: None,
             last_received_ms: now_ms,
             last_ping_ms: now_ms,
             unanswered_pings: VecDeque::new(),
@@ -187,6 +197,33 @@ impl Peer {
             window_start_ms: now_ms,
             window_count: 0,
             held: Vec::new(),
+            ledger: None,
+        }
+    }
+
+    /// This connection with every plain carrier datagram written to `ledger`: the client's
+    /// after DTLS decryption, the gateway's before DTLS encryption.
+    #[must_use]
+    pub fn with_ledger(mut self, ledger: ConnectionLedger) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Whether the connection still writes its ledger (a write error stops it; the connection
+    /// goes on).
+    #[cfg(test)]
+    fn records_ledger(&self) -> bool {
+        self.ledger.is_some()
+    }
+
+    /// Runs `write` on the ledger, when there is one. A write error stops the ledger.
+    fn write_ledger(&mut self, write: impl FnOnce(&mut ConnectionLedger) -> std::io::Result<()>) {
+        let Some(ledger) = &mut self.ledger else {
+            return;
+        };
+        if let Err(error) = write(ledger) {
+            tracing::warn!(connection = self.id, %error, "the client ledger stops");
+            self.ledger = None;
         }
     }
 
@@ -195,15 +232,14 @@ impl Peer {
         self.phase == Phase::Registered
     }
 
+    /// Whether the ticket is being checked: the world may still be placing the character.
+    pub fn is_checking(&self) -> bool {
+        self.phase == Phase::Checking
+    }
+
     /// Whether DTLS is done (the handshake no longer counts against the handshake limit).
     pub fn is_established(&self) -> bool {
         self.dtls.is_established()
-    }
-
-    /// Undying (T383): whether the client has not sent its ticket yet (in the handshake or
-    /// after it); such connections have their own budget.
-    pub fn awaits_ticket(&self) -> bool {
-        self.phase == Phase::AwaitingRegistration
     }
 
     /// The connection id given to [`Peer::new`].
@@ -221,6 +257,21 @@ impl Peer {
             .map_or(0, |sent| now_ms.saturating_sub(*sent));
         self.last_round_trip_ms
             .map(|measured| measured.max(waiting))
+    }
+
+    /// What the link counts grew by since the last call.
+    pub fn take_link_change(&mut self) -> LinkCounts {
+        let now = self.carrier.link_counts();
+        let before = std::mem::replace(&mut self.reported_link, now);
+        LinkCounts {
+            send: SendCounts {
+                sent: now.send.sent - before.send.sent,
+                lost: now.send.lost - before.send.lost,
+                resent: now.send.resent - before.send.resent,
+            },
+            skipped: now.skipped - before.skipped,
+            late: now.late - before.late,
+        }
     }
 
     /// Whether the connection is over and its last datagrams are sent.
@@ -241,14 +292,12 @@ impl Peer {
             self.accept_datagram(now_ms)?;
         }
         let plaintexts = self.dtls.receive(datagram)?;
-        if self.established_ms.is_none() && self.dtls.is_established() {
-            self.established_ms = Some(now_ms);
-        }
         if established && !plaintexts.is_empty() {
             self.accept_datagram(now_ms)?;
         }
         let mut events = Vec::new();
         for plaintext in plaintexts {
+            self.write_ledger(|ledger| ledger.record(CLIENT_TO_SERVER, &plaintext));
             for event in self.carrier.receive(now_ms, &plaintext)? {
                 match event {
                     Event::Message(message) => {
@@ -257,7 +306,10 @@ impl Peer {
                         }
                     }
                     Event::ConnectionWarning { count } => {
-                        tracing::debug!(count, "client raised a connection warning");
+                        events.push(PeerEvent::ConnectionWarning {
+                            count,
+                            link: self.carrier.link_counts(),
+                        });
                     }
                     Event::Connected | Event::Closed { .. } => {}
                 }
@@ -282,17 +334,17 @@ impl Peer {
 
     fn message(&mut self, now_ms: u64, message: &Message) -> Result<Option<PeerEvent>, PeerError> {
         let client = decode_client_message(&message.payload)?;
-        let envelope = Envelope::decode(client.envelope)?;
-        match (self.phase, envelope.type_index()) {
+        let envelope = EnvelopeView::read(client.envelope)?;
+        match (self.phase, envelope.type_id.file_slot()) {
             (Phase::AwaitingRegistration, Some(REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX)) => {
-                let request = RegistrationRequestV3Msg::decode(&envelope.body)?;
+                let request = RegistrationRequestV3Msg::decode(envelope.body)?;
                 self.phase = Phase::Checking;
                 Ok(Some(PeerEvent::RegistrationRequested(
                     TicketClaims::from_token(&request.login_token()),
                 )))
             }
             (Phase::Registered, Some(PING_MSG_TYPE_INDEX)) => {
-                Ok(self.ping_echo(now_ms, &envelope.body))
+                Ok(self.ping_echo(now_ms, envelope.body))
             }
             (Phase::Registered, Some(index)) if index != REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX => {
                 Ok(Some(PeerEvent::ClientMessage {
@@ -444,15 +496,6 @@ impl Peer {
         {
             return Err(PeerError::RegistrationTimeout);
         }
-        // Undying (T383): a finished handshake with no ticket keeps its place only
-        // `ticket_timeout_ms`.
-        if self.phase == Phase::AwaitingRegistration
-            && self
-                .established_ms
-                .is_some_and(|at| now_ms.saturating_sub(at) >= self.settings.ticket_timeout_ms)
-        {
-            return Err(PeerError::RegistrationTimeout);
-        }
         if now_ms.saturating_sub(self.last_received_ms) >= self.settings.silence_timeout_ms {
             return Err(PeerError::Silent);
         }
@@ -464,12 +507,18 @@ impl Peer {
             self.remember_ping(now_ms);
             self.send_message(PING_MSG_TYPE_INDEX, now_ms.to_be_bytes().to_vec())?;
         }
+        // The DTLS pipe holds at most `nw_dtls::MAX_QUEUED_DATAGRAMS` records: each one is taken
+        // out as soon as it is sealed, so a poll of any size never fills it.
+        let mut transmit = self.dtls.take_transmit();
         if self.dtls.is_established() {
             for datagram in self.carrier.poll(now_ms)? {
+                self.write_ledger(|ledger| ledger.record(SERVER_TO_CLIENT, &datagram));
                 self.dtls.send(&datagram)?;
+                transmit.append(&mut self.dtls.take_transmit());
             }
         }
-        Ok(self.dtls.take_transmit())
+        self.write_ledger(ConnectionLedger::flush);
+        Ok(transmit)
     }
 }
 
@@ -482,7 +531,8 @@ mod tests {
         COOKIE_SECRET_LEN, DtlsClientConfig, DtlsServerConfig, Identity, self_signed_identity,
     };
     use nw_reflect::LoginToken;
-    use nw_testclient::rep::{RepClient, RepEvent};
+    use nw_rep_client::rep::{RepClient, RepEvent};
+    use nw_rep_client::test_support::SharedBuffer;
 
     use super::*;
 
@@ -509,7 +559,6 @@ mod tests {
     const SETTINGS: PeerSettings = PeerSettings {
         mtu: MTU,
         registration_timeout_ms: 10_000,
-        ticket_timeout_ms: 5_000,
         silence_timeout_ms: 10_000,
         ping_interval_ms: 1000,
         datagrams_per_second: 400,
@@ -773,7 +822,9 @@ mod tests {
                     assert!(!reliable, "sent unreliable");
                     Some(Envelope::decode(envelope).expect("envelope").type_index())
                 }
-                PeerEvent::RegistrationRequested(_) | PeerEvent::RoundTrip { .. } => None,
+                PeerEvent::RegistrationRequested(_)
+                | PeerEvent::RoundTrip { .. }
+                | PeerEvent::ConnectionWarning { .. } => None,
             })
             .collect();
         assert_eq!(forwarded, vec![Some(INPUT_TYPE_INDEX)]);
@@ -861,6 +912,56 @@ mod tests {
     }
 
     #[test]
+    fn a_poll_of_more_datagrams_than_the_dtls_pipe_holds_keeps_the_peer() {
+        /// A body that fills most of one carrier datagram, so each message takes its own.
+        const LARGE_BODY_LEN: usize = 1000;
+        /// More messages in one poll than the DTLS pipe holds records.
+        const BURST: usize = nw_dtls::MAX_QUEUED_DATAGRAMS + 44;
+        /// Steps for the acks of the client to come in: longer than its ack delay, shorter than
+        /// the ping interval.
+        const SETTLE_STEPS: usize = 10;
+        let (mut client, mut peer) = sides(SETTINGS);
+        let entry = record();
+        let (_, _, mut now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        // The client's acks reach the peer, so no datagram waits for one and the send window of
+        // the carrier is open for the whole burst.
+        for _ in 0..SETTLE_STEPS {
+            now += STEP_MS;
+            for datagram in client.poll(now).expect("client poll") {
+                peer.receive(now, &datagram).expect("peer receive");
+            }
+            for datagram in peer.poll(now).expect("peer poll") {
+                client.receive(now, &datagram).expect("client receive");
+            }
+        }
+        let large = Envelope::message(TypeId::FileSlot(BUNDLE_TYPE_INDEX), vec![0; LARGE_BODY_LEN])
+            .encode()
+            .expect("envelope");
+        // One unreliable message each: one datagram each, none of which waits for an ack.
+        for _ in 0..BURST {
+            peer.send_envelopes(INPUT_CHANNEL, false, std::slice::from_ref(&large))
+                .expect("queued");
+        }
+        let datagrams = peer.poll(now + STEP_MS).expect("one poll keeps the peer");
+        assert!(
+            datagrams.len() > nw_dtls::MAX_QUEUED_DATAGRAMS,
+            "{}",
+            datagrams.len()
+        );
+        let mut events = Vec::new();
+        for datagram in &datagrams {
+            events.extend(client.receive(now + STEP_MS, datagram).expect("client"));
+        }
+        let bundles = messages(&events)
+            .into_iter()
+            .filter(|message| *message == (INPUT_CHANNEL, Some(BUNDLE_TYPE_INDEX)))
+            .count();
+        assert_eq!(bundles, BURST);
+    }
+
+    #[test]
     fn server_messages_wait_for_the_registration_response() {
         let (mut client, mut peer) = sides(SETTINGS);
         let entry = record();
@@ -937,47 +1038,96 @@ mod tests {
         assert!(peer.is_finished());
     }
 
-    #[test]
-    fn a_finished_handshake_without_a_ticket_times_out_sooner() {
-        let (mut client, mut peer) = sides(SETTINGS);
-        let mut now = START_MS;
-        // Only the handshake: the client's datagrams go in until the gateway's DTLS is done,
-        // and the gateway's last flight never reaches the client, so no ticket comes.
-        for _ in 0..ROUNDS {
-            now += STEP_MS;
-            for datagram in client.poll(now).expect("client poll") {
-                assert!(peer.receive(now, &datagram).expect("receive").is_empty());
-            }
-            if peer.is_established() {
-                break;
-            }
-            for datagram in peer.poll(now).expect("peer poll") {
-                client.receive(now, &datagram).expect("client receive");
-            }
+    /// A ledger output that refuses every write.
+    struct Broken;
+
+    impl std::io::Write for Broken {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
         }
-        assert!(peer.is_established() && peer.awaits_ticket());
-        assert!(SETTINGS.ticket_timeout_ms < SETTINGS.registration_timeout_ms);
-        assert!(!matches!(
-            peer.poll(now + SETTINGS.ticket_timeout_ms - STEP_MS),
-            Err(PeerError::RegistrationTimeout)
-        ));
-        assert!(matches!(
-            peer.poll(now + SETTINGS.ticket_timeout_ms),
-            Err(PeerError::RegistrationTimeout)
-        ));
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The datagrams of one direction of a ledger, in order.
+    fn ledger_datagrams(bytes: &[u8], direction: u32) -> Vec<Vec<u8>> {
+        nw_capture::parse_ledger(bytes)
+            .expect("ledger")
+            .iter()
+            .filter(|record| record.direction == direction)
+            .map(|record| record.datagram.to_vec())
+            .collect()
     }
 
     #[test]
-    fn a_connection_with_its_ticket_is_not_held_to_the_ticket_time() {
-        let (mut client, mut peer) = sides(SETTINGS);
-        let (_, _, now) = run(&mut client, &mut peer, START_MS, Ok(record()), |events| {
-            status(events).is_some()
-        });
-        assert!(!peer.awaits_ticket());
-        assert!(!matches!(
-            peer.poll(now + SETTINGS.ticket_timeout_ms),
-            Err(PeerError::RegistrationTimeout)
+    fn the_peer_ledger_holds_what_the_client_sent_and_got() {
+        let (client, peer) = sides(SETTINGS);
+        let client_out = SharedBuffer::default();
+        let peer_out = SharedBuffer::default();
+        let mut client =
+            client.with_ledger(nw_capture::LedgerWriter::new(Box::new(client_out.clone())));
+        let mut peer = peer.with_ledger(ConnectionLedger::new(
+            CONNECTION_ID,
+            Box::new(peer_out.clone()),
         ));
+        let entry = record();
+        let (_, _, now) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        client
+            .send_message(INPUT_CHANNEL, false, INPUT_TYPE_INDEX, BODY.to_vec())
+            .expect("send");
+        let (_, peer_events, _) = run(&mut client, &mut peer, now, Ok(entry), |_| false);
+        assert!(
+            peer_events
+                .iter()
+                .any(|event| matches!(event, PeerEvent::ClientMessage { .. }))
+        );
+        assert!(peer.records_ledger());
+        let client_bytes = client_out.bytes();
+        let peer_bytes = peer_out.bytes();
+        for direction in [CLIENT_TO_SERVER, SERVER_TO_CLIENT] {
+            let ours = ledger_datagrams(&peer_bytes, direction);
+            assert!(!ours.is_empty(), "direction {direction}");
+            assert_eq!(ours, ledger_datagrams(&client_bytes, direction));
+        }
+        let spans = nw_capture::connections(&peer_bytes).expect("connections");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].id.context, CONNECTION_ID);
+        let read = nw_capture::connection_messages(&peer_bytes, spans[0].id).expect("messages");
+        assert!(read.failures.is_empty());
+        let sent: Vec<Option<u64>> = read
+            .messages
+            .iter()
+            .filter(|message| message.direction == CLIENT_TO_SERVER)
+            .map(|message| {
+                let client = decode_client_message(&message.payload).expect("client message");
+                Envelope::decode(client.envelope)
+                    .expect("envelope")
+                    .type_index()
+            })
+            .collect();
+        assert_eq!(
+            sent.first(),
+            Some(&Some(REGISTRATION_REQUEST_V3_MSG_TYPE_INDEX))
+        );
+        assert!(sent.contains(&Some(INPUT_TYPE_INDEX)));
+    }
+
+    #[test]
+    fn a_ledger_that_cannot_write_stops_and_the_connection_goes_on() {
+        let (mut client, peer) = sides(SETTINGS);
+        let mut peer = peer.with_ledger(ConnectionLedger::new(CONNECTION_ID, Box::new(Broken)));
+        assert!(peer.records_ledger());
+        let entry = record();
+        let (events, _, _) = run(&mut client, &mut peer, START_MS, Ok(entry), |events| {
+            events.contains(&RepEvent::Pinged)
+        });
+        assert!(!peer.records_ledger());
+        assert_eq!(status(&events), Some(REGISTRATION_STATUS_AUTHORIZED));
+        assert!(peer.is_registered());
     }
 
     #[test]

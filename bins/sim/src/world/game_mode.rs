@@ -25,8 +25,10 @@
 //! (3310), which no capture holds (its layout is Unknown); 1234 is the captured message that
 //! ends a queue.
 //!
+//! A duelist's client event `DuelRequest_Forfeit` (1980) forfeits its duel ([`super::duel`]).
+//!
 //! Calls with no server answer in any capture: a client event other than the arena's `Leave`
-//! (1980), the war board receipt (5953), the remote board use (2791, after which the client
+//! and the duel's forfeit (1980), the war board receipt (5953), the remote board use (2791, after which the client
 //! itself asks for the counts), and the spectator stop (6845, a client camera call; this
 //! server has no spectator state). Their arms only take the call.
 //!
@@ -48,6 +50,7 @@ use nw_messages::{
 };
 
 use super::arena_match::LEAVE_EVENT;
+use super::duel::FORFEIT_EVENT;
 use super::{Player, SimWorld, send_now};
 
 /// The 6254 flag of a group's queue join (Observed: 1 in the 6 group joins, 0 in the 10 solo
@@ -72,38 +75,15 @@ impl SimWorld {
             return;
         };
         let now_ms = self.last_now_ms;
-        let closed_join = match &call {
-            GameModeClientMsg::JoinQueueForActivities { activities, .. } => activities
-                .first()
-                .and_then(|activity| self.closed_queue(activity.activity)),
-            _ => None,
-        };
         match call {
             GameModeClientMsg::ModifyGroupEligibilitySubscription { subscribed, .. } => {
                 self.group_eligibility(entity, subscribed);
             }
-            GameModeClientMsg::ReceivedClientEvent { event, .. } => {
-                if event == LEAVE_EVENT {
-                    self.leave_arena(entity);
-                }
-            }
-            GameModeClientMsg::JoinQueueForActivities { .. } if closed_join.is_some() => {
-                // Undying: a closed mode (`closed_modes`): the client shows its queue failure.
-                let crc = closed_join.unwrap_or_default();
-                metrics::counter!(METRIC_REFUSED_QUEUES).increment(1);
-                tracing::info!(
-                    player = number,
-                    game_mode = crc,
-                    "queue join refused: closed"
-                );
-                answers.push(ServerMessage::GameMode(
-                    GameModeServerMsg::QueueGroupRemoved { header },
-                ));
-                answers.push(ServerMessage::LeftGameModeQueue(
-                    LeftGameModeQueueMsg::failed(header, crc),
-                ));
-                self.tell_mode_closed(entity);
-            }
+            GameModeClientMsg::ReceivedClientEvent { event, .. } => match event {
+                LEAVE_EVENT => self.leave_arena(entity),
+                FORFEIT_EVENT => self.forfeit_duel(number),
+                _ => {}
+            },
             GameModeClientMsg::JoinQueueForActivities { activities, .. } => {
                 let answer = activities.first().and_then(|activity| {
                     self.join_queue(
@@ -208,13 +188,14 @@ impl SimWorld {
         let mut answers: Vec<ServerMessage> = Vec::new();
         match call {
             WarClientMsg::WarboardEnabled { .. } => {
-                // An Outpost Rush player gets its match's board ([`super::outpost_rush`]).
+                // An Outpost Rush or arena player gets its match's board
+                // ([`super::outpost_rush`]).
                 let number = self
                     .by_connection
                     .get(connection)
                     .and_then(|entity| self.world.get::<Player>(*entity))
                     .map(|player| player.number);
-                if number.is_some_and(|number| self.outpost_rush_board_enabled(number)) {
+                if number.is_some_and(|number| self.board_enabled(number)) {
                     return;
                 }
                 match WarServerMsg::full_manifest(

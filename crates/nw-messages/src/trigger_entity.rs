@@ -35,7 +35,8 @@ pub struct TriggerAddress {
 impl TriggerAddress {
     /// The address of component `component` of slice entity `owner`, in a slice whose main
     /// (first) entity is `main`.
-    pub const fn in_slice(main: u64, owner: u64, component: u64) -> Self {
+    #[cfg(test)]
+    const fn in_slice(main: u64, owner: u64, component: u64) -> Self {
         Self {
             child: main ^ owner,
             component,
@@ -59,7 +60,11 @@ impl SyncExecuteEntitiesMsg {
     /// The call that runs the trigger at `address` on the creature of entity number
     /// `entity_number`.
     pub fn of(address: TriggerAddress, entity_number: u64) -> Self {
-        let entity = facet_entity(entity_number);
+        Self::of_facet(address, facet_entity(entity_number))
+    }
+
+    /// The call that runs the trigger at `address` on the facet entity `entity`.
+    pub const fn of_facet(address: TriggerAddress, entity: u64) -> Self {
         Self {
             header: FacetHeader {
                 target: address.target(entity),

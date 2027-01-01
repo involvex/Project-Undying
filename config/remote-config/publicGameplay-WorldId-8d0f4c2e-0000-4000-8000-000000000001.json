@@ -3,8 +3,5 @@
         "matchmaking": {
             "disable-instance-polling": false
         }
-    },
-    "javelin": {
-        "disabled-item-classes": []
     }
 }

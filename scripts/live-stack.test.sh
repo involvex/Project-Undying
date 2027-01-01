@@ -3,6 +3,14 @@
 # Tests for live-stack.sh: it starts nothing when a file, a program or NW_GAME_DIR is missing.
 set -euo pipefail
 
+# The fake-stack sections run the stack in its own session with setsid and manage it by
+# process group; both are Linux-only. Skip where setsid is missing so the suite passes on
+# non-Linux dev machines; Linux CI still covers it.
+if ! command -v setsid >/dev/null 2>&1; then
+  echo "SKIP: live-stack tests need setsid (and process groups), which are not available here"
+  exit 0
+fi
+
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly STACK_SCRIPT="$SCRIPT_DIR/live-stack.sh"
 readonly EXIT_USAGE=2
@@ -77,7 +85,7 @@ fake_root="$work_dir/fake"
 mkdir -p "$fake_root/target/release" "$fake_root/local-data/edge-http" "$fake_root/pids"
 touch "$fake_root/local-data/m3-test.env" "$fake_root/local-data/edge-http/edge.toml" \
   "$fake_root/local-data/world-director.toml"
-for program in edge-http world-director social sim rep-gateway blighted-admin nw-testclient; do
+for program in edge-http world-director social sim rep-gateway blighted-admin client-bot; do
   printf '#!/usr/bin/env bash\necho "$*" > "%s/pids/%s.args"\nenv > "%s/pids/%s.env"\necho $$ > "%s/pids/%s"\necho "started $$"\nexec sleep %s\n' \
     "$fake_root" "$program" "$fake_root" "$program" "$fake_root" "$program" "$FAKE_SLEEP_S" \
     >"$fake_root/target/release/$program"
@@ -179,7 +187,7 @@ if wait_for test -s "$fake_root/pids/blighted-admin" &&
   test ! -e "$fake_root/local-data/logs/live-2/remote-config/public-WorldId-8d0f4c2e-0000-4000-8000-000000000001.json" &&
   grep -q "BLIGHTED_ADMIN_LISTEN=127.0.0.1:9280" "$fake_root/pids/blighted-admin.env" &&
   grep -q "BLIGHTED_ADMIN_LIVE__BOT_CHARACTER_PREFIX=Instbot" "$fake_root/pids/blighted-admin.env" &&
-  grep -q "NW_TESTCLIENT_LOGIN_URL=https://login.$TEST_DOMAIN:8543" "$fake_root/pids/blighted-admin.env" &&
+  grep -q "NW_BOT_LOGIN_URL=https://login.$TEST_DOMAIN:8543" "$fake_root/pids/blighted-admin.env" &&
   grep -q "NW_GATEWAY_UDP_LISTEN=0.0.0.0:33535" "$fake_root/pids/rep-gateway.env" &&
   grep -q "local-data/logs/live-2/edge.toml" "$fake_root/pids/edge-http.args" &&
   grep -q "$second_world" "$fake_root/local-data/logs/live-2/edge.toml" &&

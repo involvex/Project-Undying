@@ -9,7 +9,8 @@
 //! 1. 5039 (or interaction 71 at an entrance) → 5038 with the game mode's CRC and 1.
 //! 2. 5037 (or interaction 72) → the director gives the group an instance sim → 6776
 //!    `Success` and the arena state `isQueuedForDungeon` (a soul trial also `m_singlePlayerInstance
-//!    State` 3, its time and `m_gameModeIdx`).
+//!    State` 3, its time and `m_gameModeIdx`; with `[solo_dungeons]` on, an expedition and a raid
+//!    or season trial too, [`waits_on_player_state`]).
 //! 3. 946 → the arena state `isInArena`, the cooldown and the counters → 3951 loading
 //!    screen → the empty phasing → the handoff to the instance sim, which sends the instance
 //!    level (1635 with the instance phase) and the whole arena state.
@@ -18,13 +19,15 @@
 //!    cell of that spot.
 
 use bevy_ecs::entity::Entity;
+use bevy_ecs::query::Has;
 use std::collections::HashMap;
 
 use nw_bus::{
-    ArenaSeat, ConnectionRef, GroupFinderStart, HandoffOffer, InstanceBeat, InstanceOpened,
-    InstanceRefusal, InstanceReply, InstanceRequest, InstanceStay, PlayerArena, Point,
+    ArenaSeat, ConnectionRef, EntersFrom, HandoffOffer, InstanceBeat, InstanceOpened,
+    InstanceRefusal, InstanceReply, InstanceRequest, InstanceStay, LayerId, PlayerArena, Point,
     RunningInstance, SimSlot, StoredPoint, WAR_GAME_MODE, WarInstance,
 };
+use nw_common::time::unix_ms;
 use nw_content::instances::{
     EntryCounter, InstanceCatalog, InstanceKind, InstanceMode, NO_INDEX, frame_holds,
 };
@@ -34,17 +37,19 @@ use nw_messages::{
     LevelInfoChangedMsg, LevelSpec, PLAYER_ARENA_FACET, PlayerArenaState, ServerMessage,
     items::FIRST_VERSION,
 };
-use nw_sim_core::Position;
+use nw_sim_core::{Position, StartBeach};
 use uuid::Uuid;
 
 use super::catacombs::{CatacombRun, open_run};
+use super::dungeon_respawns::DungeonRespawns;
 use super::expedition_mode::ExpeditionMode;
 use super::gear::ItemReason;
+use super::layer::way_back;
 use super::mutations::{FIRST_RANK, InstanceMutation, difficulty_of_request};
 use super::war_fight::WarFight;
 use super::{
     Body, HandoffStart, PHASING_BEFORE_HANDOFF_MS, Player, SimWorld, Vitals, gather_answer,
-    handoff_offer, owner_in, quests_of, send_now, unix_ns,
+    handoff_offer, quests_of, send_now, unix_ns,
 };
 use crate::login::phase_id;
 
@@ -62,6 +67,8 @@ pub mod kind {
 const ACCEPTED: u8 = 1;
 /// The shown character level less the zero-based level of the experience table.
 const SHOWN_LEVEL_OFFSET: u32 = 1;
+/// The least group size of every instance with `[solo_dungeons]` on: one player alone may enter.
+const NO_MIN_GROUP: u32 = 0;
 /// Nanoseconds in a millisecond.
 const NS_PER_MS: u64 = 1_000_000;
 /// Nanoseconds in a second.
@@ -76,6 +83,46 @@ const SINGLE_PLAYER_ENDED: u8 = 0;
 /// (`QuestGawain`, on the build with the queued early `Success`): our time was the activation
 /// itself, and the client sent no 946 (Inferred: it saw the wait as over).
 const SOLO_TRIAL_ENTRY_WAIT_SECONDS: u64 = 60;
+
+/// An instance the director gave the player: it enters it at its 946.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Reservation {
+    instance: Uuid,
+    sim: SimSlot,
+    phase: u64,
+    crc: u32,
+    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime` less
+    /// [`SOLO_TRIAL_ENTRY_WAIT_SECONDS`]).
+    activated_ns: u64,
+    /// The mutation difficulty asked for; `None` for a normal run.
+    mutation_difficulty: Option<u8>,
+    /// An arena match's seat of the player and the spot it appears at; `None` for the other
+    /// instances (the game mode's first teleport spot).
+    arena: Option<(ArenaSeat, Position)>,
+}
+
+/// Where a [`Transfer`] goes.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Destination {
+    /// Into an instance on this sim.
+    Instance(SimSlot),
+    /// Back to the open world: the player's own layer, or the closest one that has the place
+    /// ([`super::layer::way_back`]).
+    OpenWorld,
+    /// To the same place of another layer ([`super::layer_switch`]).
+    Layer(LayerId),
+}
+
+/// A move of the player into or out of an instance, or to another layer.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Transfer {
+    /// Where the player goes.
+    pub(super) to: Destination,
+    /// Where the player appears.
+    pub(super) position: Position,
+    /// When the empty phasing went out; the handoff waits [`PHASING_BEFORE_HANDOFF_MS`].
+    pub(super) phasing_left_ms: Option<u64>,
+}
 
 /// How long an activation waits for the director before its client gets the 6776 `Success`
 /// (Observed: retail answered a 5037 with its 6776 in 39 to 124 ms, median 46 ms, in every
@@ -97,38 +144,6 @@ struct DirectorWait {
     enter: bool,
 }
 
-/// An instance the director gave the player: it enters it at its 946.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Reservation {
-    instance: Uuid,
-    sim: SimSlot,
-    phase: u64,
-    crc: u32,
-    /// Unix nanoseconds of the activation (`m_singlePlayerDungeonTime` less
-    /// [`SOLO_TRIAL_ENTRY_WAIT_SECONDS`]).
-    activated_ns: u64,
-    /// The mutation difficulty asked for; `None` for a normal run.
-    mutation_difficulty: Option<u8>,
-    /// An arena match's seat of the player and the spot it appears at; `None` for the other
-    /// instances (the game mode's first teleport spot).
-    arena: Option<(ArenaSeat, Position)>,
-}
-
-/// A move of the player into or out of an instance.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) struct Transfer {
-    /// The sim that takes the player; `None` when no sim owns the return spot yet.
-    target: Option<SimSlot>,
-    /// Where the player appears.
-    position: Position,
-    /// When the empty phasing went out; the handoff waits [`PHASING_BEFORE_HANDOFF_MS`].
-    phasing_left_ms: Option<u64>,
-    /// Undying (T060): a move to another layer at the same spot.
-    layer_move: bool,
-    /// Undying (T060): the layer whose table names the taker when `target` is `None`.
-    layer: u16,
-}
-
 /// A player's expedition, raid and trial state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ArenaPlayer {
@@ -144,8 +159,8 @@ pub(super) struct ArenaPlayer {
     waiting: Option<DirectorWait>,
     /// The instance it may enter.
     reservation: Option<Reservation>,
-    /// The move into or out of an instance that waits for its handoff.
-    transfer: Option<Transfer>,
+    /// The move into or out of an instance, or to another layer, that waits for its handoff.
+    pub(super) transfer: Option<Transfer>,
     /// `isInArena` and `isQueuedForDungeon` were set in this session: the whole states send them.
     touched: bool,
     /// The player leaves its instance (926 or interaction 74): it is no longer in the arena.
@@ -153,60 +168,11 @@ pub(super) struct ArenaPlayer {
     /// The entrance capital whose menu it opened or that it entered at last
     /// ([`super::dungeon_entrances`]).
     entrance: Option<u64>,
-    /// Undying (T042): the activation came from a Group Finder start; its `Success` gets no 6776.
-    group_finder_start: bool,
-    /// Undying: the activation came from a GM's `!expedition`: the grant moves it (and the
-    /// group members on this sim) in at once, and the answer also goes to its chat.
-    gm_expedition: bool,
-}
-
-/// Undying: a game master's `!expedition`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ExpeditionCommand {
-    /// The names it takes.
-    List,
-    /// Out of its instance (as a 926), or out of the queue.
-    Leave,
-    /// Into the expedition named `name` (a short name or a `GameModeID`), at mutation
-    /// difficulty `mutation`.
-    Enter { name: String, mutation: Option<u8> },
-}
-
-/// The prefix of an expedition's `GameModeID` that its short name drops.
-const EXPEDITION_PREFIX: &str = "dungeon";
-/// Names per `!expedition` list line.
-const NAMES_PER_LINE: usize = 8;
-
-/// The players' names of the expeditions whose `GameModeID` names another place (the level
-/// of each, `dungeon-scripts.json`).
-const EXPEDITION_NAMES: [(&str, &str); 11] = [
-    ("DungeonShatteredObelisk", "starstone"),
-    ("DungeonRestlessShores01", "depths"),
-    ("DungeonEbonscale00", "dynasty"),
-    ("DungeonEdengrove00", "genesis"),
-    ("DungeonReekwater00", "lazarus"),
-    ("DungeonCutlassKeys00", "barnacles"),
-    ("DungeonShatterMtn00", "tempest"),
-    ("DungeonBrimstoneSands00", "ennead"),
-    ("DungeonGreatCleave01", "empyrean"),
-    ("DungeonFirstLight01", "savage"),
-    ("DungeonGreatCleave00", "glacial"),
-];
-
-/// The short name of expedition `id` for `!expedition`: its players' name, else lower case
-/// without `Dungeon`.
-fn short_name(id: &str) -> String {
-    if let Some((_, name)) = EXPEDITION_NAMES
-        .iter()
-        .find(|(mode, _)| mode.eq_ignore_ascii_case(id))
-    {
-        return (*name).to_owned();
-    }
-    let lower = id.to_ascii_lowercase();
-    match lower.strip_prefix(EXPEDITION_PREFIX) {
-        Some(rest) if !rest.is_empty() => rest.to_owned(),
-        _ => lower,
-    }
+    /// It fights in a key arena of the open world.
+    fights: bool,
+    /// Where it opened the menu of a raid while `[solo_dungeons]` is on ([`super::raids`]);
+    /// `None` when its last menu was another one.
+    pub(super) solo_raid_at: Option<Position>,
 }
 
 impl ArenaPlayer {
@@ -221,11 +187,6 @@ impl ArenaPlayer {
     pub(super) fn bar_queue(&mut self, crc: u32, from_ns: u64) {
         self.record.queue_eligible.retain(|(mode, _)| *mode != crc);
         self.record.queue_eligible.push((crc, from_ns));
-    }
-
-    /// t-09: whether it is in a move to another layer or instance.
-    pub(super) const fn in_transfer(&self) -> bool {
-        self.transfer.is_some()
     }
 
     /// The CRC of the expedition it waits for or may enter; `None` in no expedition queue.
@@ -269,16 +230,49 @@ impl ArenaPlayer {
         self.record.clone()
     }
 
-    /// The state its client should have; `mode` is the game mode of its reservation or stay.
-    fn state(&self, mode: Option<&InstanceMode>) -> PlayerArenaState {
+    /// Its way to another sim has started (an instance's entry or exit, another layer,
+    /// [`Transfer`]).
+    pub(super) const fn moving_on(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    /// Its `isInArena` state: from the 946 on, cleared at the 926 before the level change
+    /// ([`Self::state`]), and in a key arena's fight: the client's `escapemenu` then offers to
+    /// leave the arena.
+    pub(super) const fn in_arena(&self) -> bool {
+        self.record.stay.is_some() && !self.exiting || self.fights
+    }
+
+    /// Whether it fights in a key arena.
+    pub(super) const fn fights(&self) -> bool {
+        self.fights
+    }
+
+    /// It starts (`fights`) or ends a key arena's fight.
+    pub(super) const fn set_fights(&mut self, fights: bool) {
+        self.fights = fights;
+        self.touched = true;
+    }
+
+    /// Whether it asked for an instance, may enter one or goes into one.
+    pub(super) const fn enters_instance(&self) -> bool {
+        self.waiting.is_some() || self.reservation.is_some() || self.transfer.is_some()
+    }
+
+    /// The state its client should have; `mode` is the game mode of its reservation or stay, and
+    /// `solo_dungeons` the switch of `[solo_dungeons]`.
+    fn state(&self, mode: Option<&InstanceMode>, solo_dungeons: bool) -> PlayerArenaState {
         let record = &self.record;
         let non_zero = |value: u64| (value != 0).then_some(value);
         let counter = |value: u32| (value != 0).then_some(value);
-        let solo = mode.is_some_and(|mode| mode.kind == InstanceKind::SoloTrial);
+        let solo = mode.is_some_and(|mode| waits_on_player_state(mode.kind, solo_dungeons));
         // Retail: `isInArena` from the 946 on, cleared at the 926 before the level change.
-        let in_arena = record.stay.is_some() && !self.exiting;
-        // An early `Success` ([`DIRECTOR_ANSWER_WAIT_MS`]) is queued too: live 2026-12-15, the
-        // client got a `Success` with no queued state, cancelled, and sent no 946.
+        let in_arena = self.in_arena();
+        // Retail: the queued state with the trial's state 3, time and game mode came 7 to 61 ms
+        // after each of 84 6776 `Success` answers of 78 ledgers (sweep 2026-12-17), and the 946
+        // 0.89 to 6.65 s after it. An early `Success` ([`DIRECTOR_ANSWER_WAIT_MS`]) is queued
+        // too: live 2026-12-15, the client got a `Success` with no queued state, cancelled, and
+        // sent no 946.
         let trial_time = self
             .reservation
             .as_ref()
@@ -300,7 +294,7 @@ impl ArenaPlayer {
             dungeon_cooldown_since_2000_ns: non_zero(record.dungeon_cooldown_since_2000_ns),
             solo_trial_cooldown_since_2000_ns: non_zero(record.solo_trial_cooldown_since_2000_ns),
             dungeon_ranks: (!record.ranks.is_empty()).then(|| FullList {
-                version: Some(FIRST_VERSION),
+                version: Some(ranks_version(&record.ranks)),
                 elements: record.ranks.clone(),
             }),
             last_dungeon: record.last_dungeon,
@@ -315,21 +309,20 @@ impl ArenaPlayer {
             single_player_state,
             single_player_time_ns: single_player_state
                 .and(trial_time.or(record.stay.as_ref().map(|stay| stay.activated_ns)))
-                .map(Self::entry_deadline_ns),
+                .map(entry_deadline_ns),
             game_mode_index: single_player_state.and(mode.map(|mode| mode.game_mode_index)),
         }
-    }
-
-    /// The `m_singlePlayerDungeonTime` of a trial activated at Unix ns `activated_ns`.
-    const fn entry_deadline_ns(activated_ns: u64) -> u64 {
-        activated_ns.saturating_add(SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
     }
 
     /// The change its client should get now: the children that moved since the last state, or
     /// the whole state the first time (the children with a value, as in retail's first states);
     /// `None` when nothing moved.
-    fn change(&mut self, mode: Option<&InstanceMode>) -> Option<PlayerArenaState> {
-        let now = self.state(mode);
+    fn change(
+        &mut self,
+        mode: Option<&InstanceMode>,
+        solo_dungeons: bool,
+    ) -> Option<PlayerArenaState> {
+        let now = self.state(mode, solo_dungeons);
         let change = match &self.shown {
             // A child that went from set to unset (the trial ended) goes with its end value.
             Some(shown) => cleared_children(shown, &now, now.changes_from(shown)),
@@ -341,15 +334,31 @@ impl ArenaPlayer {
     }
 }
 
-/// Undying (T405): whether `run` with `players` in it sleeps at sim ms `now_ms` after
-/// `after_ms` empty (0: never).
-fn sleeps(run: &InstanceRun, players: usize, after_ms: u64, now_ms: u64) -> bool {
-    after_ms > 0
-        && players == 0
-        && run.visited
-        && run
-            .empty_since_ms
-            .is_some_and(|since| now_ms.saturating_sub(since) >= after_ms)
+/// Whether the client gets the open entry of a `kind` in its own arena state
+/// (`m_singlePlayerInstanceState`). A soul trial always does (retail). The client sends its 946
+/// only when that state or its group's dungeon state is `WaitingEntry` or `Entered`
+/// (`queuehud.luac` `CanEnterDungeon`), and a player alone has no group: with `solo_dungeons` an
+/// expedition and a raid or season trial take the same way.
+const fn waits_on_player_state(kind: InstanceKind, solo_dungeons: bool) -> bool {
+    match kind {
+        InstanceKind::SoloTrial => true,
+        InstanceKind::Expedition | InstanceKind::RaidTrial => solo_dungeons,
+        _ => false,
+    }
+}
+
+/// The `m_singlePlayerDungeonTime` of a trial activated at Unix ns `activated_ns`.
+const fn entry_deadline_ns(activated_ns: u64) -> u64 {
+    activated_ns.saturating_add(SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
+}
+
+/// The version of the rank list `ranks`. The client keeps the list it has for a list of the same
+/// version (Observed for the war board lists, live 2026-11-15). Ranks only rise and slots are
+/// only added ([`ArenaPlayer::raise_rank`]), so the sum of the ranks and the slot count rises
+/// with each change, on every sim and over every handoff.
+fn ranks_version(ranks: &[u8]) -> u64 {
+    let rank_sum: u64 = ranks.iter().map(|&rank| u64::from(rank)).sum();
+    FIRST_VERSION + ranks.len() as u64 + rank_sum
 }
 
 /// `change` with the children that `shown` had and `now` has not, as their end values: the
@@ -377,7 +386,7 @@ pub(crate) struct InstanceRun {
     instance: Uuid,
     game_mode: String,
     phase: u64,
-    pub(super) members: Vec<Uuid>,
+    members: Vec<Uuid>,
     /// Unix milliseconds when it ends, when its game mode limits it.
     ends_at_ms: Option<u64>,
     /// Sim milliseconds when it opened.
@@ -388,8 +397,9 @@ pub(crate) struct InstanceRun {
     visited: bool,
     /// The director ended it: its players go back, and the sim is free once they left.
     closing: bool,
-    /// Undying (T405): it sleeps: empty, its mobs and scripts do not run.
-    asleep: bool,
+    /// Its run ended (every encounter done, or an expedition's last boss task): the director
+    /// gives a new entry a new instance once it is empty.
+    run_ended: bool,
     /// Its mutation, from the first player that arrived with one.
     mutation: Option<InstanceMutation>,
     /// The fight of the territory war it runs ([`super::war_fight`]); `None` for every other
@@ -400,9 +410,16 @@ pub(crate) struct InstanceRun {
     /// The game mode entity of the expedition it runs ([`super::expedition_mode`]); `None` for
     /// every other instance.
     expedition: Option<ExpeditionMode>,
+    /// Its respawn points ([`super::dungeon_respawns`]); none outside an expedition level.
+    pub(super) respawns: DungeonRespawns,
 }
 
 impl InstanceRun {
+    /// Its run ended: the director gives a new entry a new instance once it is empty.
+    pub(super) const fn mark_run_ended(&mut self) {
+        self.run_ended = true;
+    }
+
     /// Its mutation.
     pub(super) const fn mutation(&self) -> Option<&InstanceMutation> {
         self.mutation.as_ref()
@@ -510,18 +527,6 @@ pub(crate) fn instance_levels(catalog: &InstanceCatalog) -> HashMap<(u32, String
         .collect()
 }
 
-/// Undying: `!expedition` answers.
-const GM_EXPEDITION_UNKNOWN: &str = "Unknown expedition. Type !expedition for the names.";
-const GM_EXPEDITION_NONE: &str = "No expedition in this server's content.";
-const GM_EXPEDITION_INSIDE: &str = "Leave the instance first: !expedition leave.";
-const GM_EXPEDITION_QUEUED: &str = "You are queued or inside already: !expedition leave.";
-const GM_EXPEDITION_ENTERING: &str = "Entering.";
-const GM_EXPEDITION_NO_SIM: &str = "No instance sim is free; try again in a minute.";
-const GM_EXPEDITION_NO_ANSWER: &str = "The director did not answer.";
-const GM_EXPEDITION_NOT_IN: &str = "You are in no instance and no queue.";
-const GM_EXPEDITION_LEAVING: &str = "Leaving the instance.";
-const GM_EXPEDITION_DEQUEUED: &str = "Left the queue.";
-
 /// The 6776 response of a refusal of the director (Inferred: the closest
 /// `eDungeonActivateResponse`).
 const fn response_of(refusal: InstanceRefusal) -> ActivateResponse {
@@ -582,8 +587,18 @@ impl SimWorld {
         server_time: u64,
     ) -> Result<LevelInfoChangedMsg, getrandom::Error> {
         let level = self.arrival_level();
-        // Undying (T060): a layer move arrives at its spot of the open world, as a return does.
-        if !level.private && (offer.progression.arena.stay.is_some() || offer.layer_move) {
+        // A player from the tutorial is in its start beach's area (Observed: retail named area
+        // 0x2333 at the Windsward beach, `own/newchar-retail-2026-09-18` 448.481 s).
+        if !level.private && offer.enters_from == Some(EntersFrom::Tutorial) {
+            let beach = StartBeach::nearest(Position::from(offer.position));
+            return Ok(LevelInfoChangedMsg::open_world_in(
+                client_context,
+                server_time,
+                self.entry_phase(level)?,
+                beach.area(),
+            ));
+        }
+        if !level.private && offer.progression.arena.stay.is_some() {
             let point = offer.position;
             return Ok(LevelInfoChangedMsg::open_world_at(
                 client_context,
@@ -607,14 +622,6 @@ impl SimWorld {
             Some(run) => Ok(run.phase),
             None => phase_id(level),
         }
-    }
-
-    /// Undying: whether this sim's instance was opened for fewer players than one per team (the
-    /// director's solo test match, `match_size = 1`).
-    pub(super) fn solo_test_match(&self) -> bool {
-        self.instance_run
-            .as_ref()
-            .is_some_and(|run| run.members.len() < super::outpost_rush::TEAMS)
     }
 
     /// Whether `character` may be in this sim: every character outside an instance sim, and the
@@ -647,6 +654,7 @@ impl SimWorld {
                 self.activate(entity, true);
             }
             ArenaClientMsg::TeleportIntoDungeon { .. } => {
+                tracing::debug!(?entity, "teleport into the instance asked (946)");
                 if let Some(mut player) = self.world.get_mut::<Player>(entity)
                     && let Some(wait) = &mut player.arena.waiting
                 {
@@ -655,7 +663,11 @@ impl SimWorld {
                 }
                 self.teleport_in(entity, now_ms);
             }
-            ArenaClientMsg::ForfeitArena { .. } => self.exit_instance(entity),
+            ArenaClientMsg::ForfeitArena { .. } => {
+                if !self.forfeit_key_arena(entity, now_ms) {
+                    self.exit_instance(entity);
+                }
+            }
         }
     }
 
@@ -750,15 +762,12 @@ impl SimWorld {
 
     /// Answers a 5039 or a dungeon menu: may the player use `crc`'s game mode.
     fn offer_game_mode(&mut self, entity: Entity, crc: u32, remote: bool) {
-        // Undying: a closed soul trial gets no daily entry flag.
-        if !self.mode_crc_closed(crc) {
-            self.open_soul_trial(entity, crc);
-        }
+        self.open_soul_trial(entity, crc);
         let content = std::sync::Arc::clone(&self.content);
-        let allowed = content
-            .instances
-            .by_crc(crc)
-            .is_some_and(|mode| self.may_activate(entity, mode, remote));
+        let mode = content.instances.by_crc(crc);
+        let allowed = mode.is_some_and(|mode| self.may_activate(entity, mode, remote));
+        let raid = allowed && mode.is_some_and(|mode| mode.kind == InstanceKind::RaidTrial);
+        self.offer_solo_raid(entity, raid);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -774,288 +783,30 @@ impl SimWorld {
         send_now(&mut self.combat_messages, &connection, &[answer]);
     }
 
-    /// Undying (T042): a member's Group Finder lobby became a group. Retail (6 of 6 ledgers of
-    /// post 1566049684898713680, the member's last 4739 at 1.659 to 10.213 s): 1234 and 4970 of
-    /// no game mode, then the arena state queued 0.17 to 0.42 s after the 4739, no 6776 and no
-    /// call of the member; its client sent 946 (Ennead) or 5037 with 946 4.7 to 5.4 s later.
-    pub(super) fn group_finder_started(&mut self, starts: &[GroupFinderStart]) {
-        for start in starts {
-            let Some(entity) = self.player_of_character(start.character) else {
-                continue;
-            };
-            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                continue;
-            };
-            let number = player.number;
-            // The lobby's second number is its `gameModeDifficulty` (client
-            // `creategrouppopup.luac`: the popup's `difficulty`, 0 for a normal run, else the
-            // mutation difficulty it reads `GetMutationDifficultyStaticData` of), the byte of a
-            // 5037. Unproven on the wire: no retail capture of a mutated lobby.
-            let Ok(difficulty) = u8::try_from(start.mutator_crc) else {
-                tracing::info!(
-                    player = number,
-                    value = start.mutator_crc,
-                    "group finder start with no difficulty: skipped"
-                );
-                continue;
-            };
-            let held = player.arena.reservation.as_ref().map(|given| given.instance);
-            player.arena.selected = Some(start.game_mode_crc);
-            player.arena.difficulty = difficulty_of_request(difficulty);
-            player.arena.group_finder_start = true;
-            let header = super::queue::participant_header(number);
-            let messages = [
-                ServerMessage::GameMode(nw_messages::GameModeServerMsg::QueueGroupRemoved {
-                    header,
-                }),
-                ServerMessage::LeftGameModeQueue(nw_messages::LeftGameModeQueueMsg::of(
-                    header,
-                    nw_messages::facet::NO_GAME_MODE,
-                )),
-            ];
-            self.send_to(entity, &messages);
-            tracing::info!(
-                player = number,
-                game_mode = start.game_mode_crc,
-                "group finder start"
-            );
-            // Undying: a player whose instance was granted before (its own Enter) goes in.
-            if let Some(instance) = held
-                && self.enters_at_once(entity)
-            {
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    player.arena.group_finder_start = false;
-                }
-                tracing::info!(player = number, %instance, "group finder start: entering at once");
-                self.move_group_in(entity, instance, &[]);
-                continue;
-            }
-            self.activate(entity, false);
-            if let Some(mut player) = self.world.get_mut::<Player>(entity)
-                && player.arena.waiting.is_none()
-            {
-                player.arena.group_finder_start = false;
-            }
-        }
-    }
-
-    /// Undying: the other members of the group whose instance `requester` opened are queued
-    /// for it with no call of their own and no 6776 (retail, the queued arena state with no
-    /// 5037, 5039 or interaction 72 of the player before it: `HiveNormaleExpedition`
-    /// 372.991 s, `HiveNormaleStarstone` 267.994 s, `the_depths_group_run_tank_pov` 67.431 s,
-    /// `dungeon_dynasty_tank_` 256.723 s, `dungeon_great_cleave-springs` 55.338 s,
-    /// `genesis_and_lazarus` 52.214 s, post 1565843079360020562 `Barnacles` 6.080 s and 7 more).
-    /// Members on another sim are not queued here (not built).
-    fn queue_group_members(&mut self, requester: Uuid, members: &[Uuid], given: &Reservation) {
-        if self.instance_sim {
-            return;
-        }
-        for &member in members.iter().filter(|&&member| member != requester) {
-            let Some(entity) = self.player_of_character(member) else {
-                continue;
-            };
-            let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                continue;
-            };
-            let arena = &mut player.arena;
-            if arena.reservation.is_some()
-                || arena.transfer.is_some()
-                || arena.record.stay.is_some()
-            {
-                continue;
-            }
-            arena.reservation = Some(given.clone());
-            arena.selected = Some(given.crc);
-            arena.touched = true;
-            tracing::info!(player = player.number, instance = %given.instance, "group member queued");
-            self.push_arena_change(entity);
-        }
-    }
-
-    /// Undying: game master `entity`'s `!expedition`. `Enter` asks the director for the mode as
-    /// a 5037 does, with no minimum group (the GM rule of T012) and no lobby or queue; the grant
-    /// moves the GM and the group members on this sim in at once, as a match does
-    /// ([`Self::enter_match`]: the 3951 with no 946). Level, item, achievement and mutation
-    /// checks stay. `Leave` is a 926, or drops a waiting reservation.
-    pub(super) fn gm_expedition(
-        &mut self,
-        entity: Entity,
-        command: ExpeditionCommand,
-    ) -> Vec<String> {
-        let content = std::sync::Arc::clone(&self.content);
-        let expeditions = || {
-            content
-                .instances
-                .modes()
-                .filter(|mode| mode.kind == InstanceKind::Expedition)
-        };
-        let (name, mutation) = match command {
-            ExpeditionCommand::List => {
-                let mut names: Vec<String> = expeditions()
-                    .map(|mode| format!("{} ({})", short_name(&mode.id), mode.id))
-                    .collect();
-                names.sort();
-                if names.is_empty() {
-                    return vec![GM_EXPEDITION_NONE.to_owned()];
-                }
-                return names
-                    .chunks(NAMES_PER_LINE)
-                    .map(|chunk| chunk.join(", "))
-                    .collect();
-            }
-            ExpeditionCommand::Leave => return vec![self.gm_expedition_leave(entity).to_owned()],
-            ExpeditionCommand::Enter { name, mutation } => (name, mutation),
-        };
-        let wanted = name.to_ascii_lowercase();
-        let exact = expeditions().find(|mode| {
-            mode.id.eq_ignore_ascii_case(&wanted) || short_name(&mode.id) == wanted
-        });
-        let found = match exact {
-            Some(mode) => mode,
-            None => {
-                let matching: Vec<&InstanceMode> = expeditions()
-                    .filter(|mode| mode.id.to_ascii_lowercase().contains(&wanted))
-                    .collect();
-                match matching.as_slice() {
-                    [mode] => *mode,
-                    [] => return vec![GM_EXPEDITION_UNKNOWN.to_owned()],
-                    several => {
-                        let mut names: Vec<String> =
-                            several.iter().map(|mode| short_name(&mode.id)).collect();
-                        names.sort();
-                        return vec![format!("Which one: {}", names.join(", "))];
-                    }
-                }
-            }
-        };
-        if self.instance_sim {
-            return vec![GM_EXPEDITION_INSIDE.to_owned()];
-        }
-        let Some(player) = self.world.get::<Player>(entity) else {
-            return Vec::new();
-        };
-        let arena = &player.arena;
-        if arena.waiting.is_some() || arena.reservation.is_some() || arena.record.stay.is_some() {
-            return vec![GM_EXPEDITION_QUEUED.to_owned()];
-        }
-        let id = found.id.clone();
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            player.arena.selected = Some(found.crc);
-            player.arena.difficulty = mutation;
-            player.arena.gm_expedition = true;
-        }
-        self.activate(entity, false);
-        if let Some(mut player) = self.world.get_mut::<Player>(entity)
-            && player.arena.waiting.is_none()
-        {
-            player.arena.gm_expedition = false;
-            return vec![format!(
-                "{id}: refused (level, required item, mutation or game mode)."
-            )];
-        }
-        tracing::info!(game_mode = %id, ?mutation, "GM expedition entry");
-        vec![format!("{id}: opening the instance...")]
-    }
-
-    /// `!expedition leave`: the answer line.
-    fn gm_expedition_leave(&mut self, entity: Entity) -> &'static str {
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return GM_EXPEDITION_NOT_IN;
-        };
-        if self.instance_sim {
-            if player.arena.record.stay.is_none() {
-                return GM_EXPEDITION_NOT_IN;
-            }
-            drop(player);
-            self.exit_instance(entity);
-            return GM_EXPEDITION_LEAVING;
-        }
-        if player.arena.transfer.is_some() || player.arena.reservation.is_none() {
-            return GM_EXPEDITION_NOT_IN;
-        }
-        player.arena.reservation = None;
-        player.arena.touched = true;
-        drop(player);
-        self.push_arena_change(entity);
-        GM_EXPEDITION_DEQUEUED
-    }
-
-    /// Undying: the director's answer to a GM's `!expedition`: the GM and the members of the
-    /// instance on this sim go in now, and the answer goes to the GM's chat.
-    fn gm_expedition_reply(
-        &mut self,
-        entity: Entity,
-        connection: &ConnectionRef,
-        granted: Option<(Uuid, Vec<Uuid>)>,
-        refusal: Option<InstanceRefusal>,
-    ) {
-        let line = match (granted, refusal) {
-            (Some((instance, members)), _) => {
-                self.move_group_in(entity, instance, &members);
-                GM_EXPEDITION_ENTERING.to_owned()
-            }
-            (None, Some(InstanceRefusal::NoInstanceSim)) => GM_EXPEDITION_NO_SIM.to_owned(),
-            (None, Some(reason)) => format!("Refused: {reason:?}."),
-            (None, None) => GM_EXPEDITION_NO_ANSWER.to_owned(),
-        };
-        self.answer_gm_chat(connection, vec![line]);
-    }
-
-    /// Player `entity` and the members of `instance` on this sim with its reservation go in
-    /// now, with no 946 (as a match: the 3951 alone).
-    fn move_group_in(&mut self, entity: Entity, instance: Uuid, members: &[Uuid]) {
-        let now_ms = self.server_ms;
-        self.teleport_in(entity, now_ms);
-        for &member in members {
-            let Some(other) = self.player_of_character(member) else {
-                continue;
-            };
-            let ready = other != entity
-                && self.world.get::<Player>(other).is_some_and(|player| {
-                    player.arena.transfer.is_none()
-                        && player.arena.record.stay.is_none()
-                        && player
-                            .arena
-                            .reservation
-                            .as_ref()
-                            .is_some_and(|given| given.instance == instance)
-                });
-            if ready {
-                self.teleport_in(other, now_ms);
-            }
-        }
-    }
-
-    /// Undying (`small_group_entry`): whether player `entity`'s granted expedition takes it in
-    /// at once. The client shows "enter" only from its group's dungeon state, which no
-    /// Undying service sends, so a lone player (and the members) never sent the 946 (live
-    /// 2026-12-07, player 12904).
-    fn enters_at_once(&self, entity: Entity) -> bool {
-        self.settings.small_group_entry
-            && self
-                .world
-                .get::<Player>(entity)
-                .and_then(|player| player.arena.reservation.as_ref())
-                .and_then(|given| self.content.instances.by_crc(given.crc))
-                .is_some_and(|mode| mode.kind == InstanceKind::Expedition)
-    }
-
     /// Asks the director for the instance of the selected game mode (5037 or interaction 72).
+    ///
+    /// A press at the door (interaction 72) of the game mode of a held reservation answers the
+    /// activation again: the client goes on to its 946 (retail: the 946 came 2.4 s after the
+    /// 6776). Live 2026-12-08: mobs hit a player at the `QuestGawain` door in those seconds, no
+    /// 946 came, and every later press found the reservation and did nothing until relog.
     fn activate(&mut self, entity: Entity, remote: bool) {
         let content = std::sync::Arc::clone(&self.content);
         let Some(player) = self.world.get::<Player>(entity) else {
             return;
         };
-        // The 5037 that comes with the 946 finds the instance given.
-        if player.arena.waiting.is_some() || player.arena.reservation.is_some() {
+        if player.arena.waiting.is_some() || self.instance_sim {
             return;
         }
-        // Undying: inside an instance the entry is refused, not left unanswered (T329; Inferred:
-        // the closest `eDungeonActivateResponse`).
-        if self.instance_sim {
-            let number = player.number;
-            tracing::info!(player = number, "dungeon entry refused: already in an instance");
-            self.answer_activation(entity, number, ActivateResponse::GroupAlreadyInDungeon);
+        if let Some(reservation) = &player.arena.reservation {
+            // The 5037 that comes with the 946 finds the instance given.
+            let again = !remote
+                && player.arena.transfer.is_none()
+                && player.arena.selected == Some(reservation.crc);
+            if again {
+                let number = player.number;
+                self.answer_activation(entity, number, ActivateResponse::Success);
+                self.push_arena_change(entity);
+            }
             return;
         }
         let Some(mode) = player
@@ -1065,22 +816,21 @@ impl SimWorld {
         else {
             return;
         };
-        let (number, character, connection, game_master) = (
-            player.number,
-            player.character,
-            player.connection.clone(),
-            player.game_master,
-        );
-        // Undying: a closed mode (`closed_modes`) is not asked of the director.
-        if self.mode_closed(mode) {
-            tracing::info!(player = number, game_mode = %mode.id, "dungeon entry refused: closed");
-            self.answer_activation(entity, number, ActivateResponse::ScheduledNotAvailable);
-            self.tell_mode_closed(entity);
-            return;
-        }
+        let (number, character, connection) =
+            (player.number, player.character, player.connection.clone());
         // The catacombs answer a 5039 (retail: 5038 allowed) but are entered by the queue only.
         if mode.kind.is_queued() || !self.may_activate(entity, mode, remote) {
             self.answer_activation(entity, number, ActivateResponse::EntranceActivationFailure);
+            return;
+        }
+        // A trial group the operator closed (`closed_queues`). Inferred: the client's answer for
+        // a mode that does not run now; retail's answer for a closed mode is Unknown.
+        if self
+            .settings
+            .closed_queues
+            .holds(mode.kind, content.instances.trial_group(mode.crc))
+        {
+            self.answer_activation(entity, number, ActivateResponse::ScheduledNotAvailable);
             return;
         }
         let shown_level = content
@@ -1109,10 +859,8 @@ impl SimWorld {
                 level: mode.map.folder.clone(),
                 requester: character,
                 capacity: mode.capacity,
-                // Undying: a game master may enter alone (T012), anyone with
-                // `small_group_entry`.
-                min_group: if game_master || self.settings.small_group_entry {
-                    0
+                min_group: if content.gameplay.solo_dungeons() {
+                    NO_MIN_GROUP
                 } else {
                     mode.min_group
                 },
@@ -1138,9 +886,6 @@ impl SimWorld {
         let mut slow = Vec::new();
         for (entity, mut player) in query.iter_mut(&mut self.world) {
             let number = player.number;
-            if player.arena.group_finder_start {
-                continue;
-            }
             if let Some(wait) = &mut player.arena.waiting
                 && wait.answered_ns.is_none()
                 && now_ms.saturating_sub(wait.since_ms) >= DIRECTOR_ANSWER_WAIT_MS
@@ -1175,89 +920,53 @@ impl SimWorld {
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
-        let wait = player.arena.waiting.take();
-        let quiet = std::mem::take(&mut player.arena.group_finder_start);
-        let gm_expedition = std::mem::take(&mut player.arena.gm_expedition);
+        let wait = player.arena.waiting.take().unwrap_or_default();
         let number = player.number;
-        let mut granted = None;
-        let mut refusal = None;
         let response = match reply {
             Ok(InstanceReply::Granted {
                 instance,
                 sim,
                 phase,
-                members,
                 opened,
+                ..
             }) => {
                 let Some(crc) = player.arena.selected else {
                     return;
                 };
                 let mutation_difficulty = player.arena.difficulty;
-                let reservation = Reservation {
+                player.arena.reservation = Some(Reservation {
                     instance,
                     sim,
                     phase,
                     crc,
-                    // The time its client got with an early `Success` stays.
-                    activated_ns: wait.and_then(|wait| wait.answered_ns).unwrap_or(activated_ns),
+                    // The time its client got with an early `Success` stays (retail: the
+                    // queued state's time is the one inside, Lost Legacy 135.343 and 138.690 s).
+                    activated_ns: wait.answered_ns.unwrap_or(activated_ns),
                     mutation_difficulty,
                     arena: None,
-                };
-                player.arena.reservation = Some(reservation.clone());
+                });
                 player.arena.touched = true;
                 let entrance = player.arena.entrance;
-                let character = player.character;
                 if opened {
                     self.entrance_run_started(entity, crc, entrance, instance);
-                    self.queue_group_members(character, &members, &reservation);
                 }
-                granted = Some((instance, members));
                 ActivateResponse::Success
             }
-            Ok(InstanceReply::Refused { reason }) => {
-                refusal = Some(reason);
-                response_of(reason)
-            }
+            Ok(InstanceReply::Refused { reason }) => response_of(reason),
             Err(error) => {
                 tracing::warn!(player = number, %error, "no instance answer");
                 ActivateResponse::EntranceActivationFailure
             }
         };
-        // Retail sent a Group Finder member no 6776 (module doc of `group_finder_started`).
-        // A client that already got its `Success` early gets no second one.
-        let early = wait.is_some_and(|wait| wait.answered_ns.is_some());
-        if !(quiet && response == ActivateResponse::Success)
-            && !(early && response == ActivateResponse::Success)
-        {
+        // A client that got its `Success` early gets a refusal (Inferred: retail's answer to a
+        // later failure is Unknown) and the arena state without the queue.
+        if wait.answered_ns.is_none() || response != ActivateResponse::Success {
             self.answer_activation(entity, number, response);
         }
         self.push_arena_change(entity);
-        if wait.is_some_and(|wait| wait.enter) && response == ActivateResponse::Success {
+        if wait.enter && response == ActivateResponse::Success {
             let now_ms = self.last_now_ms;
             self.teleport_in(entity, now_ms);
-        } else if gm_expedition {
-            self.gm_expedition_reply(entity, connection, granted, refusal);
-        } else if let Some((instance, members)) = granted
-            && self.enters_at_once(entity)
-        {
-            // Retail after the 6776: 1234 and 4970 of no game mode (Observed:
-            // `amrine_group_run_truegrave_hiveshadow_graphx` 244.522 s).
-            self.leave_queue(entity);
-            let header = super::queue::participant_header(number);
-            self.send_to(
-                entity,
-                &[
-                    ServerMessage::GameMode(nw_messages::GameModeServerMsg::QueueGroupRemoved {
-                        header,
-                    }),
-                    ServerMessage::LeftGameModeQueue(nw_messages::LeftGameModeQueueMsg::of(
-                        header,
-                        nw_messages::facet::NO_GAME_MODE,
-                    )),
-                ],
-            );
-            tracing::info!(player = number, %instance, "expedition granted: entering at once");
-            self.move_group_in(entity, instance, &members);
         }
     }
 
@@ -1345,17 +1054,12 @@ impl SimWorld {
         if mode.kind == InstanceKind::SoloTrial {
             record.solo_trial_cooldown_since_2000_ns = since_2000_ns;
         }
-        // A mutated entry sets `m_lastMutatedDungeonEntered` alone (Observed: retail
-        // `arvaysa_empyrean_m1_first_time` 15.192 s, the change after the 3951).
-        if !mutated {
-            record.last_dungeon = Some(*reservation.instance.as_bytes());
-        }
+        record.last_dungeon = Some(*reservation.instance.as_bytes());
         let stay = InstanceStay {
             instance: reservation.instance,
             game_mode: mode.id.clone(),
             phase: reservation.phase,
             return_level: level,
-            return_layer: self.settings.layer,
             return_position: StoredPoint::of(Point::from(position)),
             activated_ns: reservation.activated_ns,
             mutation_difficulty: reservation.mutation_difficulty,
@@ -1398,48 +1102,15 @@ impl SimWorld {
         };
         player.arena.record.stay = Some(stay);
         player.arena.transfer = Some(Transfer {
-            target: Some(target),
+            to: Destination::Instance(target),
             position,
             phasing_left_ms: None,
-            layer_move: false,
-            layer: self.settings.layer,
         });
         player.arena.touched = true;
         let loading = player.flow.leave();
         let connection = player.connection.clone();
         send_now(&mut self.combat_messages, &connection, &loading);
         self.push_arena_change(entity);
-    }
-
-    /// Undying (T060): whether player `entity` is in a move or has an instance stay.
-    pub(super) fn in_transfer_or_stay(&self, entity: Entity) -> bool {
-        self.world.get::<Player>(entity).is_none_or(|player| {
-            player.arena.transfer.is_some() || player.arena.record.stay.is_some()
-        })
-    }
-
-    /// Undying (T060): player `entity` goes to the area sim `target` of another layer and
-    /// appears at `at`: the loading screen now, the handoff after its empty phasing, as an
-    /// instance entry ([`Self::instance_transfers`]). `false` when it is in a move already.
-    pub(super) fn move_to_layer(&mut self, entity: Entity, target: SimSlot, at: Point) -> bool {
-        let position = Position::from(at);
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return false;
-        };
-        if player.arena.transfer.is_some() {
-            return false;
-        }
-        player.arena.transfer = Some(Transfer {
-            target: Some(target),
-            position,
-            phasing_left_ms: None,
-            layer_move: true,
-            layer: self.settings.layer,
-        });
-        let loading = player.flow.leave();
-        let connection = player.connection.clone();
-        send_now(&mut self.combat_messages, &connection, &loading);
-        true
     }
 
     /// Player `entity` of a war's roster goes to the war's instance `(instance, sim, phase)` and
@@ -1471,7 +1142,6 @@ impl SimWorld {
             game_mode: WAR_GAME_MODE.to_owned(),
             phase,
             return_level: level,
-            return_layer: self.settings.layer,
             return_position: StoredPoint::of(Point::from(position)),
             activated_ns,
             mutation_difficulty: None,
@@ -1501,20 +1171,13 @@ impl SimWorld {
         self.leave_expedition_mode(entity);
         self.war_exit(entity);
         self.leave_raid(entity);
-        // Undying (T060): back to the layer it came from, while that layer is live.
-        let position = Position::from(stay.return_position.point());
-        let target = self
-            .table_of_layer(stay.return_layer)
-            .and_then(|table| owner_in(table, position));
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         player.arena.transfer = Some(Transfer {
-            target,
-            position,
+            to: Destination::OpenWorld,
+            position: Position::from(stay.return_position.point()),
             phasing_left_ms: None,
-            layer_move: false,
-            layer: stay.return_layer,
         });
         player.arena.exiting = true;
         let loading = player.flow.leave();
@@ -1523,15 +1186,26 @@ impl SimWorld {
         self.push_arena_change(entity);
     }
 
+    /// The handoff of the player of `connection` to another sim failed: one that was on its way
+    /// to another layer comes back to its own, whose sim may be this one.
+    pub(super) fn transfer_refused(player: &mut Player) {
+        if let Some(transfer) = player.arena.transfer.as_mut()
+            && matches!(transfer.to, Destination::Layer(_))
+        {
+            transfer.to = Destination::OpenWorld;
+        }
+    }
+
     /// The handoffs of the players whose transfer waited long enough after its empty phasing
     /// (as the tutorial exit: retail sends the empty phasing first, the level change after it).
     pub(super) fn instance_transfers(&mut self, now_ms: u64) -> Vec<HandoffStart> {
-        let own = self.settings.layer;
-        let (applied, others) = (&self.applied_table, &self.other_tables);
+        let table = self.applied_table.clone();
         let quests = &self.quests;
-        let mut query = self.world.query::<(&mut Player, &Body, &Vitals)>();
+        let mut query = self
+            .world
+            .query::<(&mut Player, &Body, &Vitals, Has<super::admin::GodMode>)>();
         let mut starts = Vec::new();
-        for (mut player, body, vitals) in query.iter_mut(&mut self.world) {
+        for (mut player, body, vitals, god_mode) in query.iter_mut(&mut self.world) {
             if player.frozen || now_ms < player.no_handoff_before_ms || vitals.health.is_dead() {
                 continue;
             }
@@ -1553,13 +1227,30 @@ impl SimWorld {
             if now_ms < left_ms.saturating_add(PHASING_BEFORE_HANDOFF_MS) {
                 continue;
             }
-            // The open-world sim of the return spot, once a table of its layer names one.
-            let target = transfer.target.clone().or_else(|| {
-                super::layers::table_in(applied, others, own, transfer.layer)
-                    .and_then(|table| owner_in(table, transfer.position))
-            });
+            // The open-world sim of the return spot, once a table names one.
+            let back = || way_back(table.as_deref(), &player.layer, transfer.position);
+            let other_layer = match &transfer.to {
+                Destination::Layer(layer) => table
+                    .as_ref()
+                    .and_then(|table| table.sim_at(*layer, Point::from(transfer.position)))
+                    .cloned(),
+                _ => None,
+            };
+            let changes_layer = other_layer.is_some();
+            let target = match &transfer.to {
+                Destination::Instance(sim) => Some(sim.clone()),
+                // A layer that is gone by now, or did not take the player: back to its own.
+                Destination::OpenWorld | Destination::Layer(_) => other_layer.or_else(back),
+            };
             let Some(target) = target else {
                 continue;
+            };
+            let from_layer =
+                self.settings.layer.is_some() && !matches!(transfer.to, Destination::Instance(_));
+            let from = if from_layer {
+                EntersFrom::Layer
+            } else {
+                EntersFrom::Instance
             };
             player.frozen = true;
             let carried = quests_of(quests, now_ms, &player);
@@ -1568,10 +1259,13 @@ impl SimWorld {
                 body,
                 vitals,
                 now_ms,
-                Some(transfer.position),
+                Some((transfer.position, from)),
                 carried,
+                god_mode,
             );
-            offer.layer_move = transfer.layer_move;
+            if changes_layer {
+                offer.layer.moved_at_ms = unix_ms();
+            }
             starts.push(HandoffStart { target, offer });
         }
         starts
@@ -1639,8 +1333,6 @@ impl SimWorld {
             if let Some(seat) = stay.seat {
                 self.join_arena_match(entity, seat);
                 self.join_match_raid(entity);
-            } else if self.rejoin_arena_match(entity) {
-                self.join_match_raid(entity);
             } else {
                 self.join_run_raid(entity);
                 self.join_expedition_mode(entity);
@@ -1651,6 +1343,31 @@ impl SimWorld {
             self.queue_arrived(entity, number, from_match);
         }
         self.push_arena_change(entity);
+    }
+
+    /// The instance `instance` ended: a player who holds a reservation of it and did not go in
+    /// loses it, so its next activation asks the director again.
+    pub(super) fn reservations_ended(&mut self, instance: Uuid) {
+        let mut query = self.world.query::<(Entity, &mut Player)>();
+        let ended: Vec<Entity> = query
+            .iter_mut(&mut self.world)
+            .filter_map(|(entity, mut player)| {
+                let arena = &mut player.arena;
+                let held = arena.transfer.is_none()
+                    && arena.record.stay.is_none()
+                    && arena
+                        .reservation
+                        .as_ref()
+                        .is_some_and(|reservation| reservation.instance == instance);
+                held.then(|| {
+                    arena.reservation = None;
+                    entity
+                })
+            })
+            .collect();
+        for entity in ended {
+            self.push_arena_change(entity);
+        }
     }
 
     /// Puts the change of `entity`'s arena state in its next bundle.
@@ -1667,7 +1384,7 @@ impl SimWorld {
                 .queued_game_mode()
                 .and_then(|crc| content.instances.by_crc(crc)),
         };
-        let Some(change) = player.arena.change(mode) else {
+        let Some(change) = player.arena.change(mode, content.gameplay.solo_dungeons()) else {
             return;
         };
         match change.member() {
@@ -1719,6 +1436,7 @@ impl SimWorld {
                 reason: format!("game mode {game_mode} has no layout"),
             };
         }
+        let respawns = self.respawns_of(mode, instance);
         self.end_instance_run();
         self.instance_run = Some(InstanceRun {
             instance,
@@ -1730,11 +1448,12 @@ impl SimWorld {
             empty_since_ms: None,
             visited: false,
             closing: false,
-            asleep: false,
+            run_ended: false,
             mutation: None,
             war: None,
             catacomb,
             expedition: None,
+            respawns,
         });
         self.spawn_instance_mobs(true);
         self.place_catacomb_tiles();
@@ -1819,7 +1538,7 @@ impl SimWorld {
             self.war_levels.get(&war.territory).copied(),
         ) else {
             return InstanceOpened::Refused {
-                reason: format!("no capture shows the fort of territory {}", war.territory),
+                reason: format!("territory {} has no fort", war.territory),
             };
         };
         if self.settings.level.folder != nw_messages::level_info::OPEN_WORLD_LEVEL.folder {
@@ -1827,7 +1546,7 @@ impl SimWorld {
                 reason: "a war instance runs on the open world level".to_owned(),
             };
         }
-        let fight = WarFight::new(war, fort.clone(), level);
+        let fight = WarFight::new(war, self.opened_fort(fort, war), level);
         self.mob_changes.add(self.mobs.set_cells(|_| false));
         self.mob_changes
             .add(self.mobs.set_cells(|at| fight.frames(at.x, at.y)));
@@ -1842,11 +1561,12 @@ impl SimWorld {
             empty_since_ms: None,
             visited: false,
             closing: false,
-            asleep: false,
+            run_ended: false,
             mutation: None,
             war: Some(fight),
             catacomb: None,
             expedition: None,
+            respawns: DungeonRespawns::default(),
         });
         tracing::info!(%instance, war = %war.war, territory = war.territory, "war instance opened");
         InstanceOpened::Opened
@@ -1884,24 +1604,6 @@ impl SimWorld {
             run.members.clear();
             run.closing = true;
         }
-    }
-
-    /// Undying (T405): whether the instance sleeps at sim ms `now_ms`: a player came, none is
-    /// in it, and it stayed empty for `instance_sleep_after_ms` (0: never). A sleeping
-    /// instance runs no mobs, scripts or player work; the heartbeat, the director's close and
-    /// a player's return go on, and the next tick with a player runs it again.
-    pub(super) fn instance_asleep(&mut self, now_ms: u64) -> bool {
-        let after_ms = self.settings.instance_sleep_after_ms;
-        let players = self.by_connection.len();
-        let Some(run) = self.instance_run.as_mut() else {
-            return false;
-        };
-        let asleep = sleeps(run, players, after_ms, now_ms);
-        if asleep != run.asleep {
-            run.asleep = asleep;
-            tracing::info!(instance = %run.instance, asleep, "empty instance sleep");
-        }
-        asleep
     }
 
     /// The instance part of the heartbeat at sim time `now_ms`; `None` without the instance role.
@@ -1957,6 +1659,7 @@ impl SimWorld {
                 capacity,
                 ends_at_ms: run.ends_at_ms,
                 war,
+                run_ended: run.run_ended,
             }),
         })
     }
@@ -2029,6 +1732,8 @@ pub(super) mod tests {
 
     use super::*;
 
+    /// `[solo_dungeons]` off.
+    const RETAIL_GROUPS: bool = false;
     /// The CRC of every test mode: the state and the entrances do not read it.
     const TEST_CRC: u32 = 7;
 
@@ -2067,7 +1772,6 @@ pub(super) mod tests {
             generated: false,
             rotation: Vec::new(),
             rotation_span_seconds: None,
-            difficulty_progression: None,
         }
     }
 
@@ -2084,6 +1788,35 @@ pub(super) mod tests {
     /// Tuesday 2026-10-27 04:00 UTC (05:00 CET: European summer time ended on 2026-10-25),
     /// Unix seconds.
     const NEXT_WEEKLY_S: u64 = 1_793_073_600;
+
+    #[test]
+    fn each_rank_change_sends_a_newer_rank_list() {
+        const SLOT: usize = 2;
+        let version = |arena: &mut ArenaPlayer| {
+            arena
+                .change(None, RETAIL_GROUPS)
+                .and_then(|state| state.dungeon_ranks)
+                .and_then(|ranks| ranks.version)
+        };
+        let mut arena = ArenaPlayer::default();
+        arena.raise_rank(SLOT, FIRST_RANK);
+        let first = version(&mut arena).expect("the first ranks");
+        arena.raise_rank(SLOT, FIRST_RANK + 1);
+        let raised = version(&mut arena).expect("the raised ranks");
+        assert!(
+            raised > first,
+            "the client keeps a list of the same version"
+        );
+        arena.raise_rank(SLOT + 1, FIRST_RANK);
+        let last = version(&mut arena).expect("a new slot");
+        assert!(last > raised);
+        let mut taken = ArenaPlayer::of(arena.carried());
+        assert_eq!(
+            version(&mut taken),
+            Some(last),
+            "the next sim's list is as new as the last one sent, never older"
+        );
+    }
 
     #[test]
     fn a_new_record_gets_its_refresh_times_and_an_old_one_starts_again() {
@@ -2128,10 +1861,10 @@ pub(super) mod tests {
         let mut arena = ArenaPlayer::default();
         refresh(&mut arena.record, clock(), NOW_NS);
         // The first state: the three refresh times only (retail newchar).
-        let first = arena.change(None).expect("first");
+        let first = arena.change(None, RETAIL_GROUPS).expect("first");
         assert!(first.in_arena.is_none() && first.queued.is_none());
         assert!(first.next_base_refresh_ns.is_some());
-        assert!(arena.change(None).is_none(), "nothing moved");
+        assert!(arena.change(None, RETAIL_GROUPS).is_none(), "nothing moved");
         // Activated: queued with the trial's state 3, time and index.
         arena.reservation = Some(Reservation {
             instance: Uuid::from_u128(7),
@@ -2146,7 +1879,7 @@ pub(super) mod tests {
             arena: None,
         });
         arena.touched = true;
-        let queued = arena.change(Some(&trial)).expect("queued");
+        let queued = arena.change(Some(&trial), RETAIL_GROUPS).expect("queued");
         assert_eq!(queued.queued, Some(true));
         assert_eq!(queued.in_arena, Some(false));
         assert_eq!(
@@ -2164,14 +1897,13 @@ pub(super) mod tests {
             game_mode: trial.id.clone(),
             phase: 9,
             return_level: "newworld_vitaeeterna".to_owned(),
-            return_layer: 1,
             return_position: StoredPoint::default(),
             activated_ns: NOW_NS,
             mutation_difficulty: None,
             seat: None,
         });
         arena.record.dungeon_cooldown_since_2000_ns = 5;
-        let inside = arena.change(Some(&trial)).expect("inside");
+        let inside = arena.change(Some(&trial), RETAIL_GROUPS).expect("inside");
         assert_eq!((inside.in_arena, inside.queued), (Some(true), Some(false)));
         assert_eq!(
             inside.single_player_state,
@@ -2183,56 +1915,11 @@ pub(super) mod tests {
         arena.record.stay = None;
         arena.reservation = None;
         arena.record.dungeon_cooldown_since_2000_ns = 0;
-        let out = arena.change(None).expect("out");
+        let out = arena.change(None, RETAIL_GROUPS).expect("out");
         assert_eq!(out.in_arena, Some(false));
         assert_eq!(out.single_player_state, Some(SINGLE_PLAYER_ENDED));
         assert_eq!(out.game_mode_index, Some(NO_INDEX));
         assert_eq!(out.dungeon_cooldown_since_2000_ns, Some(0));
-    }
-
-    /// A mutated entry sets the last mutated instance and its counter, not the last instance
-    /// (retail `arvaysa_empyrean_m1_first_time` 15.192 s); a normal entry sets the last instance.
-    #[test]
-    fn a_mutated_entry_sets_the_last_mutated_instance_alone() {
-        use crate::world::tests::{join, world_with_spawns};
-
-        let entered = |difficulty: Option<u8>| {
-            let mut world = world_with_spawns(Vec::new());
-            world.content = content();
-            join(&mut world, PLAYER, ENTRY_X);
-            let entity = world.player_by_number(PLAYER).expect("player");
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .arena
-                .reservation = Some(Reservation {
-                instance: Uuid::from_u128(7),
-                sim: crate::world::tests::slot("inst-1"),
-                phase: PHASE,
-                crc: trial().crc,
-                activated_ns: NOW_NS,
-                mutation_difficulty: difficulty,
-                arena: None,
-            });
-            world.teleport_in(entity, crate::world::tests::NOW);
-            world
-                .world
-                .get::<Player>(entity)
-                .expect("player")
-                .arena
-                .record
-                .clone()
-        };
-        let mutated = entered(Some(1));
-        assert_eq!(mutated.last_dungeon, None);
-        assert_eq!(
-            (mutated.last_mutated_dungeon, mutated.mutated_entered),
-            (Some(*Uuid::from_u128(7).as_bytes()), 1)
-        );
-        let normal = entered(None);
-        assert_eq!(normal.last_dungeon, Some(*Uuid::from_u128(7).as_bytes()));
-        assert_eq!((normal.last_mutated_dungeon, normal.mutated_entered), (None, 0));
     }
 
     #[test]
@@ -2251,7 +1938,52 @@ pub(super) mod tests {
         );
     }
 
+    /// Only the instance sim of an expedition keeps its dead world mobs dead; the open map and a
+    /// trial's sim keep the respawn.
+    #[test]
+    fn only_an_expedition_instance_sim_keeps_its_dead_world_mobs_dead() {
+        let own_crc = |mode: InstanceMode| InstanceMode {
+            crc: nw_formats::objectstream::lowercase_crc32(&mode.id),
+            ..mode
+        };
+        let catalog = InstanceCatalog::build([
+            own_crc(mode(
+                "ExpeditionMode",
+                "ExpeditionMap",
+                InstanceKind::Expedition,
+            )),
+            own_crc(mode("TrialMode", "TrialMap", InstanceKind::RaidTrial)),
+        ]);
+        let mut config = crate::config::tests::committed();
+        assert!(config.world_mobs_respawn(&catalog), "the open map");
+        config.role = crate::config::SimRole::Instance;
+        config.level = "expeditionmap".to_owned();
+        assert!(!config.world_mobs_respawn(&catalog), "an expedition");
+        config.level = "trialmap".to_owned();
+        assert!(config.world_mobs_respawn(&catalog), "a trial");
+    }
+
     /// The solo trial of the end-to-end test: one player, its level and teleport spot.
+    /// An instance sim (`inst-1`) on the level of `mode`'s map, with `content`.
+    pub(in crate::world) fn instance_sim(
+        mode: &InstanceMode,
+        content: std::sync::Arc<crate::player_content::PlayerContent>,
+    ) -> SimWorld {
+        let map = &mode.map;
+        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
+        settings.instance_role = true;
+        settings.level =
+            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
+        SimWorld::new(
+            settings,
+            crate::login::WorldIds::random(0).expect("ids"),
+            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
+            crate::world::tests::slot("inst-1"),
+            crate::combat::tests::test_combat(),
+            content,
+        )
+    }
+
     pub(in crate::world) fn trial() -> InstanceMode {
         InstanceMode {
             capacity: 1,
@@ -2273,7 +2005,8 @@ pub(super) mod tests {
     /// Where the player stands in the open world.
     const ENTRY_X: f32 = 100.0;
 
-    fn content() -> std::sync::Arc<crate::player_content::PlayerContent> {
+    /// Content with the test trial ([`trial`]).
+    pub(in crate::world) fn content() -> std::sync::Arc<crate::player_content::PlayerContent> {
         std::sync::Arc::new(crate::player_content::PlayerContent {
             instances: InstanceCatalog::build([trial()]),
             ..crate::player_content::PlayerContent::default()
@@ -2287,20 +2020,6 @@ pub(super) mod tests {
 
     const PLAYER: u64 = 41;
 
-    /// A game master's instance exit (the admin page) takes the player out as its own exit does.
-    #[test]
-    fn an_admin_exit_takes_the_player_out_of_its_instance() {
-        trial_round_trip(|inside, _, _| {
-            assert_eq!(
-                inside.admin_action(
-                    &nw_bus::AdminAction::ExitInstance { entity: PLAYER },
-                    crate::world::tests::NOW,
-                ),
-                nw_bus::AdminReply::Done
-            );
-        });
-    }
-
     #[test]
     fn a_player_goes_into_a_solo_trial_and_back_by_the_handoff_path() {
         trial_round_trip(|inside, who, header| {
@@ -2310,443 +2029,6 @@ pub(super) mod tests {
                 crate::world::tests::NOW,
             );
         });
-    }
-
-    /// Undying (T012): a game master's request needs no group; a player's keeps the mode's.
-    #[test]
-    fn a_game_master_asks_for_a_group_expedition_alone() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        const GM: u64 = PLAYER + 1;
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        join(&mut world, PLAYER, ENTRY_X);
-        join(&mut world, GM, ENTRY_X);
-        let gm = world.player_by_number(GM).expect("gm");
-        world.world.get_mut::<Player>(gm).expect("gm").game_master = true;
-        let mut min_group = |number: u64| {
-            let header = SimWorld::arena_header(number);
-            let who = connection(number);
-            world.arena_call(
-                &who,
-                ArenaClientMsg::RequestRemoteInteract {
-                    header,
-                    game_mode: expedition.crc,
-                },
-                NOW,
-            );
-            world.arena_call(
-                &who,
-                ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-                NOW,
-            );
-            let requests = world.take_instance_requests();
-            assert_eq!(requests.len(), 1);
-            requests[0].1.min_group
-        };
-        assert_eq!(min_group(PLAYER), expedition.min_group);
-        assert_eq!(min_group(GM), 0);
-    }
-
-    /// Undying: with `small_group_entry` every player asks for no minimum group.
-    #[test]
-    fn small_group_entry_lets_a_player_ask_alone() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.settings.small_group_entry = true;
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        join(&mut world, PLAYER, ENTRY_X);
-        let header = SimWorld::arena_header(PLAYER);
-        let who = connection(PLAYER);
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: expedition.crc,
-            },
-            NOW,
-        );
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
-        let requests = world.take_instance_requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].1.min_group, 0);
-        assert_eq!(requests[0].1.capacity, expedition.capacity);
-    }
-
-    /// Undying (`small_group_entry`): a granted expedition takes the player and its member on
-    /// this sim in with no 946 (live 2026-12-07: the real client never sent one alone); off,
-    /// both wait for their 946 as before.
-    #[test]
-    fn a_granted_expedition_takes_the_group_in_at_once() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        const MEMBER: u64 = PLAYER + 1;
-        for at_once in [true, false] {
-            let expedition =
-                mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-            let mut world = world_with_spawns(Vec::new());
-            world.settings.small_group_entry = at_once;
-            world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-                instances: InstanceCatalog::build([expedition.clone()]),
-                ..crate::player_content::PlayerContent::default()
-            });
-            join(&mut world, PLAYER, ENTRY_X);
-            join(&mut world, MEMBER, ENTRY_X);
-            let header = SimWorld::arena_header(PLAYER);
-            let who = connection(PLAYER);
-            world.arena_call(
-                &who,
-                ArenaClientMsg::RequestRemoteInteract {
-                    header,
-                    game_mode: expedition.crc,
-                },
-                NOW,
-            );
-            world.arena_call(
-                &who,
-                ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-                NOW,
-            );
-            assert_eq!(world.take_instance_requests().len(), 1);
-            let character_of = |world: &mut SimWorld, number| {
-                let entity = world.player_by_number(number).expect("player");
-                world.world.get::<Player>(entity).expect("player").character
-            };
-            let members = vec![character_of(&mut world, PLAYER), character_of(&mut world, MEMBER)];
-            world.instance_reply(
-                &who,
-                Ok(InstanceReply::Granted {
-                    instance: Uuid::from_u128(7),
-                    sim: crate::world::tests::slot("inst-1"),
-                    phase: PHASE,
-                    members,
-                    opened: true,
-                }),
-            );
-            for number in [PLAYER, MEMBER] {
-                let entity = world.player_by_number(number).expect("player");
-                let arena = &world.world.get::<Player>(entity).expect("player").arena;
-                assert_eq!(arena.transfer.is_some(), at_once, "player {number}");
-                assert!(arena.reservation.is_some(), "player {number} holds its place");
-            }
-        }
-    }
-
-    /// Undying: a mutated lobby (`gameModeDifficulty` 2) asks for its difficulty as a 5037 with
-    /// that byte does: with no mutation this week the player gets the refusal, and no instance.
-    #[test]
-    fn a_mutated_group_finder_start_asks_for_its_difficulty() {
-        use crate::world::tests::{NOW, join, world_with_spawns};
-
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        join(&mut world, PLAYER, ENTRY_X);
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let character = world.world.get::<Player>(entity).expect("player").character;
-        world.group_finder_started(&[GroupFinderStart {
-            character,
-            game_mode_crc: expedition.crc,
-            mutator_crc: 2,
-        }]);
-        assert_eq!(
-            world.world.get::<Player>(entity).expect("player").arena.difficulty,
-            Some(2)
-        );
-        assert!(world.take_instance_requests().is_empty());
-        let sent = arena_messages(&mut world, NOW);
-        assert!(sent.contains(&ServerMessage::Arena(ArenaServerMsg::ActivateResult {
-            header: SimWorld::arena_header(PLAYER),
-            response: ActivateResponse::ScheduledNotAvailable,
-        })));
-    }
-
-    /// Undying (T042), retail post 1566049684898713680 (Starstone 1.683 s, Dynasty 2.824 s,
-    /// Tempest 4.055 s, Ennead 3.035 s, Empyrean 10.213 s, Glacial 1.659 s): a Group Finder
-    /// start queues the member with no call of its own and no 6776; its 946 then enters.
-    #[test]
-    fn a_group_finder_start_queues_the_member_for_the_lobby_mode() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        join(&mut world, PLAYER, ENTRY_X);
-        join(&mut world, PLAYER + 1, ENTRY_X);
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let character = world.world.get::<Player>(entity).expect("player").character;
-        let other = world.player_by_number(PLAYER + 1).expect("member");
-        let other = world.world.get::<Player>(other).expect("member").character;
-        // A number that is no difficulty starts nothing.
-        world.group_finder_started(&[GroupFinderStart {
-            character,
-            game_mode_crc: expedition.crc,
-            mutator_crc: 0x1_0000,
-        }]);
-        assert!(world.take_instance_requests().is_empty());
-        world.group_finder_started(&[GroupFinderStart {
-            character,
-            game_mode_crc: expedition.crc,
-            mutator_crc: 0,
-        }]);
-        let requests = world.take_instance_requests();
-        assert_eq!(requests.len(), 1, "no 5039 or 5037 of the member");
-        assert_eq!(requests[0].1.game_mode, expedition.id);
-        let header = SimWorld::arena_header(PLAYER);
-        let participant = super::super::queue::participant_header(PLAYER);
-        let sent = arena_messages(&mut world, NOW);
-        assert!(sent.contains(&ServerMessage::GameMode(
-            nw_messages::GameModeServerMsg::QueueGroupRemoved {
-                header: participant
-            }
-        )));
-        assert!(sent.contains(&ServerMessage::LeftGameModeQueue(
-            nw_messages::LeftGameModeQueueMsg::of(participant, nw_messages::facet::NO_GAME_MODE)
-        )));
-        let who = connection(PLAYER);
-        world.instance_reply(
-            &who,
-            Ok(InstanceReply::Granted {
-                instance: Uuid::from_u128(7),
-                sim: crate::world::tests::slot("inst-1"),
-                phase: 9,
-                members: vec![character, other],
-                opened: true,
-            }),
-        );
-        let sent = arena_messages(&mut world, NOW);
-        assert!(
-            !sent.iter().any(|m| matches!(
-                m,
-                ServerMessage::Arena(ArenaServerMsg::ActivateResult { .. })
-            )),
-            "no 6776 for a Group Finder member"
-        );
-        let member = world.player_by_number(PLAYER + 1).expect("member");
-        let player = world.world.get::<Player>(entity).expect("player");
-        assert!(player.arena.reservation.is_some(), "queued: its 946 enters");
-        assert!(!player.arena.group_finder_start);
-        let queued = &world.world.get::<Player>(member).expect("member").arena;
-        assert_eq!(
-            queued.reservation, player.arena.reservation,
-            "the other member is queued for the opened instance"
-        );
-        // The member's own 5037 with its 946 asks for nothing more.
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
-        assert!(world.take_instance_requests().is_empty());
-    }
-
-    #[test]
-    fn expedition_short_names() {
-        assert_eq!(short_name("DungeonAmrine"), "amrine");
-        assert_eq!(short_name("DungeonShatterMtn00"), "tempest");
-        assert_eq!(short_name("dungeongreatcleave00"), "glacial");
-        assert_eq!(short_name("Dungeon"), "dungeon");
-    }
-
-    /// The chat line `line` of player `number`.
-    fn say(world: &mut SimWorld, number: u64, line: &str) -> Option<crate::world::gm_chat::GmChat> {
-        use crate::world::tests::{NOW, connection};
-        use nw_messages::social::chat::SEND_CHAT_MESSAGE_TYPE_INDEX;
-        use nw_messages::social::{ChatCall, ChatChannel};
-        let body = ChatCall::Send {
-            channel: ChatChannel::Area.wire(),
-            body: line.to_owned(),
-            recipient_name: String::new(),
-            links: Vec::new(),
-        }
-        .encode(FacetHeader {
-            target: 0,
-            entity: 0,
-        })
-        .expect("line");
-        world.gm_chat(&connection(number), SEND_CHAT_MESSAGE_TYPE_INDEX, &body, NOW)
-    }
-
-    /// The chat answers of player `number`.
-    fn said(world: &mut SimWorld, number: u64) -> Vec<String> {
-        crate::world::gm_chat::tests::answers(world, number)
-            .into_iter()
-            .map(|line| line.body)
-            .collect()
-    }
-
-    /// Undying: `!expedition` lists the names, asks the director with no minimum group, moves
-    /// the GM and its group members on this sim in at once on the grant, answers a refusal in
-    /// chat, and `leave` drops a reservation. A player's line is chat.
-    #[test]
-    fn the_expedition_command_takes_a_game_master_and_its_group_in() {
-        use crate::world::gm_chat::GmChat;
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        const GM: u64 = PLAYER + 1;
-        const MEMBER: u64 = PLAYER + 2;
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        for number in [PLAYER, GM, MEMBER] {
-            join(&mut world, number, ENTRY_X);
-        }
-        let gm = world.player_by_number(GM).expect("gm");
-        world.world.get_mut::<Player>(gm).expect("gm").game_master = true;
-        let member = world.player_by_number(MEMBER).expect("member");
-        let character = |world: &SimWorld, entity: Entity| {
-            world.world.get::<Player>(entity).expect("player").character
-        };
-        let (gm_character, member_character) = (character(&world, gm), character(&world, member));
-        let _ = said(&mut world, GM);
-        // A player without the rank: chat, no request.
-        assert_eq!(say(&mut world, PLAYER, "!expedition amrine"), None);
-        assert!(world.take_instance_requests().is_empty());
-        // The names.
-        assert_eq!(say(&mut world, GM, "!expedition"), Some(GmChat::Answered));
-        assert_eq!(said(&mut world, GM), vec!["amrine (DungeonAmrine)".to_owned()]);
-        assert_eq!(say(&mut world, GM, "!expedition nothing"), Some(GmChat::Answered));
-        assert_eq!(said(&mut world, GM), vec![GM_EXPEDITION_UNKNOWN.to_owned()]);
-        // A refusal for want of a sim is answered in chat.
-        assert_eq!(say(&mut world, GM, "!expedition amrine"), Some(GmChat::Answered));
-        let requests = world.take_instance_requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            (requests[0].1.game_mode.as_str(), requests[0].1.min_group),
-            ("DungeonAmrine", 0)
-        );
-        let _ = said(&mut world, GM);
-        world.instance_reply(
-            &connection(GM),
-            Ok(InstanceReply::Refused {
-                reason: InstanceRefusal::NoInstanceSim,
-            }),
-        );
-        assert!(said(&mut world, GM).contains(&GM_EXPEDITION_NO_SIM.to_owned()));
-        // The grant takes the GM and the member on this sim in, with no 946.
-        assert_eq!(
-            say(&mut world, GM, "!expedition DungeonAmrine"),
-            Some(GmChat::Answered)
-        );
-        assert_eq!(world.take_instance_requests().len(), 1);
-        world.instance_reply(
-            &connection(GM),
-            Ok(InstanceReply::Granted {
-                instance: Uuid::from_u128(7),
-                sim: crate::world::tests::slot("dng-1"),
-                phase: 9,
-                members: vec![gm_character, member_character],
-                opened: true,
-            }),
-        );
-        let target = |world: &SimWorld, entity: Entity| {
-            world
-                .world
-                .get::<Player>(entity)
-                .expect("player")
-                .arena
-                .transfer
-                .as_ref()
-                .and_then(|transfer| transfer.target.clone())
-        };
-        let dungeon_sim = Some(crate::world::tests::slot("dng-1"));
-        assert_eq!(target(&world, gm), dungeon_sim);
-        assert_eq!(target(&world, member), dungeon_sim);
-        assert!(said(&mut world, GM).contains(&GM_EXPEDITION_ENTERING.to_owned()));
-        assert_eq!(say(&mut world, GM, "!expedition amrine"), Some(GmChat::Answered));
-        assert_eq!(said(&mut world, GM), vec![GM_EXPEDITION_QUEUED.to_owned()]);
-        // `leave` drops a reservation of a player who is not in yet.
-        let header = SimWorld::arena_header(PLAYER);
-        let who = connection(PLAYER);
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: expedition.crc,
-            },
-            NOW,
-        );
-        world.arena_call(&who, ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 }, NOW);
-        let player = world.player_by_number(PLAYER).expect("player");
-        let player_character = character(&world, player);
-        world.instance_reply(
-            &who,
-            Ok(InstanceReply::Granted {
-                instance: Uuid::from_u128(8),
-                sim: crate::world::tests::slot("dng-2"),
-                phase: 10,
-                members: vec![player_character],
-                opened: true,
-            }),
-        );
-        world.world.get_mut::<Player>(player).expect("player").game_master = true;
-        let _ = said(&mut world, PLAYER);
-        assert_eq!(say(&mut world, PLAYER, "!expedition leave"), Some(GmChat::Answered));
-        assert_eq!(said(&mut world, PLAYER), vec![GM_EXPEDITION_DEQUEUED.to_owned()]);
-        assert!(world.world.get::<Player>(player).expect("player").arena.reservation.is_none());
-        assert_eq!(say(&mut world, PLAYER, "!expedition leave"), Some(GmChat::Answered));
-        assert_eq!(said(&mut world, PLAYER), vec![GM_EXPEDITION_NOT_IN.to_owned()]);
-    }
-
-    /// Undying (T329): an entry asked for inside an instance gets a refusal, not silence.
-    #[test]
-    fn an_entry_from_inside_an_instance_is_refused() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        let expedition = mode("DungeonAmrine", "NW_Dungeon_Amrine", InstanceKind::Expedition);
-        let mut world = world_with_spawns(Vec::new());
-        world.content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([expedition.clone()]),
-            ..crate::player_content::PlayerContent::default()
-        });
-        join(&mut world, PLAYER, ENTRY_X);
-        world.instance_sim = true;
-        let header = SimWorld::arena_header(PLAYER);
-        let who = connection(PLAYER);
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: expedition.crc,
-            },
-            NOW,
-        );
-        world.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
-        assert!(world.take_instance_requests().is_empty());
-        assert!(
-            arena_messages(&mut world, NOW).contains(&ServerMessage::Arena(
-                ArenaServerMsg::ActivateResult {
-                    header,
-                    response: ActivateResponse::GroupAlreadyInDungeon,
-                }
-            ))
-        );
     }
 
     /// Retail `M1-TEMPEST-HEART` and `CATACOMBS2`: a 3309 leaves the instance as a 926 does (the
@@ -2765,34 +2047,94 @@ pub(super) mod tests {
         });
     }
 
-    /// A player goes into a solo trial and back by the handoff path; `exit` makes it leave the
-    /// instance.
-    fn trial_round_trip(exit: impl Fn(&mut SimWorld, &ConnectionRef, FacetHeader)) {
-        trial_round_trip_on(1, exit);
-    }
-
-    /// Undying (T060): a player of layer 2 goes into a solo trial and back to layer 2; with layer
-    /// 2 gone, back to layer 1.
+    /// A game master's instance exit (the admin page) takes the player out as its own exit does.
     #[test]
-    fn an_instance_exit_goes_back_to_the_layer_of_the_entry() {
-        trial_round_trip_on(2, |inside, who, _| {
-            let entity = inside.by_connection[who];
-            inside.exit_instance(entity);
+    fn an_admin_exit_takes_the_player_out_of_its_instance() {
+        trial_round_trip(|inside, _, _| {
+            assert_eq!(
+                inside.admin_action(
+                    &nw_bus::AdminAction::ExitInstance { entity: PLAYER },
+                    crate::world::tests::NOW,
+                ),
+                nw_bus::AdminReply::Done
+            );
         });
     }
 
-    /// [`trial_round_trip`] from an open-world sim of layer `layer`.
-    fn trial_round_trip_on(layer: u16, exit: impl Fn(&mut SimWorld, &ConnectionRef, FacetHeader)) {
-        use crate::world::tests::{
-            NOW, SERVER_TIME, connection, join, slot, table, world_with_spawns,
-        };
+    /// Owner report 2026-12-19 (a quest trial): a game master's instance exit of a dead player
+    /// brings it back to life and takes it out. The sim moves no dead player, so a dead player
+    /// sent out stayed in the instance.
+    #[test]
+    fn an_admin_exit_takes_a_dead_player_out_of_its_instance() {
+        trial_round_trip(|inside, _, _| {
+            use crate::world::tests::NOW;
+            let dead = |world: &mut SimWorld| {
+                let (players, _, _) = world.snapshot();
+                players
+                    .iter()
+                    .find(|player| player.entity == PLAYER)
+                    .expect("player")
+                    .dead
+            };
+            assert_eq!(
+                inside.admin_action(&nw_bus::AdminAction::Kill { entity: PLAYER }, NOW),
+                nw_bus::AdminReply::Done
+            );
+            assert!(dead(inside));
+            assert_eq!(
+                inside.admin_action(&nw_bus::AdminAction::ExitInstance { entity: PLAYER }, NOW),
+                nw_bus::AdminReply::Done
+            );
+            assert!(!dead(inside));
+        });
+    }
+
+    /// Discord report 1582794184916738188 item 1: an instance sim whose game mode has gates but
+    /// no level script (the reporter's `QuestMedea` content) starts the gates once, not again on
+    /// every tick.
+    #[test]
+    fn a_game_mode_without_a_script_starts_its_gates_once() {
+        use crate::config::TICK_MS;
+        use crate::world::tests::NOW;
+
+        let mode = trial();
+        let mut gate_level = super::super::gates::tests::level();
+        gate_level.game_modes = vec![mode.id.clone()];
+        let content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([trial()]),
+            dungeon_gates: nw_content::dungeon_gates::DungeonGates::new(
+                String::new(),
+                vec![gate_level],
+                std::collections::BTreeMap::new(),
+            ),
+            ..crate::player_content::PlayerContent::default()
+        });
+        let mut inside = instance_sim(&mode, content);
+        assert_eq!(
+            inside.open_instance(Uuid::from_u128(7), &mode.id, PHASE, Vec::new(), None, NOW),
+            InstanceOpened::Opened
+        );
+        crate::world::tests::tick(&mut inside, NOW);
+        assert!(inside.dungeon_run.is_none(), "no script");
+        assert!(inside.dungeon_gates.is_some(), "the gates start");
+        inside.dungeon_gates = None;
+        crate::world::tests::tick(&mut inside, NOW + TICK_MS);
+        assert!(
+            inside.dungeon_gates.is_none(),
+            "the gates do not start again"
+        );
+    }
+
+    /// A player goes into a solo trial and back by the handoff path; `exit` makes it leave the
+    /// instance.
+    fn trial_round_trip(exit: impl Fn(&mut SimWorld, &ConnectionRef, FacetHeader)) {
+        use crate::world::tests::{NOW, SERVER_TIME, connection, join, table, world_with_spawns};
 
         let header = SimWorld::arena_header(PLAYER);
         let mode = trial();
         // The open world.
         let mut open = world_with_spawns(Vec::new());
         open.content = content();
-        open.settings.layer = layer;
         join(&mut open, PLAYER, ENTRY_X);
         let who = connection(PLAYER);
         open.arena_call(
@@ -2850,7 +2192,7 @@ pub(super) mod tests {
         assert_eq!(later.handoffs.len(), 1);
         let start = later.handoffs[0].clone();
         assert_eq!(start.target, crate::world::tests::slot("inst-1"));
-        assert!(start.offer.enter_level);
+        assert_eq!(start.offer.enters_from, Some(EntersFrom::Instance));
         assert_eq!(
             start.offer.position,
             Point {
@@ -2862,7 +2204,6 @@ pub(super) mod tests {
         let stay = start.offer.progression.arena.stay.clone().expect("stay");
         assert_eq!((stay.instance, stay.phase), (instance, PHASE));
         assert_eq!(stay.return_position.point().x, ENTRY_X);
-        assert_eq!(stay.return_layer, layer);
         assert_ne!(
             start
                 .offer
@@ -2872,27 +2213,15 @@ pub(super) mod tests {
             0
         );
         assert_eq!(
-            open.handoff_done(&who, true, NOW + 2 + PHASING_BEFORE_HANDOFF_MS),
+            open.handoff_done(
+                &who,
+                Some(&start.target.id),
+                NOW + 2 + PHASING_BEFORE_HANDOFF_MS
+            ),
             super::super::HandoffEnd::Moved
         );
-        // Undying: every mode closes after the entry; the run and the way back stay whole.
-        let all_closed = crate::config::ClosedModes::of(&crate::config::ClosedMode::ALL);
-        open.settings.closed_modes = all_closed;
         // The instance sim.
-        let map = &mode.map;
-        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
-        settings.instance_role = true;
-        settings.closed_modes = all_closed;
-        settings.level =
-            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
-        let mut inside = SimWorld::new(
-            settings,
-            crate::login::WorldIds::random(0).expect("ids"),
-            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
-            crate::world::tests::slot("inst-1"),
-            crate::combat::tests::test_combat(),
-            content(),
-        );
+        let mut inside = instance_sim(&mode, content());
         assert_eq!(
             inside.open_instance(instance, &mode.id, PHASE, vec![character], None, NOW),
             InstanceOpened::Opened
@@ -2910,7 +2239,10 @@ pub(super) mod tests {
             })
             .expect("level info");
         let body = &level_info.body;
-        assert_eq!(&body[1..1 + map.map_name.len()], map.map_name.as_bytes());
+        assert_eq!(
+            &body[1..1 + mode.map.map_name.len()],
+            mode.map.map_name.as_bytes()
+        );
         assert!(
             body.windows(8).any(|window| window == PHASE.to_be_bytes()),
             "the instance phase"
@@ -2918,26 +2250,8 @@ pub(super) mod tests {
         let beat = inside.instance_beat(NOW).expect("instance role");
         let running = beat.running.expect("running");
         assert_eq!((running.instance, running.players), (instance, 1));
-        // The exit: back to the open-world sim of the return spot, in the layer of the entry. An
-        // instance sim keeps every layer's table; each names every sim.
-        let mut first = table(&["sim-a"]);
-        first.sims.push(slot("l2-sim-a"));
-        let mut second = table(&["l2-sim-a"]);
-        second.layer = 2;
-        second.sims.push(slot("sim-a"));
-        let back_to = if layer == 1 { "sim-a" } else { "l2-sim-a" };
-        inside.set_table(&first).expect("table");
-        inside.set_table(&second).expect("other layer");
-        if layer == 2 {
-            // Layer 2 went away and came back: its table goes with its sims and comes again.
-            inside
-                .set_table(&table(&["sim-a"]))
-                .expect("own layer alone");
-            assert!(inside.other_tables.is_empty());
-            assert_eq!(inside.table_of_layer(2).map(|own| own.layer), Some(1));
-            inside.set_table(&first).expect("table");
-            inside.set_table(&second).expect("other layer");
-        }
+        // The exit: back to the open-world sim of the return spot.
+        inside.set_table(&table(&["sim-a"])).expect("table");
         exit(&mut inside, &who, header);
         // After the taker's retry wait of the handoff that brought the player in.
         let exit_ms = NOW + AFTER_RETRY_MS;
@@ -2949,7 +2263,7 @@ pub(super) mod tests {
         let back = crate::world::tests::tick(&mut inside, exit_ms + PHASING_BEFORE_HANDOFF_MS);
         assert_eq!(back.handoffs.len(), 1);
         let home = back.handoffs[0].clone();
-        assert_eq!(home.target, slot(back_to));
+        assert_eq!(home.target, crate::world::tests::slot("sim-a"));
         assert_eq!(home.offer.position.x, ENTRY_X);
         // The open world takes it back with its grid cell and no stay.
         let returned = open
@@ -2976,136 +2290,116 @@ pub(super) mod tests {
     /// Past the retry wait of a taken handoff in the test settings.
     const AFTER_RETRY_MS: u64 = 60_000;
 
-    /// Undying (T405): a run that a player came to, empty since `since_ms`.
-    fn left_run(since_ms: Option<u64>) -> InstanceRun {
-        InstanceRun {
-            instance: Uuid::from_u128(405),
-            game_mode: "DungeonShatteredObelisk".to_owned(),
-            phase: 1,
-            members: Vec::new(),
-            ends_at_ms: None,
-            opened_ms: 0,
-            empty_since_ms: since_ms,
-            visited: true,
-            closing: false,
-            asleep: false,
-            mutation: None,
-            war: None,
-            catacomb: None,
-            expedition: None,
-        }
+    /// The facet entity of the test trial's door.
+    const DOOR: u64 = 0x0a81_3ad3_d0ab_769b;
+    /// The test instance of the door tests.
+    const DOOR_INSTANCE: Uuid = Uuid::from_u128(9);
+
+    /// An open world whose level has the test trial's door, with the player in it.
+    fn world_with_door() -> SimWorld {
+        let mut open = crate::world::tests::world_with_spawns(Vec::new());
+        open.content = std::sync::Arc::new(crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([trial()]),
+            entrances: HashMap::from([(
+                DOOR,
+                nw_content::dungeon_entrances::EntranceDoor {
+                    slice: "Dungeon/Entrance/DungeonEntrance_Trial".to_owned(),
+                    area_mode: Some(trial().id),
+                },
+            )]),
+            ..crate::player_content::PlayerContent::default()
+        });
+        crate::world::tests::join(&mut open, PLAYER, ENTRY_X);
+        open
     }
 
-    /// Undying (T405): an instance sleeps once a player came and it stayed empty its wait.
-    #[test]
-    fn an_empty_instance_sleeps_after_its_wait_and_never_before_a_visit() {
-        const AFTER_MS: u64 = 30_000;
-        let mut run = left_run(Some(10_000));
-        assert!(!sleeps(&run, 0, AFTER_MS, 39_999));
-        assert!(sleeps(&run, 0, AFTER_MS, 40_000));
-        // A player is back, or sleep is off.
-        assert!(!sleeps(&run, 1, AFTER_MS, 40_000));
-        assert!(!sleeps(&run, 0, 0, 40_000));
-        // No player came yet: the group is still on its way.
-        run.visited = false;
-        assert!(!sleeps(&run, 0, AFTER_MS, 100_000));
-    }
-
-    /// Undying (T405): a sleeping instance's tick runs nothing; a player's arrival (which
-    /// clears the empty time) wakes it.
-    #[test]
-    fn a_sleeping_instance_ticks_nothing_and_wakes_when_it_is_not_empty() {
-        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
-        settings.instance_role = true;
-        settings.instance_sleep_after_ms = 1_000;
-        let mut inside = SimWorld::new(
-            settings,
-            crate::login::WorldIds::random(0).expect("ids"),
-            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
-            crate::world::tests::slot("inst-1"),
-            crate::combat::tests::test_combat(),
-            content(),
-        );
-        const NOW: u64 = 100_000;
-        inside.instance_run = Some(left_run(Some(NOW)));
-        let awake = crate::world::tests::tick(&mut inside, NOW + 999);
-        assert!(!inside.instance_run.as_ref().expect("run").asleep);
-        assert!(awake.parts.gameplay > 0.0);
-        let asleep = crate::world::tests::tick(&mut inside, NOW + 1_000);
-        assert!(inside.instance_run.as_ref().expect("run").asleep);
-        assert_eq!(asleep.parts, super::super::TickParts::default());
-        if let Some(run) = inside.instance_run.as_mut() {
-            run.empty_since_ms = None;
-        }
-        let woken = crate::world::tests::tick(&mut inside, NOW + 2_000);
-        assert!(!inside.instance_run.as_ref().expect("run").asleep);
-        assert!(woken.parts.gameplay > 0.0);
-    }
-
-    /// The arena state the client of `PLAYER` has.
-    fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
+    /// The player presses `Enter` at the door (interaction 72).
+    fn press_enter(open: &mut SimWorld) {
         let entity = open.player_by_number(PLAYER).expect("player");
-        open.world
-            .get::<Player>(entity)
-            .expect("player")
-            .arena
-            .shown
-            .clone()
-            .expect("shown")
+        let request = InteractionRequest {
+            target: [0; nw_messages::RAW_ID_LEN],
+            target_entity: DOOR,
+            interaction: 1,
+            kind: kind::ENTER_DUNGEON,
+            gatherable: None,
+        };
+        assert!(open.instance_interaction(entity, PLAYER, request, b""));
     }
 
-    /// Queues `PLAYER` for the test trial and grants `instance`.
-    fn queue_trial(open: &mut SimWorld, opened: bool) -> u64 {
-        use crate::world::tests::{NOW, connection, join};
-        let header = SimWorld::arena_header(PLAYER);
-        let mode = trial();
-        open.content = content();
-        join(open, PLAYER, ENTRY_X);
-        crate::world::tests::tick(open, NOW);
-        let who = connection(PLAYER);
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: mode.crc,
-            },
-            NOW,
-        );
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
-        assert_eq!(open.take_instance_requests().len(), 1);
-        let activation_ns = unix_ns(open.server_ms);
+    /// The director grants the door's instance to the player.
+    fn grant(open: &mut SimWorld) {
         let entity = open.player_by_number(PLAYER).expect("player");
         let character = open.world.get::<Player>(entity).expect("player").character;
         open.instance_reply(
-            &who,
+            &crate::world::tests::connection(PLAYER),
             Ok(InstanceReply::Granted {
-                instance: Uuid::from_u128(7),
+                instance: DOOR_INSTANCE,
                 sim: crate::world::tests::slot("inst-1"),
                 phase: PHASE,
                 members: vec![character],
-                opened,
+                opened: true,
             }),
         );
-        activation_ns
     }
 
-    /// Retail order at the door (all 76 retail trial entries): the queued state carries a time
-    /// 60 s after the activation, then the 946; the state inside keeps that time. Live
-    /// 2026-12-18: the time was the activation itself, and no 946 came.
+    fn activated(messages: &[ServerMessage]) -> bool {
+        messages.contains(&ServerMessage::Arena(ArenaServerMsg::ActivateResult {
+            header: SimWorld::arena_header(PLAYER),
+            response: ActivateResponse::Success,
+        }))
+    }
+
+    /// Live 2026-12-08 (`QuestGawain`): the player was granted its trial but no 946 came (mobs
+    /// hit it in the seconds before the teleport), and every later press did nothing. A press
+    /// at the door of a held reservation answers the activation again, with no new request,
+    /// and the 946 that follows takes the player in.
+    #[test]
+    fn a_second_press_at_the_door_of_a_held_trial_answers_again_and_the_946_enters() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        grant(&mut open);
+        assert!(activated(&arena_messages(&mut open, NOW)));
+        // No 946: the client cancelled its teleport. The next press answers again.
+        press_enter(&mut open);
+        assert!(open.take_instance_requests().is_empty());
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
+        open.arena_call(
+            &who,
+            ArenaClientMsg::TeleportIntoDungeon { header },
+            NOW + 1,
+        );
+        crate::world::tests::tick(&mut open, NOW + 2);
+        let entered = crate::world::tests::tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+        assert_eq!(entered.handoffs.len(), 1);
+        let stay = entered.handoffs[0]
+            .offer
+            .progression
+            .arena
+            .stay
+            .clone()
+            .expect("stay");
+        assert_eq!(stay.instance, DOOR_INSTANCE);
+    }
+
+    /// Retail order at the door (all 76 retail trial entries): interaction 72, the 6776
+    /// `Success`, the queued state with state 3, the game mode and a time 60 s after the
+    /// activation, then the 946; the state inside keeps that time. Live 2026-12-18
+    /// (`QuestGawain`): the time was the activation itself, and no 946 came.
     #[test]
     fn the_queued_trial_time_ends_the_wait_for_the_946_a_minute_after_the_activation() {
-        use crate::world::tests::{NOW, connection, world_with_spawns};
-
-        let mut open = world_with_spawns(Vec::new());
-        let activation_ns = queue_trial(&mut open, true);
-        let header = SimWorld::arena_header(PLAYER);
-        let who = connection(PLAYER);
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        grant(&mut open);
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
         let deadline_ns = activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND;
-        crate::world::tests::tick(&mut open, NOW + 1);
         let queued = shown_arena(&mut open);
         assert_eq!(queued.queued, Some(true));
         assert_eq!(
@@ -3114,6 +2408,8 @@ pub(super) mod tests {
         );
         assert_eq!(queued.game_mode_index, Some(TRIAL_INDEX));
         assert_eq!(queued.single_player_time_ns, Some(deadline_ns));
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
         open.arena_call(
             &who,
             ArenaClientMsg::TeleportIntoDungeon { header },
@@ -3130,22 +2426,36 @@ pub(super) mod tests {
         assert_eq!(entered.handoffs.len(), 1);
     }
 
-    /// A player who logged out and back in at the door asks again for the trial it is already a
-    /// member of. The director gives back the open instance (`opened` false); the queued state
-    /// waits 60 s from this activation, and the 946 enters.
+    /// Live 2026-12-18 (`QuestGawain`): a player who logged out and back in at the door asks
+    /// again for the trial it is already a member of. The director gives back the open instance
+    /// (`opened` false); the queued state waits 60 s from this activation, and the 946 enters.
     #[test]
     fn after_a_relog_the_open_trial_queues_again_with_the_full_wait_and_the_946_enters() {
-        use crate::world::tests::{NOW, connection, world_with_spawns};
-
-        let mut open = world_with_spawns(Vec::new());
-        let activation_ns = queue_trial(&mut open, false);
-        crate::world::tests::tick(&mut open, NOW + 1);
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        crate::world::tests::tick(&mut open, NOW);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        let activation_ns = unix_ns(open.server_ms);
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let character = open.world.get::<Player>(entity).expect("player").character;
+        open.instance_reply(
+            &crate::world::tests::connection(PLAYER),
+            Ok(InstanceReply::Granted {
+                instance: DOOR_INSTANCE,
+                sim: crate::world::tests::slot("inst-1"),
+                phase: PHASE,
+                members: vec![character],
+                opened: false,
+            }),
+        );
+        assert!(activated(&arena_messages(&mut open, NOW + 1)));
         assert_eq!(
             shown_arena(&mut open).single_player_time_ns,
             Some(activation_ns + SOLO_TRIAL_ENTRY_WAIT_SECONDS * NS_PER_SECOND)
         );
         let header = SimWorld::arena_header(PLAYER);
-        let who = connection(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
         open.arena_call(
             &who,
             ArenaClientMsg::TeleportIntoDungeon { header },
@@ -3156,118 +2466,40 @@ pub(super) mod tests {
         assert_eq!(entered.handoffs.len(), 1);
     }
 
-    /// Discord report 1582794184916738188 item 1: an instance sim whose game mode has gates but
-    /// no level script starts the gates once, not again on every tick.
-    #[test]
-    fn a_game_mode_without_a_script_starts_its_gates_once() {
-        use crate::config::TICK_MS;
-        use crate::world::tests::NOW;
-
-        let mode = trial();
-        let mut gate_level = super::super::gates::tests::level();
-        gate_level.game_modes = vec![mode.id.clone()];
-        let content = std::sync::Arc::new(crate::player_content::PlayerContent {
-            instances: InstanceCatalog::build([trial()]),
-            dungeon_gates: nw_content::dungeon_gates::DungeonGates::new(
-                String::new(),
-                vec![gate_level],
-                std::collections::BTreeMap::new(),
-            ),
-            ..crate::player_content::PlayerContent::default()
-        });
-        let map = &mode.map;
-        let mut settings = crate::world::tests::settings(MANY_PLAYERS, MANY_PLAYERS as u32);
-        settings.instance_role = true;
-        settings.level =
-            LevelSpec::instance(&map.folder, &map.map_name, &map.coatlicue_path, map.frame);
-        let mut inside = SimWorld::new(
-            settings,
-            crate::login::WorldIds::random(0).expect("ids"),
-            std::sync::Arc::new(nw_sim_core::test_support::NoGround),
-            crate::world::tests::slot("inst-1"),
-            crate::combat::tests::test_combat(),
-            content,
-        );
-        assert_eq!(
-            inside.open_instance(Uuid::from_u128(7), &mode.id, PHASE, Vec::new(), None, NOW),
-            InstanceOpened::Opened
-        );
-        crate::world::tests::tick(&mut inside, NOW);
-        assert!(inside.dungeon_run.is_none(), "no script");
-        assert!(inside.dungeon_gates.is_some(), "the gates start");
-        inside.dungeon_gates = None;
-        crate::world::tests::tick(&mut inside, NOW + TICK_MS);
-        assert!(
-            inside.dungeon_gates.is_none(),
-            "the gates do not start again"
-        );
+    /// The arena state the client of `PLAYER` has.
+    fn shown_arena(open: &mut SimWorld) -> PlayerArenaState {
+        let entity = open.player_by_number(PLAYER).expect("player");
+        let player = open.world.get::<Player>(entity).expect("player");
+        player.arena.shown.clone().expect("a state went out")
     }
 
-    /// A director that answers slowly: the client gets its `Success` after
-    /// [`DIRECTOR_ANSWER_WAIT_MS`], with the queued trial state, its 946 waits, and the grant
-    /// takes the player in with no second `Success` and the same trial time.
+    /// A director that answers slowly (a cold instance sim): the client gets its `Success` after
+    /// [`DIRECTOR_ANSWER_WAIT_MS`], as retail's, with the queued state of the trial (state 3, its
+    /// time and game mode), its 946 waits, and the grant takes the player in with no second
+    /// `Success` and the same trial time. Live 2026-12-15 (`QuestGawain`): the early `Success`
+    /// came with no queued state, and the client sent no 946.
     #[test]
     fn a_slow_director_answer_activates_at_once_and_the_grant_takes_the_waiting_946_in() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        let header = SimWorld::arena_header(PLAYER);
-        let mode = trial();
-        let mut open = world_with_spawns(Vec::new());
-        open.content = content();
-        join(&mut open, PLAYER, ENTRY_X);
-        let who = connection(PLAYER);
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: mode.crc,
-            },
-            NOW,
-        );
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
         crate::world::tests::tick(&mut open, NOW);
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
+        press_enter(&mut open);
         assert_eq!(open.take_instance_requests().len(), 1);
         let early = NOW + DIRECTOR_ANSWER_WAIT_MS - 1;
-        assert!(
-            !arena_messages(&mut open, early).iter().any(|message| matches!(
-                message,
-                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
-                    response: ActivateResponse::Success,
-                    ..
-                })
-            )),
-            "the director still has the request"
-        );
+        assert!(!activated(&arena_messages(&mut open, early)));
         let answered = NOW + DIRECTOR_ANSWER_WAIT_MS;
-        assert!(
-            arena_messages(&mut open, answered).iter().any(|message| matches!(
-                message,
-                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
-                    response: ActivateResponse::Success,
-                    ..
-                })
-            ))
-        );
-        let entity = open.player_by_number(PLAYER).expect("player");
-        let queued = open
-            .world
-            .get::<Player>(entity)
-            .expect("player")
-            .arena
-            .shown
-            .clone()
-            .expect("a state went out");
+        assert!(activated(&arena_messages(&mut open, answered)));
+        let queued = shown_arena(&mut open);
         assert_eq!(queued.queued, Some(true));
         assert_eq!(
             queued.single_player_state,
             Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED)
         );
+        assert_eq!(queued.game_mode_index, Some(TRIAL_INDEX));
         let trial_time = queued.single_player_time_ns;
         assert!(trial_time.is_some(), "{queued:?}");
+        let header = SimWorld::arena_header(PLAYER);
+        let who = crate::world::tests::connection(PLAYER);
         open.arena_call(
             &who,
             ArenaClientMsg::TeleportIntoDungeon { header },
@@ -3275,28 +2507,13 @@ pub(super) mod tests {
         );
         let waiting = crate::world::tests::tick(&mut open, answered + PHASING_BEFORE_HANDOFF_MS);
         assert!(waiting.handoffs.is_empty(), "no instance yet");
-        let character = open.world.get::<Player>(entity).expect("player").character;
-        open.instance_reply(
-            &who,
-            Ok(InstanceReply::Granted {
-                instance: Uuid::from_u128(7),
-                sim: crate::world::tests::slot("inst-1"),
-                phase: PHASE,
-                members: vec![character],
-                opened: true,
-            }),
-        );
+        grant(&mut open);
         let granted = answered + PHASING_BEFORE_HANDOFF_MS + 1;
         assert!(
-            !arena_messages(&mut open, granted).iter().any(|message| matches!(
-                message,
-                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
-                    response: ActivateResponse::Success,
-                    ..
-                })
-            )),
+            !activated(&arena_messages(&mut open, granted)),
             "one Success only"
         );
+        let entity = open.player_by_number(PLAYER).expect("player");
         let reserved = open
             .world
             .get::<Player>(entity)
@@ -3305,7 +2522,7 @@ pub(super) mod tests {
             .reservation
             .clone();
         assert_eq!(
-            reserved.map(|reservation| ArenaPlayer::entry_deadline_ns(reservation.activated_ns)),
+            reserved.map(|reservation| entry_deadline_ns(reservation.activated_ns)),
             trial_time,
             "the grant keeps the trial time"
         );
@@ -3316,41 +2533,15 @@ pub(super) mod tests {
     /// A refusal after the early `Success` reaches the client, and the player stays.
     #[test]
     fn a_refusal_after_the_early_answer_reaches_the_client() {
-        use crate::world::tests::{NOW, connection, join, world_with_spawns};
-
-        let header = SimWorld::arena_header(PLAYER);
-        let mode = trial();
-        let mut open = world_with_spawns(Vec::new());
-        open.content = content();
-        join(&mut open, PLAYER, ENTRY_X);
-        let who = connection(PLAYER);
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteInteract {
-                header,
-                game_mode: mode.crc,
-            },
-            NOW,
-        );
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
         crate::world::tests::tick(&mut open, NOW);
-        open.arena_call(
-            &who,
-            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
-            NOW,
-        );
+        press_enter(&mut open);
         open.take_instance_requests();
         let answered = NOW + DIRECTOR_ANSWER_WAIT_MS;
-        assert!(
-            arena_messages(&mut open, answered).iter().any(|message| matches!(
-                message,
-                ServerMessage::Arena(ArenaServerMsg::ActivateResult {
-                    response: ActivateResponse::Success,
-                    ..
-                })
-            ))
-        );
+        assert!(activated(&arena_messages(&mut open, answered)));
         open.instance_reply(
-            &who,
+            &crate::world::tests::connection(PLAYER),
             Ok(InstanceReply::Refused {
                 reason: InstanceRefusal::NoInstanceSim,
             }),
@@ -3358,7 +2549,7 @@ pub(super) mod tests {
         assert!(
             arena_messages(&mut open, answered + 1).contains(&ServerMessage::Arena(
                 ArenaServerMsg::ActivateResult {
-                    header,
+                    header: SimWorld::arena_header(PLAYER),
                     response: ActivateResponse::EntranceBusy,
                 }
             ))
@@ -3367,9 +2558,145 @@ pub(super) mod tests {
         let player = open.world.get::<Player>(entity).expect("player");
         assert!(player.arena.waiting.is_none() && player.arena.reservation.is_none());
         assert_eq!(
-            player.arena.shown.as_ref().and_then(|shown| shown.queued),
+            shown_arena(&mut open).queued,
             Some(false),
             "the queue the early answer showed ends"
         );
+    }
+
+    /// A door of a trial group the operator closed answers `ScheduledNotAvailable` and asks the
+    /// director for nothing; the open door of the same world asks as before.
+    #[test]
+    fn a_closed_trial_group_answers_not_available_at_its_door() {
+        use crate::world::tests::NOW;
+        let mut closed = world_with_door();
+        closed.settings.closed_queues =
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::SoulTrials]);
+        press_enter(&mut closed);
+        assert!(closed.take_instance_requests().is_empty());
+        assert!(
+            arena_messages(&mut closed, NOW).contains(&ServerMessage::Arena(
+                ArenaServerMsg::ActivateResult {
+                    header: SimWorld::arena_header(PLAYER),
+                    response: ActivateResponse::ScheduledNotAvailable,
+                }
+            ))
+        );
+        let mut open = world_with_door();
+        open.settings.closed_queues =
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::RaidTrials]);
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+    }
+
+    /// The least group sizes of the game data: an expedition, a raid and a season trial.
+    const GROUP_MODES: [(&str, InstanceKind, u32); 3] = [
+        ("DungeonAmrine", InstanceKind::Expedition, 3),
+        ("RaidCutlassKeys00", InstanceKind::RaidTrial, 5),
+        ("TrialSeason01", InstanceKind::RaidTrial, 5),
+    ];
+
+    /// One player in no group stands at the door of `mode`, with `[solo_dungeons]` as
+    /// `solo_dungeons`.
+    fn alone_at_door(mode: &InstanceMode, solo_dungeons: bool) -> SimWorld {
+        let mut open = crate::world::tests::world_with_spawns(Vec::new());
+        let mut content = crate::player_content::PlayerContent {
+            instances: InstanceCatalog::build([mode.clone()]),
+            ..crate::player_content::PlayerContent::default()
+        };
+        content.gameplay.game_modes.easy_dungeon_testing = Some(solo_dungeons);
+        open.content = std::sync::Arc::new(content);
+        crate::world::tests::join(&mut open, PLAYER, ENTRY_X);
+        open.take_social_inputs();
+        open
+    }
+
+    /// The player opens the menu of `mode` and presses Enter: the request for the director and
+    /// whether the player got a raid of one.
+    fn ask_to_enter(open: &mut SimWorld, mode: &InstanceMode) -> (InstanceRequest, bool) {
+        let who = crate::world::tests::connection(PLAYER);
+        let header = SimWorld::arena_header(PLAYER);
+        for call in [
+            ArenaClientMsg::RequestRemoteInteract {
+                header,
+                game_mode: mode.crc,
+            },
+            ArenaClientMsg::RequestRemoteEnterDungeon { header, flag: 0 },
+        ] {
+            open.arena_call(&who, call, crate::world::tests::NOW);
+        }
+        let raid = open
+            .take_social_inputs()
+            .iter()
+            .any(|input| matches!(input, nw_bus::SocialInput::SoloRaid { .. }));
+        let mut requests = open.take_instance_requests();
+        assert_eq!(requests.len(), 1, "{}", mode.id);
+        (requests.remove(0).1, raid)
+    }
+
+    #[test]
+    fn without_the_solo_switch_the_retail_group_size_stays() {
+        for (id, kind, min_group) in GROUP_MODES {
+            let mode = InstanceMode {
+                min_group,
+                ..mode(id, "NW_Dungeon_Test", kind)
+            };
+            let mut open = alone_at_door(&mode, false);
+            let (request, raid) = ask_to_enter(&mut open, &mode);
+            assert_eq!(request.min_group, min_group, "{id}");
+            assert!(!raid, "{id}");
+            grant(&mut open);
+            assert_eq!(shown_arena(&mut open).single_player_state, None, "{id}");
+        }
+    }
+
+    #[test]
+    fn with_the_solo_switch_one_player_enters_an_expedition_a_raid_and_a_season_trial() {
+        use crate::world::tests::{NOW, connection, tick};
+        for (id, kind, min_group) in GROUP_MODES {
+            let mode = InstanceMode {
+                min_group,
+                ..mode(id, "NW_Dungeon_Test", kind)
+            };
+            let mut open = alone_at_door(&mode, true);
+            let (request, raid) = ask_to_enter(&mut open, &mode);
+            assert_eq!(request.min_group, NO_MIN_GROUP, "{id}");
+            assert_eq!(raid, kind == InstanceKind::RaidTrial, "{id}");
+            grant(&mut open);
+            assert_eq!(
+                shown_arena(&mut open).single_player_state,
+                Some(nw_messages::arena::SINGLE_PLAYER_ACTIVATED),
+                "{id}: the client waits for this state before its 946"
+            );
+            let header = SimWorld::arena_header(PLAYER);
+            open.arena_call(
+                &connection(PLAYER),
+                ArenaClientMsg::TeleportIntoDungeon { header },
+                NOW + 1,
+            );
+            tick(&mut open, NOW + 2);
+            let entered = tick(&mut open, NOW + 2 + PHASING_BEFORE_HANDOFF_MS);
+            assert_eq!(entered.handoffs.len(), 1, "{id}");
+            let stay = &entered.handoffs[0].offer.progression.arena.stay;
+            assert_eq!(stay.as_ref().map(|stay| stay.game_mode.as_str()), Some(id));
+        }
+    }
+
+    /// A reservation of an instance that ends before the player went in goes with it: the
+    /// next press at the door asks the director again.
+    #[test]
+    fn the_end_of_a_held_instance_frees_the_door_for_a_new_request() {
+        use crate::world::tests::NOW;
+        let mut open = world_with_door();
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        grant(&mut open);
+        arena_messages(&mut open, NOW);
+        open.entrance_news(nw_bus::EntranceRunNews::Ended {
+            instance: DOOR_INSTANCE,
+        });
+        press_enter(&mut open);
+        assert_eq!(open.take_instance_requests().len(), 1);
+        assert!(!activated(&arena_messages(&mut open, NOW + 1)));
     }
 }

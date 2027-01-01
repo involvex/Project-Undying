@@ -33,4 +33,6 @@ pub use bundle::{
 pub use zip_writer::{StoredEntry, write_stored_zip};
 
 /// The override pak the launcher writes next to the game's paks.
-pub const PATCH_PAK_NAME: &str = "undying-patch.pak";
+pub const PATCH_PAK_NAME: &str = "cursed-mists-patch.pak";
+/// Older override pak names still reverted and migrated.
+pub const LEGACY_PATCH_PAK_NAMES: [&str; 1] = ["undying-patch.pak"];

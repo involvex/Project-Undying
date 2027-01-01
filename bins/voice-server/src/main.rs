@@ -10,10 +10,7 @@ use clap::Parser;
 const DEFAULT_CONFIG: &str = "config/voice-server.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "voice-server",
-    about = "Voice service of the Blighted New World emulator."
-)]
+#[command(name = "voice-server", about = "Voice service of the Cursed Mists.")]
 struct Cli {
     /// Configuration file.
     #[arg(long, default_value = DEFAULT_CONFIG)]

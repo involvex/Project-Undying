@@ -292,7 +292,8 @@ mod tests {
     }
 
     /// True when `path` and `other` are the same file (one is a hard link to the other).
-    /// Hard links can only be detected on Unix, so the hard-link tests are gated to match.
+    /// Hard links can only be detected on Unix — there is no stable way to read an NTFS
+    /// file index — so this is Unix-only and the hard-link tests are gated to match.
     #[cfg(unix)]
     fn same_file(path: &Path, other: &Path) -> bool {
         let (left, right) = (

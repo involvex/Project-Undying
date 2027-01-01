@@ -5,16 +5,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use edge_http::{delete_account, link_discord, make_mirror_certificate, migrate, serve};
+use edge_http::{
+    delete_account, link_discord, make_contact_key, make_dev_certificate, make_mirror_certificate,
+    migrate, serve,
+};
 
 /// The committed example configuration.
 const DEFAULT_CONFIG: &str = "config/edge.toml";
 
 #[derive(Parser)]
-#[command(
-    name = "edge-http",
-    about = "Login server of the Blighted New World emulator."
-)]
+#[command(name = "edge-http", about = "Login server of the Cursed Mists.")]
 struct Cli {
     /// Configuration file. Secrets come from `NW_SECRET_*` environment variables.
     #[arg(long, default_value = DEFAULT_CONFIG)]
@@ -31,6 +31,12 @@ enum Command {
     Migrate,
     /// Makes the self-signed certificate of the `[aws_mirror]` hosts. Never replaces a file.
     AwsMirrorCertificate,
+    /// Makes the self-signed development certificate of `[tls]` (`login.<domain>` +
+    /// `game.<domain>`) for local testing. Never replaces a file.
+    MakeDevCertificate,
+    /// Makes this machine's contact key file (`[auth] contact_key_file`): random, mode 600. Never
+    /// replaces a file and never prints the key.
+    MakeContactKey,
     /// Points a Discord user at a password account, so Discord login opens its characters.
     LinkDiscord {
         /// Username of the password account.
@@ -57,6 +63,8 @@ fn main() -> ExitCode {
         Command::Serve => serve(&cli.config),
         Command::Migrate => migrate(&cli.config),
         Command::AwsMirrorCertificate => make_mirror_certificate(&cli.config),
+        Command::MakeDevCertificate => make_dev_certificate(&cli.config),
+        Command::MakeContactKey => make_contact_key(&cli.config),
         Command::LinkDiscord {
             username,
             discord_user_id,

@@ -23,12 +23,16 @@
 //!   of 6,270 open-world 405 with a known position, and are the list in 2,795 of them (a box of
 //!   448 m: 3,185); the own place alone was the list in 496. The exact rule is Unknown (the
 //!   lists also keep a place the player came from).
+//! - Of the 405 with a known position (2026-12-27, 9,189), a list held 3.0 places; a box of one
+//!   place's size holds 4.0. With the player 256 m from a neighbour place (on a line of half a
+//!   place, where the client asks) the list held that neighbour 16 % of the time.
 //! - The layer is `0` in the open world and a 16-digit hex id in an instance (a dungeon, a race,
 //!   a story instance): 507 ledgers sent `0`, and 113 switched between `0` and an id when the
 //!   player went into an instance and out.
 
 use data_encoding::BASE64URL_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
+use nw_bus::{LayerId, SocialPlayer};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -46,8 +50,6 @@ const ACTION_TRANSCRIPTION: &str = "trxn";
 const KIND_POSITIONAL: &str = "d";
 /// The kind letter of a group channel address.
 const KIND_GROUP: &str = "g";
-/// The layer of an open-world positional channel (every retail open-world name ends `_0`).
-const OPEN_WORLD_LAYER: &str = "0";
 /// Bytes of an instance's layer id: 8, which hex makes the retail 16 digits.
 const INSTANCE_LAYER_BYTES: usize = 8;
 /// Random bytes of a group channel id: 32, which base64url makes 43 characters.
@@ -62,6 +64,10 @@ const NEAR_PLACES: i64 = 1;
 /// The share of a place on each side of the player that the listed places cover: the box of one
 /// place's size centred on the player (module note).
 const LISTED_HALF_SHARE: f32 = 0.5;
+/// How far short of half a place the box ends, metres, so that a player on a line of half a place
+/// gets neither neighbour across that line. Inferred width: 8 m gives lists of 3.05 places on
+/// the retail positions, where retail's held 2.99.
+const HALF_LINE_GAP_M: f32 = 8.0;
 /// How far short of its far side the box ends, metres: it covers its near side, not its far one.
 const BOX_END_M: f32 = 0.001;
 
@@ -70,13 +76,14 @@ fn place_channel(east: i64, north: i64, layer: &str) -> String {
     format!("{east:0PLACE_DIGITS$}{north:0PLACE_DIGITS$}_{layer}")
 }
 
-/// The layer of the positional channels of a player on sim `sim`, `instanced` or not: `0` in
-/// the open world, else an id of the sim (an instance runs on a sim of its own), 16 hex digits.
-pub fn channel_layer(instanced: bool, sim: &str) -> String {
-    if !instanced {
-        return OPEN_WORLD_LAYER.to_owned();
+/// The layer name of the positional channels of `player`. In the open world its layer from 0:
+/// every retail open-world name ends `_0`. In an instance an id of the sim (an instance runs on
+/// a sim of its own), 16 hex digits.
+pub fn channel_layer(player: &SocialPlayer) -> String {
+    if !player.instanced {
+        return (player.layer.number() - LayerId::FIRST.number()).to_string();
     }
-    Sha256::digest(sim.as_bytes())
+    Sha256::digest(player.sim.as_str().as_bytes())
         .iter()
         .take(INSTANCE_LAYER_BYTES)
         .map(|byte| format!("{byte:02x}"))
@@ -146,10 +153,10 @@ impl VoiceService {
 
     /// The positional channels listed to a player at `position` (metres east, north) on layer
     /// `layer` (405): its own place first, then the other places that the box of one place's
-    /// size centred on it overlaps (module note).
+    /// size centred on it, less [`HALF_LINE_GAP_M`] on each side, overlaps (module note).
     pub fn positional_channels(&self, position: [f32; 2], layer: &str) -> Vec<String> {
         let own = self.place_of(position);
-        let half_m = self.cell_size_m * LISTED_HALF_SHARE;
+        let half_m = (self.cell_size_m * LISTED_HALF_SHARE - HALF_LINE_GAP_M).max(0.0);
         // The box covers [position - half, position + half): a box that ends on a line between
         // two places does not reach into the next one.
         let span = |axis: usize| {
@@ -319,6 +326,10 @@ pub fn new_group_channel() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::tests::player;
+
+    /// The layer name of the open world with one layer (every retail open-world name ends `_0`).
+    const OPEN_WORLD_LAYER: &str = "0";
 
     fn service() -> VoiceService {
         VoiceService {
@@ -371,6 +382,13 @@ mod tests {
         let mut sorted = listed.clone();
         sorted.sort();
         assert_eq!(sorted, ["017017_0", "017018_0", "018017_0", "018018_0"]);
+        // Retail `99f_msq_er_reunitefamily` at 879.954 s: the player at (6688.271, 4352.428),
+        // 0.4 m past a line of half a place, 405 `012008_0`, `013008_0`.
+        assert_eq!(
+            service.positional_channels([6_688.271, 4_352.428], OPEN_WORLD_LAYER),
+            ["013008_0", "012008_0"],
+            "no place across the line the player is on"
+        );
         // In the middle of a place on one axis: two places.
         let two = service.positional_channels([18.1 * 512.0, 17.5 * 512.0], OPEN_WORLD_LAYER);
         assert_eq!(two, ["018017_0", "017017_0"]);
@@ -384,13 +402,26 @@ mod tests {
     }
 
     #[test]
-    fn the_open_world_is_layer_0_and_an_instance_has_its_own() {
-        assert_eq!(channel_layer(false, "sim-1"), OPEN_WORLD_LAYER);
-        let dungeon = channel_layer(true, "instance-1");
+    fn a_layer_and_an_instance_have_their_own_channels() {
+        let on = |sim, instanced, layer: u16| {
+            channel_layer(&SocialPlayer {
+                instanced,
+                layer: LayerId::try_from(layer).expect("a layer"),
+                ..player(1, "Ann", sim)
+            })
+        };
+        assert_eq!(on("sim-1", false, 1), OPEN_WORLD_LAYER);
+        assert_eq!(
+            on("sim-2", false, 1),
+            OPEN_WORLD_LAYER,
+            "two sims of a layer"
+        );
+        assert_eq!(on("sim-1", false, 2), "1", "the next layer");
+        let dungeon = on("instance-1", true, 1);
         assert_eq!(dungeon.len(), 2 * INSTANCE_LAYER_BYTES);
         assert!(dungeon.chars().all(|digit| digit.is_ascii_hexdigit()));
-        assert_ne!(dungeon, channel_layer(true, "instance-2"));
-        assert_eq!(dungeon, channel_layer(true, "instance-1"));
+        assert_ne!(dungeon, on("instance-2", true, 1));
+        assert_eq!(dungeon, on("instance-1", true, 2), "players of two layers");
     }
 
     #[test]

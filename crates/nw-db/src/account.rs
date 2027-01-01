@@ -5,6 +5,7 @@
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::contact::Sealed;
 use crate::error::{DbError, is_unique_violation};
 use crate::{Account, DiscordProfile};
 
@@ -13,25 +14,81 @@ const DISCORD_LOGIN_PKEY: &str = "discord_login_pkey";
 /// One Discord login per account (`discord_login.account_id UNIQUE`).
 const DISCORD_LOGIN_ACCOUNT_KEY: &str = "discord_login_account_id_key";
 
-/// Columns of [`Account`], in this order, for `query_as`. An account is banned while its
-/// permanent ban is on or its temporary ban has not ended (global migration 0011).
-/// Undying: an active email ban (global migration 0013) bans the account too.
-pub(crate) const ACCOUNT_COLUMNS: &str = "account.account_id, account.display_name, \
-     CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
-     (account.banned OR COALESCE(account.banned_until > now(), false) \
-      OR EXISTS (SELECT 1 FROM value_ban WHERE value_ban.kind = 'email' \
-      AND value_ban.value_hash = account.email_hash AND value_ban.lifted_at IS NULL \
-      AND (value_ban.expires_at IS NULL OR value_ban.expires_at > now())))";
+/// The columns of [`Account`] but its Steam id, in this order, for `query_as`. An account is
+/// banned while its permanent ban is on or its temporary ban has not ended (global migration
+/// 0011).
+macro_rules! account_columns_but_steam_id {
+    () => {
+        "account.account_id, account.display_name, \
+         CAST(EXTRACT(EPOCH FROM account.created_at) AS BIGINT), \
+         (account.banned OR COALESCE(account.banned_until > now(), false))"
+    };
+}
 
-pub(crate) type AccountRow = (Uuid, String, i64, bool);
+/// Columns of [`Account`], in this order, for `query_as`.
+const ACCOUNT_COLUMNS: &str = concat!(account_columns_but_steam_id!(), ", account.steam_id");
+/// Columns of a new account: it has no Steam id yet, so its insert reads none and also runs on a
+/// schema before global migration 0016 (the contact migration tests make accounts on one).
+const NEW_ACCOUNT_COLUMNS: &str = account_columns_but_steam_id!();
 
-pub(crate) fn account_from_row((id, display_name, created_at_unix, banned): AccountRow) -> Account {
+type AccountRow = (Uuid, String, i64, bool, Option<i64>);
+type NewAccountRow = (Uuid, String, i64, bool);
+
+fn account_from_row((id, display_name, created_at_unix, banned, steam_id): AccountRow) -> Account {
     Account {
         id,
         display_name,
         created_at_unix,
         banned,
+        steam_id: steam_id.map(steam_id_of_column),
     }
+}
+
+/// A Steam id from its `BIGINT` column: the same 64 bits.
+fn steam_id_of_column(column: i64) -> u64 {
+    u64::from_ne_bytes(column.to_ne_bytes())
+}
+
+/// A Steam id as its `BIGINT` column: the same 64 bits.
+fn steam_id_column(steam_id: u64) -> i64 {
+    i64::from_ne_bytes(steam_id.to_ne_bytes())
+}
+
+/// What [`bind_steam_id`] did with a checked Steam id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteamIdBind {
+    /// The account had no Steam id; it now has this one.
+    First,
+    /// The account already has this Steam id.
+    Same,
+    /// The account has another Steam id, which stays (global migration 0016).
+    Refused,
+    /// No such account.
+    NoAccount,
+}
+
+/// Gives `account_id` the checked Steam id `steam_id` when it has none yet; the first id of an
+/// account stays.
+pub async fn bind_steam_id(
+    pool: &PgPool,
+    account_id: Uuid,
+    steam_id: u64,
+) -> Result<SteamIdBind, DbError> {
+    let before: Option<(Option<i64>,)> = sqlx::query_as(
+        "WITH before AS (SELECT steam_id FROM account WHERE account_id = $1 FOR UPDATE) \
+         UPDATE account SET steam_id = COALESCE(account.steam_id, $2) FROM before \
+         WHERE account.account_id = $1 RETURNING before.steam_id",
+    )
+    .bind(account_id)
+    .bind(steam_id_column(steam_id))
+    .fetch_optional(pool)
+    .await?;
+    Ok(match before {
+        None => SteamIdBind::NoAccount,
+        Some((None,)) => SteamIdBind::First,
+        Some((Some(kept),)) if steam_id_of_column(kept) == steam_id => SteamIdBind::Same,
+        Some(_) => SteamIdBind::Refused,
+    })
 }
 
 /// Creates an account with a password login. `username` must already be in lower case.
@@ -66,7 +123,7 @@ pub async fn password_login(
     pool: &PgPool,
     username: &str,
 ) -> Result<Option<(Account, String)>, DbError> {
-    let row: Option<(Uuid, String, i64, bool, String)> =
+    let row: Option<(Uuid, String, i64, bool, Option<i64>, String)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {ACCOUNT_COLUMNS}, password_login.password_hash FROM password_login \
              JOIN account ON account.account_id = password_login.account_id \
@@ -75,35 +132,41 @@ pub async fn password_login(
         .bind(username)
         .fetch_optional(pool)
         .await?;
-    Ok(
-        row.map(|(id, display_name, created_at_unix, banned, hash)| {
+    Ok(row.map(
+        |(id, display_name, created_at_unix, banned, steam_id, hash)| {
             (
-                account_from_row((id, display_name, created_at_unix, banned)),
+                account_from_row((id, display_name, created_at_unix, banned, steam_id)),
                 hash,
             )
-        }),
-    )
+        },
+    ))
 }
 
 /// Finds the account of a Discord user, or creates it with the display name of `profile`. Each
-/// login writes the Discord username, email and server role ids of `profile` again, so staff see
+/// login writes the Discord username, the sealed email (`email`, the sealed form of
+/// `profile.email`; the plain email is never stored) and the server role ids again, so staff see
 /// the newest ones and a Play is checked against the newest roles.
-pub async fn discord_account(pool: &PgPool, profile: &DiscordProfile) -> Result<Account, DbError> {
+pub async fn discord_account(
+    pool: &PgPool,
+    profile: &DiscordProfile,
+    email: Option<&Sealed>,
+) -> Result<Account, DbError> {
     if let Some(account) = account_by_discord(pool, &profile.user_id).await? {
-        update_discord_contact(pool, profile).await?;
+        update_discord_contact(pool, profile, email).await?;
         return Ok(account);
     }
     let mut transaction = pool.begin().await?;
     let account = insert_account(&mut transaction, &profile.display_name).await?;
     let inserted = sqlx::query(
         "INSERT INTO discord_login \
-         (discord_user_id, account_id, discord_username, email, email_verified, guild_role_ids, \
-         last_login_at) VALUES ($1, $2, $3, $4, $5, $6, now())",
+         (discord_user_id, account_id, discord_username, email_sealed, email_key, \
+         email_verified, guild_role_ids, last_login_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now())",
     )
     .bind(&profile.user_id)
     .bind(account.id)
     .bind(&profile.username)
-    .bind(&profile.email)
+    .bind(email.map(|sealed| &sealed.sealed))
+    .bind(email.map(|sealed| &sealed.key))
     .bind(profile.email_verified)
     .bind(&profile.guild_role_ids)
     .execute(&mut *transaction)
@@ -119,21 +182,27 @@ pub async fn discord_account(pool: &PgPool, profile: &DiscordProfile) -> Result<
             let account = account_by_discord(pool, &profile.user_id)
                 .await?
                 .ok_or(DbError::Database(Box::new(error)))?;
-            update_discord_contact(pool, profile).await?;
+            update_discord_contact(pool, profile, email).await?;
             Ok(account)
         }
         Err(error) => Err(error.into()),
     }
 }
 
-async fn update_discord_contact(pool: &PgPool, profile: &DiscordProfile) -> Result<(), DbError> {
+async fn update_discord_contact(
+    pool: &PgPool,
+    profile: &DiscordProfile,
+    email: Option<&Sealed>,
+) -> Result<(), DbError> {
     sqlx::query(
-        "UPDATE discord_login SET discord_username = $2, email = $3, email_verified = $4, \
-         guild_role_ids = $5, last_login_at = now() WHERE discord_user_id = $1",
+        "UPDATE discord_login SET discord_username = $2, email_sealed = $3, email_key = $4, \
+         email_verified = $5, guild_role_ids = $6, last_login_at = now() \
+         WHERE discord_user_id = $1",
     )
     .bind(&profile.user_id)
     .bind(&profile.username)
-    .bind(&profile.email)
+    .bind(email.map(|sealed| &sealed.sealed))
+    .bind(email.map(|sealed| &sealed.key))
     .bind(profile.email_verified)
     .bind(&profile.guild_role_ids)
     .execute(pool)
@@ -143,8 +212,8 @@ async fn update_discord_contact(pool: &PgPool, profile: &DiscordProfile) -> Resu
 
 /// Points the Discord user `discord_user_id` at `account_id`, so its next Discord login opens
 /// that account and its characters. A Discord login of another account moves over; the caller
-/// checks first that the other account has nothing to lose. The Discord username and email are
-/// written at the next login.
+/// checks first that the other account has nothing to lose. The Discord username and sealed
+/// email are written at the next login.
 pub async fn link_discord_login(
     pool: &PgPool,
     discord_user_id: &str,
@@ -250,19 +319,26 @@ pub async fn account_by_discord(
     Ok(row.map(account_from_row))
 }
 
-pub(crate) async fn insert_account(
+async fn insert_account(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     display_name: &str,
 ) -> Result<Account, DbError> {
-    let row: AccountRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "INSERT INTO account (account_id, display_name) VALUES ($1, $2) \
-         RETURNING {ACCOUNT_COLUMNS}"
+    let (id, display_name, created_at_unix, banned): NewAccountRow =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO account (account_id, display_name) VALUES ($1, $2) \
+             RETURNING {NEW_ACCOUNT_COLUMNS}"
+        )))
+        .bind(Uuid::new_v4())
+        .bind(display_name)
+        .fetch_one(&mut **transaction)
+        .await?;
+    Ok(account_from_row((
+        id,
+        display_name,
+        created_at_unix,
+        banned,
+        None,
     )))
-    .bind(Uuid::new_v4())
-    .bind(display_name)
-    .fetch_one(&mut **transaction)
-    .await?;
-    Ok(account_from_row(row))
 }
 
 #[cfg(all(test, feature = "infra"))]
@@ -277,8 +353,58 @@ mod tests {
     const DISCORD_NAME: &str = "Nelly";
     const DISCORD_USERNAME: &str = "nelly";
     const DISCORD_EMAIL: &str = "nelly@example.org";
+    /// Made-up sealed bytes and look-up key of [`DISCORD_EMAIL`].
+    const SEALED_EMAIL: &[u8] = b"sealed email";
+    const EMAIL_KEY: &[u8] = b"email key";
     /// A Discord role id of the user in the login server (a made-up snowflake).
     const DISCORD_ROLE: &str = "1000000000000000001";
+
+    /// A made-up Steam id with the top bit set (universe 128, which no real account has), so the
+    /// `BIGINT` column holds a negative number.
+    const HIGH_STEAM_ID: u64 = 0x8010_0001_0000_0001;
+    /// Another made-up Steam id.
+    const OTHER_STEAM_ID: u64 = 0x0010_0001_0000_0002;
+
+    #[tokio::test]
+    async fn an_account_keeps_its_first_steam_id() {
+        let (binds, kept) = with_test_schema(async |pool| {
+            GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
+            let account = create_password_account(pool, USERNAME, HASH)
+                .await
+                .expect("create");
+            assert_eq!(account.steam_id, None);
+            let mut binds = Vec::new();
+            for steam_id in [HIGH_STEAM_ID, HIGH_STEAM_ID, OTHER_STEAM_ID] {
+                binds.push(
+                    bind_steam_id(pool, account.id, steam_id)
+                        .await
+                        .expect("bind"),
+                );
+            }
+            binds.push(
+                bind_steam_id(pool, Uuid::new_v4(), OTHER_STEAM_ID)
+                    .await
+                    .expect("bind"),
+            );
+            let kept = account_by_id(pool, account.id)
+                .await
+                .expect("read")
+                .expect("account")
+                .steam_id;
+            (binds, kept)
+        })
+        .await;
+        assert_eq!(
+            binds,
+            [
+                SteamIdBind::First,
+                SteamIdBind::Same,
+                SteamIdBind::Refused,
+                SteamIdBind::NoAccount
+            ]
+        );
+        assert_eq!(kept, Some(HIGH_STEAM_ID), "all 64 bits, the first id");
+    }
 
     #[tokio::test]
     async fn password_accounts_are_unique_and_found_by_username() {
@@ -316,7 +442,9 @@ mod tests {
             let password = create_password_account(pool, USERNAME, HASH)
                 .await
                 .expect("password");
-            let discord = discord_account(pool, &profile).await.expect("discord");
+            let discord = discord_account(pool, &profile, None)
+                .await
+                .expect("discord");
             let found = async |name: &str| {
                 account_by_login_name(pool, name)
                     .await
@@ -356,14 +484,22 @@ mod tests {
             guild_role_ids: vec![DISCORD_ROLE.to_owned()],
             ..first_login.clone()
         };
+        let sealed_email = Sealed {
+            sealed: SEALED_EMAIL.to_vec(),
+            key: EMAIL_KEY.to_vec(),
+        };
         let (first, second, contact, rank, login) = with_test_schema(async |pool| {
             GLOBAL_MIGRATOR.run(pool).await.expect("migrate");
-            let first = discord_account(pool, &first_login).await.expect("first");
-            let second = discord_account(pool, &second_login).await.expect("second");
+            let first = discord_account(pool, &first_login, None)
+                .await
+                .expect("first");
+            let second = discord_account(pool, &second_login, Some(&sealed_email))
+                .await
+                .expect("second");
             let rank = crate::admin_rank(pool, first.id).await.expect("rank");
             let login = discord_login(pool, first.id).await.expect("login");
-            let contact: (String, Option<String>, bool, bool) = sqlx::query_as(
-                "SELECT discord_username, email, email_verified, last_login_at IS NOT NULL \
+            let contact: (String, Option<Vec<u8>>, bool, bool) = sqlx::query_as(
+                "SELECT discord_username, email_sealed, email_verified, last_login_at IS NOT NULL \
                  FROM discord_login WHERE discord_user_id = $1",
             )
             .bind(DISCORD_ID)
@@ -388,7 +524,7 @@ mod tests {
             contact,
             (
                 "nelly_new".to_owned(),
-                Some(DISCORD_EMAIL.to_owned()),
+                Some(sealed_email.sealed.clone()),
                 true,
                 true
             )
@@ -410,12 +546,14 @@ mod tests {
             let local = create_password_account(pool, USERNAME, HASH)
                 .await
                 .expect("create");
-            let first_discord = discord_account(pool, &profile).await.expect("new account");
+            let first_discord = discord_account(pool, &profile, None)
+                .await
+                .expect("new account");
             link_discord_login(pool, DISCORD_ID, local.id)
                 .await
                 .expect("link");
             let linked = account_by_discord(pool, DISCORD_ID).await.expect("linked");
-            let login = discord_account(pool, &profile).await.expect("login");
+            let login = discord_account(pool, &profile, None).await.expect("login");
             let other_user = link_discord_login(pool, "175928847299117063", local.id).await;
             (local, first_discord, linked, login, other_user)
         })

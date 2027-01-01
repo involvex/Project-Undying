@@ -10,11 +10,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use nw_formats::mannequin::{TAG_STATE_LEN, TagBits, TagDefinition};
+use nw_formats::mannequin::{ReactionRow, TAG_STATE_LEN, TagBits, TagDefinition};
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{CREATURE_ANIMATIONS, ContentLayout, write_atomic};
+use crate::creature_poses::{CreaturePose, CreaturePosesError, PoseTable};
+use crate::layout::{CREATURE_ANIMATIONS, CREATURE_POSES, ContentLayout, write_atomic};
 use crate::mob_prefabs::ASSET_ID_LEN;
 
 /// Millimetres per metre.
@@ -32,15 +34,18 @@ pub enum CreatureAnimationsError {
         source: std::io::Error,
     },
     /// The file is not the table's JSON.
-    #[error("creature animation table: {0}")]
+    #[error("creature animation table: {0} (make it again: content-tool creature-animations)")]
     Json(#[from] serde_json::Error),
     /// An asset is not 16 bytes of hex.
     #[error("creature animation table: bad asset hex {0}")]
     Asset(String),
+    /// The pose table of its hit volumes does not load.
+    #[error(transparent)]
+    Poses(#[from] CreaturePosesError),
 }
 
 /// One tag's bits: byte, shift, value.
-type TagRow = [u8; 3];
+pub type TagRow = [u8; 3];
 
 /// The pace of one reaction fragment option that has a `HitStun` procedural clip
 /// ([`CreatureRow::reaction_paces`]).
@@ -52,8 +57,206 @@ pub struct ReactionPace {
     pub hit_stun_us: u32,
 }
 
-/// One row of the file.
+/// The power levels a creature's reaction fragments are kept for: 0 to 5
+/// ([`CreatureReactions::fragments`]); a harder hit plays the last.
+pub const REACTION_POWER_LEVELS: u32 = 6;
+
+/// Which hits start a creature's full-body reaction: the test of its `Reaction` action (Observed:
+/// the 92 creature lists of build 25810808 test in one of these four ways).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReactionGate {
+    /// The attack's kind, its power level and the creature's `CreatureType` (the boar's list).
+    #[default]
+    CreatureType,
+    /// Any hit of power level 1 or more (the corvid's).
+    PowerLevel,
+    /// Any hit (the prey critter's).
+    Always,
+    /// No hit (most bosses).
+    Never,
+}
+
+/// The full-body reactions of a creature: its `Reaction` action and the reaction table it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatureReactions {
+    /// Which hits start one.
+    pub gate: ReactionGate,
+    /// How long after a reaction ends the count of its chain falls to 0, ms
+    /// (`ReactionTrackingComponent`: `m_exitReactionDelaySeconds` of the creature's slice).
+    pub chain_ms: u32,
+    /// The front fragment of each power level, 0 first; `None` for a level without one.
+    pub fragments: Vec<Option<String>>,
+    /// The same for a blocked hit.
+    pub blocked_fragments: Vec<Option<String>>,
+    /// The share of a hit's push the body takes, thousandths, for each power level, 0 first
+    /// (`ReactionMotion`: `Scale` times `PushBackScale` of the case that holds; the heavy
+    /// corruption list gives 0 from level 4).
+    pub push_permille: Vec<u32>,
+    /// The same while it holds the grit effect of a promoted elite (the `PromotedElite` case:
+    /// 0.15 in most lists).
+    pub elite_push_permille: Vec<u32>,
+}
+
+impl CreatureReactions {
+    /// The front fragment of `power_level` for a hit that was `blocked` or not.
+    pub fn fragment(&self, power_level: usize, blocked: bool) -> Option<&str> {
+        let fragments = if blocked {
+            &self.blocked_fragments
+        } else {
+            &self.fragments
+        };
+        fragments.get(power_level)?.as_deref()
+    }
+}
+
+/// One repulsor of a creature ([`CreatureRow::repulsors`]): a ball in its root space that pushes
+/// a player off, mm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repulsor {
+    /// Its middle: right, forward, up.
+    pub middle_mm: [i32; 3],
+    /// Its radius.
+    pub radius_mm: u32,
+}
+
+impl Repulsor {
+    /// Its middle (right, forward, up), m, at model scale `scale`.
+    pub fn middle_m(&self, scale: f32) -> [f32; 3] {
+        // A point a few metres from the root in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        self.middle_mm.map(|mm| mm as f32 / MM_PER_M * scale)
+    }
+
+    /// Its radius, m, at model scale `scale`.
+    pub fn radius_m(&self, scale: f32) -> f32 {
+        // A radius of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        let radius_mm = self.radius_mm as f32;
+        radius_mm / MM_PER_M * scale
+    }
+}
+
+/// A body that a clip puts in the place of a creature's own ([`CreatureRow::named_bodies`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedBody {
+    /// `m_configId`, the clip names it (`ConfigId`)
+    pub name: String,
+    /// as [`CreatureRow::collider_radius_mm`]
+    pub radius_mm: u32,
+    /// as [`CreatureRow::collider_offset_mm`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_mm: Option<[i32; 2]>,
+    /// as [`CreatureRow::collider_line_mm`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_mm: Option<[i32; 2]>,
+    /// its lowest and its highest point above the creature's place, mm. the pounce body of an
+    /// echidna starts 3 m up
+    pub heights_mm: [i32; 2],
+}
+
+impl NamedBody {
+    /// The radius of its capsule, m.
+    pub fn radius_m(&self) -> f32 {
+        radius_m(self.radius_mm)
+    }
+
+    /// Its capsule's middle from the creature's place, m (right, forward).
+    pub fn offset_m(&self) -> [f32; 2] {
+        ground_m(self.offset_mm)
+    }
+
+    /// Half its capsule's middle line on the ground plane, m (right, forward).
+    pub fn half_line_m(&self) -> [f32; 2] {
+        ground_m(self.line_mm)
+    }
+
+    /// Its lowest and its highest point above the creature's place, m.
+    pub fn heights_m(&self) -> [f32; 2] {
+        metres(self.heights_mm)
+    }
+}
+
+/// The radius of a body, m.
+fn radius_m(mm: u32) -> f32 {
+    // A radius of a few metres in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    let mm = mm as f32;
+    mm / MM_PER_M
+}
+
+/// A way of a body on the ground plane, m; zero for none.
+fn ground_m(mm: Option<[i32; 2]>) -> [f32; 2] {
+    metres(mm.unwrap_or_default())
+}
+
+fn metres(mm: [i32; 2]) -> [f32; 2] {
+    // A way of a few metres in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    mm.map(|mm| mm as f32 / MM_PER_M)
+}
+
+/// What a hit volume is around its core segment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeForm {
+    /// Its radius all round: a capsule, a sphere when its ends are one point.
+    #[default]
+    Round,
+    /// Its radius across the segment, flat at both ends.
+    Cylinder,
+    /// A box with its middle at the segment, which is one point.
+    Box {
+        /// The three edges from its middle to its faces, in the root space, mm.
+        half_axes_mm: [[i32; 3]; 3],
+    },
+}
+
+/// One hit volume of a creature ([`CreatureRow::hit_volumes`]), in the creature's root space,
+/// x right, y forward, z up, mm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HitVolume {
+    /// Its name (`m_volumeName`): a hit on it names the lowercase CRC-32 of the name.
+    pub name: String,
+    /// One end of its core segment.
+    pub from_mm: [i32; 3],
+    /// The other end.
+    pub to_mm: [i32; 3],
+    /// Its radius; 0 for a box.
+    pub radius_mm: u32,
+    /// Its form. A table without it has lost parts, so it does not load.
+    pub form: VolumeForm,
+    /// A hit on it is a head shot (`m_isHeadshot`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub headshot: bool,
+    /// A hit on it is a leg shot (`m_isLegshot`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legshot: bool,
+}
+
+impl HitVolume {
+    /// The ends of its core segment, m, at model scale `scale`.
+    pub fn segment_m(&self, scale: f32) -> [[f32; 3]; 2] {
+        [self.from_mm, self.to_mm].map(|end| point_m(end, scale))
+    }
+
+    /// Its radius, m, at model scale `scale`.
+    pub fn radius_m(&self, scale: f32) -> f32 {
+        // A radius of a few metres in millimetres is exact in an f32.
+        #[allow(clippy::cast_precision_loss)]
+        let metres = self.radius_mm as f32 / MM_PER_M;
+        metres * scale
+    }
+}
+
+/// `mm` in metres at model scale `scale`.
+pub fn point_m(mm: [i32; 3], scale: f32) -> [f32; 3] {
+    // A point a few metres from the root in millimetres is exact in an f32.
+    #[allow(clippy::cast_precision_loss)]
+    mm.map(|mm| mm as f32 / MM_PER_M * scale)
+}
+
+/// One row of the file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatureRow {
     /// The creature slice asset GUID, hex.
     pub asset: String,
@@ -80,17 +283,56 @@ pub struct CreatureRow {
     /// fragment without such an option is left out; a table from before this field has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
-    /// The radius of its body's capsule, mm: the query shape of its slice's component whose
-    /// filter is an `AICharacterCollider` one (a filter that blocks the player's,
-    /// `default.collisionfilters`); `None` when its slice has none, or the table is older.
+    /// Its full-body reactions; `None` without a `Reaction` action, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<CreatureReactions>,
+    /// The rows of the reaction table that its death action names, in file order: the clip it
+    /// falls in, by the side and the power of the killing hit. Empty for a death with one clip,
+    /// or in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub falls: Vec<ReactionRow>,
+    /// When its grit is on in each option of each fragment (the options of
+    /// [`Self::fragment_ticks`]): from and until, ms after the option starts (its `ActivateGrit`
+    /// clip; Observed: 49 of 1,758 retail hits in such a clip started a reaction). A fragment
+    /// without such a clip is left out, and so is each of a creature whose grit is its stamina.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
+    /// the collision filter of its body does not block a player's (`default.collisionfilters`): a
+    /// player walks through it, as through a tornado. `false` in an older table
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passes_players: bool,
+    /// The radius of its body's capsule, mm: the query shape of its slice's component with a list
+    /// of configs (`m_characterColliderConfigs`); `None` when its slice has none, or the table is
+    /// older.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_radius_mm: Option<u32>,
-    /// Its corpse can be skinned: it stays until it is skinned (at most
-    /// [`crate::corpse_times::UNSKINNED_CORPSE_MS`]), then
-    /// [`crate::corpse_times::SKINNED_CORPSE_MS`]; else it goes after its corpse time
-    /// ([`crate::corpse_times::corpse_ms`]). `false` in a table from before this field.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub skinnable: bool,
+    /// The ground-plane offset of that capsule from the creature's place, mm (right, forward):
+    /// the component's own `m_shapeOffset`; `None` without one, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_offset_mm: Option<[i32; 2]>,
+    /// Half the middle line of that capsule on the ground plane, mm (right, forward): its
+    /// `m_height` along its `m_axis`; `None` for an upright capsule, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_line_mm: Option<[i32; 2]>,
+    /// The lowest and the highest point of that capsule above the creature's place, mm; `None` for a
+    /// body with no `m_height`, or in an older table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_heights_mm: Option<[i32; 2]>,
+    /// The bodies that its `ChangeCharacterCollider` clips put in the place of that capsule
+    /// (`m_characterColliderConfigs`): a bear on two legs, a staggered mammoth. Empty in an older
+    /// table, which has the first of them as the capsule itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_bodies: Vec<NamedBody>,
+    /// The balls of its body that push a player off (`m_repulsors` of its slice's
+    /// `CharacterComponent`), at its root. One on a bone is left out: where the bone is in each
+    /// pose is not in the table. Empty in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repulsors: Vec<Repulsor>,
+    /// Its hit volumes: the `HitVolume` components of its slice, each on its bone of the
+    /// creature's skeleton in the bind pose (**Inferred**: retail places them on the animated
+    /// bones; the bind pose is the pose the build reads). Empty in an older table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hit_volumes: Vec<HitVolume>,
     /// The gatherable its skinnable corpse is (`m_gatherableEntryId` of its slice's gatherable
     /// controller: `PigDomestic` for `slices/characters/pig_domestic.dynamicslice`; retail
     /// `1127_0102_makinbacon` skinned `PigDomestic` from four `Pig_Domestic_49` corpses).
@@ -109,21 +351,11 @@ pub struct CreatureRow {
     /// his own `npc_damned_anims.adb` holds none). `None` without one, or in an older table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon_animation_database: Option<String>,
-    /// Undying (mob behaviour 3): the rows of its `Reaction` action's reaction table that hold
-    /// for an unblocked hit from the front on it with its default tags, in table order: the
-    /// hit's power level (`None`: `*`, every level) and the fragment
-    /// ([`CreatureAnimation::reaction_to`]). Empty without a table, or in an older table.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reactions: Vec<(Option<u32>, String)>,
-    /// Undying (mob behaviour 4): the same rows for a hit its block took (the table's `blocked`
-    /// rows first); empty where they are [`Self::reactions`], or in an older table.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blocked_reactions: Vec<(Option<u32>, String)>,
 }
 
 /// The value of the option of `options` that an entry of last byte `tail` plays: option `tail`
 /// modulo the option count ([`CreatureAnimation::fragment_ticks`]).
-fn option_of<T: Copy>(options: &[Option<T>], tail: u8) -> Option<T> {
+pub fn option_of<T: Copy>(options: &[Option<T>], tail: u8) -> Option<T> {
     let option = usize::from(tail).checked_rem(options.len())?;
     options.get(option).copied().flatten()
 }
@@ -140,18 +372,19 @@ pub struct CreatureAnimation {
     default_tags: Vec<String>,
     fragment_ticks: BTreeMap<String, Vec<Option<u32>>>,
     reaction_paces: BTreeMap<String, Vec<Option<ReactionPace>>>,
+    reactions: Option<CreatureReactions>,
+    falls: Vec<ReactionRow>,
+    grit_windows: BTreeMap<String, Vec<Option<[u32; 2]>>>,
+    passes_players: bool,
     collider_radius_mm: Option<u32>,
-    skinnable: bool,
+    collider_offset_mm: Option<[i32; 2]>,
+    collider_line_mm: Option<[i32; 2]>,
+    collider_heights_mm: Option<[i32; 2]>,
+    named_bodies: Vec<NamedBody>,
+    repulsors: Vec<Repulsor>,
+    hit_volumes: Vec<HitVolume>,
+    pose: Option<Arc<CreaturePose>>,
     skin_gatherable: Option<String>,
-    reactions: Vec<(Option<u32>, String)>,
-    blocked_reactions: Vec<(Option<u32>, String)>,
-}
-
-/// The fragment of the first row of `rows` of power level `power_level` or of every level.
-fn row_of(rows: &[(Option<u32>, String)], power_level: u32) -> Option<&str> {
-    rows.iter()
-        .find(|(level, _)| level.is_none_or(|level| level == power_level))
-        .map(|(_, fragment)| fragment.as_str())
 }
 
 /// The 1-based number of `name` in `names`.
@@ -161,37 +394,59 @@ fn number_of(names: &[String], name: &str) -> Option<u16> {
 }
 
 impl CreatureAnimation {
-    /// Its corpse can be skinned ([`CreatureRow::skinnable`]).
-    pub const fn skinnable(&self) -> bool {
-        self.skinnable
-    }
-
     /// The gatherable its skinnable corpse is ([`CreatureRow::skin_gatherable`]).
     pub fn skin_gatherable(&self) -> Option<&str> {
         self.skin_gatherable.as_deref()
     }
 
-    /// Undying (mob behaviour 3): the reaction fragment its table plays for a hit of power level
-    /// `power_level`: the first row of that level or of every level ([`CreatureRow::reactions`]);
-    /// `None` without one.
-    pub fn reaction_to(&self, power_level: u32) -> Option<&str> {
-        row_of(&self.reactions, power_level)
-    }
-
-    /// Undying (mob behaviour 4): [`Self::reaction_to`] for a hit its block took
-    /// ([`CreatureRow::blocked_reactions`]).
-    pub fn blocked_reaction_to(&self, power_level: u32) -> Option<&str> {
-        if self.blocked_reactions.is_empty() {
-            return self.reaction_to(power_level);
-        }
-        row_of(&self.blocked_reactions, power_level)
+    /// whether a player walks through its body ([`CreatureRow::passes_players`])
+    pub fn passes_players(&self) -> bool {
+        self.passes_players
     }
 
     /// The radius of its body's capsule, m ([`CreatureRow::collider_radius_mm`]).
     pub fn collider_radius_m(&self) -> Option<f32> {
-        // A radius of a few metres in millimetres is exact in an f32.
-        #[allow(clippy::cast_precision_loss)]
-        self.collider_radius_mm.map(|mm| mm as f32 / MM_PER_M)
+        self.collider_radius_mm.map(radius_m)
+    }
+
+    /// The ground-plane offset of that capsule from its place, m (right, forward;
+    /// [`CreatureRow::collider_offset_mm`]): zero without one.
+    pub fn collider_offset_m(&self) -> [f32; 2] {
+        ground_m(self.collider_offset_mm)
+    }
+
+    /// Half the ground-plane middle line of that capsule, m (right, forward;
+    /// [`CreatureRow::collider_line_mm`]): zero for an upright one.
+    pub fn collider_half_line_m(&self) -> [f32; 2] {
+        ground_m(self.collider_line_mm)
+    }
+
+    /// The lowest and the highest point of that capsule above the creature's place, m
+    /// ([`CreatureRow::collider_heights_mm`]).
+    pub fn collider_heights_m(&self) -> Option<[f32; 2]> {
+        self.collider_heights_mm.map(metres)
+    }
+
+    /// The bodies that its clips put in the place of that capsule
+    /// ([`CreatureRow::named_bodies`]).
+    pub fn named_bodies(&self) -> &[NamedBody] {
+        &self.named_bodies
+    }
+
+    /// The balls that push a player off it ([`CreatureRow::repulsors`]).
+    pub fn repulsors(&self) -> &[Repulsor] {
+        &self.repulsors
+    }
+
+    /// Its hit volumes ([`CreatureRow::hit_volumes`]).
+    pub fn hit_volumes(&self) -> &[HitVolume] {
+        &self.hit_volumes
+    }
+
+    /// Where its hit volumes go in its clips ([`crate::creature_poses`]); `None` for a creature
+    /// without hit volumes or one whose table was not read from a file.
+    pub fn pose(&self) -> Option<&Arc<CreaturePose>> {
+        self.pose.as_ref()
     }
 
     /// The number of fragment `name` (its index + 1 in the controller definitions).
@@ -230,6 +485,35 @@ impl CreatureAnimation {
         option_of(self.reaction_paces.get(name)?, tail)
     }
 
+    /// Its full-body reactions ([`CreatureRow::reactions`]).
+    pub const fn reactions(&self) -> Option<&CreatureReactions> {
+        self.reactions.as_ref()
+    }
+
+    /// The rows of the reaction table of its death ([`CreatureRow::falls`]).
+    pub fn falls(&self) -> &[ReactionRow] {
+        &self.falls
+    }
+
+    /// The length of each option of fragment `name` ([`CreatureRow::fragment_ticks`]).
+    pub fn option_ticks(&self, name: &str) -> &[Option<u32>] {
+        self.fragment_ticks
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// Its tag definition.
+    pub const fn tags(&self) -> &TagDefinition {
+        &self.tags
+    }
+
+    /// When its grit is on in fragment `name` ([`CreatureRow::grit_windows`], from and until, ms)
+    /// in the option that an entry of last byte `tail` plays.
+    pub fn grit_window(&self, name: &str, tail: u8) -> Option<[u32; 2]> {
+        option_of(self.grit_windows.get(name)?, tail)
+    }
+
     /// Whether the creature has tag `name`.
     pub fn has_tag(&self, name: &str) -> bool {
         self.tags.has(name)
@@ -263,12 +547,52 @@ impl CreatureAnimations {
     ///
     /// # Errors
     ///
-    /// Returns [`CreatureAnimationsError`] when the file is missing or bad.
+    /// Returns [`CreatureAnimationsError`] when the file or the pose table of its hit volumes
+    /// is missing or bad.
     pub fn load(layout: &ContentLayout) -> Result<Self, CreatureAnimationsError> {
         let path = layout.file(CREATURE_ANIMATIONS);
         let text = std::fs::read_to_string(&path)
             .map_err(|source| CreatureAnimationsError::Io { path, source })?;
-        Self::parse(&text)
+        let mut table = Self::parse(&text)?;
+        if table
+            .by_asset
+            .values()
+            .any(|creature| !creature.hit_volumes.is_empty())
+        {
+            table.pose(PoseTable::load(&layout.file(CREATURE_POSES))?)?;
+        }
+        Ok(table)
+    }
+
+    /// Gives each creature its poses of `poses`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CreaturePosesError::Format`] when `poses` is of another run of the tool: it
+    /// lacks a creature with hit volumes or has another count of them.
+    fn pose(&mut self, poses: PoseTable) -> Result<(), CreaturePosesError> {
+        let volumes_of: HashMap<String, usize> = poses
+            .index
+            .creatures
+            .iter()
+            .map(|creature| (creature.asset.clone(), creature.joints.len()))
+            .collect();
+        for (asset, pose) in CreaturePose::of_table(poses) {
+            let creature = hex::decode(&asset)
+                .ok()
+                .and_then(|bytes| <[u8; ASSET_ID_LEN]>::try_from(bytes).ok())
+                .and_then(|asset| self.by_asset.get_mut(&asset));
+            if let Some(creature) = creature
+                && volumes_of.get(&asset) == Some(&creature.hit_volumes.len())
+            {
+                creature.pose = Some(Arc::new(pose));
+            }
+        }
+        let all_posed = self
+            .by_asset
+            .values()
+            .all(|creature| creature.hit_volumes.is_empty() || creature.pose.is_some());
+        all_posed.then_some(()).ok_or(CreaturePosesError::Format)
     }
 
     /// The table in `text`.
@@ -315,11 +639,19 @@ impl CreatureAnimations {
                         default_tags: row.default_tags,
                         fragment_ticks: row.fragment_ticks,
                         reaction_paces: row.reaction_paces,
-                        collider_radius_mm: row.collider_radius_mm,
-                        skinnable: row.skinnable,
-                        skin_gatherable: row.skin_gatherable,
                         reactions: row.reactions,
-                        blocked_reactions: row.blocked_reactions,
+                        falls: row.falls,
+                        grit_windows: row.grit_windows,
+                        passes_players: row.passes_players,
+                        collider_radius_mm: row.collider_radius_mm,
+                        collider_offset_mm: row.collider_offset_mm,
+                        collider_line_mm: row.collider_line_mm,
+                        collider_heights_mm: row.collider_heights_mm,
+                        named_bodies: row.named_bodies,
+                        repulsors: row.repulsors,
+                        hit_volumes: row.hit_volumes,
+                        pose: None,
+                        skin_gatherable: row.skin_gatherable,
                     },
                 ))
             })
@@ -409,6 +741,25 @@ mod tests {
         length_us: 833_333,
         hit_stun_us: 187_147,
     };
+    /// A body capsule 0.2 m ahead of the creature's place (the stag's).
+    const BOAR_BODY_OFFSET_MM: [i32; 2] = [0, 200];
+    /// A body capsule laid along the creature, half its middle line 0.45 m (the earth wolf's).
+    const BOAR_BODY_LINE_MM: [i32; 2] = [0, 450];
+    const BOAR_REPULSOR: Repulsor = Repulsor {
+        middle_mm: [0, 150, 500],
+        radius_mm: 650,
+    };
+
+    /// the mammoth's
+    fn staggered_body() -> NamedBody {
+        NamedBody {
+            name: "Staggered".to_owned(),
+            radius_mm: 1_500,
+            offset_mm: Some([0, -2_500]),
+            line_mm: Some([0, 500]),
+            heights_mm: [-1_506, 1_506],
+        }
+    }
 
     fn boar_row() -> CreatureRow {
         CreatureRow {
@@ -431,13 +782,23 @@ mod tests {
                 ("Alert".to_owned(), vec![Some(56), Some(73), None]),
             ]),
             reaction_paces: BTreeMap::from([("r_R2_F".to_owned(), vec![Some(BOAR_R2_PACE)])]),
+            reactions: None,
+            falls: Vec::new(),
+            grit_windows: BTreeMap::from([(
+                "Attack_Gore".to_owned(),
+                vec![Some([0, 1_000]), None],
+            )]),
+            passes_players: false,
             collider_radius_mm: Some(500),
-            skinnable: true,
+            collider_offset_mm: Some(BOAR_BODY_OFFSET_MM),
+            collider_line_mm: Some(BOAR_BODY_LINE_MM),
+            collider_heights_mm: Some([0, 1_400]),
+            named_bodies: vec![staggered_body()],
+            repulsors: vec![BOAR_REPULSOR],
+            hit_volumes: Vec::new(),
             skin_gatherable: Some("Boar".to_owned()),
             spawned_vitals: vec!["Boar_Spawned_12".to_owned()],
             weapon_animation_database: None,
-            reactions: Vec::new(),
-            blocked_reactions: Vec::new(),
         }
     }
 
@@ -470,8 +831,29 @@ mod tests {
         assert_eq!(boar.fragment_ticks("Alert", 4), Some(73));
         assert_eq!(boar.fragment_ticks("Alert", 0x8f), None, "a looping option");
         assert_eq!(boar.collider_radius_m(), Some(0.5));
+        assert_eq!(boar.collider_offset_m(), [0.0, 0.2]);
+        assert_eq!(boar.collider_half_line_m(), [0.0, 0.45]);
+        assert_eq!(boar.collider_heights_m(), Some([0.0, 1.4]));
+        let [staggered] = boar.named_bodies() else {
+            panic!("one named body");
+        };
+        assert_eq!(*staggered, staggered_body());
+        assert_eq!(staggered.radius_m(), 1.5);
+        assert_eq!(staggered.offset_m(), [0.0, -2.5]);
+        assert_eq!(staggered.half_line_m(), [0.0, 0.5]);
+        assert_eq!(staggered.heights_m(), [-1.506, 1.506]);
+        assert_eq!(boar.repulsors(), [BOAR_REPULSOR]);
+        assert_eq!(BOAR_REPULSOR.middle_m(2.0), [0.0, 0.3, 1.0]);
+        assert_eq!(BOAR_REPULSOR.radius_m(2.0), 1.3);
         assert_eq!(boar.reaction_pace("r_R2_F", 0x20), Some(BOAR_R2_PACE));
         assert_eq!(boar.reaction_pace("Alert", 0), None, "no stun clip");
+        assert_eq!(boar.grit_window("Attack_Gore", 2), Some([0, 1_000]));
+        assert_eq!(
+            boar.grit_window("Attack_Gore", 1),
+            None,
+            "no grit in this option"
+        );
+        assert_eq!(boar.grit_window("Move", 0), None);
     }
 
     #[test]
@@ -482,6 +864,11 @@ mod tests {
         let row = table.get(&asset).expect("row");
         assert_eq!(row.fragment_ticks("r_Death", 0), None);
         assert_eq!(row.collider_radius_m(), None, "no collider radius either");
+        assert_eq!(row.collider_offset_m(), [0.0, 0.0], "nor an offset");
+        assert_eq!(row.collider_half_line_m(), [0.0, 0.0], "nor a lying line");
+        assert_eq!(row.collider_heights_m(), None, "nor its heights");
+        assert_eq!(row.named_bodies(), [], "nor a named body");
+        assert_eq!(row.repulsors(), [], "nor a repulsor");
     }
 
     #[test]

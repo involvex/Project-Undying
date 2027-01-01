@@ -4,8 +4,8 @@
 
 use nw_bus::{
     BusId, CoinTransfer, CompanyAnswer, GroupEntityDelivery, GroupFinderEntityDelivery,
-    GroupFinderStart, OwnStateDelivery, RaidEntityDelivery, RaidInviteAnswer, SocialDelivery,
-    TownProjectAnswer, UpkeepAnswer,
+    OwnStateDelivery, RaidEntityDelivery, RaidInviteAnswer, SocialDelivery, TownProjectAnswer,
+    UpkeepAnswer,
 };
 use nw_db::{
     CoinReturn, Company, CompanyInvite, CompanyMember, LinkKind, PlayerRaidRecord, PlayerReport,
@@ -63,6 +63,13 @@ pub enum Effect {
     FindAccount {
         /// The character.
         character: Uuid,
+    },
+    /// Read the Steam friend list of the Steam account `steam_id` of a player that came online;
+    /// the answer comes back with `SocialWorld::steam_friends_found`. A service without a Steam
+    /// web key reads none.
+    FindSteamFriends {
+        /// The Steam account.
+        steam_id: u64,
     },
     /// Move a player's coins through its sim; the answer comes back with
     /// `SocialWorld::coins_moved` and the same ticket.
@@ -127,13 +134,6 @@ pub enum Effect {
         /// The answer.
         answer: CompanyAnswer,
     },
-    /// Undying (T042): tell a member's sim that its Group Finder lobby became a group.
-    GroupFinderStarted {
-        /// The sim that has the member.
-        sim: BusId,
-        /// The start.
-        start: GroupFinderStart,
-    },
     /// Tell the player's sim whether its town project start or cancel was done.
     TownProjectAnswered {
         /// The sim that has the player.
@@ -155,6 +155,14 @@ pub enum Effect {
         sim: BusId,
         /// The answer.
         answer: RaidInviteAnswer,
+    },
+    /// Tell a sim with members of a match's raid that they voted to leave the match: the sim
+    /// that runs it closes it.
+    RunAbandoned {
+        /// The sim.
+        sim: BusId,
+        /// The raid entity's id.
+        raid: [u8; 16],
     },
 }
 

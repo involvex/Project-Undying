@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use nw_messages::ClientFacetMsg;
 use nw_messages::wire::RAW_ID_LEN;
+use nw_world::metadata::SHRINE_LANDMARK_TYPE;
 use nw_world::records::Position;
-use sim::travel_rules::SHRINE_LANDMARK_TYPE;
 
 use crate::activity::{
     Act, BotSight, MatchEnd, MatchGoal, Proof, STATE_LEVEL, STATE_PVP, STEP_WAIT, Step,

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Mounts (mounts study, run 15: `local-data/scratch-work/run15/mounts/REPORT.md`; 20 retail
-//! ledgers with mounts): the summon, the ride and the dismount, the mount stamina, the chosen
-//! mount and its dye and name, and what other players see of a rider.
+//! Mounts (mounts study, run 15:
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`; 20 retail ledgers with
+//! mounts): the summon, the ride and the dismount, the mount stamina, the chosen mount and its dye
+//! and name, and what other players see of a rider.
 //!
 //! The retail flow (Mount-quest capture, 13 summons and 13 dismounts):
 //! - The summon key (input 26) starts a summon: the server sends 5747 with the type's
@@ -20,9 +21,10 @@
 //! `MountMovementData` row its riding rank picks.
 
 use bevy_ecs::entity::Entity;
-use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, PlayerMounts};
+use nw_bus::{CarriedMount, ConnectionRef, GhostMount, MOUNT_DYE_LEN, MountMotion, PlayerMounts};
 use nw_content::mounts::{MountRule, MountRules, MountStaminaRules, MountTypeRule};
-use nw_protocol::cosmetics::CosmeticKind;
+use nw_content::passive_abilities::Trigger;
+use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::items::{FIRST_VERSION, FullList};
 use nw_messages::mount::{
     LOGIN_STAMINA, LOGIN_STAMINA_RATE, NEUTRAL_MULTIPLIER, name_fits, riding_active_map,
@@ -32,12 +34,14 @@ use nw_messages::{
     MemberState, MountClientMsg, MountCustomization, MountServerMsg, MountState, PaperdollPublic,
     PaperdollState, RemoteFlags, SummonAuthorization, SummonCancelReason, put_is_changing_mount,
 };
-use nw_sim_core::character::SPRINT_SPEED_MPS;
+use nw_sim_core::character::{MountNow, SPRINT_SPEED_MPS};
+use nw_sim_core::slayer_script::mounts::RiddenMount;
 use nw_sim_core::{MountPaces, MoveLimits};
 
 use super::attack::{Vitals, counter_is_newer};
 use super::gear::{Gear, unix_ns};
 use super::level_flow::AchievementRules;
+use super::passives::EventCause;
 use super::replica::PAPERDOLL_COMPONENT;
 use super::{MESSAGE_CHANNEL, Outgoing, Player, SimWorld, gather_answer};
 
@@ -54,12 +58,6 @@ const NOT_OWNED: &str = "the player does not own the mount";
 const TYPE_LOCKED: &str = "its mount type is not unlocked";
 /// Why a store mount's choice is refused: the player has unlocked no mount type yet.
 const NO_RIDING: &str = "the player has not unlocked riding";
-/// The dash starts only with this much mount stamina (`playeractions_mount.actionlist`
-/// `MountDash`: `IfMountStamina GreaterThanOrEqual 15`).
-const DASH_MIN_STAMINA: f32 = 15.0;
-/// The regen delay of a jump on a mount (`playeractions_mount.actionlist` `MountJump`:
-/// `PayMountStaminaCost Cost=0 RegenDelay=1`).
-const JUMP_REGEN_DELAY_S: f32 = 1.0;
 /// The 5752 byte of a refusal at the summon key and of a player's own cancel, and of a cancel of
 /// a running summon by the server (summon survey of 2026-10-31, 398 retail 5752: 0 in all 213
 /// refusals at the key and 103 player cancels; 1 in all 47 server cancels: `Combat` 13,
@@ -77,9 +75,10 @@ const RENAME_TAKEN: u32 = 0;
 /// The 3743 status of an interaction the server takes.
 const INTERACTION_ACCEPTED: u8 = 1;
 /// The interaction kinds of the mount screens (the client's `InteractionUIActions`):
-/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`. Retail answered
-/// each with a 3743 accepted that names the object (3 shops in the race captures).
-const MOUNT_SCREEN_KINDS: [u8; 4] = [76, 85, 86, 87];
+/// `OpenSummoningSelection`, `OpenHorseShop`, `OpenWolfShop` and `OpenLionShop`, and the camp's
+/// `OpenCampSkins`. Retail answered each with a 3743 accepted that names the object (3 shops in
+/// the race captures, 2 camps in the camping capture).
+const MOUNT_SCREEN_KINDS: [u8; 5] = [76, 79, 85, 86, 87];
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// The share of the max health a fall takes that gets a rider off (cvar
@@ -120,6 +119,153 @@ enum Due {
     Ride(u32),
 }
 
+/// A rider's mount stamina and dash: its script starts and ends the dash, the dash key (the dodge
+/// key) toggles it in toggle mode, the stamina drains while it dashes on the move and regenerates
+/// after its delay, and a jump sets the delay.
+#[derive(Debug, Clone, PartialEq)]
+struct MountDash {
+    stamina: f32,
+    stamina_max: f32,
+    /// Seconds left before the stamina regenerates.
+    regen_delay_s: f32,
+    regen_rate: f32,
+    drain_rate: f32,
+    /// The stamina rules of the mount ridden last.
+    stamina_rules: Option<MountStaminaRules>,
+    /// The dash key toggles the dash (6268).
+    dash_toggle: bool,
+    /// The dash is toggled on.
+    auto_dash: bool,
+    /// The dash key in the newest record.
+    dash_held: bool,
+    dashing: bool,
+    /// The body moved in the last tick.
+    moving: bool,
+}
+
+impl Default for MountDash {
+    /// A player's at login: the login card's stamina and rates, no dash.
+    fn default() -> Self {
+        Self {
+            stamina: LOGIN_STAMINA,
+            stamina_max: LOGIN_STAMINA,
+            regen_delay_s: 0.0,
+            regen_rate: LOGIN_STAMINA_RATE,
+            drain_rate: LOGIN_STAMINA_RATE,
+            stamina_rules: None,
+            dash_toggle: false,
+            auto_dash: false,
+            dash_held: false,
+            dashing: false,
+            moving: false,
+        }
+    }
+}
+
+impl MountDash {
+    /// The rider gets on a mount with the stamina `rules` of its movement row; the changed own
+    /// children go into `change`.
+    fn mount_up(&mut self, rules: MountStaminaRules, change: &mut MountState) {
+        self.stamina_rules = Some(rules);
+        let max = rules.max as f32;
+        if max != self.stamina_max {
+            self.stamina_max = max;
+            self.stamina = self.stamina.min(max);
+            change.stamina_max = Some(max);
+            change.stamina = Some(self.stamina);
+        }
+        self.regen_rate = rules.regen_rate as f32;
+        self.drain_rate = rules.drain_rate as f32;
+        change.regen_rate = Some(self.regen_rate);
+        change.drain_rate = Some(self.drain_rate);
+    }
+
+    /// The rider gets off: the dash ends.
+    const fn get_off(&mut self) {
+        self.dashing = false;
+        self.auto_dash = false;
+    }
+
+    /// Reads the dash key of `record`: a press toggles the dash in toggle mode. A jump pays
+    /// nothing here: the player script pays for it ([`Self::script_pay`]).
+    fn read_keys(&mut self, record: &InputRecord) {
+        let held = record.dodging();
+        if self.dash_toggle && held && !self.dash_held {
+            self.auto_dash = !self.auto_dash;
+        }
+        self.dash_held = held;
+    }
+
+    /// One tick of `dt_s` seconds of a body that `moving` and `grounded` or not: a dash drains
+    /// the stamina on the move on the ground (Inferred: retail flags 0x05, a rider at full
+    /// stamina without a dash, for 8 s before it ran, then the dash) and ends when it is 0; without a dash the stamina
+    /// regenerates after its delay. The changed own children go into `change`. Gives whether the
+    /// dash ended.
+    ///
+    /// Off the ground the dash drains nothing: retail `MountDash` ends when `MountNav` is no
+    /// longer installed, and `MountJump` and `MountFall` take the `FullBody` scope of
+    /// `MountNav`'s fragments (`playeractions_mount.actionlist`, Observed); a retail rider's
+    /// stamina went down again only on landing (Observed).
+    fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool, change: &mut MountState) -> bool {
+        self.moving = moving;
+        let was_dashing = self.dashing;
+        if self.dashing {
+            if moving && grounded {
+                self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
+                change.stamina = Some(self.stamina);
+            }
+            if self.stamina <= 0.0 {
+                self.dashing = false;
+                self.auto_dash = false;
+                self.regen_delay_s = self.exhaustion_delay_s();
+                change.regen_delay = Some(self.regen_delay_s);
+            }
+        } else if self.regen_delay_s > 0.0 {
+            self.regen_delay_s = (self.regen_delay_s - dt_s).max(0.0);
+            change.regen_delay = Some(self.regen_delay_s);
+        } else if self.stamina < self.stamina_max {
+            self.stamina = (self.stamina + self.regen_rate * dt_s).min(self.stamina_max);
+            change.stamina = Some(self.stamina);
+        }
+        self.dashing != was_dashing
+    }
+
+    /// The script changes the stamina by `points`, and it comes back after `delay_s`; both go
+    /// into `change` (`FUN_1438dff40`: the jump of a fast mount pays 15 points and 1 s).
+    fn script_pay(&mut self, points: f32, delay_s: f32, change: &mut MountState) {
+        self.stamina = (self.stamina + points).clamp(0.0, self.stamina_max);
+        self.regen_delay_s = delay_s;
+        change.stamina = Some(self.stamina);
+        change.regen_delay = Some(self.regen_delay_s);
+    }
+
+    /// The regen delay after the stamina ran out or a hit took some: the mount's
+    /// `StaminaHitRegenDelay` (Inferred: retail's delay was 1.0 s after each exhaustion and each
+    /// stamina loss, the row's only delay, and the jump's `PayMountStaminaCost RegenDelay` 1).
+    fn exhaustion_delay_s(&self) -> f32 {
+        self.stamina_rules
+            .map_or(0.0, |rules| rules.hit_regen_delay_s as f32)
+    }
+
+    /// A hit of `share` of the rider's health: its stamina cost (`StaminaLightHitCost` from
+    /// `StaminaLightHitThreshold`, `StaminaHeavyHitCost` from `StaminaHeavyHitThreshold`) and
+    /// the regen delay, into `change`. Gives whether the stamina ran out.
+    fn hit(&mut self, share: f64, change: &mut MountState) -> bool {
+        let Some(rules) = self.stamina_rules else {
+            return false;
+        };
+        let cost = rules.hit_cost(share) as f32;
+        if cost <= 0.0 {
+            return false;
+        }
+        self.stamina = (self.stamina - cost).max(0.0);
+        self.regen_delay_s = self.exhaustion_delay_s();
+        change.stamina = Some(self.stamina);
+        change.regen_delay = Some(self.regen_delay_s);
+        self.stamina <= 0.0
+    }
+}
+
 /// A player's mount state.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerMount {
@@ -135,32 +281,17 @@ pub(super) struct PlayerMount {
     cooldown_end_ms: u64,
     cooldown_end_ns: u64,
     /// The summon authorization as the client has it.
-    authorization: SummonAuthorization,
-    stamina: f32,
-    stamina_max: f32,
-    /// Seconds left before the stamina regenerates.
-    regen_delay_s: f32,
-    regen_rate: f32,
-    drain_rate: f32,
-    /// The stamina rules of the mount ridden last.
-    stamina_rules: Option<MountStaminaRules>,
+    pub(super) authorization: SummonAuthorization,
+    /// The mount stamina and the dash.
+    dash: MountDash,
     /// The fastest speed of the mount ridden now, m/s.
     top_speed_mps: f32,
-    /// The dash key toggles the dash (6268).
-    dash_toggle: bool,
-    /// The dash is toggled on.
-    auto_dash: bool,
-    /// The dash key in the newest record.
-    dash_held: bool,
-    /// The jump key in the newest record.
-    jump_held: bool,
-    dashing: bool,
-    /// The body moved in the last tick.
-    moving: bool,
     /// The walk key gives the slow walk (6271).
     slow_walk: bool,
     /// The mount choice window is open (6066).
     changing_mount: bool,
+    /// The mount attachment view is open (6392).
+    attachment_mode: bool,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
     /// The sim time of the last tick.
@@ -174,6 +305,54 @@ pub(super) struct PlayerMount {
 }
 
 impl PlayerMount {
+    /// Whether the player rides.
+    pub(super) const fn rides(&self) -> bool {
+        matches!(self.phase, Phase::Mounted { .. })
+    }
+
+    /// The mount the player rides or summons, or the one it chose, for its script: the ridden one moves as `now`
+    /// says at `now_ms`, and `walking` when its rider holds the walk key.
+    pub(super) fn script_mount(
+        &self,
+        rules: &MountRules,
+        now: Option<MountNow>,
+        walking: bool,
+        now_ms: u64,
+    ) -> Option<RiddenMount> {
+        let id = match self.phase {
+            Phase::Idle => self.selected?,
+            Phase::Summoning { mount_id, .. } | Phase::Mounted { mount_id } => mount_id,
+        };
+        Some(RiddenMount {
+            id,
+            kind: lowercase_crc32(&rules.mount(id)?.mount_type),
+            summoning: matches!(self.phase, Phase::Summoning { .. }),
+            now,
+            walking,
+            summon_over: matches!(
+                self.phase,
+                Phase::Summoning { authorized: true, expires_ms, .. } if now_ms > expires_ms
+            ),
+            auto_dash: self.dash.auto_dash,
+            stamina: self.dash.stamina,
+        })
+    }
+
+    /// Whether the rider holds its mount to the slow walk.
+    pub(super) const fn walks_slowly(&self) -> bool {
+        self.slow_walk
+    }
+
+    /// Whether the player chooses another mount.
+    pub(super) const fn chooses_mount(&self) -> bool {
+        self.changing_mount
+    }
+
+    /// Whether the player's client shows the mount attachment view.
+    pub(super) const fn shows_attachments(&self) -> bool {
+        self.attachment_mode
+    }
+
     /// The mount phase in one word: `foot`, `summoning` or `riding`.
     pub(super) const fn phase_word(&self) -> &'static str {
         match self.phase {
@@ -214,21 +393,11 @@ impl PlayerMount {
             cooldown_end_ms: now_ms.saturating_add(left_ms),
             cooldown_end_ns,
             authorization: SummonAuthorization::default(),
-            stamina: LOGIN_STAMINA,
-            stamina_max: LOGIN_STAMINA,
-            regen_delay_s: 0.0,
-            regen_rate: LOGIN_STAMINA_RATE,
-            drain_rate: LOGIN_STAMINA_RATE,
-            stamina_rules: None,
+            dash: MountDash::default(),
             top_speed_mps: 0.0,
-            dash_toggle: false,
-            auto_dash: false,
-            dash_held: false,
-            jump_held: false,
-            dashing: false,
-            moving: false,
             slow_walk: false,
             changing_mount: false,
+            attachment_mode: false,
             last_counter: None,
             last_tick_ms: None,
             enabled_sent: false,
@@ -241,27 +410,6 @@ impl PlayerMount {
     /// whether a mount type is unlocked, until 2749 went out.
     pub(super) const fn achievements_changed(&mut self) {
         self.unlock_due = !self.enabled_sent;
-    }
-
-    /// Undying: its ride and its client's mount settings as a sim border crossing carries them;
-    /// the mount it rides goes with [`Self::carried`].
-    pub(super) const fn carried_ride(&self) -> nw_bus::CarriedRide {
-        nw_bus::CarriedRide {
-            stamina: self.stamina,
-            regen_delay_s: self.regen_delay_s,
-            dash_toggle: self.dash_toggle,
-            auto_dash: self.auto_dash,
-            dash_held: self.dash_held,
-            jump_held: self.jump_held,
-            dashing: self.dashing,
-            moving: self.moving,
-            slow_walk: self.slow_walk,
-        }
-    }
-
-    /// Undying: a summon runs: a crossing waits for the mount-up or its end.
-    pub(super) const fn crossing_busy(&self) -> bool {
-        matches!(self.phase, Phase::Summoning { .. })
     }
 
     /// The mounts a save or a handoff carries.
@@ -282,11 +430,6 @@ impl PlayerMount {
         }
     }
 
-    /// Whether its mount dashes.
-    pub(super) const fn dashing(&self) -> bool {
-        self.dashing
-    }
-
     /// The mount it rides.
     pub(super) const fn riding(&self) -> Option<u32> {
         match self.phase {
@@ -295,17 +438,21 @@ impl PlayerMount {
         }
     }
 
-    /// What other players see: the mount it rides (0 on foot), the dash and stamina flags and
-    /// the mount's dye.
+    /// What other players see: the chosen mount on foot too (else the one it rides, 0 for
+    /// none), the ride, dash and stamina flags and that mount's dye (retail: every card names a
+    /// mount, expedition cards too; 37 `m_mountId` changes against 66,910 flag changes in all
+    /// ledgers, so a mount-up does not change it). The ride flag shows the mount under the rider
+    /// ([`RemoteFlags::RIDING`]). The dash flag is set while the mount dashes on the move (our
+    /// choice: whether retail keeps it on a rider that stands is Unknown).
     pub(super) fn remote(&self) -> GhostMount {
-        let mount_id = self.riding().unwrap_or_default();
+        let mount_id = self.selected.or(self.riding()).unwrap_or_default();
         GhostMount {
             mount_id,
             flags: RemoteFlags::of(
-                self.dashing,
-                self.dashing && self.moving,
-                self.stamina,
-                self.stamina_max,
+                self.rides(),
+                self.dash.dashing && self.dash.moving,
+                self.dash.stamina,
+                self.dash.stamina_max,
             )
             .0,
             dye: self.dye_of(mount_id),
@@ -317,6 +464,18 @@ impl PlayerMount {
             .iter()
             .find(|mount| mount.mount_id == mount_id)
             .map_or([0; MOUNT_DYE_LEN], |mount| mount.dye)
+    }
+
+    /// The version of the newest persistent list the client has.
+    pub(super) const fn list_version(&self) -> u64 {
+        self.list_version
+    }
+
+    /// The mount of a player whose client has the persistent list of version `client_version`
+    /// (a handoff's; 0 for a join): the card's list goes on above it.
+    pub(super) fn above(mut self, client_version: u64) -> Self {
+        self.list_version = self.list_version.max(client_version.saturating_add(1));
+        self
     }
 
     /// The persistent list with its version.
@@ -337,11 +496,11 @@ impl PlayerMount {
             in_exclusion_volume: Some(false),
             summon_authorization: Some(self.authorization),
             persistent: (!self.customized.is_empty()).then(|| self.persistent()),
-            stamina: Some(self.stamina),
-            stamina_max: Some(self.stamina_max),
-            regen_delay: Some(self.regen_delay_s),
-            regen_rate: Some(self.regen_rate),
-            drain_rate: Some(self.drain_rate),
+            stamina: Some(self.dash.stamina),
+            stamina_max: Some(self.dash.stamina_max),
+            regen_delay: Some(self.dash.regen_delay_s),
+            regen_rate: Some(self.dash.regen_rate),
+            drain_rate: Some(self.dash.drain_rate),
             max_multiplier: Some(NEUTRAL_MULTIPLIER),
             regen_multiplier: Some(NEUTRAL_MULTIPLIER),
             mount_id: Some(self.selected.unwrap_or_default()),
@@ -412,133 +571,90 @@ impl PlayerMount {
         self.change.summon_authorization = Some(authorization);
     }
 
+    /// Its stamina and dash, with the mount settings its client sent, as a handoff carries them
+    /// to the next sim ([`Self::go_on_from`]).
+    pub(super) const fn carried_motion(&self) -> MountMotion {
+        let dash = &self.dash;
+        MountMotion {
+            stamina: dash.stamina,
+            regen_delay_s: dash.regen_delay_s,
+            dash_toggle: dash.dash_toggle,
+            auto_dash: dash.auto_dash,
+            dash_held: dash.dash_held,
+            dashing: dash.dashing,
+            moving: dash.moving,
+            slow_walk: self.slow_walk,
+            counter: self.last_counter,
+        }
+    }
+
+    /// It goes on with the stamina, dash and settings of `motion`, which a handoff carried from
+    /// the sim before: after that sim's newest record, its keys read there are not read again.
+    pub(super) const fn go_on_from(&mut self, motion: MountMotion) {
+        let dash = &mut self.dash;
+        dash.stamina = motion.stamina;
+        dash.regen_delay_s = motion.regen_delay_s;
+        dash.dash_toggle = motion.dash_toggle;
+        dash.auto_dash = motion.auto_dash;
+        dash.dash_held = motion.dash_held;
+        dash.dashing = motion.dashing;
+        dash.moving = motion.moving;
+        self.slow_walk = motion.slow_walk;
+        self.last_counter = motion.counter;
+    }
+
     /// It gets on the mount of the summon with the stamina `rules` of its movement row, whose
     /// fastest speed is `top_speed_mps`.
     fn mount_up(&mut self, mount_id: u32, rules: MountStaminaRules, top_speed_mps: f32) {
         self.phase = Phase::Mounted { mount_id };
-        self.stamina_rules = Some(rules);
         self.top_speed_mps = top_speed_mps;
-        let max = rules.max as f32;
-        if max != self.stamina_max {
-            self.stamina_max = max;
-            self.stamina = self.stamina.min(max);
-            self.change.stamina_max = Some(max);
-            self.change.stamina = Some(self.stamina);
-        }
-        self.regen_rate = rules.regen_rate as f32;
-        self.drain_rate = rules.drain_rate as f32;
+        self.dash.mount_up(rules, &mut self.change);
         self.change.mounted = Some(true);
-        self.change.regen_rate = Some(self.regen_rate);
-        self.change.drain_rate = Some(self.drain_rate);
     }
 
     /// It gets off its mount; the next summon waits until `end_ms`, `end_ns` on the wire.
     fn get_off(&mut self, end_ms: u64, end_ns: u64) {
         self.phase = Phase::Idle;
-        self.dashing = false;
-        self.auto_dash = false;
+        self.dash.get_off();
         self.change.mounted = Some(false);
         self.cool_down(end_ms, end_ns);
         self.authorize(SummonAuthorization::default());
     }
 
-    /// Reads the dash and jump keys of `record` when it is newer than the records read before: a
-    /// dash press toggles the dash in toggle mode, else the key holds it; a jump press on the
-    /// mount sets the jump's regen delay. Gives the phase the record finds; `None` for a record
-    /// read before.
-    fn read_keys(&mut self, record: &InputRecord) -> Option<Phase> {
+    /// Reads the dash key of `record` when it is newer than the records read before
+    /// ([`MountDash::read_keys`]).
+    fn read_keys(&mut self, record: &InputRecord) {
         let counter = record.u16_after_mask;
         if self
             .last_counter
             .is_some_and(|last| !counter_is_newer(counter, last))
         {
-            return None;
+            return;
         }
         self.last_counter = Some(counter);
-        let held = record.dodging();
-        if self.dash_toggle && held && !self.dash_held {
-            self.auto_dash = !self.auto_dash;
-        }
-        self.dash_held = held;
-        let jumping = record.move_keys().jump;
-        if jumping && !self.jump_held && self.riding().is_some() {
-            self.regen_delay_s = self.regen_delay_s.max(JUMP_REGEN_DELAY_S);
-            self.change.regen_delay = Some(self.regen_delay_s);
-        }
-        self.jump_held = jumping;
-        Some(self.phase)
+        self.dash.read_keys(record);
     }
 
-    /// The dash the rider asks for: the toggle in toggle mode, else the held key.
-    const fn wants_dash(&self) -> bool {
-        if self.dash_toggle {
-            self.auto_dash
-        } else {
-            self.dash_held
-        }
+    /// One tick of `dt_s` seconds for a body that `moving` and `grounded` or not
+    /// ([`MountDash::tick`]). Gives whether the dash ended.
+    fn tick(&mut self, dt_s: f32, moving: bool, grounded: bool) -> bool {
+        self.dash.tick(dt_s, moving, grounded, &mut self.change)
     }
 
-    /// One tick of `dt_s` seconds for a body that `moving`: the dash starts and ends
-    /// (`MountDash`: from [`DASH_MIN_STAMINA`] up, until the stamina is 0 or the key lets go)
-    /// and drains the stamina on the move (Observed: retail flags 0x05, a dash at full stamina,
-    /// for 8 s before the rider ran); without a dash the stamina regenerates after its delay.
-    /// Gives whether the dash changed.
-    fn tick(&mut self, dt_s: f32, moving: bool) -> bool {
-        self.moving = moving;
-        let was_dashing = self.dashing;
-        let riding = self.riding().is_some();
-        self.dashing = riding
-            && self.wants_dash()
-            && if self.dashing {
-                self.stamina > 0.0
-            } else {
-                self.stamina >= DASH_MIN_STAMINA
-            };
-        if self.dashing {
-            if moving {
-                self.stamina = (self.stamina - self.drain_rate * dt_s).max(0.0);
-                self.change.stamina = Some(self.stamina);
-            }
-            if self.stamina <= 0.0 {
-                self.dashing = false;
-                self.auto_dash = false;
-                self.regen_delay_s = self.exhaustion_delay_s();
-                self.change.regen_delay = Some(self.regen_delay_s);
-            }
-        } else if self.regen_delay_s > 0.0 {
-            self.regen_delay_s = (self.regen_delay_s - dt_s).max(0.0);
-            self.change.regen_delay = Some(self.regen_delay_s);
-        } else if self.stamina < self.stamina_max {
-            self.stamina = (self.stamina + self.regen_rate * dt_s).min(self.stamina_max);
-            self.change.stamina = Some(self.stamina);
-        }
-        self.dashing != was_dashing
+    /// The script starts the dash of a ridden mount (`on`) or ends it.
+    pub(super) const fn script_dash(&mut self, on: bool) {
+        self.dash.dashing = on && self.riding().is_some();
     }
 
-    /// The regen delay after the stamina ran out or a hit took some: the mount's
-    /// `StaminaHitRegenDelay` (Inferred: retail's delay was 1.0 s after each exhaustion and each
-    /// stamina loss, the row's only delay, and the jump's `PayMountStaminaCost RegenDelay` 1).
-    fn exhaustion_delay_s(&self) -> f32 {
-        self.stamina_rules
-            .map_or(0.0, |rules| rules.hit_regen_delay_s as f32)
+    /// The script changes the mount stamina ([`MountDash::script_pay`]).
+    pub(super) fn script_pay(&mut self, points: f32, delay_s: f32) {
+        self.dash.script_pay(points, delay_s, &mut self.change);
     }
 
-    /// A hit of `share` of the rider's health: its stamina cost (`StaminaLightHitCost` from
-    /// `StaminaLightHitThreshold`, `StaminaHeavyHitCost` from `StaminaHeavyHitThreshold`) and
-    /// the regen delay. Gives whether the stamina ran out.
+    /// A hit of `share` of the rider's health ([`MountDash::hit`]). Gives whether the stamina
+    /// ran out.
     fn hit(&mut self, share: f64) -> bool {
-        let Some(rules) = self.stamina_rules else {
-            return false;
-        };
-        let cost = rules.hit_cost(share) as f32;
-        if cost <= 0.0 {
-            return false;
-        }
-        self.stamina = (self.stamina - cost).max(0.0);
-        self.regen_delay_s = self.exhaustion_delay_s();
-        self.change.stamina = Some(self.stamina);
-        self.change.regen_delay = Some(self.regen_delay_s);
-        self.stamina <= 0.0
+        self.dash.hit(share, &mut self.change)
     }
 }
 
@@ -580,49 +696,6 @@ pub(super) fn remote_member(seen: Option<GhostMount>, now: GhostMount) -> Option
 }
 
 impl SimWorld {
-    /// Undying: player `entity` goes on with the mount state a sim border crossing carried, and
-    /// the newest input record the giver read (`input_counter`). A rider rides on: its mount's
-    /// stamina rules, its top speed (the movement checks) and its body's paces come from the
-    /// content as at a mount-up, with no mount-up sent (its client rides). The taker started
-    /// riders with no rules, a top speed of 0 and walking paces, so the checks refused a rider's
-    /// moves past the run speed; the dash and walk settings its client sends once were lost.
-    pub(super) fn continue_mount(
-        &mut self,
-        entity: Entity,
-        carried: &nw_bus::CarriedRide,
-        input_counter: Option<u16>,
-    ) {
-        let riding = self
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.mount.riding());
-        if let Some(mount_id) = riding
-            && !self.ride(entity, mount_id)
-        {
-            tracing::warn!(mount_id, "a crossing rider's mount has no movement");
-        }
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let player = &mut *player;
-        let mount = &mut player.mount;
-        // Its client has every one of these.
-        mount.change = MountState::default();
-        if riding.is_some() {
-            mount.stamina = carried.stamina.min(mount.stamina_max);
-            mount.regen_delay_s = carried.regen_delay_s;
-            mount.dashing = carried.dashing;
-            mount.moving = carried.moving;
-        }
-        mount.dash_toggle = carried.dash_toggle;
-        mount.auto_dash = carried.auto_dash && riding.is_some();
-        mount.dash_held = carried.dash_held;
-        mount.jump_held = carried.jump_held;
-        mount.slow_walk = carried.slow_walk;
-        mount.last_counter = input_counter;
-        player.tracked.set_mount_slow_walk(carried.slow_walk);
-    }
-
     /// Carries out the mount call `call` of the client of `connection` at `now_ms`.
     pub fn mount_call(&mut self, connection: &ConnectionRef, call: MountClientMsg, now_ms: u64) {
         let Some(&entity) = self.by_connection.get(connection) else {
@@ -632,7 +705,7 @@ impl SimWorld {
         match call {
             MountClientMsg::CompleteSummon { .. } => self.complete_summon(entity, now_ms),
             MountClientMsg::DashToggle { toggle, .. } => {
-                self.with_mount(entity, |mount| mount.dash_toggle = toggle);
+                self.with_mount(entity, |mount| mount.dash.dash_toggle = toggle);
             }
             MountClientMsg::SlowWalk { slow_walk, .. } => {
                 if let Some(mut player) = self.world.get_mut::<Player>(entity) {
@@ -651,9 +724,11 @@ impl SimWorld {
                     put_is_changing_mount(&mut player.extra_members, changing);
                 }
             }
-            // The mount attachment view changes nothing on the server (Observed: no server
-            // message within 1 s of the 238 retail calls).
-            MountClientMsg::AttachmentMode { .. } => {}
+            // The player's script reads the mount attachment view (Observed: no server message
+            // within 1 s of the 238 retail calls).
+            MountClientMsg::AttachmentMode { active, .. } => {
+                self.with_mount(entity, |mount| mount.attachment_mode = active);
+            }
             MountClientMsg::ChangeMount { mount_id, .. } => {
                 self.change_mount(entity, mount_id, now_ms);
             }
@@ -668,41 +743,46 @@ impl SimWorld {
         }
     }
 
-    /// Reads the mount keys of the new records of `records` (newest first, as the client sends
-    /// them) of the client of `connection` at `now_ms`: the summon key summons or gets off, the
-    /// dash key dashes, and an attack or a posture change cancels a summon
-    /// (`playeractions_mount.actionlist` `MountSummoning`: `AttackAction`, `Crouch_Desired`,
-    /// `Prone_Desired`).
-    pub fn mount_input(
-        &mut self,
-        connection: &ConnectionRef,
-        records: &[InputRecord],
-        now_ms: u64,
-    ) {
+    /// Reads the dash and jump keys of the new records of `records` (newest first, as the client
+    /// sends them) of the client of `connection`. The player's script reads the summon key.
+    pub fn mount_input(&mut self, connection: &ConnectionRef, records: &[InputRecord]) {
         let Some(&entity) = self.by_connection.get(connection) else {
             return;
         };
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+            return;
+        };
         for record in records.iter().rev() {
-            let Some(phase) = self
-                .world
-                .get_mut::<Player>(entity)
-                .and_then(|mut player| player.mount.read_keys(record))
-            else {
-                continue;
-            };
-            let cancels = record.attack_pressed()
-                || record.crouch_toggle_pressed()
-                || record.prone_toggle_pressed();
-            match phase {
-                Phase::Mounted { .. } if record.summon_mount_pressed() => {
-                    self.dismount(entity, DismountReason::Voluntary, true, now_ms);
-                }
-                Phase::Idle if record.summon_mount_pressed() => self.summon(entity, now_ms),
-                Phase::Summoning { .. } if cancels => {
-                    self.cancel_summon(entity, SummonCancelReason::PlayerCancelled, now_ms);
-                }
-                Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => {}
+            player.mount.read_keys(record);
+        }
+    }
+
+    /// The script of player `entity` gets it off its mount at `now_ms`, or ends its summon, for
+    /// the dismount reason `reason`.
+    pub(super) fn leave_mount(&mut self, entity: Entity, reason: u8, now_ms: u64) {
+        let Some(reason) = DismountReason::of(reason) else {
+            tracing::warn!(reason, "script dismount for an unknown reason");
+            return;
+        };
+        let Some(phase) = self
+            .world
+            .get::<Player>(entity)
+            .map(|player| player.mount.phase)
+        else {
+            return;
+        };
+        match phase {
+            Phase::Idle => {}
+            Phase::Summoning { .. } => {
+                let reason = match reason {
+                    DismountReason::Combat => SummonCancelReason::Combat,
+                    DismountReason::Interact => SummonCancelReason::Interact,
+                    DismountReason::DeepWater => SummonCancelReason::DeepWater,
+                    _ => SummonCancelReason::PlayerCancelled,
+                };
+                self.cancel_summon(entity, reason, now_ms);
             }
+            Phase::Mounted { .. } => self.dismount(entity, reason, true, now_ms),
         }
     }
 
@@ -718,6 +798,7 @@ impl SimWorld {
     }
 
     fn tick_mount(&mut self, entity: Entity, now_ms: u64) {
+        let mut enabled = None;
         let due = {
             let rules = &self.achievement_rules;
             let mounts = &self.content.mounts;
@@ -731,15 +812,7 @@ impl SimWorld {
                 && Self::rides(mounts, rules, player)
             {
                 player.mount.enabled_sent = true;
-                let enable = MountServerMsg::EnableMounts {
-                    header: FacetHeader::of(MOUNT_FACET, player.number),
-                    enabled: true,
-                };
-                push_mount_message(
-                    &mut self.combat_messages,
-                    player.connection.clone(),
-                    &enable,
-                );
+                enabled = Some((player.connection.clone(), player.number));
             }
             let dt_s = player.mount.last_tick_ms.map_or(0.0, |last| {
                 now_ms.saturating_sub(last) as f32 / MS_PER_SECOND
@@ -747,8 +820,9 @@ impl SimWorld {
             player.mount.last_tick_ms = Some(now_ms);
             player.mount.clear_ended_cooldown(now_ms);
             let [vx, vy] = player.tracked.velocity();
-            if player.mount.tick(dt_s, vx.hypot(vy) > 0.0) {
-                player.tracked.set_mount_dash(player.mount.dashing);
+            let grounded = player.tracked.is_grounded();
+            if player.mount.tick(dt_s, vx.hypot(vy) > 0.0, grounded) {
+                player.tracked.set_mount_dash(false);
             }
             let swimming = player.tracked.is_swimming();
             match player.mount.phase {
@@ -792,15 +866,47 @@ impl SimWorld {
                 Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => Due::Nothing,
             }
         };
+        // The players that see it get its 2749 too, with its header (Observed, 1,267 retail
+        // ledgers: 260 calls with another player's mount facet in 99 ledgers, the last byte 1 in
+        // every one).
+        if let Some((owner, number)) = enabled {
+            let enable = MountServerMsg::EnableMounts {
+                header: FacetHeader::of(MOUNT_FACET, number),
+                enabled: true,
+            };
+            for connection in std::iter::once(owner).chain(self.seers_of(entity)) {
+                push_mount_message(&mut self.combat_messages, connection, &enable);
+            }
+        }
         match due {
             Due::Cancel(reason) => self.cancel_summon(entity, reason, now_ms),
             Due::Dismount(reason) => self.dismount(entity, reason, true, now_ms),
-            Due::Ride(mount_id) => {
-                if !self.ride(entity, mount_id) {
-                    self.dismount(entity, DismountReason::Disabled, true, now_ms);
-                }
-            }
+            Due::Ride(mount_id) => self.ride_or_get_off(entity, mount_id, now_ms),
             Due::Nothing => {}
+        }
+    }
+
+    /// Player `entity`, handed over from another sim, rides on at once when it rode there: its
+    /// body takes the mount before its first record here, so that record moves it at the
+    /// mount's speeds ([`Self::tick_mount`] gives the mount at the next tick otherwise).
+    pub(super) fn ride_on_after_handoff(&mut self, entity: Entity, now_ms: u64) {
+        let riding = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| match player.mount.phase {
+                Phase::Mounted { mount_id } if !player.tracked.is_mounted() => Some(mount_id),
+                Phase::Idle | Phase::Summoning { .. } | Phase::Mounted { .. } => None,
+            });
+        if let Some(mount_id) = riding {
+            self.ride_or_get_off(entity, mount_id, now_ms);
+        }
+    }
+
+    /// Player `entity` rides `mount_id` ([`Self::ride`]), or gets off when the content has no
+    /// movement for it.
+    fn ride_or_get_off(&mut self, entity: Entity, mount_id: u32, now_ms: u64) {
+        if !self.ride(entity, mount_id) {
+            self.dismount(entity, DismountReason::Disabled, true, now_ms);
         }
     }
 
@@ -1045,14 +1151,12 @@ impl SimWorld {
             .required_achievement
             .as_deref()
             .is_some_and(|id| player.flow.has_achievement(rules, id));
-        let store = &self.content.store;
-        // T075: a granted mount (any source) is every account's; a sold one the buyer's.
         let bought = mount.entitlement
-            && (store.owns_reward(CosmeticKind::Mount, &mount.id, |held| {
-                player.entitlements.contains(held)
-            }) || store
-                    .unlock_of(&mount.id)
-                    .is_some_and(|store| player.entitlements.contains(&store.unlock.entitlement)));
+            && self
+                .content
+                .store
+                .unlock_of(&mount.id)
+                .is_some_and(|store| player.entitlements.contains(&store.unlock.entitlement));
         if !(by_achievement || bought) {
             return Err(NOT_OWNED);
         }
@@ -1070,13 +1174,13 @@ impl SimWorld {
         }
     }
 
-    /// The summon key of player `entity` at `now_ms` (retail Mount-quest capture: 5747 40 ms
+    /// The script of player `entity` summons its mount at `now_ms` (retail Mount-quest capture: 5747 40 ms
     /// after the press, then the mount id): refused on cooldown, in combat (5752 6 without a
     /// 5747: 173 retail refusals, one in `general-other-01` at 687.5 s after a fight), before any
     /// mount type is unlocked (5752 21, the cooldown set to now), without a usable mount (22),
     /// while swimming (25) or while the mount choice window is open (no answer: `SummonMount`
     /// needs it closed).
-    fn summon(&mut self, entity: Entity, now_ms: u64) {
+    pub(super) fn summon(&mut self, entity: Entity, now_ms: u64) {
         let rules = &self.achievement_rules;
         let mounts = &self.content.mounts;
         let server_ms = self.server_ms;
@@ -1280,6 +1384,12 @@ impl SimWorld {
             let connection = player.connection.clone();
             push_mount_message(&mut self.combat_messages, connection, &message);
         }
+        // The names of the enum are those of the column `DismountReasons`.
+        let cause = EventCause {
+            dismounted: Some(lowercase_crc32(&format!("{reason:?}"))),
+            ..EventCause::default()
+        };
+        self.run_own_passives(entity, (Trigger::Dismount, cause), now_ms);
     }
 
     /// The dismount cooldown of `mount_id`'s type, ms: voluntary or forced.
@@ -1398,9 +1508,9 @@ pub(super) fn push_mount_message(
 #[cfg(test)]
 mod tests {
     use nw_content::mounts::{MountMovement, SurfaceSpeeds};
+    use nw_messages::{ClientControls, ClientKey, InputDevice};
 
     use super::*;
-    use crate::world::gear::ItemReason;
 
     /// `Mount_MTX_5_lion_basic`.
     const LION_BASIC: u32 = 0x0c13_84ae;
@@ -1419,6 +1529,8 @@ mod tests {
     }
     /// One tick at 30 Hz.
     const TICK_S: f32 = 1.0 / 30.0;
+    /// The ticks of a mounted jump: retail `MountJump` is 700 ms long.
+    const JUMP_TICKS: usize = 21;
     const CLOSE: f32 = 1e-3;
 
     fn rider() -> PlayerMount {
@@ -1426,6 +1538,51 @@ mod tests {
         mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
         mount.change = MountState::default();
         mount
+    }
+
+    /// The script reads the mount under the player, and still after the player gets off it. Live
+    /// 2026-12-13 05:30:28.571 UTC, record 62818: the client got off its horse and played the
+    /// horse's dismount (2887) until record 62839.
+    #[test]
+    fn the_script_reads_the_ridden_mount_and_the_chosen_one_on_foot() {
+        const MOUNT: &str = "TestLion";
+        const TYPE: &str = "Lion";
+        let rules = MountRules::build(
+            [MountRule {
+                id: MOUNT.to_owned(),
+                crc: LION_BASIC,
+                mount_type: TYPE.to_owned(),
+                required_achievement: None,
+                entitlement: false,
+                sorted_order: 1,
+                disabled_dye_channels: [false; MOUNT_DYE_LEN],
+            }],
+            [],
+            [],
+            std::collections::HashMap::new(),
+            [],
+        );
+        let foot = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        assert!(!foot.rides());
+        assert_eq!(foot.script_mount(&rules, None, true, 0), None);
+        let mut mount = rider();
+        assert!(mount.rides());
+        mount.dash.auto_dash = true;
+        let ridden = mount
+            .script_mount(&rules, None, true, 0)
+            .expect("the mount");
+        assert_eq!(ridden.id, LION_BASIC);
+        assert_eq!(ridden.kind, lowercase_crc32(TYPE));
+        assert!(ridden.walking && ridden.auto_dash);
+        assert_eq!(ridden.stamina, mount.dash.stamina);
+        mount.select(LION_BASIC);
+        mount.get_off(0, 0);
+        assert!(!mount.rides());
+        let left = mount
+            .script_mount(&rules, None, true, 0)
+            .expect("the mount it left");
+        assert_eq!((left.id, left.kind), (ridden.id, ridden.kind));
+        assert!(!left.summoning);
     }
 
     fn state_of(member: &BundleMember) -> MountState {
@@ -1461,63 +1618,85 @@ mod tests {
             (up.mounted, up.regen_rate, up.drain_rate),
             (Some(true), Some(10.0), Some(20.0))
         );
-        // Held dash on the move: 20 per second.
-        mount.dash_held = true;
-        assert!(mount.tick(TICK_S, true), "the dash starts");
-        assert!((mount.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
+        // Retail 0x05: a rider at full stamina.
         assert_eq!(
-            RemoteFlags(mount.remote().flags),
-            RemoteFlags(RemoteFlags::DASHING | RemoteFlags::DASH_VFX)
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL
+        );
+        // A dash on the move: 20 per second.
+        mount.script_dash(true);
+        assert!(!mount.tick(TICK_S, true, true), "the dash goes on");
+        assert!((mount.dash.stamina - (100.0 - 20.0 * TICK_S)).abs() < CLOSE);
+        assert_eq!(
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::DASHING
         );
         // Dashing in place drains nothing.
-        let before = mount.stamina;
-        assert!(!mount.tick(TICK_S, false));
-        assert_eq!(mount.stamina, before);
+        let before = mount.dash.stamina;
+        assert!(!mount.tick(TICK_S, false, true));
+        assert_eq!(mount.dash.stamina, before);
         // Until empty: the dash ends with the regen delay.
-        while mount.stamina > 0.0 {
-            mount.tick(TICK_S, true);
+        while mount.dash.stamina > 0.0 {
+            mount.tick(TICK_S, true, true);
         }
-        assert!(!mount.dashing);
-        assert!((mount.regen_delay_s - 1.0).abs() < CLOSE);
-        assert_eq!(mount.remote().flags, RemoteFlags::STAMINA_EMPTY);
+        assert!(!mount.dash.dashing);
+        assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
+        // Retail 0x09: a rider at empty.
+        assert_eq!(
+            mount.remote().flags,
+            RemoteFlags::RIDING | RemoteFlags::STAMINA_EMPTY
+        );
         let empty = state_of(&mount.take_own_member(false).expect("change"));
         assert_eq!((empty.stamina, empty.regen_delay), (Some(0.0), Some(1.0)));
-        // The held key does not start the dash again below 15.
-        assert!(!mount.tick(TICK_S, true));
-        assert!(!mount.dashing);
         // One second of delay, then 10 per second.
-        mount.dash_held = false;
-        for _ in 0..31 {
-            mount.tick(TICK_S, true);
+        for _ in 0..32 {
+            mount.tick(TICK_S, true, true);
         }
-        assert_eq!(mount.regen_delay_s, 0.0);
-        let before = mount.stamina;
-        mount.tick(TICK_S, true);
-        assert!((mount.stamina - before - 10.0 * TICK_S).abs() < CLOSE);
+        assert_eq!(mount.dash.regen_delay_s, 0.0);
+        let before = mount.dash.stamina;
+        mount.tick(TICK_S, true, true);
+        assert!((mount.dash.stamina - before - 10.0 * TICK_S).abs() < CLOSE);
     }
 
     #[test]
-    fn the_toggle_mode_keeps_the_dash_on_without_the_key() {
+    fn a_dash_drains_nothing_in_the_air_and_drains_again_on_landing() {
         let mut mount = rider();
-        mount.dash_toggle = true;
-        mount.auto_dash = true;
-        assert!(mount.tick(TICK_S, true));
-        assert!(mount.dashing);
-        mount.auto_dash = false;
-        assert!(mount.tick(TICK_S, true));
-        assert!(!mount.dashing);
+        mount.script_dash(true);
+        mount.tick(TICK_S, true, true);
+        let lifted = mount.dash.stamina;
+        for _ in 0..JUMP_TICKS {
+            assert!(
+                !mount.tick(TICK_S, true, false),
+                "the dash holds over the jump"
+            );
+        }
+        assert_eq!(mount.dash.stamina, lifted, "nothing drained in the air");
+        mount.tick(TICK_S, true, true);
+        assert!(mount.dash.stamina < lifted, "it drains again on landing");
+    }
+
+    #[test]
+    fn the_script_dashes_only_a_ridden_mount() {
+        let mut mount = rider();
+        mount.script_dash(true);
+        assert!(mount.dash.dashing);
+        mount.script_dash(false);
+        assert!(!mount.dash.dashing);
+        let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        walker.script_dash(true);
+        assert!(!walker.dash.dashing);
     }
 
     #[test]
     fn hits_take_stamina_by_their_share_and_empty_it() {
         let mut mount = rider();
         assert!(!mount.hit(0.005), "below the light threshold");
-        assert_eq!(mount.stamina, 100.0);
+        assert_eq!(mount.dash.stamina, 100.0);
         assert!(!mount.hit(0.05));
-        assert_eq!(mount.stamina, 75.0);
-        assert!((mount.regen_delay_s - 1.0).abs() < CLOSE);
+        assert_eq!(mount.dash.stamina, 75.0);
+        assert!((mount.dash.regen_delay_s - 1.0).abs() < CLOSE);
         assert!(!mount.hit(0.2));
-        assert_eq!(mount.stamina, 25.0);
+        assert_eq!(mount.dash.stamina, 25.0);
         assert!(mount.hit(0.2), "a heavy hit empties it");
     }
 
@@ -1540,6 +1719,10 @@ mod tests {
             Some(SummonAuthorization::default())
         );
         assert_eq!(mount.remote().mount_id, 0);
+        assert!(
+            !RemoteFlags(mount.remote().flags).riding(),
+            "the mount goes away"
+        );
     }
 
     #[test]
@@ -1611,93 +1794,135 @@ mod tests {
     }
 
     #[test]
+    fn others_get_the_chosen_mount_on_a_card_of_a_player_on_foot() {
+        const DYE: [u8; MOUNT_DYE_LEN] = [0x18; MOUNT_DYE_LEN];
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        mount.customize(LION_BASIC, |customized| customized.dye = DYE);
+        let on_foot = mount.remote();
+        assert_eq!(on_foot.mount_id, LION_BASIC);
+        assert_eq!(on_foot.dye, DYE);
+        let card = state_of(&remote_member(None, on_foot).expect("card"));
+        assert_eq!(card.mount_id, Some(LION_BASIC));
+        assert_eq!(card.remote_dye, Some(DYE));
+    }
+
+    #[test]
+    fn a_mount_up_sends_no_new_mount() {
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        let on_foot = mount.remote();
+        mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
+        assert!(
+            remote_member(Some(on_foot), mount.remote())
+                .is_none_or(|up| state_of(&up).mount_id.is_none()),
+            "the chosen mount did not change"
+        );
+    }
+
+    /// Live 2026-12-30 (VM sim log, 15:03:36 to 15:03:46 UTC): a viewer saw a rider in the ride
+    /// pose with no horse. The viewer had the rider's flags 0x04 at the mount-up, then 0x03
+    /// on the dash and 0x08 and 0x00 after it, so bit 0, which the client's `FUN_1438edeb0` gives
+    /// to its ride setter `FUN_143903b90`, was on during the dash alone.
+    #[test]
+    fn a_mount_up_shows_the_others_the_mount_until_the_dismount() {
+        const END_MS: u64 = 5_000;
+        const END_NS: u64 = 1_789_833_431_303_000_000;
+        let mut mount = PlayerMount::of(&PlayerMounts::default(), 0, 0);
+        mount.select(LION_BASIC);
+        let on_foot = mount.remote();
+        assert!(!RemoteFlags(on_foot.flags).riding());
+        mount.mount_up(LION_BASIC, riding_stamina(), 10.0);
+        let up = state_of(&remote_member(Some(on_foot), mount.remote()).expect("mount-up"));
+        assert_eq!(up.remote_flags, Some(RemoteFlags(0x05)));
+        // The dash runs the stamina out: the mount stays under the rider.
+        mount.script_dash(true);
+        while mount.dash.stamina > 0.0 {
+            mount.tick(TICK_S, true, true);
+        }
+        assert_eq!(mount.remote().flags, 0x09);
+        // The rider stands still without a dash: the mount stays too.
+        mount.tick(TICK_S, false, true);
+        assert!(RemoteFlags(mount.remote().flags).riding());
+        let riding = mount.remote();
+        mount.get_off(END_MS, END_NS);
+        let down = state_of(&remote_member(Some(riding), mount.remote()).expect("dismount"));
+        assert!(
+            !down.remote_flags.expect("flags").riding(),
+            "the mount goes away"
+        );
+    }
+
+    #[test]
     fn other_players_get_slots_2_and_3_for_a_new_mount_and_slot_3_for_new_flags() {
         let riding = GhostMount {
             mount_id: LION_BASIC,
-            flags: RemoteFlags::STAMINA_FULL,
+            flags: RemoteFlags::RIDING | RemoteFlags::STAMINA_FULL,
             dye: [0; MOUNT_DYE_LEN],
         };
         let card = state_of(&remote_member(None, riding).expect("card"));
         assert_eq!(card.mount_id, Some(LION_BASIC));
-        assert_eq!(
-            card.remote_flags,
-            Some(RemoteFlags(RemoteFlags::STAMINA_FULL))
-        );
+        assert_eq!(card.remote_flags, Some(RemoteFlags(0x05)));
         assert_eq!(card.mounted, None, "the owner's slot stays the owner's");
         let dashing = GhostMount {
-            flags: RemoteFlags::DASHING | RemoteFlags::STAMINA_FULL,
+            flags: RemoteFlags::RIDING | RemoteFlags::DASHING | RemoteFlags::STAMINA_FULL,
             ..riding
         };
         let flags = state_of(&remote_member(Some(riding), dashing).expect("flags"));
         assert_eq!(flags.mount_id, None);
-        assert_eq!(flags.remote_flags, Some(RemoteFlags(0x05)));
+        assert_eq!(flags.remote_flags, Some(RemoteFlags(0x07)));
         assert!(remote_member(Some(dashing), dashing).is_none());
     }
 
-    /// Slots of a client record (19 words of the action set, as 10 values).
-    const ACTION_SLOTS: u8 = 19;
-    /// The neutral scaled bytes of a record.
-    const NEUTRAL_BYTES: [u8; 4] = [128; 4];
-    /// Input 26, the summon key (value 0).
-    const SUMMON_KEY: u64 = 1 << 26;
-    /// Input 67, the dodge key (value 1): the mount's dash.
-    const DASH_KEY: u64 = 1 << 3;
-    /// Input 41, the jump key (value 1).
-    const JUMP_KEY: u64 = 1 << 9;
+    /// The jump key down.
+    const JUMP: &[ClientKey] = &[ClientKey::Jump];
+    /// The dodge key down: the mount's dash.
+    const DASH: &[ClientKey] = &[ClientKey::Dodge];
+    /// No key down.
+    const UP: &[ClientKey] = &[];
 
-    fn record(counter: u16, values: Vec<u64>) -> InputRecord {
-        InputRecord {
-            u16_after_mask: counter,
-            slots: nw_messages::client_input::InputSlots {
-                count: ACTION_SLOTS,
-                values,
-                bytes: NEUTRAL_BYTES,
-            },
-            ..InputRecord::default()
-        }
+    /// Record `counter` of a keyboard player whose keys `keys` are down in it after the keys
+    /// `before`.
+    fn record(counter: u16, keys: &[ClientKey], before: &[ClientKey]) -> InputRecord {
+        let rest = ClientControls::new(InputDevice::Keys);
+        InputRecord::of_controls(
+            counter,
+            &rest.clone().with_keys(keys),
+            &rest.with_keys(before),
+        )
     }
 
     #[test]
-    fn a_jump_on_the_mount_sets_the_regen_delay_once_per_press() {
+    fn only_the_script_makes_a_jump_on_the_mount_pay() {
+        const PAID: f32 = -15.0;
+        const DELAY_S: f32 = 1.0;
         let mut mount = rider();
-        mount.regen_delay_s = 0.0;
-        mount.read_keys(&record(1, vec![0, JUMP_KEY]));
-        assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S);
-        assert_eq!(mount.change.regen_delay, Some(JUMP_REGEN_DELAY_S));
-        mount.tick(0.5, true);
-        let waited = mount.regen_delay_s;
-        mount.read_keys(&record(2, vec![0, JUMP_KEY]));
-        assert_eq!(mount.regen_delay_s, waited, "a held key is one jump");
-        mount.read_keys(&record(3, vec![0, 0]));
-        mount.read_keys(&record(4, vec![0, JUMP_KEY]));
-        assert_eq!(mount.regen_delay_s, JUMP_REGEN_DELAY_S, "a new press");
-        let mut walker = PlayerMount::of(&PlayerMounts::default(), 0, 0);
-        walker.read_keys(&record(1, vec![0, JUMP_KEY]));
-        assert_eq!(walker.regen_delay_s, 0.0, "only a rider");
+        mount.dash.regen_delay_s = 0.0;
+        let before = mount.dash.stamina;
+        mount.read_keys(&record(1, JUMP, UP));
+        assert_eq!(mount.dash.regen_delay_s, 0.0, "the key alone costs nothing");
+        mount.script_pay(PAID, DELAY_S);
+        assert_eq!(mount.dash.regen_delay_s, DELAY_S);
+        assert_eq!(mount.change.regen_delay, Some(DELAY_S));
+        assert_eq!(mount.dash.stamina, before + PAID);
     }
 
     #[test]
     fn a_record_is_read_once_and_the_dash_key_toggles_in_toggle_mode() {
         let mut mount = rider();
-        let riding = Some(Phase::Mounted {
-            mount_id: LION_BASIC,
-        });
-        assert_eq!(mount.read_keys(&record(5, vec![0, DASH_KEY])), riding);
-        assert!(mount.wants_dash(), "the held key dashes");
-        assert_eq!(
-            mount.read_keys(&record(5, vec![0, DASH_KEY])),
-            None,
-            "a record read before"
-        );
-        mount.dash_toggle = true;
-        mount.read_keys(&record(6, vec![0, 0]));
-        mount.read_keys(&record(7, vec![0, DASH_KEY]));
-        assert!(mount.wants_dash(), "a press toggles the dash on");
-        mount.read_keys(&record(8, vec![0, DASH_KEY]));
-        assert!(mount.wants_dash(), "holding it changes nothing");
-        mount.read_keys(&record(9, vec![0, 0]));
-        mount.read_keys(&record(10, vec![0, DASH_KEY]));
-        assert!(!mount.wants_dash(), "the next press toggles it off");
+        mount.read_keys(&record(5, DASH, UP));
+        assert!(!mount.dash.auto_dash, "the held key toggles nothing");
+        mount.dash.dash_toggle = true;
+        mount.read_keys(&record(6, UP, DASH));
+        mount.read_keys(&record(7, DASH, UP));
+        assert!(mount.dash.auto_dash, "a press toggles the dash on");
+        mount.read_keys(&record(7, DASH, UP));
+        assert!(mount.dash.auto_dash, "a record read before");
+        mount.read_keys(&record(8, DASH, DASH));
+        assert!(mount.dash.auto_dash, "holding it changes nothing");
+        mount.read_keys(&record(9, UP, DASH));
+        mount.read_keys(&record(10, DASH, UP));
+        assert!(!mount.dash.auto_dash, "the next press toggles it off");
     }
 
     /// A sim with one horse that the achievements unlock, and its player.
@@ -1712,12 +1937,15 @@ mod tests {
 
         use super::super::super::Outgoing;
         use super::super::super::tests::{
-            NOW, SERVER_TIME, admit_at, connection, world_with_spawns,
+            NOW, SERVER_TIME, admit_at, connection, own_members, world_with_spawns,
         };
         use super::*;
         use crate::player_content::PlayerContent;
+        use crate::world::gear::HandMove;
+        use crate::world::gear::tests::gear_with_staff;
         use nw_db::{AccountEntitlement, Purchase, Wallet};
         use nw_login::config::ShopConfig;
+        use nw_messages::paperdoll::SlotBits;
         use nw_messages::store::StorePurchase;
         use nw_messages::store::WALLET_ENTITLEMENT_KIND;
         use nw_messages::{RAW_ID_LEN, ServerMessage};
@@ -1755,12 +1983,14 @@ mod tests {
                 deceleration: 9.0,
                 walk_acceleration: 15.0,
                 walk_deceleration: 12.0,
+                ..SurfaceSpeeds::default()
             };
             MountMovement {
                 surfaces: [speeds; 5],
                 dash_speed_scale: DASH_SCALE,
                 dash_acceleration_scale: 1.15,
                 stamina: riding_stamina(),
+                ..MountMovement::default()
             }
         }
 
@@ -1921,30 +2151,6 @@ mod tests {
             assert!(!may_use(&mut world, STORE_BEAR), "the bear is not bought");
         }
 
-        #[test]
-        fn a_granted_mount_is_every_account_s_without_its_entitlement() {
-            use nw_protocol::cosmetics::{Cosmetic, CosmeticKind};
-            let mut world = world_with(vec![UNLOCK_BIT]);
-            assert!(!may_use(&mut world, STORE_BEAR), "not bought, not granted");
-            Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
-                entitlement: BEAR_ENTITLEMENT.to_owned(),
-                name: "Ronin Bear Mount".to_owned(),
-                kind: CosmeticKind::Mount,
-                rewards: vec![STORE_BEAR.to_lowercase()],
-            }];
-            assert!(may_use(&mut world, STORE_BEAR));
-            assert!(!may_use(&mut world, STORE_LION), "only the granted mount");
-            // Riding stays locked before the first mount quest.
-            let mut world = world_with(Vec::new());
-            Arc::make_mut(&mut world.content).store.cosmetics = vec![Cosmetic {
-                entitlement: BEAR_ENTITLEMENT.to_owned(),
-                name: "Ronin Bear Mount".to_owned(),
-                kind: CosmeticKind::Mount,
-                rewards: vec![STORE_BEAR.to_owned()],
-            }];
-            assert!(!may_use(&mut world, STORE_BEAR));
-        }
-
         /// The sim of [`world_with`] whose store has the settings `shop`.
         fn world_with_shop(shop: ShopConfig) -> SimWorld {
             let mut world = world_with(vec![UNLOCK_BIT]);
@@ -2035,220 +2241,6 @@ mod tests {
             }
         }
 
-        #[test]
-        fn a_mount_food_of_quick_slot_3_feeds_the_horse_up_to_the_daily_limit() {
-            use nw_content::item_rules::{ConsumableRow, ItemRuleRow, ItemRuleSource, ItemRules};
-            use nw_content::loot_limits::{LimitRow, LootLimitRules, LootLimits};
-            use nw_content::progression::{Progression, ProgressionSource};
-            use nw_content::resets::{ResetClock, ServerRegion};
-            use nw_content::rewards::{EventGrant, EventGrants};
-            use nw_content::status_effects::{
-                EffectSourceRow, StatusEffectRules, StatusEffectSource,
-            };
-            use nw_messages::ServerMessage;
-            use nw_messages::paperdoll::slot;
-
-            use super::super::super::attack::MOUNT_FOOD_USE_MS;
-            use super::super::super::tests::messages_to;
-
-            use crate::objectives::{TaskBook, TaskRow};
-            use crate::player_content::{ObjectiveRow, QuestBook};
-            use crate::world::gear::{Gear, tests as gear_tests};
-            // Retail rows (content bundle 25810808): `MountConsum_GruelT1` adds the effect, whose
-            // game event gives `Riding` 2,500 and counts on the daily limit of 3; the quest step
-            // `9401_TutorialFood` counts the event.
-            const GRUEL: &str = "MountConsum_GruelT1";
-            const FOOD_EFFECT: &str = "Status_Mount_GrantRidingXP_Small";
-            const FOOD_EVENT: &str = "Mount_GrantRidingXP_Small";
-            const FOOD_LIMIT: &str = "Mount_FoodDailyXP_Limit";
-            const DAILY_USES: i64 = 3;
-            const DAILY_EXPIRE_S: i64 = 86_400;
-            const RIDING_REWARD: f64 = 2_500.0;
-            const RATIONS: u32 = 5;
-            /// Input 140, `Use_Quickslot_3` (value 2 bit 12).
-            const QUICK_SLOT_3_KEY: u64 = 1 << 12;
-            const FOOD_QUEST: &str = "q_feed";
-            let task = |id: &str, kind: &str, children: &[&str]| TaskRow {
-                task_id: id.to_owned(),
-                kind: kind.to_owned(),
-                sub_tasks: children.iter().map(|child| (*child).to_owned()).collect(),
-                ..TaskRow::default()
-            };
-            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
-            let content = Arc::make_mut(&mut world.content);
-            content.item_rules = ItemRules::build(ItemRuleSource {
-                items: vec![ItemRuleRow {
-                    item_id: GRUEL.to_owned(),
-                    stats_ref: None,
-                    consume_on_use: true,
-                    not_droppable: false,
-                    nonremovable: false,
-                }],
-                consumables: vec![ConsumableRow {
-                    id: GRUEL.to_owned(),
-                    add_status_effects: Some(FOOD_EFFECT.to_owned()),
-                    potency: Some(1.0),
-                    duration_override_s: None,
-                    cooldown_id: None,
-                    cooldown_s: Some(15),
-                    disabled_in_combat: false,
-                    use_tag: Some("MountItem".to_owned()),
-                    mount_only: true,
-                    required_inactive_limit: Some(FOOD_LIMIT.to_owned()),
-                    remove_categories: Some("MountFoodUtility".to_owned()),
-                }],
-                effects: Vec::new(),
-            });
-            content.status_effects = StatusEffectRules::build(StatusEffectSource {
-                effects: vec![EffectSourceRow {
-                    status_id: FOOD_EFFECT.to_owned(),
-                    categories: Some("MountFoodUtility+Food".to_owned()),
-                    game_event: Some(FOOD_EVENT.to_owned()),
-                    shows_damage_text: true,
-                    ..EffectSourceRow::default()
-                }],
-                ..StatusEffectSource::default()
-            });
-            content.event_grants = EventGrants::build([(
-                FOOD_EVENT.to_owned(),
-                EventGrant {
-                    progression: Some(("Riding".to_owned(), RIDING_REWARD)),
-                    loot_limit: Some(FOOD_LIMIT.to_owned()),
-                    limit_reached: Some("Mount_FoodDailyXP_LimitReached".to_owned()),
-                    ..EventGrant::default()
-                },
-            )]);
-            content.loot_limits = Some(LootLimitRules {
-                limits: LootLimits::build([LimitRow {
-                    id: FOOD_LIMIT,
-                    count_limit: DAILY_USES,
-                    expire_seconds: DAILY_EXPIRE_S,
-                    max_limit_mult: 64_800,
-                    replicated: true,
-                }]),
-                clock: ResetClock {
-                    region: ServerRegion::EuCentral,
-                },
-            });
-            content.progression = Progression::default().with_progressions([ProgressionSource {
-                id: "Riding".to_owned(),
-                max_level: 200,
-                auto_rank_up: true,
-                ranks: vec![(0, 1_000_000)],
-            }]);
-            content.quests = QuestBook::build(
-                [ObjectiveRow {
-                    id: FOOD_QUEST.to_owned(),
-                    root: "t_root".to_owned(),
-                    ..ObjectiveRow::default()
-                }],
-                TaskBook::new(vec![
-                    task("t_root", "ConsecutiveTaskContainer", &["t_feed", "t_wait"]),
-                    TaskRow {
-                        kill_enemy_type: Some(FOOD_EVENT.to_owned()),
-                        target_qty: Some(1),
-                        ..task("t_feed", "TaskGameEvent", &[])
-                    },
-                    TaskRow {
-                        kill_enemy_type: Some("Never".to_owned()),
-                        target_qty: Some(1),
-                        ..task("t_wait", "TaskGameEvent", &[])
-                    },
-                ]),
-            );
-            let entity = world.player_by_number(PLAYER).expect("player");
-            let kits = gear_tests::kits_with(&[(GRUEL, "Consumable+MountConsumable")]);
-            let mut gear = Gear::starter(&kits, gear_tests::CHARACTER, Some(gear_tests::BACKSTORY))
-                .expect("gear");
-            gear.renew(
-                kits.item(GRUEL).expect("gruel"),
-                (RATIONS, slot::QUICK_SLOTS[2]),
-                0,
-                ItemReason::GmGive,
-            );
-            world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
-            world.start_quest(PLAYER, FOOD_QUEST, NOW).expect("start");
-            let left = |world: &SimWorld| -> u32 {
-                world
-                    .world
-                    .get::<Player>(entity)
-                    .and_then(|player| player.gear.as_ref())
-                    .map(Gear::carried)
-                    .unwrap_or_default()
-                    .iter()
-                    .filter(|stack| stack.item_id == GRUEL)
-                    .map(|stack| stack.quantity)
-                    .sum()
-            };
-            let riding = |world: &SimWorld| -> u32 {
-                let mastery = world
-                    .content
-                    .progression
-                    .categorical("Riding")
-                    .expect("riding");
-                world
-                    .world
-                    .get::<Player>(entity)
-                    .expect("player")
-                    .masteries
-                    .experience(mastery)
-            };
-            let played = |world: &SimWorld| -> bool {
-                messages_to(&world.combat_messages, PLAYER)
-                    .iter()
-                    .any(|message| {
-                        matches!(message, ServerMessage::AdjustFxScripts(script)
-                            if script.script == lowercase_crc32(FOOD_EFFECT))
-                    })
-            };
-            // A press of quick slot key 3 and its release; the food is used at its use time.
-            let feed = |world: &mut SimWorld, counter: u16, at_ms: u64| {
-                world.combat_messages.clear();
-                world.attack_input(
-                    &connection(PLAYER),
-                    &[record(counter, vec![0, 0, QUICK_SLOT_3_KEY])],
-                    at_ms,
-                );
-                world.attack_input(&connection(PLAYER), &[record(counter + 1, vec![0])], at_ms);
-                let before = left(world);
-                world.drink_due(at_ms + MOUNT_FOOD_USE_MS - 1, SERVER_TIME);
-                assert_eq!(left(world), before, "nothing before the use time");
-                world.drink_due(at_ms + MOUNT_FOOD_USE_MS, SERVER_TIME);
-            };
-            feed(&mut world, 1, NOW);
-            assert_eq!(
-                left(&world),
-                RATIONS,
-                "a mount food off the mount is not used"
-            );
-            assert!(world.ride(entity, lowercase_crc32(HORSE)));
-            for day_use in 1..=DAILY_USES as u32 {
-                feed(
-                    &mut world,
-                    (day_use * 2 + 1) as u16,
-                    NOW + u64::from(day_use) * 1_000,
-                );
-                assert_eq!(left(&world), RATIONS - day_use, "use {day_use}");
-                assert_eq!(
-                    riding(&world),
-                    RIDING_REWARD as u32 * day_use,
-                    "use {day_use}"
-                );
-                assert!(played(&world), "the effect's visual script, use {day_use}");
-            }
-            assert!(
-                world.quests_of_player(PLAYER)[0].run.is_done("t_feed"),
-                "the quest step counts the food's event"
-            );
-            feed(&mut world, 9, NOW + 9_000);
-            assert_eq!(
-                left(&world),
-                RATIONS - DAILY_USES as u32,
-                "the daily limit of 3 is reached"
-            );
-            assert_eq!(riding(&world), RIDING_REWARD as u32 * DAILY_USES as u32);
-        }
-
         fn world_with(achievements: Vec<u32>) -> SimWorld {
             world_admitted(achievements, false)
         }
@@ -2334,10 +2326,6 @@ mod tests {
                     ],
                     tokens: Vec::new(),
                     held_by_all: Vec::new(),
-                    cosmetics: Vec::new(),
-                    locked: Vec::new(),
-                    offers: Vec::new(),
-                    unlisted: Vec::new(),
                 },
                 ..PlayerContent::default()
             });
@@ -2373,49 +2361,51 @@ mod tests {
                 .clone()
         }
 
-        fn press(world: &mut SimWorld, counter: u16, now_ms: u64) -> Vec<MountServerMsg> {
-            world.mount_input(
-                &connection(PLAYER),
-                &[record(counter, vec![SUMMON_KEY])],
-                now_ms,
-            );
+        /// The script's answer to the summon key: it summons on foot, else leaves the mount.
+        fn press(world: &mut SimWorld, now_ms: u64) -> Vec<MountServerMsg> {
+            let entity = world.player_by_number(PLAYER).expect("player");
+            if mount_of(world).phase == Phase::Idle {
+                world.summon(entity, now_ms);
+            } else {
+                world.leave_mount(entity, DismountReason::Voluntary as u8, now_ms);
+            }
             ticked(world, now_ms)
         }
 
-        /// Retail gives no riding experience for the ride itself: the `Riding` points of the
-        /// 911 list stayed put through rides of 124 s (`MOUNT-cap2` 137.5 to 261.7 s: 2250),
-        /// 269 s (`MOUNT-cap3` 1108.7 to 1378.1 s: 4050) and 153 s (`mount-races_1` 496.6 to
-        /// 649.7 s: 429); they changed only at quest and race rewards. The client cvar
-        /// `javelin.mount-enable-riding-drip-exp` is set by no retail remote config layer.
+        /// Retail (1,267 ledgers): 260 2749 calls with another player's mount facet in 99
+        /// ledgers. The players that see a player with mounts get its 2749 with its header when
+        /// its own client does; ours sent it to the owner only.
         #[test]
-        fn a_long_ride_gives_no_riding_experience_as_retail() {
-            const RIDE_MS: u64 = 270_000;
+        fn the_players_that_see_it_get_its_enable_mounts() {
+            const SEER: u64 = PLAYER + 1;
             let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
-            ticked(&mut world, NOW);
-            ticked(&mut world, NOW + TICK_MS);
-            let start = NOW + 2 * TICK_MS;
-            press(&mut world, 1, start);
-            ticked(&mut world, start + u64::from(SUMMON_MS));
-            world.mount_call(
-                &connection(PLAYER),
-                MountClientMsg::CompleteSummon {
-                    header: FacetHeader::of(MOUNT_FACET, PLAYER),
-                },
-                start + u64::from(SUMMON_MS) + TICK_MS,
-            );
-            let entity = world.player_by_number(PLAYER).expect("player");
-            let points = |world: &SimWorld| {
-                let player = world.world.get::<Player>(entity).expect("player");
-                (player.masteries.clone(), player.experience)
-            };
-            let before = points(&world);
-            let mut now = start + u64::from(SUMMON_MS) + 2 * TICK_MS;
-            while now < start + RIDE_MS {
-                ticked(&mut world, now);
-                now += 1_000;
+            world
+                .admit(&admit_at(SEER, 1.0, false), NOW, SERVER_TIME)
+                .expect("admit");
+            let mut seen = Vec::new();
+            for tick in 0..2 {
+                let messages = world
+                    .tick(NOW + tick * TICK_MS, SERVER_TIME)
+                    .expect("tick")
+                    .messages;
+                seen.extend(
+                    messages
+                        .iter()
+                        .filter(|out| out.connection == connection(SEER))
+                        .flat_map(|out| &out.envelopes)
+                        .filter_map(|bytes| {
+                            let envelope = Envelope::decode(bytes).ok()?;
+                            MountServerMsg::decode(envelope.type_index()?, &envelope.body)?.ok()
+                        })
+                        .filter_map(|message| match message {
+                            MountServerMsg::EnableMounts { header, enabled } => {
+                                Some((header, enabled))
+                            }
+                            _ => None,
+                        }),
+                );
             }
-            assert!(mount_of(&mut world).riding().is_some(), "still riding");
-            assert_eq!(points(&world), before);
+            assert_eq!(seen, [(FacetHeader::of(MOUNT_FACET, PLAYER), true)]);
         }
 
         #[test]
@@ -2431,7 +2421,7 @@ mod tests {
                 "{enable:?}"
             );
             let start = NOW + 2 * TICK_MS;
-            let pending = press(&mut world, 1, start);
+            let pending = press(&mut world, start);
             assert!(
                 matches!(
                     pending[..],
@@ -2462,14 +2452,14 @@ mod tests {
                     .tracked
                     .is_mounted()
             );
-            assert_eq!(mount_of(&mut world).regen_rate, 10.0);
+            assert_eq!(mount_of(&mut world).dash.regen_rate, 10.0);
             let limit = world.move_limits_of(entity).max_speed_mps;
             assert!(
                 limit > world.settings.limits.max_speed_mps,
                 "a rider may go faster than a runner"
             );
             let off_ms = start + u64::from(SUMMON_MS) + 2 * TICK_MS;
-            let off = press(&mut world, 2, off_ms);
+            let off = press(&mut world, off_ms);
             assert!(
                 matches!(
                     off[..],
@@ -2488,7 +2478,7 @@ mod tests {
                     .tracked
                     .is_mounted()
             );
-            let early = press(&mut world, 3, off_ms + TICK_MS);
+            let early = press(&mut world, off_ms + TICK_MS);
             assert!(
                 matches!(
                     early[..],
@@ -2499,8 +2489,145 @@ mod tests {
                 ),
                 "the dismount cooldown: {early:?}"
             );
-            let again = press(&mut world, 4, off_ms + COOLDOWN_MS + TICK_MS);
+            let again = press(&mut world, off_ms + COOLDOWN_MS + TICK_MS);
             assert!(matches!(again[..], [MountServerMsg::SummonPending { .. }]));
+        }
+
+        /// The public paperdoll states of the own bundle of the tick at `now_ms`.
+        fn own_paperdolls(world: &mut SimWorld, now_ms: u64) -> Vec<PaperdollPublic> {
+            let messages = world.tick(now_ms, SERVER_TIME).expect("tick").messages;
+            own_members(&messages, &connection(PLAYER))
+                .into_iter()
+                .filter_map(|member| match member.state {
+                    MemberState::Paperdoll(state) => state.public,
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The main-hand option of [`gear_with_staff`]'s staff.
+        const STAFF_OPTION: u32 = 1;
+        /// The active map of a rider with the staff's option: slots 25 and 27, and the mount's.
+        const RIDING_WITH_STAFF: SlotBits = SlotBits([0, 0, 0, 10, 0, 192, 3]);
+        /// The sheathed map with every weapon away: the gather hand and slots 24 to 29.
+        const ALL_PUT_AWAY: SlotBits = SlotBits([0, 2, 0, 63, 0, 0, 0]);
+        const NOTHING_ATTACHED: SlotBits = SlotBits([0; 7]);
+
+        /// The sim of [`world_with`] with its player's staff drawn and in the hand, the horse
+        /// summoned and its summon time over: the player of `entity` gets on at the returned
+        /// time ([`complete_summon`]).
+        fn world_with_staff_drawn_at_the_horse() -> (SimWorld, Entity, u64) {
+            const ATTACHED_MS: u64 = 10_000;
+            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let mut gear = gear_with_staff();
+            assert!(gear.draw(STAFF_OPTION, NOW, unix_ns(SERVER_TIME)));
+            gear.tick_hands(NOW + ATTACHED_MS, unix_ns(SERVER_TIME));
+            world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+            ticked(&mut world, NOW);
+            ticked(&mut world, NOW + TICK_MS);
+            let start = NOW + 2 * TICK_MS;
+            press(&mut world, start);
+            let ready_ms = start + u64::from(SUMMON_MS);
+            ticked(&mut world, ready_ms);
+            (world, entity, ready_ms + TICK_MS)
+        }
+
+        /// The client's call that gets the player on its summoned mount at `now_ms`.
+        fn complete_summon(world: &mut SimWorld, now_ms: u64) {
+            world.mount_call(
+                &connection(PLAYER),
+                MountClientMsg::CompleteSummon {
+                    header: FacetHeader::of(MOUNT_FACET, PLAYER),
+                },
+                now_ms,
+            );
+        }
+
+        /// The script's put-away of the staff at `now_ms`, as `script_step` gives it to the gear.
+        fn put_the_staff_away(world: &mut SimWorld, entity: Entity, now_ms: u64) {
+            let moved = world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .gear
+                .as_mut()
+                .expect("gear")
+                .take_hands((STAFF_OPTION, false), now_ms, unix_ns(SERVER_TIME));
+            assert_eq!(moved, HandMove::Sheathed);
+        }
+
+        /// The sheathed, attached and active maps of each public paperdoll state.
+        fn hand_maps(
+            publics: &[PaperdollPublic],
+        ) -> Vec<(Option<SlotBits>, Option<SlotBits>, Option<SlotBits>)> {
+            publics
+                .iter()
+                .map(|public| (public.sheathed, public.attached, public.active))
+                .collect()
+        }
+
+        /// A mount-up with a weapon in the hand: the active map with the mount's slots, then the
+        /// script puts the weapon away (all weapon slots and the gather hand sheathed, nothing
+        /// attached); the dismount sends the active map without the mount's slots and leaves the
+        /// weapon away. Retail (`retail-2026-11-19-towns-duels`, the own player, a flail of
+        /// option 2 in the hand): the mount-up at 1795121800241 sent active `00 00 00 0a 00 c0
+        /// 03`, 51 ms later sheathed `00 02 00 3f 00 00 00` and attached all 0; a life staff's
+        /// dismount at 1795123472045 sent active `00 00 00 09 00 00 00` alone, and the next own
+        /// states played `Sprint` with no weapon.
+        #[test]
+        fn a_mount_up_puts_the_weapon_away_and_the_dismount_leaves_it_away_as_retail() {
+            const ON_FOOT: SlotBits = SlotBits([0, 0, 0, 10, 0, 0, 0]);
+            const AFTER_TICKS: u64 = 10;
+            let (mut world, entity, up_ms) = world_with_staff_drawn_at_the_horse();
+            complete_summon(&mut world, up_ms);
+            let up = own_paperdolls(&mut world, up_ms);
+            assert_eq!(hand_maps(&up), [(None, None, Some(RIDING_WITH_STAFF))]);
+            let away_ms = up_ms + TICK_MS;
+            put_the_staff_away(&mut world, entity, away_ms);
+            let away = own_paperdolls(&mut world, away_ms);
+            assert_eq!(
+                hand_maps(&away),
+                [(Some(ALL_PUT_AWAY), Some(NOTHING_ATTACHED), None)]
+            );
+            let off_ms = away_ms + TICK_MS;
+            world.leave_mount(entity, DismountReason::Voluntary as u8, off_ms);
+            let off = own_paperdolls(&mut world, off_ms);
+            assert_eq!(hand_maps(&off), [(None, None, Some(ON_FOOT))]);
+            for tick in 1..=AFTER_TICKS {
+                let later = own_paperdolls(&mut world, off_ms + tick * TICK_MS);
+                assert!(
+                    later
+                        .iter()
+                        .all(|public| public.sheathed.is_none() && public.attached.is_none()),
+                    "the weapon stays away: {later:?}"
+                );
+            }
+        }
+
+        /// The mount-up and the script's put-away in one tick: the one paperdoll state of the
+        /// bundle holds both, the mount's active map and the put-away's sheathed and attached
+        /// maps. Bug before: the mount's state (its active map alone) took the place of the
+        /// put-away's. Live 2026-12-31: the server put the fire staff away at 19:10:13.488 UTC in
+        /// the tick of the mount-up; the patched client trace showed the own paperdoll at
+        /// 19:10:13.527 with the mount's slots and the staff still drawn (sheathed slots 9, 24 and
+        /// 26 to 29, slot 25 attached), the same at the dismount (19:11:02.598), and the client
+        /// played the staff's runs while the server sent runs with no weapon (79 take-overs in
+        /// 86 s).
+        #[test]
+        fn a_put_away_in_the_tick_of_the_mount_up_reaches_the_client() {
+            let (mut world, entity, up_ms) = world_with_staff_drawn_at_the_horse();
+            complete_summon(&mut world, up_ms);
+            put_the_staff_away(&mut world, entity, up_ms);
+            let up = own_paperdolls(&mut world, up_ms);
+            assert_eq!(
+                hand_maps(&up),
+                [(
+                    Some(ALL_PUT_AWAY),
+                    Some(NOTHING_ATTACHED),
+                    Some(RIDING_WITH_STAFF)
+                )]
+            );
         }
 
         #[test]
@@ -2511,7 +2638,7 @@ mod tests {
             let entity = world.player_by_number(PLAYER).expect("player");
             assert!(!world.mount_fast_travel(entity, NOW + TICK_MS), "on foot");
             let start = NOW + 2 * TICK_MS;
-            press(&mut world, 1, start);
+            press(&mut world, start);
             ticked(&mut world, start + u64::from(SUMMON_MS));
             let mounted_ms = start + u64::from(SUMMON_MS) + TICK_MS;
             world.mount_call(
@@ -2561,7 +2688,7 @@ mod tests {
             world.content = Arc::new(content);
             ticked(&mut world, NOW);
             ticked(&mut world, NOW + TICK_MS);
-            let before = press(&mut world, 1, NOW + 2 * TICK_MS);
+            let before = press(&mut world, NOW + 2 * TICK_MS);
             assert!(
                 before.iter().any(|message| matches!(
                     message,
@@ -2575,7 +2702,7 @@ mod tests {
             let opened = NOW + 3 * TICK_MS;
             world.grant_event(PLAYER, BOX_EVENT, 1, opened);
             ticked(&mut world, opened);
-            let summoned = press(&mut world, 2, opened + TICK_MS);
+            let summoned = press(&mut world, opened + TICK_MS);
             assert!(
                 summoned
                     .iter()
@@ -2590,7 +2717,7 @@ mod tests {
             let mut world = world_with(Vec::new());
             ticked(&mut world, NOW);
             assert!(ticked(&mut world, NOW + TICK_MS).is_empty(), "no 2749");
-            let refused = press(&mut world, 1, NOW + 2 * TICK_MS);
+            let refused = press(&mut world, NOW + 2 * TICK_MS);
             assert!(
                 matches!(
                     refused[..],
@@ -2616,7 +2743,7 @@ mod tests {
                 .expect("player")
                 .combat
                 .hit(NOW, false);
-            let refused = press(&mut world, 1, NOW + 2 * TICK_MS);
+            let refused = press(&mut world, NOW + 2 * TICK_MS);
             assert!(
                 matches!(
                     refused[..],
@@ -2633,7 +2760,7 @@ mod tests {
             ticked(&mut world, NOW);
             ticked(&mut world, NOW + TICK_MS);
             let entity = world.player_by_number(PLAYER).expect("player");
-            press(&mut world, 1, NOW + 2 * TICK_MS);
+            press(&mut world, NOW + 2 * TICK_MS);
             world.mount_hit(entity, 10.0, 100.0, false, NOW + 3 * TICK_MS);
             let ended = ticked(&mut world, NOW + 3 * TICK_MS);
             assert!(
@@ -2647,7 +2774,7 @@ mod tests {
                 ),
                 "{ended:?}"
             );
-            let early = press(&mut world, 2, NOW + 4 * TICK_MS);
+            let early = press(&mut world, NOW + 4 * TICK_MS);
             assert!(
                 matches!(
                     early[..],
@@ -2668,7 +2795,7 @@ mod tests {
             let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
             ticked(&mut world, NOW);
             let start = NOW + TICK_MS;
-            press(&mut world, 1, start);
+            press(&mut world, start);
             let entity = world.player_by_number(PLAYER).expect("player");
             {
                 let mut player = world.world.get_mut::<Player>(entity).expect("player");
@@ -2694,18 +2821,11 @@ mod tests {
         }
 
         #[test]
-        fn a_crouch_cancels_the_summon_and_a_hit_on_a_rider_takes_stamina() {
-            /// A crouch press of any device: `crouch_toggle_virtual`, slot value 8 bit 31.
-            const CROUCH: u64 = 1 << 31;
+        fn the_script_cancels_the_summon_and_a_hit_on_a_rider_takes_stamina() {
             let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
             ticked(&mut world, NOW);
-            press(&mut world, 1, NOW + TICK_MS);
-            world.mount_input(
-                &connection(PLAYER),
-                &[record(2, vec![0, 0, 0, 0, 0, 0, 0, 0, CROUCH])],
-                NOW + 2 * TICK_MS,
-            );
-            let cancelled = ticked(&mut world, NOW + 2 * TICK_MS);
+            press(&mut world, NOW + TICK_MS);
+            let cancelled = press(&mut world, NOW + 2 * TICK_MS);
             assert!(
                 matches!(
                     cancelled[..],
@@ -2717,7 +2837,7 @@ mod tests {
                 "{cancelled:?}"
             );
             let start = NOW + 2 * TICK_MS + COOLDOWN_MS;
-            press(&mut world, 3, start);
+            press(&mut world, start);
             ticked(&mut world, start + u64::from(SUMMON_MS));
             world.mount_call(
                 &connection(PLAYER),
@@ -2729,7 +2849,7 @@ mod tests {
             let entity = world.player_by_number(PLAYER).expect("player");
             // A heavy hit, then a second one: the stamina is gone and the rider gets off.
             world.mount_hit(entity, 30.0, 100.0, false, start + u64::from(SUMMON_MS));
-            assert_eq!(mount_of(&mut world).stamina, 50.0);
+            assert_eq!(mount_of(&mut world).dash.stamina, 50.0);
             world.mount_hit(entity, 30.0, 100.0, false, start + u64::from(SUMMON_MS));
             let off = ticked(&mut world, start + u64::from(SUMMON_MS) + TICK_MS);
             assert!(
@@ -2742,37 +2862,6 @@ mod tests {
                 ),
                 "{off:?}"
             );
-        }
-
-        /// Undying: a rider that crosses a sim border rides on: its mount's stamina rules and
-        /// top speed come back, and its stamina and settings cross.
-        #[test]
-        fn a_crossing_rider_rides_on() {
-            const LEFT: f32 = 61.5;
-            let mut world = world_with(vec![UNLOCK_BIT, GIFT_BIT]);
-            ticked(&mut world, NOW);
-            let entity = world.player_by_number(PLAYER).expect("player");
-            assert!(world.ride(entity, lowercase_crc32(HORSE)));
-            let carried = {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                player.mount.stamina = LEFT;
-                player.mount.dash_toggle = true;
-                player.mount.slow_walk = true;
-                player.mount.carried_ride()
-            };
-            // The taker's mount, as its offer's saved state starts it.
-            {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                let saved = player.mount.carried();
-                player.mount = PlayerMount::of(&saved, NOW, SERVER_TIME);
-                assert!(player.mount.stamina_rules.is_none());
-            }
-            world.continue_mount(entity, &carried, Some(12));
-            let player = world.world.get::<Player>(entity).expect("player");
-            assert_eq!(player.mount.carried_ride(), carried);
-            assert!(player.mount.stamina_rules.is_some(), "its stamina rules");
-            assert!(player.mount.top_speed_mps > 0.0, "its top speed");
-            assert_eq!(player.mount.last_counter, Some(12));
         }
     }
 }

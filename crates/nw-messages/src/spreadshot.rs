@@ -4,6 +4,7 @@
 //! with 2570 `ActionListComponentClientFacet_OnServerSpreadshotProcessed` and one 2071 per pellet
 //! that hit. Counts are wide prefix integers; every other number is big-endian.
 
+use crate::alc::half_bits;
 use crate::entity_ids::entity_of_facet;
 use crate::facet::FacetHeader;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer};
@@ -17,7 +18,9 @@ const NO_HIT_DISTANCE: u8 = 0xfe;
 /// The hit index bits of a pellet's first byte (0xf: no hit).
 const HIT_INDEX_MASK: u8 = 0x0f;
 /// Bytes of the aim direction (three half floats).
-const DIRECTION_LEN: usize = 6;
+pub const DIRECTION_LEN: usize = 6;
+/// Bytes of a half float.
+const HALF_LEN: usize = 2;
 /// Pellets, hits and times a request may hold; retail shots have 6 or 8 pellets.
 const MAX_ENTRIES: u64 = 64;
 
@@ -28,7 +31,9 @@ pub struct SpreadHit {
     pub raw_id: [u8; RAW_ID_LEN],
     /// The target's facet entity: the first 8 bytes of its raw id, little-endian.
     pub facet_entity: u64,
-    /// A value per hit (Unknown; Inferred: the hit volume).
+    /// The facet target of the hit volume: the facet entity XOR the child that holds the volume,
+    /// plus the id of its component in the target's slice (Observed: 1,629 of 1,720 retail
+    /// targets and volumes of 18 captures).
     pub extra: u64,
 }
 
@@ -55,11 +60,14 @@ pub struct SpreadshotRequestMsg {
     pub origin: [f32; 3],
     /// The aim, three half floats.
     pub direction: [u8; DIRECTION_LEN],
-    /// The pellets: the hit index in the low 4 bits of the first byte, the distance in the second.
+    /// The pellets: the hit index in the low 4 bits of the first byte, 0xff for no target; the
+    /// distance in the second, 255 for the range of the shot (Observed: also of a pellet that a
+    /// wall or the ground stops).
     pub pellets: Vec<[u8; 2]>,
     /// The targets the pellets hit.
     pub hits: Vec<SpreadHit>,
-    /// One time per hit target, µs since 2000-01-01.
+    /// One time per hit target, µs since 2000-01-01: the server clock less the time the shown body
+    /// is late (Observed: 81 ms, the median of 640 hits).
     pub times: Vec<u64>,
 }
 
@@ -67,23 +75,24 @@ impl SpreadshotRequestMsg {
     /// The target of each pellet that hit, in pellet order: a pellet hits when its hit index
     /// names a listed target and its distance byte is below 0xfe (182 of 196 retail shots).
     pub fn pellet_targets(&self) -> Vec<u64> {
+        self.pellet_hits().filter_map(SpreadHit::target).collect()
+    }
+
+    /// The listed target of each pellet that hit, in pellet order ([`Self::pellet_targets`]).
+    pub fn pellet_hits(&self) -> impl Iterator<Item = &SpreadHit> {
         self.pellets
             .iter()
             .filter(|[index_byte, distance]| *distance < NO_HIT_DISTANCE && *index_byte != u8::MAX)
             .filter_map(|[index_byte, _]| self.hits.get(usize::from(index_byte & HIT_INDEX_MASK)))
-            .filter_map(SpreadHit::target)
-            .collect()
     }
 
-    /// Undying (T383): the aim as x, y and z (z up): three big-endian half floats. Both live
-    /// shots carry a unit vector (about (-0.87, -0.50, 0.03) and (-0.97, -0.22, 0.08)).
-    pub fn aim(&self) -> [f32; 3] {
-        let [x0, x1, y0, y1, z0, z1] = self.direction;
-        [
-            half_value(u16::from_be_bytes([x0, x1])),
-            half_value(u16::from_be_bytes([y0, y1])),
-            half_value(u16::from_be_bytes([z0, z1])),
-        ]
+    /// The aim bytes of the unit vector `aim`.
+    pub fn aim_bytes(aim: [f32; 3]) -> [u8; DIRECTION_LEN] {
+        let mut bytes = [0; DIRECTION_LEN];
+        for (pair, value) in bytes.chunks_exact_mut(HALF_LEN).zip(aim) {
+            pair.copy_from_slice(&half_bits(value).to_be_bytes());
+        }
+        bytes
     }
 
     /// Writes the part the answer echoes: the aim to the end of the hits.
@@ -100,36 +109,6 @@ impl SpreadshotRequestMsg {
                 .u64(hit.facet_entity)
                 .u64(hit.extra);
         }
-    }
-}
-
-/// Undying (T390): the aim `aim` (x, y and z, z up) as the request's three big-endian half
-/// floats ([`SpreadshotRequestMsg::aim`] reads them back).
-pub fn direction_of(aim: [f32; 3]) -> [u8; DIRECTION_LEN] {
-    let [x, y, z] = aim.map(|value| crate::alc::half_bits(value).to_be_bytes());
-    [x[0], x[1], y[0], y[1], z[0], z[1]]
-}
-
-// Undying (T383): the parts of an IEEE half float.
-const HALF_SIGN: u16 = 0x8000;
-const HALF_EXPONENT_SHIFT: u16 = 10;
-const HALF_EXPONENT_MASK: u16 = 0x1f;
-const HALF_FRACTION_MASK: u16 = 0x3ff;
-const HALF_FRACTION_ONE: f32 = 1024.0;
-const HALF_BIAS: i32 = 15;
-/// The exponent of the subnormal half floats: 2^-14.
-const HALF_SUBNORMAL_EXPONENT: i32 = -14;
-
-/// Undying (T383): the value of the half float `bits`.
-fn half_value(bits: u16) -> f32 {
-    let sign = if bits & HALF_SIGN == 0 { 1.0 } else { -1.0 };
-    let exponent = (bits >> HALF_EXPONENT_SHIFT) & HALF_EXPONENT_MASK;
-    let fraction = f32::from(bits & HALF_FRACTION_MASK) / HALF_FRACTION_ONE;
-    match exponent {
-        0 => sign * fraction * 2_f32.powi(HALF_SUBNORMAL_EXPONENT),
-        HALF_EXPONENT_MASK if fraction == 0.0 => sign * f32::INFINITY,
-        HALF_EXPONENT_MASK => f32::NAN,
-        _ => sign * (1.0 + fraction) * 2_f32.powi(i32::from(exponent) - HALF_BIAS),
     }
 }
 
@@ -298,23 +277,6 @@ mod tests {
                 "the seed is the frame"
             );
         }
-    }
-
-    #[test]
-    fn the_aim_of_a_live_shot_is_a_unit_vector() {
-        const CLOSE: f32 = 0.01;
-        let one = SpreadshotRequestMsg::decode(&bytes(LIVE_ONE_TARGET)).expect("decode");
-        let [x, y, z] = one.aim();
-        assert!((x + 0.8657).abs() < CLOSE && (y + 0.5).abs() < CLOSE && (z - 0.0265).abs() < CLOSE);
-        let two = SpreadshotRequestMsg::decode(&bytes(LIVE_TWO_HITS)).expect("decode");
-        let [x, y, z] = two.aim();
-        assert!(((x * x + y * y + z * z).sqrt() - 1.0).abs() < CLOSE);
-        assert_eq!(half_value(0x3c00), 1.0);
-        assert_eq!(half_value(0xc000), -2.0);
-        assert_eq!(half_value(0x0000), 0.0);
-        assert!(half_value(0x0001) > 0.0, "a subnormal");
-        assert_eq!(half_value(0x7c00), f32::INFINITY);
-        assert!(half_value(0x7e00).is_nan());
     }
 
     #[test]

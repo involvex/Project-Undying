@@ -52,24 +52,8 @@ const MESSAGE_RESERVED_LEN: usize = 5;
 pub const MESSAGE_TRAILER: u8 = 3;
 /// `platform` of the retail system line (the 1886 of a war declaration).
 pub const SYSTEM_LINE_PLATFORM: u32 = 1;
-/// `platform_kind` of a 1866 or 1629 whose player has no platform id (15 of 17 retail notices),
-/// with an empty `platform_id`; the other two named kind 1 and 14 with a platform id text.
-pub const NO_MUTE_PLATFORM: u32 = u32::MAX;
 /// Bytes of one item link (all 8 retail links, in 4 messages).
 pub const ITEM_LINK_LEN: usize = 17;
-/// Undying (T383): the most characters of one player chat line. The retail client's own input
-/// limit is not recorded in this repo; 256 is far above an honest line and stops a line of
-/// about 190 KB from going to every online player.
-pub const MAX_CHAT_BODY_CHARS: usize = 256;
-/// Undying (T383): the most item links of one player chat line (the 4 retail lines with links
-/// carry 8 in all).
-pub const MAX_CHAT_LINKS: usize = 5;
-
-/// Whether a player line of `body` with `links` item links keeps [`MAX_CHAT_BODY_CHARS`] and
-/// [`MAX_CHAT_LINKS`]. A line over either is refused quietly, before it is forwarded.
-pub fn chat_line_fits(body: &str, links: usize) -> bool {
-    links <= MAX_CHAT_LINKS && body.chars().nth(MAX_CHAT_BODY_CHARS).is_none()
-}
 
 /// The client's `eChatMessageType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -396,9 +380,10 @@ impl ChatCall {
 pub struct MuteNotice {
     /// The muted or blocked character id as UUID text.
     pub character: String,
-    /// The player's platform kind ([`NO_MUTE_PLATFORM`] for none).
-    pub platform_kind: u32,
-    /// The player's platform id text (empty for none).
+    /// Its platform ([`crate::platform_account`]). Retail 1866: `ffffffff` with no id in 3 of
+    /// 5 notices, 1 (Steam) and 14 with an id text in the other 2.
+    pub platform: u32,
+    /// Its platform id as decimal text (empty for none).
     pub platform_id: String,
     /// Whether it is a social block (2799 and 2770 got 1) rather than a chat mute (1015 and 4124
     /// got 0).
@@ -409,7 +394,7 @@ impl MuteNotice {
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         Ok(Self {
             character: read_text(reader)?,
-            platform_kind: reader.u32()?,
+            platform: reader.u32()?,
             platform_id: read_text(reader)?,
             social_block: reader.boolean()?,
         })
@@ -417,7 +402,7 @@ impl MuteNotice {
 
     fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         write_text(writer, &self.character)?;
-        writer.u32(self.platform_kind);
+        writer.u32(self.platform);
         write_text(writer, &self.platform_id)?;
         writer.boolean(self.social_block);
         Ok(())
@@ -518,17 +503,8 @@ impl ChatPush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform_account::{NO_PLATFORM_TYPE, platform_account};
     use crate::social::{SocialCall, SocialPush};
-
-    #[test]
-    fn a_line_fits_up_to_the_character_and_link_limits() {
-        let most = "a".repeat(MAX_CHAT_BODY_CHARS);
-        assert!(chat_line_fits(&most, MAX_CHAT_LINKS));
-        assert!(!chat_line_fits(&format!("{most}a"), 0), "one character over");
-        assert!(!chat_line_fits("hi", MAX_CHAT_LINKS + 1), "one link over");
-        // Characters, not bytes: 256 two-byte characters fit.
-        assert!(chat_line_fits(&"\u{e9}".repeat(MAX_CHAT_BODY_CHARS), 0));
-    }
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
@@ -696,13 +672,18 @@ mod tests {
         }
     }
 
-    /// The retail 1866 of a social block (Hive Social): the id, `ffffffff`, 0, 1.
+    /// The retail 1866 of a social block (Hive Social): the id, `ffffffff`, an empty id text,
+    /// 1. A Steam player's notice has platform 1 and its id text (a made-up id here).
     #[test]
     fn a_mute_notice_has_the_retail_layout() {
+        /// A made-up Steam id (universe 0, which no real account has) and its text.
+        const MADE_UP_STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        const STEAM_ID_TEXT: &str = "4503603922337793";
+        let (platform, platform_id) = platform_account(None);
         let notice = ChatPush::MuteSet(MuteNotice {
             character: SENDER.to_owned(),
-            platform_kind: NO_MUTE_PLATFORM,
-            platform_id: String::new(),
+            platform,
+            platform_id,
             social_block: true,
         });
         let args = SocialPush::Chat(notice.clone())
@@ -713,29 +694,27 @@ mod tests {
             SocialPush::decode_args(CHAT_MUTE_SET_TYPE_INDEX, &args),
             Some(Ok(SocialPush::Chat(notice)))
         );
-    }
-
-    /// The retail 1866 of a player with a platform id (`MSQ20-lv65`, `SQ-Everfall-1`): the id,
-    /// the platform kind, the platform id text (made up here), the block flag.
-    #[test]
-    fn a_mute_notice_with_a_platform_id_reads_and_writes_back() {
-        let args = hex(&format!(
-            "24{}0000000111{}01",
-            hex_of(SENDER),
-            hex_of("76561190000000000")
-        ));
-        let Some(Ok(SocialPush::Chat(ChatPush::MuteSet(notice)))) =
-            SocialPush::decode_args(CHAT_MUTE_SET_TYPE_INDEX, &args)
-        else {
-            panic!("a mute notice");
-        };
-        assert_eq!((notice.platform_kind, notice.platform_id.len()), (1, 17));
-        assert!(notice.social_block);
+        let (platform, platform_id) = platform_account(Some(MADE_UP_STEAM_ID));
+        let notice = ChatPush::MuteSet(MuteNotice {
+            character: SENDER.to_owned(),
+            platform,
+            platform_id,
+            social_block: false,
+        });
+        let args = SocialPush::Chat(notice.clone())
+            .encode_args()
+            .expect("encode");
         assert_eq!(
-            SocialPush::Chat(ChatPush::MuteSet(notice))
-                .encode_args()
-                .expect("encode"),
-            args
+            args,
+            hex(&format!(
+                "24{}0000000110{}00",
+                hex_of(SENDER),
+                hex_of(STEAM_ID_TEXT)
+            ))
+        );
+        assert_eq!(
+            SocialPush::decode_args(CHAT_MUTE_SET_TYPE_INDEX, &args),
+            Some(Ok(SocialPush::Chat(notice)))
         );
     }
 
@@ -760,7 +739,7 @@ mod tests {
             },
             ChatPush::MuteCleared(MuteNotice {
                 character: SENDER.to_owned(),
-                platform_kind: NO_MUTE_PLATFORM,
+                platform: NO_PLATFORM_TYPE,
                 platform_id: String::new(),
                 social_block: false,
             }),

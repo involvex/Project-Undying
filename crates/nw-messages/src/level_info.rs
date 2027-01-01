@@ -109,9 +109,13 @@ const OPEN_WORLD_RESERVED: u64 = 0;
 const AREA_KEY_TYPE: u8 = 1;
 /// `keyType` of a background grid cell entry.
 const GRID_KEY_TYPE: u8 = 2;
-/// The area of the start beach (open-world note: retail sent it after the tutorial exit, 654279
-/// ms; the client showed "You cannot access this area" at the beach with our key 0).
-const START_BEACH_AREA: u32 = 0x2331;
+/// The area of the Monarch's Bluffs start beach (open-world note: retail sent it after the
+/// tutorial exit, 654279 ms; the client showed "You cannot access this area" at the beach with our
+/// key 0). A login to the open world names it too.
+pub const MONARCHS_BLUFFS_BEACH_AREA: u32 = 0x2331;
+/// The area of the Windsward start beach (Observed: the level change after the tutorial of
+/// `own/newchar-retail-2026-09-18`, 448.481 s, named it).
+pub const WINDSWARD_BEACH_AREA: u32 = 0x2333;
 /// The width of one phasing grid cell, metres (packet catalog 1635 spec: the open world is 48 x 41
 /// cells of 256 m).
 const PHASING_CELL_M: f32 = 256.0;
@@ -139,9 +143,9 @@ pub struct PhasingEntry {
 }
 
 impl PhasingEntry {
-    /// The start beach's area entry in `phase_id`.
-    pub const fn start_beach(phase_id: u64) -> Self {
-        Self::area(START_BEACH_AREA, phase_id)
+    /// Whether the entry is for the whole private instance the player is in.
+    pub const fn is_instance(&self) -> bool {
+        self.key_type == INSTANCE_KEY_TYPE
     }
 
     /// The entry of the phasing area `area` (its `TerritoryID`) in `phase_id`.
@@ -152,6 +156,25 @@ impl PhasingEntry {
             phase_id,
             extra: 0,
         }
+    }
+
+    /// Whether the entry is for the phasing area `area` (its `TerritoryID`).
+    pub const fn is_of_area(&self, area: u32) -> bool {
+        self.key_type == AREA_KEY_TYPE && self.key_id == area
+    }
+
+    /// Whether the entry is for the grid cell of `level` that holds the ground point (`x`, `y`).
+    pub fn is_of_cell_at(&self, level: &LevelSpec, x: f32, y: f32) -> bool {
+        let [origin_x, origin_y] = level.phasing_origin;
+        let cell = |at: f32, origin: f32| ((at - origin) / PHASING_CELL_M).floor();
+        // A cell number is at most a few dozen, exact in `f32`.
+        let holds = |number: u32, cell: f32| number as f32 == cell;
+        self.key_type == GRID_KEY_TYPE
+            && holds(self.key_id >> GRID_KEY_Y_SHIFT, cell(y, origin_y))
+            && holds(
+                self.key_id & ((1 << GRID_KEY_Y_SHIFT) - 1),
+                cell(x, origin_x),
+            )
     }
 
     /// The open-world entries of a player at (`x`, `y`) in `phase_id`: the level's phasing
@@ -246,12 +269,24 @@ impl LevelInfoChangedMsg {
     /// The open-world message: one phasing entry that places the player in `phase_id` of the
     /// whole-world area, with the given client-context id and instance stamp.
     pub fn open_world(client_context: u8, instance: u64, phase_id: u64) -> Self {
+        Self::open_world_in(
+            client_context,
+            instance,
+            phase_id,
+            MONARCHS_BLUFFS_BEACH_AREA,
+        )
+    }
+
+    /// The open-world message whose one phasing entry places the player in `phase_id` of the
+    /// area `area`: the start beach a player enters from the tutorial (Observed: retail named
+    /// [`MONARCHS_BLUFFS_BEACH_AREA`] or [`WINDSWARD_BEACH_AREA`] by the beach).
+    pub fn open_world_in(client_context: u8, instance: u64, phase_id: u64, area: u32) -> Self {
         Self {
             level: OPEN_WORLD_LEVEL,
             reserved: OPEN_WORLD_RESERVED,
             client_context,
             instance,
-            phasing: vec![PhasingEntry::start_beach(phase_id)],
+            phasing: vec![PhasingEntry::area(area, phase_id)],
         }
     }
 
@@ -280,12 +315,6 @@ impl LevelInfoChangedMsg {
                 extra: 0,
             }],
         }
-    }
-
-    /// The tutorial message: the private instance `phase_id` (also in `reserved`, as in the
-    /// captures).
-    pub fn tutorial(client_context: u8, instance: u64, phase_id: u64) -> Self {
-        Self::private_instance(TUTORIAL_LEVEL, client_context, instance, phase_id)
     }
 
     /// The message of a private instance of `level` (the tutorial, an expedition, raid or trial):
@@ -399,6 +428,13 @@ impl BodyCodec for LevelInfoChangedMsg {
 }
 
 /// Reads a prefix-coded string.
+/// The level name (`map <name>`) a `LevelInfoChangedMsg` body names first, without the rest
+/// of the body; `None` when it does not read.
+pub fn level_name_of(body: &[u8]) -> Option<&str> {
+    let mut reader = Reader::new(body);
+    std::str::from_utf8(read_string(&mut reader).ok()?).ok()
+}
+
 fn read_string<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], MessageError> {
     let len = reader.prefixed()?;
     reader.bytes(usize::try_from(len).unwrap_or(usize::MAX))
@@ -420,11 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn an_entry_is_of_its_area_or_of_the_cell_of_a_place() {
+        let entries = PhasingEntry::open_world(&OPEN_WORLD_LEVEL, 7305.0, 3093.0, 1, &[30_155]);
+        let of_cell: Vec<u32> = entries
+            .iter()
+            .filter(|entry| entry.is_of_cell_at(&OPEN_WORLD_LEVEL, 7305.0, 3093.0))
+            .map(|entry| entry.key_id)
+            .collect();
+        assert_eq!(of_cell, [(12 << GRID_KEY_Y_SHIFT) | 20]);
+        let of_area = entries.iter().filter(|entry| entry.is_of_area(30_155));
+        assert_eq!(of_area.count(), 1);
+    }
+
+    #[test]
     fn a_player_is_phased_in_the_level_s_areas_and_its_four_nearest_cells() {
         // The retail beach spot (7305, 3093): cell x 20 (7168-7424, east half: and 21), cell y 12
         // (3088-3344, south half: and 11).
         /// Two phasing areas of the level: the start beach and Monarch's Bluffs settlement.
-        const AREAS: [u32; 2] = [START_BEACH_AREA, 30_155];
+        const AREAS: [u32; 2] = [MONARCHS_BLUFFS_BEACH_AREA, 30_155];
         let entries = PhasingEntry::open_world(&OPEN_WORLD_LEVEL, 7305.0, 3093.0, 1, &AREAS);
         let keys: Vec<(u8, u32)> = entries
             .iter()
@@ -433,7 +482,7 @@ mod tests {
         assert_eq!(
             keys,
             [
-                (AREA_KEY_TYPE, START_BEACH_AREA),
+                (AREA_KEY_TYPE, MONARCHS_BLUFFS_BEACH_AREA),
                 (AREA_KEY_TYPE, 30_155),
                 (GRID_KEY_TYPE, (11 << 16) | 20),
                 (GRID_KEY_TYPE, (11 << 16) | 21),
@@ -490,6 +539,8 @@ mod tests {
         let message = LevelInfoChangedMsg::decode(&body).expect("decode");
         assert_eq!(message.level.folder, "nw_arena01");
         assert_eq!(message.level.map_name, b"NW_Arena01");
+        assert_eq!(level_name_of(&body), Some("NW_Arena01"));
+        assert_eq!(level_name_of(&body[..3]), None);
         assert_eq!(message.level.phasing_origin, [864.0, 832.0]);
         assert_eq!(message.level.phasing_bounds, [992.0, 960.0]);
         assert!(message.level.private);
@@ -508,7 +559,8 @@ mod tests {
     #[test]
     fn the_tutorial_body_is_the_captured_shape_and_round_trips() {
         const PHASE: u64 = 0x8b2c_bbb8_6aa9_9537;
-        let message = LevelInfoChangedMsg::tutorial(LOGIN_CLIENT_CONTEXT, 7, PHASE);
+        let message =
+            LevelInfoChangedMsg::private_instance(TUTORIAL_LEVEL, LOGIN_CLIENT_CONTEXT, 7, PHASE);
         let body = message.encode().expect("encode");
         assert_eq!(body.len(), TUTORIAL_BODY_LEN);
         assert_eq!(&body[1..8], b"FTUE_V2");

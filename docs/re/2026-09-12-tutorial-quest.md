@@ -38,7 +38,7 @@ Task types and what completes them (implemented in `bins/sim/src/objectives.rs`)
 | `TaskCinematicStart` / `TaskCinematicComplete` | 6606 / 6542 with the CRC-32 of the lowercase `ItemName` |
 | `TaskCutsceneComplete` | 6705 of the cutscene the client asked for (6703) |
 | `TaskTriggerArea` | the player within 12 m of `OverrideLocation` (**Our choice**: retail tasks completed 4 to 12 m from it; the real volumes are level data) |
-| `TaskKillContribution` | `TargetQty` kills whose vitals id or `VitalsCategories` names `KillEnemyType` (an id start counts: `Legion_Legionnaire` names `Legion_Legionnaire_FTUE`; **Inferred**) |
+| `TaskKillContribution` | `TargetQty` kills whose vitals id or `VitalsCategories` names `KillEnemyType`, or its spawner's category or that category's group; the start of an id does not count (**Observed**: the client's help text of the field asks for a vitals category, `FUN_143a8ee20`, and a retail kill of `Dynasty_Empress_Pedestal` did not count for `Dynasty_Empress`; the tutorial's legionnaire counts by its spawner's category `Legion_Legionnaire`) |
 | `TaskHaveAndReturnItems` | the player gets `ItemName`; without one, the player takes all items of a loot container (**Observed**, objectives state 3857 of newchar-retail-2026-09-18 and newchar-linux-2026-09-12: `EquipWeapon_partial` and the `MSQ_Tutorial_Inventory` unlock completed 66 and 56 ms after the bag take 2939, in both runs through the three `Take*` tasks of `Weapon2_container`, each with progress 3, the bag's item count; the four of `Weapon1_container` were not listed. Why `Weapon1_container` did not count is **Unknown**: its rows differ from those of `Weapon2_container` in no field that `TaskRow` reads; the server completes the partial through `Weapon1_container`, at the same time) |
 | `TaskEquipItem` | 3895 equips `ItemName` (**Observed** later in retail: the equip tasks completed 3.1 to 5.8 s after the weapon equips, and the potion equip task only at the next kill, 13.5 to 24.7 s after; what makes retail check them is **Unknown**) |
 | `TaskOpenUiScreen` | 2617 with the CRC-32 of the lowercase `UIScreenTag` (`hud` = `a1126b78`) |
@@ -76,6 +76,8 @@ other slots (amulet 5, quick slots 14 to 17) are the hidden items (retail: the p
 
 **Our choice:** a handoff carries the items (`HandoffOffer.items`), so the open world keeps the
 tutorial's gear. There is no item store yet: a new login starts from the kit again.
+**Later finding.** The world database saves a character's items now (`character_item`); only a
+tutorial join starts from the kit.
 
 ## 4. Fights and moves
 
@@ -97,14 +99,14 @@ tutorial's gear. There is no item store yet: a new login starts from the kit aga
 
 ## 5. Static level entities, the bag and the chest
 
-**Observed** (ftue-static-entities session note; table `local-data/content/25810808/levels/ftue_v2/entities.json`
-made by `content-tool ftue-entities`). The retail server sends 20 static level entities of the
+**Observed** (ftue-static-entities session note). The retail server sends 20 static level entities of the
 tutorial a spawn card that names only a `GdeRef` (`01 02 <GdeRef>`), with recorded states of some
 components. A static `GdeRef` is 8 fixed level bytes and then the session's tutorial phase id,
 byte-reversed. `FtueIslandComponentReplicatedState` (3194) bodies hold the player's `GdeRef` and
-facet entity. The server replays these states with the session's ids
-(`bins/sim/src/world/statics.rs`) for the entities carded after the move into the water. The
-ship's are not sent: with them the live client showed a black world on the ship (2026-09-12).
+facet entity. The server makes these states from the level's own slices (`content-tool
+ftue-entities`, table `levels/ftue_v2/entities.json`) and runs what the slices do
+(`bins/sim/src/world/tutorial_flow.rs`). It sends the level entities only after the move into the
+water: with those of the ship the live client showed a black world on the ship (2026-09-12).
 
 **Observed.** The bag (`2fb40065…`): the client sends 2939 with the bag's id; retail sends the
 container change, completes the bag's delayed events after 134 ms and 1282 ms, and stops its slot
@@ -170,7 +172,8 @@ with its time in every state, child 35 with the alert and 0 at the next fragment
 
 **Later finding.** `crates/nw-messages/src/alc.rs` names child 42: the high byte of the client's
 state flag word (`+0x450`), whose low byte is `dataBits` (child 41). The meaning of each bit of
-`0x33` is still **Unknown**.
+`0x33` is the state of a mob from its alert to its reset, `0x13` before and after. When bit 5 goes on,
+the client cuts the draw delay of that mob, `FUN_144873bf0` and `FUN_144872440` (corrected 2026-12-26).
 
 ## 7. Sailor damage, pace and block
 
@@ -272,6 +275,8 @@ stamina is above 0.
   dodges: the retail capture moved 17.1 m in 1 s, 37.2 m in 3 s and 61.8 m in 6 s. The limit is
   now 10.4 m/s (`speed_margin` 2.2). A refused move keeps the server's position, so mobs then
   chased a stale player position.
+  **Later finding.** The move limits are the `speed_margin` and related keys of
+  `config/sim.toml` now; the numbers above are of that day.
 - **Observed.** Every tutorial creature's first hit sends its vitals with `healthChangeFlags` 3
   (`01 09 <health> 03`); retail cards send 0. Implemented.
 - **Observed.** Retail sailor 1 came 15.9 s after the player's first own state (`Wave_01`).

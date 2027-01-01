@@ -30,9 +30,8 @@ pub mod slot {
     pub const FEET: u32 = 4;
     /// `GATHERABLE_HAND`.
     pub const GATHERABLE_HAND: u32 = 9;
-    /// `ePaperDollSlotTypes_HeartGem`: the heart rune (its place in the client's slot names,
-    /// whose order gives `Head` 0 and `GatherableHand` 9 as above).
-    pub const HEART_GEM: u32 = 41;
+    /// `HEART_GEM_SLOT`: the heart rune (client enum `PaperdollSlotTypes`, `FUN_145d1af70`).
+    pub const HEART_GEM: u32 = 45;
     /// `QUICK_SLOT_1` (paperdoll note, the slot table).
     pub const QUICK_SLOT_1: u32 = 14;
     /// `QUICK_SLOT_1` to `QUICK_SLOT_4`, the slots of the quick slot keys 1 to 4
@@ -50,6 +49,10 @@ pub mod slot {
     pub const OFF_HAND_OPTION_1: u32 = 27;
     /// `OFF_HAND_OPTION_3`.
     pub const OFF_HAND_OPTION_3: u32 = 29;
+    /// `MOUNT_ATTACHMENT_1`.
+    pub const MOUNT_ATTACHMENT_1: u32 = 48;
+    /// `MOUNT_ATTACHMENT_2`.
+    pub const MOUNT_ATTACHMENT_2: u32 = 49;
 }
 
 /// Slot byte bit of slot 1 (owner).
@@ -87,6 +90,13 @@ impl SlotBits {
             }
         }
         Self(bits)
+    }
+
+    /// Whether slot `slot` is in the set.
+    pub fn holds(&self, slot: u32) -> bool {
+        self.0
+            .get((slot / u8::BITS) as usize)
+            .is_some_and(|byte| byte & (1 << (slot % u8::BITS)) != 0)
     }
 }
 
@@ -265,6 +275,24 @@ pub struct PaperdollOwner {
 }
 
 impl PaperdollOwner {
+    /// Takes the children of a later owner slot of the same bundle: a child that `later` sets wins.
+    fn merge(&mut self, later: Self) {
+        self.visible_durability = later.visible_durability.or(self.visible_durability.take());
+        self.visible_items = later.visible_items.or(self.visible_items.take());
+        self.hidden_items = later.hidden_items.or(self.hidden_items.take());
+        self.hidden_slots = later.hidden_slots.or(self.hidden_slots.take());
+        self.hidden_durability = later.hidden_durability.or(self.hidden_durability.take());
+        self.bonus_equip_load = later.bonus_equip_load.or(self.bonus_equip_load.take());
+        self.is_local_player = later.is_local_player.or(self.is_local_player.take());
+        self.is_loadout_panel_open = later
+            .is_loadout_panel_open
+            .or(self.is_loadout_panel_open.take());
+        self.main_hand_ammo_1 = later.main_hand_ammo_1.or(self.main_hand_ammo_1.take());
+        self.main_hand_ammo_2 = later.main_hand_ammo_2.or(self.main_hand_ammo_2.take());
+        self.loadouts = later.loadouts.or(self.loadouts.take());
+        self.hide_skins = later.hide_skins.or(self.hide_skins.take());
+    }
+
     /// The children that changed from `before` (`None`: never sent) to `now` at `version`.
     pub(crate) fn change(before: Option<&Self>, now: &Self, version: u64) -> Self {
         Self {
@@ -460,6 +488,16 @@ pub struct PaperdollPublic {
 }
 
 impl PaperdollPublic {
+    /// Takes the children of a later public slot of the same bundle: a child that `later` sets wins.
+    fn merge(&mut self, later: Self) {
+        self.sheathed = later.sheathed.or(self.sheathed.take());
+        self.attached = later.attached.or(self.attached.take());
+        self.active = later.active.or(self.active.take());
+        self.visible_slots = later.visible_slots.or(self.visible_slots.take());
+        self.visuals = later.visuals.or(self.visuals.take());
+        self.loadout_swaps = later.loadout_swaps.or(self.loadout_swaps.take());
+    }
+
     /// The children that changed from `before` (`None`: never sent) to `now` at `version`.
     pub(crate) fn change(before: Option<&Self>, now: &Self, version: u64) -> Self {
         Self {
@@ -550,6 +588,27 @@ pub struct PaperdollState {
 }
 
 impl PaperdollState {
+    /// Takes a later state of the same bundle into this one: a child that `later` sets wins, the
+    /// others stay. Live 2026-12-31 19:10:13 UTC: the mount-up's active map and the put-away's
+    /// sheathed and attached maps went out in one tick; the active map alone replaced the other
+    /// state, and the patched client trace showed the staff drawn until the dismount and after.
+    pub fn merge(&mut self, later: Self) {
+        self.owner = match (self.owner.take(), later.owner) {
+            (Some(mut earlier), Some(later)) => {
+                earlier.merge(later);
+                Some(earlier)
+            }
+            (earlier, later) => later.or(earlier),
+        };
+        self.public = match (self.public.take(), later.public) {
+            (Some(mut earlier), Some(later)) => {
+                earlier.merge(later);
+                Some(earlier)
+            }
+            (earlier, later) => later.or(earlier),
+        };
+    }
+
     /// Whether it sends no child: no owner child and no public child.
     pub fn is_empty(&self) -> bool {
         let unset = |present: &[bool]| present.iter().all(|present| !present);

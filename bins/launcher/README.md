@@ -1,26 +1,27 @@
-# Project Undying launcher
+# Cursed Mists launcher
 
-The player launcher of Project Undying (New World). It logs in to the Project Undying server, prepares
+The player launcher of Cursed Mists (New World). It logs in to the server, prepares
 the game copy on Windows and starts the game. How it works is in
 [docs/launcher.md](../../docs/launcher.md) and [docs/client-patch.md](../../docs/client-patch.md).
 
-## Authenticator sign-in (0.3.0)
+## Authenticator sign-in
 
-Password logins use `/launcher/v2/login`, `/launcher/v2/register` and `/launcher/v2/second-factor`
-(contract: `totp-contract.md` of branch `totp1`), falling back to the old paths on servers
-without v2. The QR code is drawn in the launcher from `otpauth_uri`. The secret and the recovery
+Password logins use `/launcher/login` and the authenticator paths `/launcher/totp*`.
+The QR code is drawn in the launcher from the otpauth link. The secret and the recovery
 codes stay in memory only; the token stays in Windows Credential Manager.
 
 ## Interface update signing key
 
 Client interface updates are applied only when signed by the key in
 `src/client_patch.rs`, `CLIENT_PATCH_PUBLIC_KEY_HEX` (64 hex digits, from
-`undying-client-patch public-key`). While it is empty no update is fetched or applied.
+`nw-client-patch public-key`). The matching private key stays in gitignored
+`local-data/secrets/`.
 
 ## Local test server (debug builds only)
 
-`UNDYING_DEV_API_BASE=http://127.0.0.1:<port>` points a debug build at a local test server.
-Release builds ignore it.
+A debug build can be pointed at a local test server with the settings folder
+`dev-server.txt` file (first line: the server domain). Release builds keep the
+built-in LAN/public names.
 
 ## NOTICE
 
@@ -31,23 +32,17 @@ This launcher is a modified version of `bins/launcher` of that repository and st
 same licence, GPL-3.0-or-later (the rest of the repository is AGPL-3.0, see `LICENSE`). The
 licence header of each file is kept.
 
-What Project Undying changed:
+What Cursed Mists changed:
 
-- Name, colours, logo and icons ("Project Undying"; program `UndyingLauncher`; identifier
-  `com.projectundying.launcher`; settings folder `undying-launcher`). The upstream crest and
-  backdrop pictures are not used.
+- Name, colours, logo and icons ("Cursed Mists"; program `CursedMistsLauncher`; identifier
+  `com.cursedmists.launcher`; settings folder `cursed-mists-launcher`). Settings and
+  credentials from `undying-launcher` and `blighted-launcher` are read once and copied.
 - The update check is off: nothing is fetched from the upstream releases and the upstream
   signing key is not trusted (`src/updates.rs`, `UPDATES_ENABLED`).
-- The server is built in (`BUILT_IN_SERVER` in `src/server.rs`); the page has no server field.
-  Developers can point it at a test server with the environment variable `UNDYING_SERVER` or a
-  `dev-server.txt` file (first line: the server domain) in the settings folder; both must name a
-  host under `projectundying.com`. News is read only from that domain. The launcher
-  never creates that file.
-- Sign-up asks for an email address, a user name and a password (typed twice). On Windows the
-  login token is kept in Windows Credential Manager ("Project Undying launcher"), not in
-  `settings.json`; passwords are never saved.
-- The patched game copy is `UndyingNewWorld.exe`; a `BlightedNewWorld.exe` from an older
-  launcher is still accepted and renamed at start.
-- On Windows the launcher makes the patched game copy itself (`src/prepare.rs`,
-  `resources/Undying-Patch.ps1`, a port of the upstream `scripts/patch-client.py`,
-  AGPL-3.0-or-later).
+- On Windows the login token is kept in Windows Credential Manager ("Cursed Mists launcher"),
+  not in `settings.json`; passwords are never saved.
+- The patched game copy is `CursedMistsNewWorld.exe`; `UndyingNewWorld.exe` and
+  `BlightedNewWorld.exe` from older launchers are still accepted and renamed at start.
+  Remove Cursed Mists patch deletes those copies and never touches Steam's `NewWorld.exe`.
+- Prepare checks that the official exe is the player's Steam install of the pinned build
+  (`config/client-build.toml` SHA-256).

@@ -45,6 +45,29 @@ impl<T> ReplicatedList<T> {
         }
     }
 
+    /// Takes this list into `list`, as the client keeps it: a full list is the whole list, a
+    /// change sets one element (an index past the end appends, with default elements before
+    /// it).
+    pub fn apply_to(&self, list: &mut Vec<T>)
+    where
+        T: Clone + Default,
+    {
+        match self {
+            Self::Full(full) => list.clone_from(&full.elements),
+            Self::Changes(changes) => {
+                for change in changes {
+                    let Ok(index) = usize::try_from(change.index) else {
+                        continue;
+                    };
+                    if index >= list.len() {
+                        list.resize(index + 1, T::default());
+                    }
+                    list[index] = change.value.clone();
+                }
+            }
+        }
+    }
+
     /// Reads a list in either form; `read_element` reads one element.
     ///
     /// # Errors
@@ -142,16 +165,22 @@ pub fn list_change<T: Clone + PartialEq>(
     };
     child_changes(
         version,
-        (0_u32..)
-            .zip(now)
-            .filter(|&(index, value)| {
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|index| before.get(index))
-                    != Some(value)
-            })
-            .map(|(index, value)| (index, value.clone())),
+        changed_elements(before, now).map(|(index, value)| (index, value.clone())),
     )
+}
+
+/// Each element of `now` that differs from the element of `before` at its index or is past the
+/// end of `before`, with its index, in index order.
+pub(crate) fn changed_elements<'a, T: PartialEq>(
+    before: &'a [T],
+    now: &'a [T],
+) -> impl Iterator<Item = (u32, &'a T)> {
+    (0_u32..).zip(now).filter(move |&(index, value)| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| before.get(index))
+            != Some(value)
+    })
 }
 
 /// The change of a list child from `before` to `now` at `version` ([`list_change`]); a child
@@ -251,6 +280,22 @@ mod tests {
         let list = ReplicatedList::read(&mut reader, "test", |reader| reader.u16())?;
         reader.finish()?;
         Ok(list)
+    }
+
+    #[test]
+    fn a_full_list_replaces_and_a_change_past_the_end_appends_with_defaults() {
+        const KEPT: u16 = 7;
+        const SET: u16 = 9;
+        let mut list = vec![1, 2];
+        ReplicatedList::Full(FullList::first(vec![KEPT])).apply_to(&mut list);
+        assert_eq!(list, [KEPT]);
+        ReplicatedList::Changes(vec![ListChange {
+            index: 2,
+            version: 0,
+            value: SET,
+        }])
+        .apply_to(&mut list);
+        assert_eq!(list, [KEPT, 0, SET]);
     }
 
     #[test]

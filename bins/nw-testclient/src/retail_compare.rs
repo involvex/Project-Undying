@@ -214,7 +214,7 @@ impl Compare {
     pub fn tick(&mut self, now: Duration) {
         let (due, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open)
             .into_iter()
-            .partition(|(kind, at, _)| now.saturating_sub(*at) > window(*kind));
+            .partition(|(kind, at, _)| now.saturating_sub(*at) > answer_window(*kind));
         self.open = open;
         for (kind, at, answers) in due {
             *self.judged.entry(kind).or_default() += 1;
@@ -268,7 +268,7 @@ impl Compare {
 }
 
 /// How long after an action its answers are taken: its latest retail answer and the margin.
-fn window(kind: ActionKind) -> Duration {
+pub fn answer_window(kind: ActionKind) -> Duration {
     let (answers, _) = retail_answers(kind);
     answers
         .iter()
@@ -403,6 +403,23 @@ mod tests {
             compare.differences()
         );
         assert!(compare.table().contains("door pass: 1 compared"));
+    }
+
+    /// The retail unstuck of the `NH-MSQ-1` capture: the request (388) at 895.009 s, the accept
+    /// (3980) 29 ms after it, the end of the wait (2190) 10,130 ms after it, then the move.
+    #[test]
+    fn an_unstuck_like_retail_has_no_difference() {
+        let mut compare = Compare::default();
+        compare.did(ActionKind::Unstuck, ms(0));
+        compare.got(UNSTUCK_ACCEPTED_TYPE_INDEX, ms(29));
+        compare.got(UNSTUCK_COMPLETED_TYPE_INDEX, ms(10_130));
+        compare.got(OWN_MOVE, ms(10_140));
+        compare.tick(ms(20_000));
+        assert!(
+            compare.differences().is_empty(),
+            "{:?}",
+            compare.differences()
+        );
     }
 
     #[test]

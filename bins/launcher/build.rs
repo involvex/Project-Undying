@@ -3,21 +3,22 @@
 //! makes the permission of each command that `capabilities/default.json` grants the page.
 
 /// The commands of `src/commands.rs`, in the order `main.rs` registers them.
-const COMMANDS: [&str; 24] = [
+const COMMANDS: [&str; 27] = [
     "view",
-    "reconnect",
+    "connect",
+    "rename_server",
+    "remove_server",
     "log_in",
-    "sign_up",
     "discord_log_in",
+    "discord_code",
+    "authenticator_status",
+    "authenticator_begin",
+    "authenticator_confirm",
+    "authenticator_off",
+    "read_layers",
+    "choose_layer",
     "play",
     "log_out",
-    "submit_code",
-    "submit_email",
-    "cancel_second_factor",
-    "recovery_saved",
-    "save_recovery_codes",
-    "patch_view",
-    "remove_interface_update",
     "set_options",
     "find_paths",
     "set_theme",
@@ -28,6 +29,8 @@ const COMMANDS: [&str; 24] = [
     "install_update",
     "prepare_view",
     "prepare_game",
+    "unpatch_game",
+    "save_recovery_codes",
 ];
 
 fn main() {

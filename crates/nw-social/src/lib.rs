@@ -6,19 +6,22 @@
 //! stored ([`Effect::Store`]). The state takes inputs and gives [`Effect`]s, so it runs without
 //! NATS or PostgreSQL in tests.
 
+mod abandon_votes;
 mod chat;
 mod companies;
 pub mod effects;
 pub mod group_finder;
 mod groups;
+mod kick_votes;
 mod people;
 mod player_raids;
 pub mod privacy;
 pub mod profanity;
 mod raids;
 mod reports;
-pub mod throttle;
+mod start_beaches;
 mod territory_news;
+pub mod throttle;
 mod town_projects;
 mod treasury;
 mod views;

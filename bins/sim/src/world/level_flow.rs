@@ -4,9 +4,8 @@
 //!
 //! - About [`LEVEL_INFO_AGAIN_MS`] after a `LevelInfoChangedMsg`, the server sends it again; the
 //!   client acknowledges the level (5181), and the server sends the phases of its sectors (6310).
-//! - Every player starts with the expansion and the achievement of its archetype pick, and in the
-//!   open world with the trading post unlock ([`TRADING_POST_UNLOCK`]). In the tutorial, the
-//!   quest's task tree sets the achievements that unlock the client's videos and
+//! - Every player starts with the expansion and the achievement of its archetype pick. In the
+//!   tutorial, the quest's task tree sets the achievements that unlock the client's videos and
 //!   cutscenes ([`crate::objectives`]). The server allows each cutscene the client asks for
 //!   (6703 → 6707) and closes it when it ends (6705 → 6709).
 //! - When the client asks to leave the tutorial (502), the server shows the loading screen (3951)
@@ -39,11 +38,11 @@ const LATER_ENTRY_VERSION: u64 = 0;
 /// The achievement of the Rise of the Angry Earth expansion; every account of this server has it
 /// (retail sets it 5 s after login).
 const EXPANSION_UNLOCK: &str = "Expansion_2023_Unlock";
-/// Undying: the achievement the client's trading post prompt needs (`uidatabase.uidb`,
-/// `OpenTradingPostOption`, `Required Achievement Name`; without it the post shows its name and
-/// no "E"). Retail sets it in the inn tutorial quest and on every player of a seasonal world;
-/// here every open-world player has it.
-const TRADING_POST_UNLOCK: &str = "S_hearthhome";
+/// The achievement of the retracted `CutlassKeysRetraction` milestone modal
+/// (`PlayerMilestoneModalStaticData`). Without it the client opens UI screen `0x8d922292` 3 s
+/// after login and leaves `IsHudScreenActive` false until another screen opens and closes, which
+/// suppresses `attack_primary_hold` every tick (live 2026-12-04, `FUN_14696a640`, `FUN_14248a190`).
+const CUTLASS_KEYS_RETRACTION_UNLOCK: &str = "10_CutlassKeysUnlock_Modal";
 /// The version of the first full achievement state (retail value).
 const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 
@@ -52,8 +51,9 @@ const FIRST_ACHIEVEMENT_VERSION: u64 = 3;
 pub struct AchievementRules {
     indexes: AchievementIndexes,
     expansion: Option<u32>,
-    /// The bit of [`TRADING_POST_UNLOCK`].
-    trading_post: Option<u32>,
+    /// The bit of [`CUTLASS_KEYS_RETRACTION_UNLOCK`], set on spawn so the client never opens the
+    /// retracted modal screen (`0x8d922292`).
+    cutlass_keys_retraction: Option<u32>,
     /// The bit of each archetype pick, by backstory id.
     archetypes: HashMap<String, u32>,
 }
@@ -69,9 +69,9 @@ impl AchievementRules {
         self.indexes.index(id)
     }
 
-    /// The bit of the expansion every player has from the start.
-    pub(super) const fn expansion(&self) -> Option<u32> {
-        self.expansion
+    /// Every achievement id, in lower case.
+    pub(super) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.indexes.ids()
     }
 
     /// The bits of `indexes`, with the achievement of each archetype pick in `archetype_unlocks`
@@ -79,7 +79,7 @@ impl AchievementRules {
     pub fn of(indexes: &AchievementIndexes, archetype_unlocks: &[(String, String)]) -> Self {
         Self {
             expansion: indexes.index(EXPANSION_UNLOCK),
-            trading_post: indexes.index(TRADING_POST_UNLOCK),
+            cutlass_keys_retraction: indexes.index(CUTLASS_KEYS_RETRACTION_UNLOCK),
             archetypes: archetype_unlocks
                 .iter()
                 .filter_map(|(backstory, achievement)| {
@@ -98,6 +98,8 @@ struct Achievements {
     version: u64,
     /// Changed bytes not sent yet (byte index, new value), in the order they first changed.
     changes: Vec<(u32, u8)>,
+    /// count of noted changes; the quest push tests again when it moves
+    revision: u64,
 }
 
 impl Achievements {
@@ -131,6 +133,11 @@ impl Achievements {
 
     /// Notes the new `value` of byte `byte`.
     fn note(&mut self, byte: u32, value: u8) {
+        self.revision += 1;
+        self.queue(byte, value);
+    }
+
+    fn queue(&mut self, byte: u32, value: u8) {
         match self
             .changes
             .iter_mut()
@@ -211,17 +218,17 @@ pub(super) struct LevelFlow {
     /// skips a grant of a different cutscene (`FUN_142f09470`: "Ask to stop a different
     /// cutscene, skip it."). It is granted when the current one ends.
     queued_cutscene: Option<u32>,
-    /// The cinematic video the client plays, from its start (6606) to its end (6542).
-    cinematic: Option<u32>,
     /// The achievement bits: the saved ones and every one set since.
     achievements: Achievements,
+    /// Per-bit presentation deadlines. Saves, handoffs and quest checks
+    /// always use the authoritative bits, including a just-solved puzzle.
+    show_after: Vec<(u32, u64)>,
 }
 
 impl LevelFlow {
     /// The flow after `level_info` went to the client of entity `entity` at `now_ms`, after
     /// `phasing_sequence` updates. Every player starts with the expansion and the achievement of
-    /// its archetype pick (`backstory`), outside the tutorial with the trading post unlock, and
-    /// keeps the `carried` bits of the level before; its
+    /// its archetype pick (`backstory`), and keeps the `carried` bits of the level before; its
     /// first full state goes on above `carried_version`, the newest state its client has.
     #[allow(clippy::too_many_arguments, reason = "the flow's start values")]
     pub(super) fn after_level_info(
@@ -241,10 +248,10 @@ impl LevelFlow {
                 .saturating_add(1)
                 .max(FIRST_ACHIEVEMENT_VERSION),
             changes: Vec::new(),
+            revision: 0,
         };
         let archetype = backstory.and_then(|backstory| rules.archetypes.get(backstory).copied());
-        let trading_post = rules.trading_post.filter(|_| !tutorial);
-        for bit in [rules.expansion, archetype, trading_post]
+        for bit in [rules.expansion, rules.cutlass_keys_retraction, archetype]
             .into_iter()
             .flatten()
             .chain(carried.iter().copied())
@@ -263,8 +270,8 @@ impl LevelFlow {
             phasing_entries: None,
             cutscene: None,
             queued_cutscene: None,
-            cinematic: None,
             achievements,
+            show_after: Vec::new(),
         }
     }
 
@@ -306,6 +313,7 @@ impl LevelFlow {
                 FIRST_ACHIEVEMENT_VERSION
             },
             changes: Vec::new(),
+            revision: 0,
         };
         for bit in carried {
             achievements.set(*bit);
@@ -323,8 +331,8 @@ impl LevelFlow {
             phasing_entries: Some(Vec::new()),
             cutscene: None,
             queued_cutscene: None,
-            cinematic: None,
             achievements,
+            show_after: Vec::new(),
         }
     }
 
@@ -364,12 +372,6 @@ impl LevelFlow {
     /// The cutscene the client plays, when one was allowed.
     pub(super) const fn cutscene(&self) -> Option<u32> {
         self.cutscene
-    }
-
-    /// Whether a cutscene or a cinematic video drives the client's camera: its camera then
-    /// shows the scene, not the player.
-    pub(super) const fn camera_in_scene(&self) -> bool {
-        self.cutscene.is_some() || self.cinematic.is_some()
     }
 
     /// Grants `cutscene` when none is playing. A different one waits until the current one
@@ -427,20 +429,13 @@ impl LevelFlow {
                 answers
             }
             ClientFacetMsg::UpdateTrackedObjectives { .. }
-            | ClientFacetMsg::AbandonObjective { .. } => Vec::new(),
-            ClientFacetMsg::CinematicStarted { cinematic, .. } => {
-                self.cinematic = Some(cinematic);
-                Vec::new()
-            }
-            ClientFacetMsg::CinematicEnded { cinematic, .. } => {
-                if self.cinematic == Some(cinematic) {
-                    self.cinematic = None;
-                }
-                Vec::new()
-            }
+            | ClientFacetMsg::AbandonObjective { .. }
+            | ClientFacetMsg::CinematicStarted { .. }
+            | ClientFacetMsg::CinematicEnded { .. } => Vec::new(),
             ClientFacetMsg::AckLevelInfo { .. }
             | ClientFacetMsg::QteCompleted { .. }
             | ClientFacetMsg::UiScreenOpened { .. }
+            | ClientFacetMsg::RequestUnlockMilestoneModal { .. }
             | ClientFacetMsg::TimeSyncRequest { .. }
             | ClientFacetMsg::SwapItems { .. }
             | ClientFacetMsg::UnequipItem { .. }
@@ -451,6 +446,7 @@ impl LevelFlow {
             | ClientFacetMsg::EquipItem { .. }
             | ClientFacetMsg::ReturnToMainWorld { .. }
             | ClientFacetMsg::LookingThroughLoadout { .. }
+            | ClientFacetMsg::RequestSuicide { .. }
             | ClientFacetMsg::AcceptObjective { .. }
             | ClientFacetMsg::CompleteObjective { .. }
             | ClientFacetMsg::SetCraftingDetails { .. }
@@ -507,6 +503,7 @@ impl LevelFlow {
     /// The whole achievement state for the spawn card. Changes made so far are in it.
     pub(super) fn first_achievements(&mut self) -> AchievementState {
         self.achievements.changes.clear();
+        self.show_after.clear();
         AchievementState {
             bits: Some(AchievementBits::Full(FullList {
                 version: Some(self.achievements.version),
@@ -516,8 +513,28 @@ impl LevelFlow {
     }
 
     /// The achievement changes not sent yet, as one state; `None` without changes.
-    pub(super) fn take_achievement_changes(&mut self) -> Option<AchievementState> {
-        let changes = self.achievements.take_changes()?;
+    pub(super) fn take_achievement_changes(&mut self, now_ms: u64) -> Option<AchievementState> {
+        let achievements = &mut self.achievements;
+        self.show_after.retain(|&(bit, until)| {
+            if now_ms < until {
+                return true;
+            }
+            let byte = bit / u8::BITS;
+            achievements.queue(byte, achievements.bits[byte as usize]);
+            false
+        });
+        // Each delta replaces a whole byte. Other achievements in the same
+        // byte must still arrive immediately while a stone is rotating.
+        for &(bit, _) in &self.show_after {
+            if let Some((_, value)) = achievements
+                .changes
+                .iter_mut()
+                .find(|(byte, _)| *byte == bit / u8::BITS)
+            {
+                *value &= !(1 << (bit % u8::BITS));
+            }
+        }
+        let changes = achievements.take_changes()?;
         Some(AchievementState {
             bits: Some(AchievementBits::Changes(changes)),
         })
@@ -525,9 +542,22 @@ impl LevelFlow {
 
     /// Sets achievement `id` of `rules`; an id the content does not have changes nothing.
     pub(super) fn set_achievement(&mut self, rules: &AchievementRules, id: &str) {
-        if let Some(bit) = rules.indexes.index(id) {
-            self.achievements.set(bit);
+        self.grant_achievement(rules, id, None);
+    }
+
+    pub(super) fn grant_achievement(
+        &mut self,
+        rules: &AchievementRules,
+        id: &str,
+        visible_at: Option<u64>,
+    ) {
+        let Some(bit) = rules.bit(id) else { return };
+        if let Some(until) = visible_at
+            && !self.has_achievement(rules, id)
+        {
+            self.show_after.push((bit, until));
         }
+        self.achievements.set(bit);
     }
 
     /// Whether the player has achievement `id` of `rules`; an id the content does not have is
@@ -542,9 +572,15 @@ impl LevelFlow {
             .is_some_and(|value| value & (1 << (bit % u8::BITS)) != 0)
     }
 
+    /// moves with each achievement change on this sim
+    pub(super) fn achievements_revision(&self) -> u64 {
+        self.achievements.revision
+    }
+
     /// Clears achievement `id` (a quest's `TaskLockAchievement`).
     pub(super) fn clear_achievement(&mut self, rules: &AchievementRules, id: &str) {
         if let Some(bit) = rules.indexes.index(id) {
+            self.show_after.retain(|&(held, _)| held != bit);
             self.achievements.clear(bit);
         }
     }
@@ -593,67 +629,6 @@ mod tests {
         )
     }
 
-    /// The index of `S_hearthhome` in build 25810808.
-    const TRADING_POST_BIT: u32 = 2_050;
-
-    fn with_trading_post() -> AchievementRules {
-        let indexes = AchievementIndexes::build([
-            (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
-            (TRADING_POST_UNLOCK.to_owned(), TRADING_POST_BIT),
-        ]);
-        AchievementRules::of(&indexes, &[])
-    }
-
-    fn entry(rules: &AchievementRules, tutorial: bool, carried: &[u32]) -> LevelFlow {
-        LevelFlow::after_level_info(
-            ENTITY,
-            LevelInfoChangedMsg::of_level(TUTORIAL_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
-            NOW,
-            0,
-            rules,
-            tutorial,
-            None,
-            carried,
-            0,
-        )
-    }
-
-    /// The client offers the trading post only to a player with `S_hearthhome`: an open-world
-    /// player has it in its first full state, a saved character without it too, and it is in
-    /// the bits a save writes.
-    #[test]
-    fn an_open_world_player_starts_with_the_trading_post_unlock() {
-        const SAVED: [u32; 1] = [832];
-        let rules = with_trading_post();
-        let mut flow = entry(&rules, false, &SAVED);
-        assert!(flow.has_achievement(&rules, TRADING_POST_UNLOCK));
-        assert!(flow.has_achievement(&rules, "s_Hearthhome"), "any case");
-        let first = flow.first_achievements();
-        assert!(bit(&first, TRADING_POST_BIT));
-        assert_eq!(flow.take_achievement_changes(), None, "in the full state");
-        assert_eq!(
-            flow.achievement_bits(),
-            [SAVED[0], TRADING_POST_BIT, EXPANSION_BIT]
-        );
-    }
-
-    #[test]
-    fn the_tutorial_does_not_set_the_trading_post_unlock() {
-        let rules = with_trading_post();
-        let flow = entry(&rules, true, &[]);
-        assert!(!flow.has_achievement(&rules, TRADING_POST_UNLOCK));
-        assert_eq!(flow.achievement_bits(), [EXPANSION_BIT]);
-    }
-
-    /// The content of the pinned build has the achievement at the bit the client tests.
-    #[test]
-    fn the_content_has_the_trading_post_unlock() {
-        let bundle =
-            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
-        let rules = AchievementRules::of(&AchievementIndexes::from_tables(&bundle.tables), &[]);
-        assert_eq!(rules.trading_post, Some(TRADING_POST_BIT));
-    }
-
     fn flow() -> LevelFlow {
         LevelFlow::after_level_info(
             ENTITY,
@@ -682,6 +657,39 @@ mod tests {
     }
 
     #[test]
+    fn a_puzzle_delays_only_its_own_bit_until_the_turn_ends() {
+        let rules = AchievementRules::of(
+            &AchievementIndexes::build([("light".to_owned(), 5202), ("other".to_owned(), 5203)]),
+            &[],
+        );
+        let mut player = flow();
+        player.first_achievements();
+        player.grant_achievement(&rules, "light", Some(NOW + 1000));
+        player.set_achievement(&rules, "other");
+        assert!(player.has_achievement(&rules, "light"));
+        assert!(player.achievement_bits().contains(&5202));
+        let changed = |player: &mut LevelFlow, time| {
+            let Some(AchievementBits::Changes(changes)) =
+                player.take_achievement_changes(time).and_then(|s| s.bits)
+            else {
+                panic!("changes")
+            };
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].byte, 650);
+            changes[0].value
+        };
+        assert_eq!(changed(&mut player, NOW), 8);
+        assert!(player.take_achievement_changes(NOW + 999).is_none());
+        assert_eq!(changed(&mut player, NOW + 1000), 12);
+        assert!(player.take_achievement_changes(NOW + 1001).is_none());
+        player.clear_achievement(&rules, "light");
+        player.grant_achievement(&rules, "light", Some(NOW + 2000));
+        player.clear_achievement(&rules, "light");
+        assert_eq!(changed(&mut player, NOW + 1100), 8);
+        assert!(player.take_achievement_changes(NOW + 2000).is_none());
+    }
+
+    #[test]
     fn a_player_starts_with_the_expansion_and_its_archetype() {
         let mut flow = flow();
         let first = flow.first_achievements();
@@ -693,7 +701,32 @@ mod tests {
         assert!(bit(&first, EXPANSION_BIT));
         assert!(bit(&first, WARMONGER_BIT));
         assert!(!bit(&first, INTRO_UNLOCK_BIT));
-        assert_eq!(flow.take_achievement_changes(), None);
+        assert_eq!(flow.take_achievement_changes(NOW), None);
+    }
+
+    #[test]
+    fn a_player_starts_with_the_cutlass_keys_retraction_modal_unlocked() {
+        const RETRACTION_BIT: u32 = 15_001;
+        let indexes = AchievementIndexes::build([
+            (EXPANSION_UNLOCK.to_owned(), EXPANSION_BIT),
+            (CUTLASS_KEYS_RETRACTION_UNLOCK.to_owned(), RETRACTION_BIT),
+        ]);
+        let rules = AchievementRules::of(&indexes, &[]);
+        let mut flow = LevelFlow::after_level_info(
+            ENTITY,
+            LevelInfoChangedMsg::of_level(OPEN_WORLD_LEVEL, LOGIN_CLIENT_CONTEXT, NOW, PHASE),
+            NOW,
+            0,
+            &rules,
+            false,
+            None,
+            &[],
+            0,
+        );
+        let first = flow.first_achievements();
+        assert!(bit(&first, EXPANSION_BIT));
+        assert!(bit(&first, RETRACTION_BIT));
+        assert_eq!(flow.take_achievement_changes(NOW), None);
     }
 
     #[test]
@@ -726,7 +759,7 @@ mod tests {
             "above the versions the client has"
         );
         assert_eq!(
-            flow.take_achievement_changes(),
+            flow.take_achievement_changes(NOW),
             None,
             "the full state holds them"
         );
@@ -754,8 +787,9 @@ mod tests {
         assert!(!flow.has_achievement(&rules, CHARTED));
         flow.set_achievement(&rules, CHARTED);
         assert!(flow.has_achievement(&rules, CHARTED));
-        let Some(AchievementBits::Changes(changes)) =
-            flow.take_achievement_changes().and_then(|state| state.bits)
+        let Some(AchievementBits::Changes(changes)) = flow
+            .take_achievement_changes(NOW)
+            .and_then(|state| state.bits)
         else {
             panic!("the new bit goes to the client");
         };
@@ -773,10 +807,15 @@ mod tests {
         const NEW_BIT: u32 = 1_001;
         let mut flow = LevelFlow::resumed(ENTITY, 0, &CARRIED, CARRIED_VERSION);
         assert_eq!(flow.achievement_bits(), CARRIED.to_vec());
-        assert_eq!(flow.take_achievement_changes(), None, "the client has them");
+        assert_eq!(
+            flow.take_achievement_changes(NOW),
+            None,
+            "the client has them"
+        );
         flow.achievements.set(NEW_BIT);
-        let Some(AchievementBits::Changes(changes)) =
-            flow.take_achievement_changes().and_then(|state| state.bits)
+        let Some(AchievementBits::Changes(changes)) = flow
+            .take_achievement_changes(NOW)
+            .and_then(|state| state.bits)
         else {
             panic!("a change");
         };
@@ -796,6 +835,7 @@ mod tests {
             bits: vec![0; 1911],
             version: FIRST_ACHIEVEMENT_VERSION,
             changes: Vec::new(),
+            revision: 0,
         };
         achievements.set(DOOR_BIT);
         let changes = achievements.take_changes().expect("the door");
@@ -830,7 +870,7 @@ mod tests {
         flow.set_achievement(&tutorial(), INTRO_UNLOCK);
         flow.set_achievement(&tutorial(), INTRO_UNLOCK);
         flow.set_achievement(&tutorial(), "Nothing");
-        let changes = flow.take_achievement_changes().expect("intro unlock");
+        let changes = flow.take_achievement_changes(NOW).expect("intro unlock");
         assert_eq!(
             changes.bits,
             Some(AchievementBits::Changes(vec![ByteChange {

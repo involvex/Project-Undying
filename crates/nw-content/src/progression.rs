@@ -23,6 +23,11 @@ use nw_formats::objectstream::lowercase_crc32;
 use crate::Tables;
 use crate::character_points::CharacterPoints;
 
+/// The prefix of a wire id written in hex.
+const HEX_PREFIX: &str = "0x";
+/// The radix of a wire id written in hex.
+const HEX_RADIX: u32 = 16;
+
 /// The level table (`javelindata_xpamountsbylevel`).
 pub const LEVEL_TABLE: &str = "XPLevels";
 /// What the shown level adds to the zero-based level.
@@ -141,6 +146,11 @@ pub struct Mastery {
     /// for a progression whose rank table has none (only the territory standing table has
     /// them in content bundle 25810808: 0, 100, 150, 200, ...).
     rank_rewards: Vec<u32>,
+    /// The game event reaching each rank fires (`GameEventId` of a `TradeskillRankData` row),
+    /// by rank; empty for a progression whose rank table names none (content bundle 25810808:
+    /// only `Riding` names them, `Reward_Mounts_RidingTradeskill_10` at rank 10 to `_240` at
+    /// rank 250).
+    rank_events: BTreeMap<u16, String>,
 }
 
 impl Mastery {
@@ -288,6 +298,11 @@ impl Mastery {
             .unwrap_or_default()
     }
 
+    /// The game event reaching rank `rank` fires; `None` for a rank without one.
+    pub fn rank_event(&self, rank: u16) -> Option<&str> {
+        self.rank_events.get(&rank).map(String::as_str)
+    }
+
     /// What the rank of a total of `experience` gives; the default for a mastery without
     /// perks.
     pub fn perks(&self, experience: u32) -> RankPerks {
@@ -407,6 +422,7 @@ impl Progression {
         .with_reputations(reputation_sources(tables))
         .with_respec_costs(respec_costs)
         .with_rank_rewards(rank_reward_sources(tables))
+        .with_rank_events(rank_event_sources(tables))
         .with_camp_tier_levels(camp_tier_levels(tables))
     }
 
@@ -462,6 +478,29 @@ impl Progression {
         self
     }
 
+    /// This progression with the tradeskill rank events `events` (tradeskill id, rank,
+    /// `GameEventId`): an event of a tradeskill it does not know, or of a rank out of range, is
+    /// left out.
+    #[must_use]
+    pub fn with_rank_events(
+        mut self,
+        events: impl IntoIterator<Item = (String, i64, String)>,
+    ) -> Self {
+        for (id, rank, event) in events {
+            let Ok(rank) = u16::try_from(rank) else {
+                continue;
+            };
+            if let Some(mastery) = self
+                .tradeskills
+                .iter_mut()
+                .find(|mastery| mastery.id.eq_ignore_ascii_case(&id))
+            {
+                mastery.rank_events.insert(rank, event);
+            }
+        }
+        self
+    }
+
     /// This progression with the other ranked progressions and currencies of `sources`; a
     /// source without ranks, or with the id of a weapon mastery or tradeskill, is left out.
     #[must_use]
@@ -491,6 +530,7 @@ impl Progression {
                     kind,
                     perks: Vec::new(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 }
             })
             .collect();
@@ -546,6 +586,17 @@ impl Progression {
         })
     }
 
+    /// The categorical progression named by `word`: its id (any case), or its wire id as `0x`
+    /// and hex digits (a ledger carries only the wire id).
+    pub fn categorical_by_word(&self, word: &str) -> Option<&Mastery> {
+        self.categorical(word).or_else(|| {
+            let digits = word
+                .strip_prefix(HEX_PREFIX)
+                .or_else(|| word.strip_prefix(&HEX_PREFIX.to_ascii_uppercase()))?;
+            self.categorical_by_crc(u32::from_str_radix(digits, HEX_RADIX).ok()?)
+        })
+    }
+
     /// Every categorical progression whose wire id is `crc`.
     pub fn categorical_by_crc(&self, crc: u32) -> Option<&Mastery> {
         self.masteries
@@ -586,6 +637,7 @@ impl Progression {
                     kind: MasteryKind::Tradeskill,
                     perks: source.ranks.iter().map(|row| row.perks).collect(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 }
             })
             .collect();
@@ -616,6 +668,7 @@ impl Progression {
                     kind: MasteryKind::Weapon,
                     perks: Vec::new(),
                     rank_rewards: Vec::new(),
+                    rank_events: BTreeMap::new(),
                 })
                 .collect(),
             tradeskills: Vec::new(),
@@ -641,6 +694,17 @@ impl Progression {
     /// `2026-11-13-kill-xp-rounding.md`).
     pub fn shown_level_of(&self, experience: u32) -> u32 {
         self.level_of(experience).saturating_add(SHOWN_LEVEL_OFFSET)
+    }
+
+    /// how many levels an attacker of level `attacker` stands above a player of `experience`
+    /// (below 0: under), the key of the player's `LevelDisparityData` row. it takes the shown
+    /// level, and a shown level above [`Self::max_level`] (retail: 70 over 69) has no row at all.
+    /// Observed, client build 25810808: `FUN_14683ebe0` and `FUN_146891750` ask with level + 1 and
+    /// the limit, `FUN_14443c720` gives nothing over it; retail 21 of 21 level 70 players killed by
+    /// level 80 mobs went to death's door
+    pub fn level_gap(&self, experience: u32, attacker: u32) -> Option<i64> {
+        let own = self.shown_level_of(experience);
+        (own <= self.max_level()).then(|| i64::from(attacker) - i64::from(own))
     }
 
     /// The total experience at which `level` (zero-based) starts; `None` above the top level.
@@ -800,6 +864,37 @@ fn rank_reward_sources(tables: &Tables) -> Vec<(String, i64, i64)> {
         .collect()
 }
 
+/// The `GameEventId` of every rank of every tradeskill's rank table (tradeskill id, rank,
+/// event); a rank without one is left out.
+fn rank_event_sources(tables: &Tables) -> Vec<(String, i64, String)> {
+    let rank_tables: HashMap<String, Vec<(i64, String)>> = tables
+        .tradeskill_rank_data
+        .iter()
+        .map(|table| {
+            let rows = table
+                .rows
+                .iter()
+                .filter_map(|row| Some((row.level, row.game_event_id.clone()?)))
+                .filter(|(_, event)| !event.is_empty())
+                .collect();
+            (table.unique_id.to_lowercase(), rows)
+        })
+        .collect();
+    tables
+        .categorical_progression_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let rows = rank_tables.get(&row.rank_table_id.as_deref()?.to_lowercase())?;
+            Some((row.categorical_progression_id.clone(), rows))
+        })
+        .flat_map(|(id, rows)| {
+            rows.iter()
+                .map(move |(rank, event)| (id.clone(), *rank, event.clone()))
+        })
+        .collect()
+}
+
 /// The faction reputations and token currencies ([`FACTION_PROGRESSION_TYPES`]) with their top
 /// rank: the highest of `MaxLevel` and `Expansion01MaxLevel` (content bundle 25810808: 4 and 5,
 /// and the last rank quest `98_C_0405_RankUp` gives `Covenant 5`).
@@ -839,6 +934,13 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             .collect();
         (table.unique_id.to_lowercase(), rows)
     });
+    // The PvP rank table (`PvPRankData`): the progression holds the points of the rank, past its
+    // cap too (`AllowOverflow`; Observed: retail held 12,207 of 10,000). The rank is the reward
+    // track's to raise ([`crate::pvp_track`]), so the points have no cap here.
+    let pvp_points = (
+        crate::pvp_track::PVP_RANK_TABLE.to_lowercase(),
+        vec![(0, i64::from(u32::MAX))],
+    );
     let rank_tables: HashMap<String, Vec<(i64, i64)>> = tables
         .categorical_progression_rank_data
         .iter()
@@ -856,6 +958,7 @@ fn progression_sources(tables: &Tables) -> Vec<ProgressionSource> {
             (table.unique_id.to_lowercase(), rows)
         })
         .chain(season_levels)
+        .chain([pvp_points])
         .collect();
     tables
         .categorical_progression_data
@@ -897,6 +1000,34 @@ pub(crate) mod tests {
             numbered(&RANK_CAPS),
             [(GREATSWORD, TOP_RANK)],
         )
+    }
+
+    /// retail's table: zero-based levels 0 to 69, shown as 1 to 70
+    #[test]
+    fn the_level_gap_takes_the_shown_level_and_ends_at_the_last_one() {
+        const LAST_LEVEL: u32 = 69;
+        const EXPERIENCE_PER_LEVEL: u32 = 100;
+        let progression = Progression::build(
+            (0..=LAST_LEVEL)
+                .map(|level| (i64::from(level), i64::from(level * EXPERIENCE_PER_LEVEL))),
+            [],
+            std::iter::empty::<(&str, i64)>(),
+        );
+        for (shown, attacker, gap) in [
+            (55, 65, Some(10)),
+            (55, 50, Some(-5)),
+            (69, 80, Some(11)),
+            (69, 79, Some(10)),
+            (70, 80, None),
+            (70, 60, None),
+        ] {
+            let experience = (shown - 1) * EXPERIENCE_PER_LEVEL;
+            assert_eq!(
+                progression.level_gap(experience, attacker),
+                gap,
+                "level {shown} against {attacker}"
+            );
+        }
     }
 
     #[test]
@@ -984,6 +1115,25 @@ pub(crate) mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_tradeskill_rank_names_the_game_event_reaching_it_fires() {
+        // Content bundle 25810808: `Riding` row `Level` 10 names
+        // `Reward_Mounts_RidingTradeskill_10`.
+        const EVENT: &str = "Reward_Mounts_RidingTradeskill_10";
+        const EVENT_RANK: i64 = 3;
+        let progression = progression()
+            .with_tradeskills([skinning()])
+            .with_rank_events([
+                ("SKINNING".to_owned(), EVENT_RANK, EVENT.to_owned()),
+                ("Unknown".to_owned(), EVENT_RANK, EVENT.to_owned()),
+                ("Skinning".to_owned(), -1, EVENT.to_owned()),
+            ]);
+        let skinning = progression.tradeskill("Skinning").expect("tradeskill");
+        let rank = u16::try_from(EVENT_RANK).expect("rank");
+        assert_eq!(skinning.rank_event(rank), Some(EVENT));
+        assert_eq!(skinning.rank_event(rank + 1), None, "a rank without one");
     }
 
     #[test]
@@ -1241,6 +1391,22 @@ pub(crate) mod tests {
                 .map(|found| found.id.as_str()),
             Some(AZOTH_PROGRESSION)
         );
+        let wire_id = format!("{:#010x}", azoth.crc);
+        for word in [
+            wire_id.as_str(),
+            &wire_id.to_ascii_uppercase(),
+            AZOTH_PROGRESSION,
+        ] {
+            assert_eq!(
+                progression
+                    .categorical_by_word(word)
+                    .map(|found| found.id.as_str()),
+                Some(AZOTH_PROGRESSION),
+                "{word}"
+            );
+        }
+        assert!(progression.categorical_by_word("0xnothex").is_none());
+        assert!(progression.categorical_by_word("0x00000001").is_none());
         assert_eq!(progression.categoricals().count(), 3);
         assert_eq!(progression.respec_cost(9), 0);
         assert_eq!(progression.respec_cost(10), 6);

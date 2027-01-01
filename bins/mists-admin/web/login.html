@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in · Cursed Mists</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+</head>
+<body class="login-page game">
+  <main class="work sheet">
+    <form class="login game-panel" id="login">
+      <h1 class="brand">Cursed Mists</h1>
+      <h2>Admin</h2>
+      <p class="hint">Log in with your game account. It needs an admin rank. Players manage their own authenticator on the <a href="/account">account page</a>.</p>
+      <div class="login-fields" id="password-login" hidden>
+        <label>Name <input type="text" id="username" autocomplete="username" required></label>
+        <label>Password <input type="password" id="password" autocomplete="current-password" required></label>
+        <label>Authenticator code <input type="text" id="totp-code" autocomplete="one-time-code" inputmode="numeric"></label>
+        <button type="submit">Log in</button>
+      </div>
+      <a class="button" id="discord" href="/login/discord" hidden>Log in with Discord</a>
+      <p class="status error" id="status" role="status"></p>
+    </form>
+  </main>
+  <script type="module" src="/web/login.js"></script>
+</body>
+</html>

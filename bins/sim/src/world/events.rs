@@ -121,6 +121,11 @@ impl SimWorld {
         self.remove_gm(&mobs);
     }
 
+    /// Where the events run here.
+    pub(super) fn event_places(&self) -> impl Iterator<Item = Point> + '_ {
+        self.events.running.iter().map(|event| event.at)
+    }
+
     /// The events running here.
     pub(super) fn running_events(&self) -> Vec<RunningEvent> {
         self.events
@@ -139,7 +144,7 @@ impl SimWorld {
     pub(super) fn alive(&self, entities: &[u64]) -> usize {
         entities
             .iter()
-            .filter(|entity| self.mobs.health(**entity).is_some_and(|health| health > 0))
+            .filter(|entity| self.mobs.lives(**entity))
             .count()
     }
 

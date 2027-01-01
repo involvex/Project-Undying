@@ -281,16 +281,16 @@ pub fn parse_distribution(bytes: &[u8]) -> Result<Distribution, DistributionErro
     })
 }
 
+/// The cell of region folder `name` (`r_+XX_+YY`: XX and YY); `None` for another name.
+pub fn region_cell(name: &str) -> Option<[i16; 2]> {
+    let (x, y) = name.strip_prefix("r_")?.split_once('_')?;
+    Some([x.parse().ok()?, y.parse().ok()?])
+}
+
 /// The corner of region folder `name` (`r_+XX_+YY`: x = XX * 2048, y = YY * 2048); `None` for
 /// another name.
 pub fn region_origin(name: &str) -> Option<[f32; 2]> {
-    let (x, y) = name.strip_prefix("r_")?.split_once('_')?;
-    let cell = |text: &str| {
-        text.parse::<i16>()
-            .ok()
-            .map(|cell| f32::from(cell) * REGION_SIDE_M)
-    };
-    Some([cell(x)?, cell(y)?])
+    region_cell(name).map(|cell| cell.map(|cell| f32::from(cell) * REGION_SIDE_M))
 }
 
 #[cfg(test)]
@@ -386,6 +386,7 @@ mod tests {
 
     #[test]
     fn a_region_folder_names_its_corner() {
+        assert_eq!(region_cell("r_+04_+02"), Some([4, 2]));
         assert_eq!(region_origin("r_+04_+02"), Some([8192.0, 4096.0]));
         assert_eq!(region_origin("capitals"), None);
     }

@@ -5,35 +5,40 @@
 //! the social service does, runs it as the admin command of the same name and answers the
 //! sender alone with system lines. Each command of a game master gets a world audit row. A line
 //! of a player without the game master rank is chat; when it reads as a command, it is counted
-//! for the player's flag score ([`super::anti_cheat`]).
+//! for the player's flag score ([`super::anti_cheat`]). The one command of every player is the
+//! move to another layer ([`super::layer_switch`]).
 //!
-//! A command acts on its sender, or on the player named by one more word at its end. Levels and
-//! ranks are as the client shows them (1 is the first); coins are as the admin site takes them.
+//! A tester ([`nw_bus::Admit::tester`]) may use the commands of [`TESTER_VERBS`] on its own
+//! character: the quest commands, `!where` and the teleports (`!tp <player>` moves the tester to
+//! that player). Any other command of a tester is refused with the list; each one gets an audit
+//! row as a game master's does. Our design (owner 2026-12-31): testers rush the main story and
+//! the side quests, so they need to start, reset and skip quests and to move, and nothing
+//! that changes other players, items, coins or the world.
 //!
-//! Undying (T355): a named player who is not on this sim is looked for on every sim: the line
-//! goes over the bus ([`nw_bus::GmForward`]) and the sim that holds the player runs it
-//! ([`SimWorld::forwarded_gm_command`]); its answer comes back to the game master
-//! ([`SimWorld::gm_forward_answered`]). `!tp <player>` asks only where the player is and moves
-//! the game master there on its own sim; the border handoff takes it on.
+//! A command acts on its sender, or on the player named by one more word at its end: here, or on
+//! the sim that has it ([`super::gm_elsewhere`]). Levels and weapon mastery ranks are as the
+//! client shows them (1 is the first); the rank of any other categorical progression is its level
+//! as its rank table counts it (0 is the first, [`first_typed_rank`]); coins are as the admin site
+//! takes them.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{
-    AdminAction, AdminReply, ConnectionRef, Point, RunningEvent, SocialDelivery, SocialFacetKind,
-    SocialHeader,
+    AdminAction, AdminReply, ClockTime, ConnectionRef, LayerId, Point, RunningEvent,
+    SocialDelivery, SocialFacetKind, SocialHeader,
 };
+use nw_content::progression::MasteryKind;
 use nw_messages::CLAIM_KEYS;
 use nw_messages::social::{ChatCall, ChatChannel, ChatMessage, ChatPush, SocialCall, SocialPush};
+use nw_protocol::gm_text::{
+    COMPANY_IN_COMPANY, COMPANY_NAME_TAKEN, DONE, FACTION_UNCHANGED, SHEET_ATTRIBUTES, SHEET_LINE,
+    SHEET_POINTS, SHEET_STORAGE, company_made,
+};
+use uuid::Uuid;
 
 use super::anti_cheat::{ACCEPTED, NOT_READ, Suspect};
-use super::instances::ExpeditionCommand;
+use super::day_night::ClockAsker;
 use super::land_claims::{NO_SUCH_CLAIM, OwnerChange};
-use super::live_stats::{self, StatsCommand};
 use super::{Body, Player, SimWorld};
-
-// Undying(T259): `!mark`.
-// Undying (T116): `!aim`, live offsets of player shots.
-mod aim;
-mod marks;
 
 /// The first character of a GM chat command.
 pub const GM_COMMAND_PREFIX: char = '!';
@@ -56,30 +61,32 @@ const ATTACKER: &str = "attacker";
 const DEFENDER: &str = "defender";
 /// The separator of `!time`'s hour and minute.
 const TIME_SEPARATOR: char = ':';
-/// The hours of a day and the minutes of an hour (`!time`).
-const HOURS_PER_DAY: u64 = 24;
-const MINUTES_PER_HOUR: u64 = 60;
 /// Milliseconds per minute (`!war`'s start).
 const MS_PER_MINUTE: u64 = 60_000;
-/// The answer to a command the sim carried out.
-pub const DONE: &str = "Done.";
-/// The answer when the named player is not on this sim.
+/// The answer when the named player is on no sim.
 const NOT_HERE: &str = "That player is not on this server.";
-/// Undying (T355): the answer when no sim answered for the named player.
-pub const NOT_ANYWHERE: &str = "That player is not on any server.";
-/// The answer to `!ftue` when the player has no tutorial on this sim.
-const NOT_IN_TUTORIAL: &str = "That player is not in the tutorial.";
-/// The answer when `!faction` changed nothing (the player has that faction, or it cannot join).
-pub const FACTION_UNCHANGED: &str = "The player keeps its faction.";
-/// The answer to `!company` when the game master is in a company already ([`company_made`]).
-pub const COMPANY_IN_COMPANY: &str = "You are in a company already.";
-/// The answer to `!company` when another company has the name.
-pub const COMPANY_NAME_TAKEN: &str = "Another company has that name.";
 const COMPANY_NO_FACTION: &str = "Join a faction first: !faction <syndicate|marauder|covenant>.";
 /// The answer to a word that is no command.
 const UNKNOWN: &str = "Unknown command. Type !help for the list.";
 /// The answer when no event runs.
 const NO_EVENTS: &str = "No events are running.";
+/// The command words a tester may use, in the order of its `!help` ([`tester_may`]).
+const TESTER_VERBS: [&str; 8] = [
+    "help",
+    "where",
+    "quest",
+    "unlock",
+    "questreset",
+    "queststate",
+    "questplan",
+    "tp",
+];
+/// The first line of a tester's `!help` and of the answer to a command it may not use.
+const TESTER_ONLY: &str = "Testers can use these commands, on their own character only:";
+/// The part of a usage line that names another player: a tester's usage lines leave it out.
+const PLAYER_WORD_USAGE: &str = " [player]";
+/// The audit result of a tester's command that it may not use.
+const NOT_FOR_TESTERS: &str = "refused: not a tester command";
 /// The first word of each `!queststate` line.
 pub(super) const QUEST_RUNNING: &str = "running";
 const QUEST_FINISHED: &str = "finished";
@@ -92,30 +99,15 @@ const STATE_ON: &str = "on";
 const STATE_PENDING: &str = "pending";
 const STATE_OFF: &str = "off";
 const STATE_NONE: &str = "none";
-/// The first word of each `!sheet` line.
-pub const SHEET_LINE: &str = "sheet";
-/// The second word of the `!sheet` line of the spent attribute points.
-pub const SHEET_ATTRIBUTES: &str = "attributes";
-/// The second word of the `!sheet` line of the assigned weapon points.
-pub const SHEET_POINTS: &str = "points";
 /// The second word of the `!sheet` line of the masteries and standings with experience.
 const SHEET_MASTERIES: &str = "masteries";
 /// The second word of the `!sheet` line of the worn items.
 const SHEET_WORN: &str = "worn";
 /// The second word of the `!sheet` line of the placed camp.
 const SHEET_CAMP: &str = "camp";
-/// The second word of the `!sheet` line of the stored items, the last line.
-pub const SHEET_STORAGE: &str = "storage";
 /// The separator of a key and its value in a `!sheet` list, and of the list's entries.
 const SHEET_PAIR: char = ':';
 const SHEET_ENTRIES: &str = ",";
-
-/// The answer to `!company` when the social service made company `name`.
-pub fn company_made(name: &str) -> String {
-    format!(
-        "Company {name} made; you are its governor. Give it a territory: !owner <territory id> {name}"
-    )
-}
 
 /// One command word: its usage line and its reader of the words after it.
 struct Verb {
@@ -124,8 +116,31 @@ struct Verb {
     read: fn(&[&str]) -> Option<Command>,
 }
 
+/// The number a game master types for the first rank of a progression of kind `kind`
+/// (`!mastery`): a weapon mastery's rank as the client shows it, 1 (its rank table counts it
+/// from 0); any other progression's level as its rank table counts it, 0
+/// (`javelindata_tradeskillazothstaff`: levels 0 to 5, and the glyph locks of Brimstone Sands
+/// ask for `RequiredTradeskillLevel` 5 of that count). Live 2026-12-30 01:48:35: `!mastery
+/// AzothStaff 5` took 1 off as for a weapon, set level 4, and every glyph gather was refused.
+pub(super) const fn first_typed_rank(kind: MasteryKind) -> u16 {
+    match kind {
+        MasteryKind::Weapon => FIRST_SHOWN_WEAPON_RANK,
+        MasteryKind::Tradeskill
+        | MasteryKind::Ranked
+        | MasteryKind::Currency
+        | MasteryKind::Reputation => FIRST_DATA_RANK,
+    }
+}
+
+/// The first rank of a weapon mastery as the client shows it.
+const FIRST_SHOWN_WEAPON_RANK: u16 = 1;
+/// The first rank of a rank table.
+const FIRST_DATA_RANK: u16 = 0;
+/// The answer to a weapon mastery rank below the first one.
+const WEAPON_RANK_FROM_ONE: &str = "A weapon mastery's rank starts at 1, as the client shows it.";
+
 /// Every command, in the order of `!help`.
-const VERBS: [Verb; 44] = [
+const VERBS: [Verb; 39] = [
     Verb {
         name: "help",
         usage: "!help",
@@ -194,12 +209,12 @@ const VERBS: [Verb; 44] = [
     },
     Verb {
         name: "mastery",
-        usage: "!mastery <progression id|all> <rank> [player]",
+        usage: "!mastery <progression id|0x wire id|all> <rank> [player] (rank: a weapon's as the client shows it, from 1; any other progression's level as its data counts it, from 0)",
         read: |words| {
             let (words, target) = target(words, 2)?;
             let mastery =
                 (!words[0].eq_ignore_ascii_case(EVERY_MASTERY)).then(|| words[0].to_owned());
-            let rank = number::<u16>(words[1])?.checked_sub(1)?;
+            let rank = number::<u16>(words[1])?;
             Some(Command::Change {
                 target,
                 change: Change::MasteryRank { mastery, rank },
@@ -208,7 +223,7 @@ const VERBS: [Verb; 44] = [
     },
     Verb {
         name: "masteryxp",
-        usage: "!masteryxp <mastery id> <amount> [player]",
+        usage: "!masteryxp <mastery id|0x wire id> <amount> [player]",
         read: |words| {
             let (words, target) = target(words, 2)?;
             Some(Command::Change {
@@ -291,8 +306,36 @@ const VERBS: [Verb; 44] = [
         },
     },
     Verb {
+        name: "wear",
+        usage: "!wear <item id | #item index> <slot id> <gear score> [player]",
+        read: |words| {
+            let (words, target) = target(words, 3)?;
+            Some(Command::Change {
+                target,
+                change: Change::Wear {
+                    item: words[0].to_owned(),
+                    slot: number(words[1])?,
+                    gear_score: number(words[2])?,
+                },
+            })
+        },
+    },
+    Verb {
+        name: "takeoff",
+        usage: "!takeoff <slot id> [player]",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::TakeOff {
+                    slot: number(words[0])?,
+                },
+            })
+        },
+    },
+    Verb {
         name: "take",
-        usage: "!take <item id> [player]",
+        usage: "!take <item id | #item index> [player]",
         read: |words| {
             let (words, target) = target(words, 1)?;
             Some(Command::Change {
@@ -312,6 +355,19 @@ const VERBS: [Verb; 44] = [
                 target,
                 change: Change::Quest {
                     objective: words[0].to_owned(),
+                },
+            })
+        },
+    },
+    Verb {
+        name: "unlock",
+        usage: "!unlock <quest id|achievement id> [player] (a quest: every quest and achievement its requirement needs; an achievement: it, with the quests before it and the quest whose end sets it, and their rewards)",
+        read: |words| {
+            let (words, target) = target(words, 1)?;
+            Some(Command::Change {
+                target,
+                change: Change::Unlock {
+                    id: words[0].to_owned(),
                 },
             })
         },
@@ -394,20 +450,6 @@ const VERBS: [Verb; 44] = [
         },
     },
     Verb {
-        name: "chart",
-        usage: "!chart",
-        read: |words| words.is_empty().then_some(Command::Chart),
-    },
-    Verb {
-        name: "ftue",
-        usage: "!ftue <door|climb|fountain|thorpe|beaten|rez> [player]",
-        read: |words| {
-            let (words, target) = target(words, 1)?;
-            let stage = super::encounter::FtueStage::named(words[0])?;
-            Some(Command::Ftue { target, stage })
-        },
-    },
-    Verb {
         name: "despawn",
         usage: "!despawn",
         read: |words| words.is_empty().then_some(Command::Despawn),
@@ -423,6 +465,15 @@ const VERBS: [Verb; 44] = [
                 event: (*event).to_owned(),
             }),
             _ => None,
+        },
+    },
+    Verb {
+        name: "echo",
+        usage: "!echo <text>",
+        read: |words| {
+            (!words.is_empty()).then(|| Command::Echo {
+                text: words.join(" "),
+            })
         },
     },
     Verb {
@@ -505,13 +556,16 @@ const VERBS: [Verb; 44] = [
             [] => Some(Command::Time { set: None }),
             [clock] => {
                 let (hour, minute) = clock.split_once(TIME_SEPARATOR)?;
-                let (hour, minute) = (number::<u64>(hour)?, number::<u64>(minute)?);
-                (hour < HOURS_PER_DAY && minute < MINUTES_PER_HOUR).then_some(Command::Time {
-                    set: Some((hour, minute)),
-                })
+                let time = ClockTime::new(number(hour)?, number(minute)?)?;
+                Some(Command::Time { set: Some(time) })
             }
             _ => None,
         },
+    },
+    Verb {
+        name: "stats",
+        usage: super::live_stats::USAGE,
+        read: |words| super::live_stats::read(words).map(Command::Stats),
     },
     Verb {
         name: "schedule",
@@ -524,136 +578,11 @@ const VERBS: [Verb; 44] = [
             _ => None,
         },
     },
-    // Undying (T003/T089): every sim counts down, then sends its players to the menu.
-    Verb {
-        name: "maintenance",
-        usage: "!maintenance <minutes> [text] | !maintenance cancel",
-        read: |words| match words {
-            [word] if word.eq_ignore_ascii_case(CANCEL) => Some(Command::Maintenance {
-                minutes: None,
-                text: None,
-            }),
-            [minutes, text @ ..] => {
-                let minutes = number::<u32>(minutes)
-                    .filter(|minutes| *minutes <= crate::maintenance::MAX_MINUTES)?;
-                Some(Command::Maintenance {
-                    minutes: Some(minutes),
-                    text: (!text.is_empty()).then(|| text.join(" ")),
-                })
-            }
-            [] => None,
-        },
-    },
-    // Undying(T259): marks of places for tables ([`marks`]).
-    Verb {
-        name: "mark",
-        usage: "!mark <table> <label...> | !mark undo | !mark list",
-        read: marks::read,
-    },
-    // Undying (T116): live offsets of player shots along the camera ray ([`aim`]).
-    Verb {
-        name: "aim",
-        // Undying (T116): with the ranges of `aim::MOVE_MAX_M`, `LIFT_RANGE_M`, `TURN_MAX_DEG`.
-        usage: "!aim | !aim side|up|fwd <-3..3 m> | !aim lift <1..200 m> | \
-                !aim yaw|pitch <-10..10 deg> | !aim reset",
-        read: aim::read,
-    },
-    // Undying (T060): the layer of the sender, or a move of the sender or a named player to
-    // another one ([`super::layers`]).
-    Verb {
-        name: "shard",
-        usage: "!shard [layer [player]] | !shard drain|open <layer>",
-        read: |words| match words {
-            [] => Some(Command::Shard {
-                to: None,
-                target: Target::Sender,
-            }),
-            // Undying (T060, slice 6): a layer takes no new players and moves its own out.
-            [word, layer]
-                if word.eq_ignore_ascii_case(DRAIN) || word.eq_ignore_ascii_case(OPEN) =>
-            {
-                Some(Command::ShardDrain {
-                    layer: number::<u16>(layer).filter(|layer| *layer > 0)?,
-                    draining: word.eq_ignore_ascii_case(DRAIN),
-                })
-            }
-            [layer, name @ ..] => Some(Command::Shard {
-                to: Some(number::<u16>(layer).filter(|layer| *layer > 0)?),
-                target: if name.is_empty() {
-                    Target::Sender
-                } else {
-                    Target::Named(name.join(" "))
-                },
-            }),
-        },
-    },
-    // Undying: live numbers of this sim ([`live_stats`]).
-    Verb {
-        name: "stats",
-        usage: live_stats::USAGE,
-        read: |words| live_stats::read(words).map(Command::Stats),
-    },
-    // Undying: a game master (and his group) straight into an expedition
-    // ([`SimWorld::gm_expedition`]).
-    Verb {
-        name: "expedition",
-        usage: "!expedition <name|GameModeID> [mutation difficulty] | !expedition leave | \
-                !expedition (lists the names)",
-        read: |words| {
-            let command = match words {
-                [] => ExpeditionCommand::List,
-                [word] if word.eq_ignore_ascii_case(LEAVE) => ExpeditionCommand::Leave,
-                [name] => ExpeditionCommand::Enter {
-                    name: (*name).to_owned(),
-                    mutation: None,
-                },
-                [name, difficulty] => ExpeditionCommand::Enter {
-                    name: (*name).to_owned(),
-                    mutation: Some(number::<u8>(difficulty).filter(|value| *value > 0)?),
-                },
-                _ => return None,
-            };
-            Some(Command::Expedition(command))
-        },
-    },
-    // Undying (T473): a multiplier on a player's hits on mobs ([`super::admin::Power`]).
-    Verb {
-        name: "power",
-        usage: "!power <on|off|multiplier> [player]",
-        read: |words| {
-            let (words, target) = target(words, 1)?;
-            let word = words[0].to_ascii_lowercase();
-            let multiplier = match word.as_str() {
-                ON => Some(super::admin::POWER_ON),
-                OFF => None,
-                value => Some(
-                    number::<f32>(value)
-                        .filter(|value| value.is_finite() && *value > 0.0)?
-                        .min(super::admin::POWER_MAX),
-                ),
-            };
-            Some(Command::Power { target, multiplier })
-        },
-    },
-    // Undying (T473): the GM kills the nearest mob within a few metres.
-    Verb {
-        name: "slay",
-        usage: "!slay",
-        read: |words| words.is_empty().then_some(Command::Slay),
-    },
 ];
-
-/// `!expedition leave`.
-const LEAVE: &str = "leave";
-
-/// `!shard drain <layer>`.
-const DRAIN: &str = "drain";
-/// `!shard open <layer>`.
-const OPEN: &str = "open";
 
 /// What `!war` asks for ([`super::wars`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WarCommand {
+pub(super) enum WarCommand {
     /// The company named `attacker` declares a war on the territory's owner, starting in
     /// `minutes`.
     Declare { minutes: u64, attacker: String },
@@ -665,30 +594,15 @@ enum WarCommand {
 
 /// Who a command acts on.
 #[derive(Debug, Clone, PartialEq)]
-enum Target {
+pub(super) enum Target {
     Sender,
     Named(String),
 }
 
 /// One read GM chat command.
 #[derive(Debug, Clone, PartialEq)]
-enum Command {
+pub(super) enum Command {
     Help,
-    /// Undying(T259): `!mark` ([`marks`]).
-    Mark(marks::MarkCommand),
-    /// Undying (T116): `!aim` ([`aim`]).
-    Aim(aim::AimCommand),
-    /// Undying: `!stats` ([`live_stats`]).
-    Stats(StatsCommand),
-    /// Undying: `!expedition` ([`SimWorld::gm_expedition`]).
-    Expedition(ExpeditionCommand),
-    /// Undying (T473): `!power`; `None` turns it off.
-    Power {
-        target: Target,
-        multiplier: Option<f32>,
-    },
-    /// Undying (T473): `!slay`.
-    Slay,
     Where {
         target: Target,
     },
@@ -712,12 +626,9 @@ enum Command {
         count: u32,
     },
     Despawn,
-    /// Every fast travel point for the sender ([`SimWorld::gm_chart`]).
-    Chart,
-    /// A player's tutorial starts again before a stage ([`SimWorld::skip_tutorial`]).
-    Ftue {
-        target: Target,
-        stage: super::encounter::FtueStage,
+    /// Answers with `text` and changes nothing: a mark a bot that reads the chat panel finds.
+    Echo {
+        text: String,
     },
     StartEvent {
         event: String,
@@ -767,10 +678,10 @@ enum Command {
         territory: u16,
         change: super::invasions::InvasionCommand,
     },
-    /// The world's time of day ([`super::day_night`]); a set `(hour, minute)` is answered once
-    /// the world database took it, and every sim follows it.
+    /// The world's time of day ([`super::day_night`]); a set time is answered once the world
+    /// database took it, and every sim follows it.
     Time {
-        set: Option<(u64, u64)>,
+        set: Option<ClockTime>,
     },
     /// A game data schedule is open on this sim for so many hours from now; 0 takes the game
     /// master's opening back ([`super::schedule_gate`]).
@@ -778,27 +689,46 @@ enum Command {
         schedule: String,
         hours: u64,
     },
-    /// Undying: a maintenance countdown for every sim; `None` minutes cancels it.
-    Maintenance {
-        minutes: Option<u32>,
-        text: Option<String>,
-    },
-    /// Undying (T060): the sender's layer (`None`), or the move of the target to another layer
-    /// (a named player's as the game master's: no switch cooldown).
-    Shard {
-        to: Option<u16>,
-        target: Target,
-    },
-    /// Undying (T060, slice 6): a layer drains or opens again.
-    ShardDrain {
-        layer: u16,
-        draining: bool,
-    },
+    Stats(super::live_stats::StatsCommand),
+}
+
+impl Command {
+    /// The player the command names; `None` for one of the sender itself or of no player.
+    fn named(&self) -> Option<&str> {
+        match self {
+            Self::TeleportToPlayer { name } | Self::Kick { name } => Some(name),
+            Self::Where { target }
+            | Self::Change { target, .. }
+            | Self::Teleport { target, .. }
+            | Self::QuestState { target, .. }
+            | Self::QuestPlan { target, .. }
+            | Self::State { target }
+            | Self::Sheet { target }
+            | Self::Faction { target, .. } => match target {
+                Target::Sender => None,
+                Target::Named(name) => Some(name),
+            },
+            Self::Help
+            | Self::Spawn { .. }
+            | Self::Despawn
+            | Self::Echo { .. }
+            | Self::StartEvent { .. }
+            | Self::StopEvent { .. }
+            | Self::Events
+            | Self::Company { .. }
+            | Self::Owner { .. }
+            | Self::War { .. }
+            | Self::Invasion { .. }
+            | Self::Time { .. }
+            | Self::Schedule { .. }
+            | Self::Stats(_) => None,
+        }
+    }
 }
 
 /// A command that changes one player: an admin action of that player.
 #[derive(Debug, Clone, PartialEq)]
-enum Change {
+pub(super) enum Change {
     /// Zero-based.
     Level(u32),
     Experience(u32),
@@ -806,7 +736,8 @@ enum Change {
     Azoth(u32),
     /// Marks of Fortune added to the account's wallet (a negative amount takes them).
     Marks(i64),
-    /// `None` is every weapon mastery; the rank is zero-based.
+    /// `None` is every weapon mastery; the rank is as the game master typed it
+    /// ([`first_typed_rank`]).
     MasteryRank {
         mastery: Option<String>,
         rank: u16,
@@ -826,11 +757,23 @@ enum Change {
         item: String,
     },
     GearUp,
+    /// An item id, or `#` and a client item index, worn in a paperdoll slot.
+    Wear {
+        item: String,
+        slot: u32,
+        gear_score: u32,
+    },
+    TakeOff {
+        slot: u32,
+    },
     Quest {
         objective: String,
     },
     ResetQuest {
         objective: String,
+    },
+    Unlock {
+        id: String,
     },
 }
 
@@ -860,10 +803,26 @@ impl Change {
                 item,
                 quantity,
             },
-            Self::Take { item } => AdminAction::TakeItem { entity, item },
+            Self::Take { item } => AdminAction::TakeItem {
+                entity,
+                item,
+                stack: None,
+            },
             Self::GearUp => AdminAction::GearUp { entity },
+            Self::Wear {
+                item,
+                slot,
+                gear_score,
+            } => AdminAction::WearItem {
+                entity,
+                item,
+                slot,
+                gear_score,
+            },
+            Self::TakeOff { slot } => AdminAction::TakeOff { entity, slot },
             Self::Quest { objective } => AdminAction::StartQuest { entity, objective },
             Self::ResetQuest { objective } => AdminAction::ResetQuest { entity, objective },
+            Self::Unlock { id } => AdminAction::Unlock { entity, id },
         }
     }
 }
@@ -884,7 +843,7 @@ fn number<T: std::str::FromStr>(word: &str) -> Option<T> {
 
 /// The command of chat line `line`: `None` when the line is no GM command; the usage or
 /// [`UNKNOWN`] when it does not read.
-fn read(line: &str) -> Option<Result<Command, String>> {
+pub(super) fn read(line: &str) -> Option<Result<Command, String>> {
     let rest = line.trim().strip_prefix(GM_COMMAND_PREFIX)?;
     let mut words = rest.split_whitespace();
     let name = words.next().unwrap_or_default();
@@ -896,6 +855,33 @@ fn read(line: &str) -> Option<Result<Command, String>> {
         return Some(Err(UNKNOWN.to_owned()));
     };
     Some((verb.read)(&words).ok_or_else(|| format!("Usage: {}", verb.usage)))
+}
+
+/// True when a tester may run `command`, read from the command word `word`: a word of
+/// [`TESTER_VERBS`] that acts on the tester itself; `!tp <player>` moves the tester only.
+fn tester_may(word: &str, command: &Command) -> bool {
+    is_tester_verb(word)
+        && (command.named().is_none() || matches!(command, Command::TeleportToPlayer { .. }))
+}
+
+/// True when `word` is a command word of [`TESTER_VERBS`].
+fn is_tester_verb(word: &str) -> bool {
+    TESTER_VERBS
+        .iter()
+        .any(|verb| verb.eq_ignore_ascii_case(word))
+}
+
+/// A tester's `!help`: [`TESTER_ONLY`], then the usage of each word of [`TESTER_VERBS`]
+/// without the other player.
+fn tester_help() -> Vec<String> {
+    std::iter::once(TESTER_ONLY.to_owned())
+        .chain(TESTER_VERBS.iter().filter_map(|name| {
+            VERBS
+                .iter()
+                .find(|verb| verb.name == *name)
+                .map(|verb| verb.usage.replace(PLAYER_WORD_USAGE, ""))
+        }))
+        .collect()
 }
 
 /// The command word of the GM chat command `line` and the words after it.
@@ -910,81 +896,27 @@ fn command_words(line: &str) -> (&str, &str) {
 }
 
 /// What the server loop does after [`SimWorld::gm_chat`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GmChat {
     /// The sim carried the command out and queued its answer.
     Answered,
     /// Kick the player with this entity number, then answer with
     /// [`SimWorld::answer_gm_chat`].
     Kick(u64),
-    /// Undying: send this notice to every sim, then answer.
-    Maintenance(nw_bus::MaintenanceNotice),
-    /// Undying (T060): ask the director for this layer move, then answer with
-    /// [`SimWorld::layer_move_answered`].
-    Layer(nw_bus::LayerMove),
-    /// Undying (T060, slice 6): ask the director to drain or open a layer; its line is the
-    /// answer.
-    LayerDrain(nw_bus::LayerDrain),
-    /// Layer pick: ask the director for the layer list; its lines
-    /// ([`SimWorld::layer_list_lines`]) are the answer.
-    LayerList(nw_bus::LayerListQuery),
-    /// Undying (T355): the named player is not here: ask every sim, then answer with
-    /// [`SimWorld::gm_forward_answered`]. `follow`: `!tp <player>`, the GM goes to the player.
-    Forward {
-        /// The line for the other sims.
-        forward: nw_bus::GmForward,
-        /// `!tp <player>`.
-        follow: bool,
+    /// The line names a player who is not here: send it to every sim and give the answer to
+    /// [`SimWorld::answered_elsewhere`].
+    Elsewhere {
+        /// The player's name.
+        name: String,
+        /// The line.
+        line: String,
     },
 }
 
-/// Undying (T355): what this sim did with a forwarded command of a player it holds.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForwardedRun {
-    /// The answer lines.
-    pub lines: Vec<String>,
-    /// Undying (T060): the server loop asks the director for this move of the named player
-    /// (`!shard <layer> <player>`).
-    pub layer: Option<nw_bus::LayerMove>,
-    /// Where the player is, on an open-world sim.
-    pub at: Option<Point>,
-    /// The server loop kicks this entity number and answers with its reply instead.
-    pub kick: Option<u64>,
-}
-
-impl Command {
-    /// Undying (T355): the player a command names, for the commands that act on one player.
-    fn named_player(&self) -> Option<&str> {
-        match self {
-            Self::Where { target }
-            | Self::Change { target, .. }
-            | Self::Teleport { target, .. }
-            | Self::Ftue { target, .. }
-            | Self::QuestState { target, .. }
-            | Self::QuestPlan { target, .. }
-            | Self::State { target }
-            | Self::Sheet { target }
-            | Self::Faction { target, .. }
-            | Self::Shard { target, .. }
-            | Self::Power { target, .. } => match target {
-                Target::Named(name) => Some(name),
-                Target::Sender => None,
-            },
-            Self::TeleportToPlayer { name } | Self::Kick { name } => Some(name),
-            _ => None,
-        }
-    }
-}
-
 /// What a command gives.
-enum Outcome {
+pub(super) enum Outcome {
     Lines(Vec<String>),
     Kick(u64),
-    Maintenance(nw_bus::MaintenanceNotice),
-    /// Undying (T060): ask the director for this layer move, after these lines to the sender.
-    Layer(nw_bus::LayerMove, Vec<String>),
-    /// Undying (T060, slice 6): ask the director to drain or open a layer.
-    LayerDrain(nw_bus::LayerDrain),
 }
 
 impl SimWorld {
@@ -1240,23 +1172,21 @@ impl SimWorld {
         body: &[u8],
         now_ms: u64,
     ) -> Option<GmChat> {
-        let Some(Ok((
-            _,
-            SocialCall::Chat(ChatCall::Send {
-                channel,
-                body: line,
-                links,
-                ..
-            }),
-        ))) = SocialCall::decode(type_index, body)
+        let Some(Ok((_, SocialCall::Chat(ChatCall::Send { body: line, .. })))) =
+            SocialCall::decode(type_index, body)
         else {
             return None;
         };
-        // Undying (T383): a line over the chat length or link limit goes to nobody, quietly,
-        // as a muted line does; only a game master's command is still read.
-        let fits = nw_messages::social::chat::chat_line_fits(&line, links.len());
         let sender = *self.by_connection.get(connection)?;
         let player = self.world.get::<Player>(sender)?;
+        // Every player may change its layer: the line is no GM command and no chat.
+        if let Some(command) = super::layer_switch::read(&line) {
+            let lines = self.layer_command(sender, command);
+            if !lines.is_empty() {
+                self.answer_gm_chat(connection, lines);
+            }
+            return Some(GmChat::Answered);
+        }
         // The live check of the GM commands: a line that looks like one, and who sent it.
         if line.trim_start().starts_with(GM_COMMAND_PREFIX) {
             tracing::debug!(
@@ -1266,29 +1196,8 @@ impl SimWorld {
                 "chat line with the GM command prefix"
             );
         }
-        let (number, game_master) = (player.number, player.game_master);
-        // Layer pick: `!layer` and `!layer N` for every player (the client never sends `/`).
-        if fits && let Some(pick) = super::layers::read_pick(&line) {
-            return Some(self.layer_pick(sender, connection, pick));
-        }
-        // Undying: an emote line starts the emote's animation ([`SimWorld::emote_line`]).
-        if fits && channel == ChatChannel::Emote.wire() {
-            self.emote_line(sender, &line, now_ms);
-        }
-        if !game_master {
-            if !fits {
-                return Some(GmChat::Answered);
-            }
-            // Undying: `!stats` for every player when the config opens it.
-            if live_stats::may_ask(false, self.settings.stats_for_everyone)
-                && let Some(Ok(Command::Stats(stats))) = read(&line)
-            {
-                let lines = self.stats_command(sender, stats, now_ms);
-                if !lines.is_empty() {
-                    self.answer_gm_chat(connection, lines);
-                }
-                return Some(GmChat::Answered);
-            }
+        let (number, game_master, tester) = (player.number, player.game_master, player.tester);
+        if !game_master && !tester {
             // The line stays chat; a command that reads is flagged.
             if let Some(Ok(_)) = read(&line) {
                 self.note_suspect(
@@ -1304,11 +1213,26 @@ impl SimWorld {
             }
             return None;
         }
-        let Some(command) = read(&line) else {
-            return (!fits).then_some(GmChat::Answered);
-        };
-        tracing::info!(entity = number, %line, "GM chat command");
+        let command = read(&line)?;
+        tracing::info!(entity = number, tester, %line, "GM chat command");
         let (word, words) = command_words(&line);
+        // A tester's line that is no tester command is answered with the tester's list; a
+        // tester command that does not read gets its usage, as a game master's does.
+        let not_for_tester = match &command {
+            Ok(command) => !tester_may(word, command),
+            Err(_) => !is_tester_verb(word),
+        };
+        if !game_master && not_for_tester {
+            self.record_gm_command(
+                sender,
+                word,
+                words,
+                serde_json::json!({ "line": line }),
+                NOT_FOR_TESTERS,
+            );
+            self.answer_gm_chat(connection, tester_help());
+            return Some(GmChat::Answered);
+        }
         let result = if command.is_ok() { ACCEPTED } else { NOT_READ };
         self.record_gm_command(
             sender,
@@ -1317,26 +1241,18 @@ impl SimWorld {
             serde_json::json!({ "line": line }),
             result,
         );
-        // Undying (T355): a named player of another sim; the rank was checked above.
-        if let Ok(command) = &command
-            && let Some(name) = command.named_player()
-            && self.player_named(name).is_none()
+        if let Some(name) = command
+            .as_ref()
+            .ok()
+            .and_then(Command::named)
+            .map(str::to_owned)
+            && self.player_named(&name).is_none()
         {
-            let game_master = self
-                .world
-                .get::<Player>(sender)
-                .map(|player| player.name.clone())
-                .unwrap_or_default();
-            return Some(GmChat::Forward {
-                forward: nw_bus::GmForward {
-                    game_master,
-                    line: line.trim().to_owned(),
-                },
-                follow: matches!(command, Command::TeleportToPlayer { .. }),
-            });
+            return Some(GmChat::Elsewhere { name, line });
         }
         let started = std::time::Instant::now();
         let outcome = match command {
+            Ok(Command::Help) if !game_master => Outcome::Lines(tester_help()),
             Ok(command) => self.run_gm_chat(sender, number, command, now_ms),
             Err(usage) => Outcome::Lines(vec![usage]),
         };
@@ -1355,114 +1271,7 @@ impl SimWorld {
                 Some(GmChat::Answered)
             }
             Outcome::Kick(entity) => Some(GmChat::Kick(entity)),
-            Outcome::Maintenance(notice) => Some(GmChat::Maintenance(notice)),
-            Outcome::Layer(request, lines) => {
-                if !lines.is_empty() {
-                    self.answer_gm_chat(connection, lines);
-                }
-                Some(GmChat::Layer(request))
-            }
-            Outcome::LayerDrain(drain) => Some(GmChat::LayerDrain(drain)),
         }
-    }
-
-    /// Undying (T355): runs the command of another sim's game master when it names a player of
-    /// this sim; `None` (no answer) for any other line. Only the server loop's bus subscription
-    /// calls it: a client's line never comes here.
-    pub fn forwarded_gm_command(
-        &mut self,
-        forward: &nw_bus::GmForward,
-        now_ms: u64,
-    ) -> Option<ForwardedRun> {
-        let Some(Ok(command)) = read(&forward.line) else {
-            return None;
-        };
-        let entity = self.player_named(command.named_player()?)?;
-        tracing::info!(game_master = %forward.game_master, line = %forward.line, "forwarded GM chat command");
-        let at = if self.shares_the_open_world() {
-            self.point_of(entity)
-        } else {
-            None
-        };
-        let outcome = match command {
-            // The GM's sim moves the GM.
-            Command::TeleportToPlayer { .. } => Outcome::Lines(Vec::new()),
-            // A command that names its player never reads the sender.
-            command => self.run_gm_chat(Entity::PLACEHOLDER, 0, command, now_ms),
-        };
-        match outcome {
-            Outcome::Lines(lines) => Some(ForwardedRun {
-                lines,
-                at,
-                kick: None,
-                layer: None,
-            }),
-            Outcome::Kick(number) => Some(ForwardedRun {
-                lines: Vec::new(),
-                at,
-                kick: Some(number),
-                layer: None,
-            }),
-            Outcome::Layer(request, lines) => Some(ForwardedRun {
-                lines,
-                at,
-                kick: None,
-                layer: Some(request),
-            }),
-            Outcome::Maintenance(_) | Outcome::LayerDrain(_) => None,
-        }
-    }
-
-    /// Undying (T355): the answer of a forwarded command to the game master of `connection`;
-    /// `None` when no sim answered. With `follow` the game master goes to the player, when both
-    /// are in the open world; on another layer (Undying T060), the returned director request
-    /// moves it there.
-    pub fn gm_forward_answered(
-        &mut self,
-        connection: &ConnectionRef,
-        follow: bool,
-        reply: Option<nw_bus::GmForwardReply>,
-        now_ms: u64,
-    ) -> Option<nw_bus::LayerMove> {
-        let Some(reply) = reply else {
-            self.answer_gm_chat(connection, vec![NOT_ANYWHERE.to_owned()]);
-            return None;
-        };
-        if follow
-            && let (Some(at), Some(layer)) = (reply.at, reply.layer)
-            && let Some(request) = self.follow_into_layer(connection, layer, at)
-        {
-            let line = format!("Following to layer {layer}, server {}.", reply.sim);
-            self.answer_gm_chat(connection, vec![line]);
-            return Some(request);
-        }
-        let lines = if follow {
-            let number = self
-                .by_connection
-                .get(connection)
-                .and_then(|entity| self.world.get::<Player>(*entity))
-                .map(|player| player.number);
-            match (reply.at, number, self.shares_the_open_world()) {
-                (Some(to), Some(entity), true) => {
-                    self.answer_of(&AdminAction::TeleportPlayer { entity, to }, now_ms)
-                }
-                _ => vec![format!(
-                    "That player is on {}, outside your world: no teleport.",
-                    reply.sim
-                )],
-            }
-        } else {
-            let mut lines = vec![format!("On {}:", reply.sim)];
-            lines.extend(reply.lines);
-            lines
-        };
-        self.answer_gm_chat(connection, lines);
-        None
-    }
-
-    /// Undying (T355): whether this sim is a part of the open world (no tutorial, no instance).
-    fn shares_the_open_world(&self) -> bool {
-        !self.is_tutorial() && !self.instance_sim
     }
 
     /// The social service's answers to the game masters' companies (`!company`): one line to
@@ -1492,6 +1301,24 @@ impl SimWorld {
             return;
         };
         tracing::info!(?lines, "GM chat answer");
+        self.queue_system_lines(vec![character], lines);
+    }
+
+    /// Queues `lines` for every player of this sim as system chat lines.
+    pub fn tell_every_player(&mut self, lines: Vec<String>) {
+        let characters: Vec<Uuid> = self
+            .by_connection
+            .values()
+            .filter_map(|entity| self.world.get::<Player>(*entity))
+            .map(|player| player.character)
+            .collect();
+        if !characters.is_empty() {
+            self.queue_system_lines(characters, lines);
+        }
+    }
+
+    /// Queues `lines` for the players of `recipients` as system chat lines.
+    fn queue_system_lines(&mut self, recipients: Vec<Uuid>, lines: Vec<String>) {
         let push = SocialPush::Chat(ChatPush::Batch(
             lines
                 .into_iter()
@@ -1501,12 +1328,12 @@ impl SimWorld {
         let args = match push.encode_args() {
             Ok(args) => args,
             Err(error) => {
-                tracing::warn!(%error, "GM chat answer not sent");
+                tracing::warn!(%error, "system chat lines not sent");
                 return;
             }
         };
         let delivery = SocialDelivery {
-            recipients: vec![character],
+            recipients,
             header: SocialHeader::Facet(SocialFacetKind::Chat),
             type_index: push.type_index(),
             args,
@@ -1515,27 +1342,7 @@ impl SimWorld {
         self.combat_messages.extend(outgoing);
     }
 
-    /// `!chart`: the sender holds every charting achievement and has visited every town, so
-    /// every shrine, town and outpost is a fast travel point.
-    fn gm_chart(&mut self, sender: Entity) -> Vec<String> {
-        let content = std::sync::Arc::clone(&self.content);
-        let Some(mut player) = self.world.get_mut::<super::Player>(sender) else {
-            return vec![NOT_HERE.to_owned()];
-        };
-        let mut areas = 0_u32;
-        for achievement in content.charting.charted_achievements() {
-            if !player.flow.has_achievement(&self.achievement_rules, achievement) {
-                player.flow.set_achievement(&self.achievement_rules, achievement);
-                areas += 1;
-            }
-        }
-        let number = player.number;
-        let towns = self.visit_every_town(sender);
-        self.mark_quests_unsaved(number);
-        vec![format!("Charted {areas} areas and {towns} towns.")]
-    }
-
-    fn run_gm_chat(
+    pub(super) fn run_gm_chat(
         &mut self,
         sender: Entity,
         number: u64,
@@ -1545,49 +1352,46 @@ impl SimWorld {
         let here = |world: &Self| world.point_of(sender);
         let lines = match command {
             Command::Help => VERBS.iter().map(|verb| verb.usage.to_owned()).collect(),
-            Command::Chart => self.gm_chart(sender),
-            Command::Mark(mark) => self.gm_mark(sender, mark), // Undying(T259)
-            Command::Aim(aim) => self.gm_aim(number, aim),      // Undying (T116)
-            Command::Stats(stats) => self.stats_command(sender, stats, now_ms), // Undying
-            Command::Expedition(command) => self.gm_expedition(sender, command), // Undying
-            // Undying (T473)
-            Command::Power { target, multiplier } => match self.gm_target(&target, number) {
-                Some(entity) => self.set_power(entity, multiplier),
-                None => vec![NOT_HERE.to_owned()],
-            },
-            Command::Slay => self.slay_nearest(sender, number, now_ms),
-            Command::Ftue { target, stage } => match self.gm_target(&target, number) {
-                Some(entity) => match self.skip_tutorial(entity, stage, now_ms) {
-                    Some(()) => vec![DONE.to_owned()],
-                    None => vec![NOT_IN_TUTORIAL.to_owned()],
-                },
-                None => vec![NOT_HERE.to_owned()],
-            },
             Command::Where { target } => match self.gm_target(&target, number) {
                 Some(entity) => match self
                     .player_by_number(entity)
                     .and_then(|entity| self.point_of(entity))
                 {
-                    Some(at) => vec![format!("{:.1} {:.1} {:.1}", at.x, at.y, at.z)],
+                    Some(at) => vec![place_line(at, self.settings.layer)],
                     None => vec![NOT_HERE.to_owned()],
                 },
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Change { target, change } => match self.gm_target(&target, number) {
-                Some(entity) => self.answer_of(&change.action(entity), now_ms),
+                Some(entity) => match self.counted_from_data(change) {
+                    Ok(change) => self.answer_of(&change.action(entity), now_ms),
+                    Err(line) => vec![line],
+                },
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Teleport { target, to } => match self.gm_target(&target, number) {
-                Some(entity) => self.answer_of(&AdminAction::TeleportPlayer { entity, to }, now_ms),
+                Some(entity) => self.answer_of(
+                    &AdminAction::TeleportPlayer {
+                        entity,
+                        to,
+                        layer: None,
+                    },
+                    now_ms,
+                ),
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::TeleportToPlayer { name } => match self
                 .player_named(&name)
                 .and_then(|other| self.point_of(other))
             {
-                Some(to) => {
-                    self.answer_of(&AdminAction::TeleportPlayer { entity: number, to }, now_ms)
-                }
+                Some(to) => self.answer_of(
+                    &AdminAction::TeleportPlayer {
+                        entity: number,
+                        to,
+                        layer: None,
+                    },
+                    now_ms,
+                ),
                 None => vec![NOT_HERE.to_owned()],
             },
             Command::Kick { name } => {
@@ -1625,6 +1429,7 @@ impl SimWorld {
             Command::StopEvent { event } => {
                 self.answer_of(&AdminAction::StopEvent { event }, now_ms)
             }
+            Command::Echo { text } => vec![text],
             Command::Events => self.answer_of(&AdminAction::ListEvents, now_ms),
             Command::QuestState { target, objective } => match self.gm_target(&target, number) {
                 Some(entity) => self.quest_state_lines(entity, &objective),
@@ -1690,46 +1495,12 @@ impl SimWorld {
                     Err(refusal) => vec![refusal.to_owned()],
                 }
             }
-            Command::Maintenance { minutes, text } => {
-                return Outcome::Maintenance(nw_bus::MaintenanceNotice {
-                    minutes,
-                    text,
-                    by: format!("game master {number}"),
-                });
-            }
-            Command::Shard { to: None, .. } => vec![self.layer_line()],
-            Command::ShardDrain { layer, draining } => {
-                return Outcome::LayerDrain(nw_bus::LayerDrain { layer, draining });
-            }
-            Command::Shard {
-                to: Some(to),
-                target: Target::Sender,
-            } => match self.layer_move_request(sender, to, None) {
-                Ok(request) => return Outcome::Layer(request, Vec::new()),
-                Err(line) => vec![line],
-            },
-            Command::Shard {
-                to: Some(to),
-                target: Target::Named(name),
-            } => match self.player_named(&name) {
-                Some(entity) => match self.layer_move_request(entity, to, None) {
-                    Ok(mut request) => {
-                        // The game master's move: no switch cooldown.
-                        request.game_master = true;
-                        let line = format!("Moving {name} to layer {to}.");
-                        return Outcome::Layer(request, vec![line]);
-                    }
-                    Err(line) => vec![format!("{name}: {line}")],
-                },
-                None => vec![NOT_HERE.to_owned()],
-            },
             Command::Time { set: None } => vec![self.time_line()],
             Command::Schedule { schedule, hours } => {
                 vec![self.open_schedule(&schedule, hours, self.unix_now_ms())]
             }
-            Command::Time {
-                set: Some((hour, minute)),
-            } => {
+            Command::Stats(command) => self.stats_command(sender, command, now_ms),
+            Command::Time { set: Some(time) } => {
                 let Some(connection) = self
                     .world
                     .get::<Player>(sender)
@@ -1737,7 +1508,7 @@ impl SimWorld {
                 else {
                     return Outcome::Lines(vec![NOT_HERE.to_owned()]);
                 };
-                self.ask_time(hour, minute, connection);
+                self.ask_time(time, ClockAsker::Chat(connection));
                 Vec::new()
             }
             Command::War { territory, change } => {
@@ -1789,6 +1560,30 @@ impl SimWorld {
         Outcome::Lines(lines)
     }
 
+    /// `change` with its rank as its rank table counts it: a typed rank of `!mastery` less
+    /// [`first_typed_rank`] of its progression's kind (every weapon mastery for `all`); an id
+    /// the content does not know keeps the typed rank, and its admin action names the unknown id.
+    fn counted_from_data(&self, change: Change) -> Result<Change, String> {
+        let Change::MasteryRank { mastery, rank } = change else {
+            return Ok(change);
+        };
+        let kind = match mastery.as_deref() {
+            None => Some(MasteryKind::Weapon),
+            Some(id) => self
+                .content
+                .progression
+                .categorical_by_word(id)
+                .map(|known| known.kind),
+        };
+        let Some(kind) = kind else {
+            return Ok(Change::MasteryRank { mastery, rank });
+        };
+        let rank = rank
+            .checked_sub(first_typed_rank(kind))
+            .ok_or_else(|| WEAPON_RANK_FROM_ONE.to_owned())?;
+        Ok(Change::MasteryRank { mastery, rank })
+    }
+
     /// Carries out `action` and gives its answer lines.
     fn answer_of(&mut self, action: &AdminAction, now_ms: u64) -> Vec<String> {
         answer_lines(self.admin_action(action, now_ms))
@@ -1806,7 +1601,7 @@ impl SimWorld {
     }
 
     /// The player of this sim named `name` (any letter case).
-    fn player_named(&mut self, name: &str) -> Option<Entity> {
+    pub(super) fn player_named(&mut self, name: &str) -> Option<Entity> {
         let mut query = self.world.query::<(Entity, &Player)>();
         query
             .iter(&self.world)
@@ -1815,7 +1610,7 @@ impl SimWorld {
     }
 
     /// Where the body of `entity` is.
-    fn point_of(&self, entity: Entity) -> Option<Point> {
+    pub(super) fn point_of(&self, entity: Entity) -> Option<Point> {
         let at = self.world.get::<Body>(entity)?.motion.position();
         Some(Point {
             x: at.x,
@@ -1834,7 +1629,19 @@ pub fn answer_lines(reply: AdminReply) -> Vec<String> {
         AdminReply::Failed { reason } => vec![reason],
         AdminReply::Events { running } if running.is_empty() => vec![NO_EVENTS.to_owned()],
         AdminReply::Events { running } => running.iter().map(event_line).collect(),
+        AdminReply::Lines { lines } => lines,
+        AdminReply::Place { at, layer } => vec![place_line(at, layer)],
+        AdminReply::Items { items } => items
+            .iter()
+            .map(|item| format!("{} x{}", item.item_id, item.quantity))
+            .collect(),
     }
+}
+
+/// Where a player stands, with its layer in the open world.
+fn place_line(at: Point, layer: Option<LayerId>) -> String {
+    let layer = layer.map_or_else(String::new, |layer| format!(" layer {layer}"));
+    format!("{:.1} {:.1} {:.1}{layer}", at.x, at.y, at.z)
 }
 
 fn event_line(event: &RunningEvent) -> String {
@@ -1857,13 +1664,13 @@ pub(super) mod tests {
     use crate::player_content::PlayerContent;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
 
-    const GM: u64 = 41;
-    const PLAYER: u64 = 42;
+    pub(in crate::world) const GM: u64 = 41;
+    pub(in crate::world) const PLAYER: u64 = 42;
     const SWORD: &str = "GreatSwordAbilityTable";
     /// The bytes of a facet header.
     const HEADER_LEN: usize = 16;
 
-    fn world() -> SimWorld {
+    pub(in crate::world) fn world() -> SimWorld {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(PlayerContent {
             progression: Progression::build([(0, 0), (1, 150)], [(0, 10), (1, 50)], [(SWORD, 2)]),
@@ -1895,7 +1702,7 @@ pub(super) mod tests {
         .expect("line")
     }
 
-    fn chat(world: &mut SimWorld, number: u64, line: &str) -> Option<GmChat> {
+    pub(in crate::world) fn chat(world: &mut SimWorld, number: u64, line: &str) -> Option<GmChat> {
         world.gm_chat(
             &connection(number),
             SEND_CHAT_MESSAGE_TYPE_INDEX,
@@ -1939,21 +1746,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn ftue_reads_a_stage() {
-        use super::super::encounter::FtueStage;
-        assert_eq!(
-            read("!ftue Thorpe Bob"),
-            Some(Ok(Command::Ftue {
-                target: Target::Named("Bob".to_owned()),
-                stage: FtueStage::Thorpe,
-            }))
-        );
-        assert_eq!(
-            read("!ftue boat"),
-            Some(Err(
-                "Usage: !ftue <door|climb|fountain|thorpe|beaten|rez> [player]".to_owned()
-            ))
-        );
+    fn a_line_to_every_player_reaches_each_player_of_the_sim_as_a_system_line() {
+        const LINE: &str = "A line for every player.";
+        let mut world = world();
+        for number in [GM, PLAYER] {
+            world.tell_every_player(vec![LINE.to_owned()]);
+            assert_eq!(
+                answers(&mut world, number),
+                vec![ChatMessage::system(ChatChannel::System, LINE.to_owned())]
+            );
+        }
     }
 
     #[test]
@@ -1984,6 +1786,30 @@ pub(super) mod tests {
             }))
         );
         assert_eq!(
+            read("!wear #1207 24 125"),
+            Some(Ok(Command::Change {
+                target: Target::Sender,
+                change: Change::Wear {
+                    item: "#1207".to_owned(),
+                    slot: 24,
+                    gear_score: 125,
+                },
+            }))
+        );
+        assert_eq!(
+            read("!wear 1hSwordT1 24"),
+            Some(Err(
+                "Usage: !wear <item id | #item index> <slot id> <gear score> [player]".to_owned()
+            ))
+        );
+        assert_eq!(
+            read("!takeoff 27 Bob"),
+            Some(Ok(Command::Change {
+                target: Target::Named("Bob".to_owned()),
+                change: Change::TakeOff { slot: 27 },
+            }))
+        );
+        assert_eq!(
             read("!azoth 1000 Bob"),
             Some(Ok(Command::Change {
                 target: Target::Named("Bob".to_owned()),
@@ -2009,7 +1835,16 @@ pub(super) mod tests {
                 target: Target::Sender,
                 change: Change::MasteryRank {
                     mastery: None,
-                    rank: 19,
+                    rank: 20,
+                },
+            }))
+        );
+        assert_eq!(
+            read("!unlock 16_Side_01_Glyphs Bob"),
+            Some(Ok(Command::Change {
+                target: Target::Named("Bob".to_owned()),
+                change: Change::Unlock {
+                    id: "16_Side_01_Glyphs".to_owned(),
                 },
             }))
         );
@@ -2064,6 +1899,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn echo_answers_its_text_and_needs_some() {
+        let mut world = world();
+        assert_eq!(
+            chat(&mut world, GM, "!echo  mark-0042   two"),
+            Some(GmChat::Answered)
+        );
+        let lines = answers(&mut world, GM);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].body, "mark-0042 two");
+        assert_eq!(read("!echo"), Some(Err("Usage: !echo <text>".to_owned())));
+    }
+
+    #[test]
     fn a_game_master_changes_itself_and_a_named_player() {
         let mut world = world();
         assert_eq!(chat(&mut world, GM, "!level 2"), Some(GmChat::Answered));
@@ -2101,43 +1949,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_line_over_the_chat_limits_goes_to_nobody_quietly() {
-        use nw_messages::social::ItemLink;
-        use nw_messages::social::chat::{ITEM_LINK_LEN, MAX_CHAT_BODY_CHARS, MAX_CHAT_LINKS};
-        let mut world = world();
-        let most = "a".repeat(MAX_CHAT_BODY_CHARS);
-        assert_eq!(chat(&mut world, PLAYER, &most), None, "a line at the limit is chat");
-        let over = format!("{most}a");
-        assert_eq!(chat(&mut world, PLAYER, &over), Some(GmChat::Answered));
-        assert_eq!(chat(&mut world, GM, &over), Some(GmChat::Answered), "a GM's plain line too");
-        let linked = |count: usize| {
-            ChatCall::Send {
-                channel: ChatChannel::Area.wire(),
-                body: "look".to_owned(),
-                recipient_name: String::new(),
-                links: vec![ItemLink([0; ITEM_LINK_LEN]); count],
-            }
-            .encode(FacetHeader {
-                target: 0,
-                entity: 0,
-            })
-            .expect("line")
-        };
-        let send = |world: &mut SimWorld, count: usize| {
-            world.gm_chat(
-                &connection(PLAYER),
-                SEND_CHAT_MESSAGE_TYPE_INDEX,
-                &linked(count),
-                NOW,
-            )
-        };
-        assert_eq!(send(&mut world, MAX_CHAT_LINKS), None);
-        assert_eq!(send(&mut world, MAX_CHAT_LINKS + 1), Some(GmChat::Answered));
-        assert!(answers(&mut world, PLAYER).is_empty(), "refused quietly");
-    }
-
-    #[test]
-    fn a_game_masters_commands_get_audit_rows_and_a_players_command_none() {
+    fn a_game_masters_commands_get_audit_rows_and_a_players_command_a_flag() {
         use nw_db::WorldAuditKind;
         let mut world = world();
         chat(&mut world, GM, &format!("!coins 9 player{PLAYER}"));
@@ -2162,28 +1974,184 @@ pub(super) mod tests {
             [
                 (WorldAuditKind::GmCommand, "coins", named.as_str(), ACCEPTED),
                 (WorldAuditKind::GmCommand, "level", "many", NOT_READ),
+                (
+                    WorldAuditKind::Suspect,
+                    "gm_chat",
+                    "no_game_master_rank",
+                    "flagged"
+                ),
             ],
-            "a plain line is no row; Undying (T270): a player's `!level 65` is no flag"
+            "a plain line is no row"
         );
+        assert_eq!(rows[2].detail["seen"]["line"], "!level 65");
+        assert_ne!(rows[0].character, rows[2].character);
         assert!(world.take_audit_rows(NOW).is_empty(), "taken once");
     }
 
-    /// Undying (T274): a GM command row names the game master and where it stood.
-    #[test]
-    fn a_gm_command_row_names_the_game_master_and_its_place() {
+    /// The entity number of a tester ([`nw_bus::Admit::tester`]).
+    const TESTER: u64 = 43;
+
+    /// [`world`] with a tester.
+    fn world_with_tester() -> SimWorld {
         let mut world = world();
-        chat(&mut world, GM, &format!("!coins 9 player{PLAYER}"));
-        let rows = world.take_audit_rows(NOW);
-        let entity = world.player_by_number(GM).expect("gm");
-        let at = world.point_of(entity).expect("place");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].detail["line"], format!("!coins 9 player{PLAYER}"));
-        let name = world.world.get::<Player>(entity).expect("gm").name.clone();
-        assert_eq!(rows[0].detail["name"], name);
-        assert_eq!(
-            rows[0].detail["at"],
-            serde_json::json!([at.x, at.y, at.z])
+        let tester = nw_bus::Admit {
+            tester: true,
+            ..admit_at(TESTER, 0.0, true)
+        };
+        world.admit(&tester, NOW, SERVER_TIME).expect("tester");
+        world.take_messages();
+        world
+    }
+
+    /// The texts of the system lines queued for the player `number`.
+    fn answer_texts(world: &mut SimWorld, number: u64) -> Vec<String> {
+        answers(world, number)
+            .into_iter()
+            .map(|line| line.body)
+            .collect()
+    }
+
+    /// The command words and results of the audit rows of the GM commands.
+    fn command_results(world: &mut SimWorld) -> Vec<(String, String)> {
+        world
+            .take_audit_rows(NOW)
+            .into_iter()
+            .map(|row| (row.command, row.result))
+            .collect()
+    }
+
+    #[test]
+    fn a_testers_help_lists_only_its_commands_on_itself() {
+        let mut world = world_with_tester();
+        assert_eq!(chat(&mut world, TESTER, "!help"), Some(GmChat::Answered));
+        let help = answer_texts(&mut world, TESTER);
+        assert_eq!(help[0], TESTER_ONLY);
+        assert_eq!(help.len(), TESTER_VERBS.len() + 1);
+        assert!(
+            help.iter().all(|line| !line.contains(PLAYER_WORD_USAGE)),
+            "{help:?}"
         );
+        assert!(
+            help.contains(&"!questreset <objective id>".to_owned()),
+            "{help:?}"
+        );
+        assert!(
+            help.contains(&"!tp <x> <y> <z> | !tp <player>".to_owned()),
+            "{help:?}"
+        );
+        assert!(
+            help.iter().all(|line| !line.starts_with("!give")),
+            "{help:?}"
+        );
+    }
+
+    #[test]
+    fn every_tester_word_is_a_command() {
+        for name in TESTER_VERBS {
+            assert!(VERBS.iter().any(|verb| verb.name == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tester_runs_the_quest_commands_and_teleports_on_itself() {
+        let mut world = world_with_tester();
+        for line in [
+            "!tp 10 20 30",
+            "!where",
+            "!queststate 12A_MSQ_20_CollectCrown",
+            "!questreset 12A_MSQ_20_CollectCrown",
+            &format!("!tp player{PLAYER}"),
+        ] {
+            assert_eq!(
+                chat(&mut world, TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_ne!(answer_texts(&mut world, TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 5);
+        assert!(
+            results.iter().all(|(_, result)| result == ACCEPTED),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_tester_is_refused_other_commands_and_other_players() {
+        let mut world = world_with_tester();
+        for line in [
+            "!give IronIngotT2 5",
+            "!coins 9",
+            "!god on",
+            &format!("!kick player{PLAYER}"),
+            "!nosuchcommand",
+            &format!("!questreset 12A_MSQ_20_CollectCrown player{PLAYER}"),
+            &format!("!tp 10 20 30 player{PLAYER}"),
+            &format!("!where player{PLAYER}"),
+        ] {
+            assert_eq!(
+                chat(&mut world, TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_eq!(answer_texts(&mut world, TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 8, "an audit row each, no flag: {results:?}");
+        assert!(
+            results.iter().all(|(_, result)| result == NOT_FOR_TESTERS),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_game_master_with_a_tester_role_keeps_every_command() {
+        const GM_TESTER: u64 = 44;
+        let mut world = world();
+        let gm_tester = nw_bus::Admit {
+            game_master: true,
+            tester: true,
+            ..admit_at(GM_TESTER, 0.0, true)
+        };
+        world
+            .admit(&gm_tester, NOW, SERVER_TIME)
+            .expect("gm tester");
+        world.take_messages();
+        assert_eq!(chat(&mut world, GM_TESTER, "!help"), Some(GmChat::Answered));
+        let help = answer_texts(&mut world, GM_TESTER);
+        assert_ne!(help, tester_help());
+        assert!(
+            help.iter().any(|line| line.starts_with("!give")),
+            "{help:?}"
+        );
+        for line in ["!coins 9", &format!("!where player{PLAYER}")] {
+            assert_eq!(
+                chat(&mut world, GM_TESTER, line),
+                Some(GmChat::Answered),
+                "{line}"
+            );
+            assert_ne!(answer_texts(&mut world, GM_TESTER), tester_help(), "{line}");
+        }
+        let results = command_results(&mut world);
+        assert_eq!(results.len(), 3);
+        assert!(
+            results.iter().all(|(_, result)| result == ACCEPTED),
+            "{results:?}"
+        );
+    }
+
+    #[test]
+    fn a_testers_command_that_does_not_read_gets_its_usage_and_plain_lines_are_chat() {
+        let mut world = world_with_tester();
+        assert_eq!(
+            chat(&mut world, TESTER, "!tp 10 20"),
+            Some(GmChat::Answered)
+        );
+        let usage = answer_texts(&mut world, TESTER);
+        assert_eq!(usage.len(), 1);
+        assert!(usage[0].starts_with("Usage: !tp"), "{usage:?}");
+        assert_eq!(chat(&mut world, TESTER, "hello all"), None, "chat");
     }
 
     #[test]
@@ -2202,236 +2170,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_kick_goes_to_the_server_loop_and_a_missing_player_is_not_here() {
+    fn a_kick_goes_to_the_server_loop() {
         let mut world = world();
         assert_eq!(
             chat(&mut world, GM, &format!("!kick Player{PLAYER}")),
             Some(GmChat::Kick(PLAYER))
         );
-        // Undying (T355): a missing player is looked for on the other sims.
-        assert!(matches!(
-            chat(&mut world, GM, "!heal Nobody"),
-            Some(GmChat::Forward { .. })
-        ));
-        assert!(answers(&mut world, GM).is_empty());
-    }
-
-    /// Undying (T355): the lines of the 24 commands that name a player of another sim.
-    const ELSEWHERE: &str = "Elsewhere";
-    const NAMED_LINES: [&str; 25] = [
-        "!where Elsewhere",
-        "!level 2 Elsewhere",
-        "!xp 5 Elsewhere",
-        "!coins 5 Elsewhere",
-        "!azoth 5 Elsewhere",
-        "!marks 5 Elsewhere",
-        "!mastery all 2 Elsewhere",
-        "!masteryxp GreatSwordAbilityTable 5 Elsewhere",
-        "!heal Elsewhere",
-        "!kill Elsewhere",
-        "!god on Elsewhere",
-        "!kick Elsewhere",
-        "!give IronIngotT2 1 Elsewhere",
-        "!gearup Elsewhere",
-        "!take IronIngotT2 Elsewhere",
-        "!quest q_x Elsewhere",
-        "!questreset q_x Elsewhere",
-        "!queststate q_x Elsewhere",
-        "!questplan q_x Elsewhere",
-        "!state Elsewhere",
-        "!sheet Elsewhere",
-        "!tp 1 2 3 Elsewhere",
-        "!tp Elsewhere",
-        "!ftue door Elsewhere",
-        "!faction syndicate Elsewhere",
-    ];
-
-    fn forward(line: &str) -> nw_bus::GmForward {
-        nw_bus::GmForward {
-            game_master: "Ada".to_owned(),
-            line: line.to_owned(),
-        }
-    }
-
-    /// Undying (T355): a game master's command for a player of another sim goes to the server
-    /// loop for every sim and runs nothing here; a player's line stays chat.
-    #[test]
-    fn a_command_for_a_player_of_another_sim_is_forwarded() {
-        let mut world = world();
-        let gm = world.player_by_number(GM).expect("gm");
-        let name = world.world.get::<Player>(gm).expect("gm").name.clone();
-        for line in NAMED_LINES {
-            assert_eq!(
-                chat(&mut world, GM, &format!(" {line} ")),
-                Some(GmChat::Forward {
-                    forward: nw_bus::GmForward {
-                        game_master: name.clone(),
-                        line: line.to_owned(),
-                    },
-                    follow: line == "!tp Elsewhere",
-                }),
-                "{line}"
-            );
-        }
-        assert!(answers(&mut world, GM).is_empty(), "the answer comes later");
-        assert_eq!(chat(&mut world, PLAYER, "!level 2 Elsewhere"), None);
-        assert_eq!(
-            chat(&mut world, GM, &format!("!heal Player{PLAYER}")),
-            Some(GmChat::Answered),
-            "a player here is served here"
-        );
-        assert_eq!(
-            chat(&mut world, GM, "!level x Elsewhere"),
-            Some(GmChat::Answered),
-            "a line that does not read gets its usage here"
-        );
-    }
-
-    /// Undying (T355): the sim that holds the named player runs the forwarded command.
-    #[test]
-    fn a_forwarded_command_runs_on_the_sim_of_its_player() {
-        let mut world = world();
-        let run = world
-            .forwarded_gm_command(&forward(&format!("!coins 9 player{PLAYER}")), NOW)
-            .expect("the player is here");
-        assert_eq!(run.lines, [DONE]);
-        assert_eq!(run.kick, None);
-        let [player] = progress(&mut world, [PLAYER]);
-        assert_eq!(player.expect("player").coins, 9);
-        let entity = world.player_by_number(PLAYER).expect("player");
-        let at = world.point_of(entity);
-        assert_eq!(run.at, at);
-        let follow = world
-            .forwarded_gm_command(&forward(&format!("!tp Player{PLAYER}")), NOW)
-            .expect("the player is here");
-        assert!(follow.lines.is_empty(), "the GM's sim moves the GM");
-        assert_eq!(follow.at, at);
-        let kick = world
-            .forwarded_gm_command(&forward(&format!("!kick Player{PLAYER}")), NOW)
-            .expect("the player is here");
-        assert_eq!(kick.kick, Some(PLAYER));
-        for line in NAMED_LINES {
-            assert_eq!(
-                world.forwarded_gm_command(&forward(line), NOW),
-                None,
-                "{line}: no answer from a sim without {ELSEWHERE}"
-            );
-        }
-    }
-
-    /// Undying (T355): a forwarded line that names no player runs nothing, whatever it asks.
-    #[test]
-    fn a_forwarded_line_without_a_named_player_runs_nothing() {
-        let mut world = world();
-        for line in [
-            "!maintenance 0",
-            "!spawn Boar 5 3",
-            "!despawn",
-            "!level 5",
-            "!chart",
-            "!time 12:00",
-            "!help",
-            "hello",
-            "!level many Player42",
-        ] {
-            assert_eq!(
-                world.forwarded_gm_command(&forward(line), NOW),
-                None,
-                "{line}"
-            );
-        }
-        assert!(answers(&mut world, GM).is_empty());
-        assert_eq!(progress(&mut world, [GM]), [None], "the GM is unchanged");
-    }
-
-    /// Undying (T355): the other sim's answer, or none, reaches the game master.
-    #[test]
-    fn a_forward_answer_reaches_the_game_master() {
-        let mut world = world();
-        let sim = nw_bus::BusId::try_from("sim-2".to_owned()).expect("id");
-        let gm = connection(GM);
-        world.gm_forward_answered(&gm, false, None, NOW);
-        world.gm_forward_answered(
-            &gm,
-            false,
-            Some(nw_bus::GmForwardReply {
-                sim: sim.clone(),
-                lines: vec![DONE.to_owned()],
-                at: None,
-                layer: None,
-            }),
-            NOW,
-        );
-        world.gm_forward_answered(
-            &gm,
-            true,
-            Some(nw_bus::GmForwardReply {
-                sim: sim.clone(),
-                lines: Vec::new(),
-                at: None,
-                layer: None,
-            }),
-            NOW,
-        );
-        let to = Point {
-            x: 20.0,
-            y: 10.0,
-            z: 50.0,
-        };
-        world.gm_forward_answered(
-            &gm,
-            true,
-            Some(nw_bus::GmForwardReply {
-                sim,
-                lines: Vec::new(),
-                at: Some(to),
-                layer: None,
-            }),
-            NOW,
-        );
-        let lines = answers(&mut world, GM);
-        let bodies: Vec<&str> = lines.iter().map(|line| line.body.as_str()).collect();
-        assert_eq!(
-            bodies,
-            [
-                NOT_ANYWHERE,
-                "On sim-2:",
-                DONE,
-                "That player is on sim-2, outside your world: no teleport.",
-                DONE,
-            ]
-        );
-    }
-
-    /// Undying (T003/T089): `!maintenance` goes to the server loop as a notice for every sim;
-    /// a player's line is chat.
-    #[test]
-    fn a_maintenance_goes_to_the_server_loop() {
-        let mut world = world();
-        assert_eq!(
-            chat(&mut world, GM, "!maintenance 10 back at 18:00"),
-            Some(GmChat::Maintenance(nw_bus::MaintenanceNotice {
-                minutes: Some(10),
-                text: Some("back at 18:00".to_owned()),
-                by: format!("game master {GM}"),
-            }))
-        );
-        assert_eq!(
-            chat(&mut world, GM, "!Maintenance CANCEL"),
-            Some(GmChat::Maintenance(nw_bus::MaintenanceNotice {
-                minutes: None,
-                text: None,
-                by: format!("game master {GM}"),
-            }))
-        );
-        assert_eq!(
-            read("!maintenance"),
-            Some(Err(
-                "Usage: !maintenance <minutes> [text] | !maintenance cancel".to_owned()
-            ))
-        );
-        assert!(matches!(read("!maintenance 99999"), Some(Err(_))));
-        assert_eq!(chat(&mut world, PLAYER, "!maintenance 0"), None);
     }
 
     #[test]
@@ -2480,6 +2224,12 @@ pub(super) mod tests {
         });
         chat(&mut world, GM, "!queststate q_state");
         assert_eq!(answers(&mut world, GM)[0].body, "not taken q_state");
+        // Live 2026-12-30 01:38:03: a wrong id said only "no such quest".
+        chat(&mut world, GM, "!quest q_stat");
+        assert_eq!(
+            answers(&mut world, GM)[0].body,
+            "no such quest; close ids: q_state"
+        );
         chat(&mut world, GM, "!queststate q_later");
         assert_eq!(
             answers(&mut world, GM)[0].body,
@@ -2538,11 +2288,51 @@ pub(super) mod tests {
                 "sheet storage none".to_owned(),
             ]
         );
-        // Undying (T355): a player of no sim here goes to the other sims.
-        assert!(matches!(
-            chat(&mut world, GM, "!sheet Nobody"),
-            Some(GmChat::Forward { .. })
-        ));
+    }
+
+    /// Live 2026-12-30 01:48:35 to 01:50:08: `!mastery AzothStaff 5` set level 4 of
+    /// `javelindata_tradeskillazothstaff` (levels 0 to 5) and the glyph gathers were refused
+    /// (`Rank`); `!mastery AzothStaff 6` set level 5. A weapon's rank stays as the client shows
+    /// it.
+    #[test]
+    fn mastery_takes_a_weapon_rank_as_shown_and_another_level_as_the_data_counts_it() {
+        const AZOTH_STAFF: &str = "AzothStaff";
+        /// `javelindata_tradeskillazothstaff`: levels 0 to 5, one point each below the top.
+        const AZOTH_STAFF_TOP: i64 = 5;
+        const AZOTH_STAFF_LEVEL_POINTS: i64 = 1;
+        let mut world = world();
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::build([(0, 0), (1, 150)], [(0, 10), (1, 50)], [(SWORD, 2)])
+                .with_progressions([nw_content::progression::ProgressionSource {
+                    id: AZOTH_STAFF.to_owned(),
+                    max_level: AZOTH_STAFF_TOP,
+                    auto_rank_up: true,
+                    ranks: (0..=AZOTH_STAFF_TOP)
+                        .map(|level| (level, AZOTH_STAFF_LEVEL_POINTS))
+                        .collect(),
+                }]),
+            ..PlayerContent::default()
+        });
+        chat(
+            &mut world,
+            GM,
+            &format!("!mastery {AZOTH_STAFF} {AZOTH_STAFF_TOP}"),
+        );
+        chat(&mut world, GM, &format!("!mastery {SWORD} 2"));
+        answers(&mut world, GM);
+        chat(&mut world, GM, &format!("!mastery {SWORD} 0"));
+        assert_eq!(answers(&mut world, GM)[0].body, WEAPON_RANK_FROM_ONE);
+        chat(&mut world, GM, "!sheet");
+        let masteries = answers(&mut world, GM)
+            .into_iter()
+            .map(|line| line.body)
+            .find(|line| line.starts_with(&format!("{SHEET_LINE} {SHEET_MASTERIES}")))
+            .expect("masteries");
+        assert_eq!(
+            masteries,
+            format!("sheet masteries {AZOTH_STAFF}:{AZOTH_STAFF_TOP},{SWORD}:10"),
+            "level 5 of the staff, rank 2 of the sword (its rank 1 starts at 10)"
+        );
     }
 
     #[test]
@@ -2550,31 +2340,7 @@ pub(super) mod tests {
         let mut world = world();
         chat(&mut world, GM, "!where");
         let lines = answers(&mut world, GM);
-        assert_eq!(lines[0].body, "0.0 10.0 50.0");
-    }
-
-    /// Undying(T259): `!mark` is off without a folder, and with one writes the GM's place.
-    #[test]
-    fn mark_is_off_without_a_folder_and_writes_the_place_with_one() {
-        let mut world = world();
-        chat(&mut world, GM, "!mark spawns boar den");
-        assert_eq!(answers(&mut world, GM)[0].body, marks::MARKS_OFF);
-        let dir = std::env::temp_dir().join(format!("sim-gm-marks-{}", uuid::Uuid::new_v4()));
-        world.settings.mark_folder = Some(Box::leak(dir.clone().into_boxed_path()));
-        chat(&mut world, GM, "!mark spawns boar den");
-        assert_eq!(
-            answers(&mut world, GM)[0].body,
-            "Marked spawns #1: boar den at 0.0 10.0 50.0"
-        );
-        let text = std::fs::read_to_string(dir.join("spawns.jsonl")).expect("file");
-        let line: serde_json::Value = serde_json::from_str(text.trim()).expect("json");
-        assert_eq!(line["label"], "boar den");
-        assert_eq!(line["level"], world.settings.level.folder);
-        chat(&mut world, GM, "!mark list");
-        assert_eq!(answers(&mut world, GM)[0].body, "spawns: 1 marks");
-        chat(&mut world, GM, "!mark undo");
-        assert_eq!(answers(&mut world, GM)[0].body, "Removed from spawns: boar den");
-        std::fs::remove_dir_all(&dir).expect("clean");
+        assert_eq!(lines[0].body, "0.0 10.0 50.0 layer 1");
     }
 
     #[test]
@@ -2606,7 +2372,7 @@ pub(super) mod tests {
         assert_eq!(
             read("!time 21:30"),
             Some(Ok(Command::Time {
-                set: Some((21, 30))
+                set: ClockTime::new(21, 30)
             }))
         );
         let usage = Some(Err("Usage: !time [<hour>:<minute>]".to_owned()));
@@ -2745,33 +2511,5 @@ pub(super) mod tests {
             }),
             [NO_EVENTS]
         );
-    }
-
-    /// Undying (T116): a game master's `!aim` changes the world's shot offsets and answers them;
-    /// a player's changes nothing.
-    #[test]
-    fn a_game_masters_aim_changes_the_shot_offsets_and_a_players_does_not() {
-        let mut world = world();
-        chat(&mut world, PLAYER, "!aim side 1");
-        assert_eq!(world.aim_tuning, super::super::projectile::AimTuning::default());
-        chat(&mut world, GM, "!aim side 0.25");
-        assert_eq!(world.aim_tuning.side_m, 0.25);
-        assert!(answers(&mut world, GM)[0].body.starts_with("aim: side 0.25 m"));
-        chat(&mut world, GM, "!aim reset");
-        assert_eq!(world.aim_tuning, super::super::projectile::AimTuning::default());
-    }
-
-    /// Undying (T116): a refused `!aim` answers with each value's range (live 2026-12-03 17:03,
-    /// the owner's `!aim up 100` got the bare usage line).
-    #[test]
-    fn a_refused_aim_answers_the_ranges() {
-        let mut world = world();
-        chat(&mut world, GM, "!aim up 100");
-        assert_eq!(
-            answers(&mut world, GM)[0].body,
-            "Usage: !aim | !aim side|up|fwd <-3..3 m> | !aim lift <1..200 m> | \
-             !aim yaw|pitch <-10..10 deg> | !aim reset"
-        );
-        assert_eq!(world.aim_tuning, super::super::projectile::AimTuning::default());
     }
 }

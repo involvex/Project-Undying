@@ -22,6 +22,9 @@ use nw_formats::objectstream::{
     Element, lowercase_crc32, parse_object_stream, write_object_stream,
 };
 use nw_messages::{LOOK_CHOICES, PlayerLook};
+use nw_rep_client::creation::{
+    BACKSTORY_NAME, CHOICE_LISTS, ChoiceList, GENDER_NAME, Numbering, RACE_NAME, escaped,
+};
 
 /// The key of the creation settings in a stored character's appearance.
 const CREATION_PARAMS_KEY: &str = "CharacterCreationParams";
@@ -39,57 +42,6 @@ const MALE_RACES: u8 = 31;
 const FEMALE_RACES: u8 = 30;
 /// List positions of the male `Chroma` and `ChromaCutout` rows, which come between faces.
 const MALE_CHROMA_ROWS: [u8; 2] = [3, 11];
-
-/// How the names of one list map to positions.
-#[derive(Debug, Clone, Copy)]
-enum Numbering {
-    /// `<prefix>N` is row `N - 1`.
-    FromOne,
-    /// Row 0 is `none`; `<prefix>N` is row `N`.
-    NoneFirst,
-}
-
-/// One list of look choices.
-#[derive(Debug, Clone, Copy)]
-struct ChoiceList {
-    /// The ObjectStream child name of the choice.
-    name: &'static str,
-    /// The text before the number in a row name.
-    prefix: &'static str,
-    numbering: Numbering,
-    /// Rows in the list.
-    rows: u8,
-}
-
-impl ChoiceList {
-    const fn new(name: &'static str, prefix: &'static str, numbering: Numbering, rows: u8) -> Self {
-        Self {
-            name,
-            prefix,
-            numbering,
-            rows,
-        }
-    }
-}
-
-/// The lists of the look choices after gender and race, in [`PlayerLook`] child order.
-const CHOICE_LISTS: [ChoiceList; LOOK_CHOICES - 2] = [
-    ChoiceList::new("skintone", "skin", Numbering::FromOne, 10),
-    ChoiceList::new("hairstyle", "hairstyle", Numbering::NoneFirst, 72),
-    ChoiceList::new("facialhair", "facialhair", Numbering::NoneFirst, 69),
-    ChoiceList::new("haircolor", "haircolor", Numbering::FromOne, 30),
-    ChoiceList::new("facialhaircolor", "haircolor", Numbering::FromOne, 30),
-    ChoiceList::new("eyecolor", "eyecolor", Numbering::FromOne, 20),
-    ChoiceList::new("facemark", "facemark", Numbering::NoneFirst, 7),
-    ChoiceList::new("scar", "scar", Numbering::NoneFirst, 11),
-    ChoiceList::new("tattoo", "tattoo", Numbering::NoneFirst, 62),
-    ChoiceList::new("tattoocolor", "tattoocolor", Numbering::FromOne, 15),
-];
-/// The ObjectStream child names of gender and race.
-const GENDER_NAME: &str = "gender";
-const RACE_NAME: &str = "race";
-/// The ObjectStream child name of the archetype pick: a backstory id.
-const BACKSTORY_NAME: &str = "backstory";
 
 /// The armor slot list of a `visualsBlob` (Observed: the client's creation settings and 427 slots
 /// of retail published data): the list, each slot entry, the entry's slot name, its item, the
@@ -292,20 +244,6 @@ fn child_mut(element: &mut Element, name_crc: u32) -> Option<&mut Element> {
         .find(|child| child.name_crc == Some(name_crc))
 }
 
-/// ObjectStream bytes as the client writes them in a JSON string: byte by byte, with the bytes
-/// below [`ESCAPE_BELOW`], the quote and the backslash as `\u` escapes.
-fn escaped(blob: &[u8]) -> Vec<u8> {
-    let mut json = Vec::with_capacity(blob.len());
-    for byte in blob {
-        if *byte < ESCAPE_BELOW || *byte == b'"' || *byte == b'\\' {
-            json.extend(format!("\\u{byte:04x}").bytes());
-        } else {
-            json.push(*byte);
-        }
-    }
-    json
-}
-
 /// The JSON bytes of creation settings `params` (base64 of zlib data); its text is not UTF-8.
 fn inflated(params: &str) -> Option<Vec<u8>> {
     let compressed = BASE64.decode(params.trim().as_bytes()).ok()?;
@@ -368,72 +306,12 @@ fn visuals(params: &str) -> Option<Element> {
     parse_object_stream(&blob).ok()
 }
 
-/// The saved names of the live test character, in [`PlayerLook`] child order: the look of the
-/// characters the test client creates with an archetype pick ([`bot_creation_params`]).
-const MALE_NAMES: [&str; LOOK_CHOICES] = [
-    "Male",
-    "face05",
-    "skin01",
-    "hairstyle65m",
-    "facialhair44m",
-    "haircolor5",
-    "haircolor5",
-    "eyecolor12",
-    "none",
-    "scar6",
-    "tattoo26",
-    "tattoocolor15",
-];
-/// Bytes below this one go in the JSON string as `\u` escapes, as the client writes them.
-const ESCAPE_BELOW: u8 = 0x20;
-
-/// The children of the look `names`, in [`PlayerLook`] child order.
-fn names(names: &[&str]) -> Vec<(&'static str, Vec<u8>)> {
-    [GENDER_NAME, RACE_NAME]
-        .into_iter()
-        .chain(CHOICE_LISTS.iter().map(|list| list.name))
-        .zip(names)
-        .map(|(child, name)| (child, name.as_bytes().to_vec()))
-        .collect()
-}
-
-/// Creation settings as the client writes them, with the ObjectStream children `children`: the
-/// ObjectStream bytes as one JSON string, byte by byte, in zlib and base64. `None` when the
-/// stream does not write.
-pub fn creation_params(children: &[(&str, Vec<u8>)]) -> Option<String> {
-    let root = Element {
-        children: children
-            .iter()
-            .map(|(name, value)| Element::with_value(lowercase_crc32(name), value.clone()))
-            .collect(),
-        ..Element::default()
-    };
-    params_of_root(&root)
-}
-
-/// Creation settings as the client writes them, with the ObjectStream `root`.
-fn params_of_root(root: &Element) -> Option<String> {
-    let blob = write_object_stream(root).ok()?;
-    let mut json = br#"{"currency":0,"visualsBlob":""#.to_vec();
-    json.extend(escaped(&blob));
-    json.extend(br#"","position":{"x":0.0,"y":0.0,"z":0.0},"currentLevel":0}"#);
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&json).ok()?;
-    Some(BASE64.encode(&encoder.finish().ok()?))
-}
-
-/// The creation settings of a test character: the live test character's look and the
-/// archetype pick `backstory` (`Archetype_Mystic`), so that it starts with that archetype's
-/// starter kit as a player does.
-pub fn bot_creation_params(backstory: &str) -> Option<String> {
-    let mut children = names(&MALE_NAMES);
-    children.push((BACKSTORY_NAME, backstory.as_bytes().to_vec()));
-    creation_params(&children)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use nw_rep_client::creation::{
+        MALE_NAMES, bot_creation_params, creation_params, names, params_of_root,
+    };
 
     /// Their list positions (player-appearance note, section 2).
     const MALE_LOOK: [u8; LOOK_CHOICES] = [0, 5, 0, 65, 44, 4, 4, 11, 0, 6, 26, 14];

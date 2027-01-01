@@ -27,13 +27,16 @@
 //! ([`MemberState::Recorded`]): the bundle walk passes the class by its layout.
 
 use crate::payload::{BundleMember, MemberState};
-use crate::slots::{children_mask, write_children};
-use crate::wire::{MessageError, Writer};
+use crate::slots::{children_mask, read_children, read_slot_byte, write_children};
+use crate::wire::{MessageError, Reader, Writer};
 
 /// `MB::FactionComponentReplicatedState`.
 pub const FACTION_TYPE_INDEX: u64 = 3152;
 /// The own component of the state.
 pub const FACTION_COMPONENT: u64 = 49;
+const FIELD: &str = "faction";
+/// The slots of the class.
+const SLOTS: u8 = 3;
 /// Slot byte bit of slot 1 (the owner's).
 const OWNER_SLOT: u8 = 0x02;
 /// Slot byte bit of slot 2 (the public one).
@@ -174,6 +177,55 @@ impl FactionStateChange {
         Ok(writer.finish())
     }
 
+    /// The children that the recorded state `body` ([`FACTION_TYPE_INDEX`]) sets; the others
+    /// are `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when the body ends early or sets another slot or child.
+    pub fn read(body: &[u8]) -> Result<Self, MessageError> {
+        let mut reader = Reader::new(body);
+        let slots = read_slot_byte(&mut reader, FIELD, SLOTS)?;
+        let mut change = Self::default();
+        let flag = |reader: &mut Reader<'_>| reader.u8().map(|value| Some(value != 0));
+        if slots & OWNER_SLOT != 0 {
+            read_children(&mut reader, FIELD, OWNER_CHILDREN, |reader, child| {
+                match child {
+                    PVP_PENDING_CHILD => change.pvp_flag_pending = flag(reader)?,
+                    NOTIFY_PENDING_CHILD => change.notify_pending = flag(reader)?,
+                    PVP_PENDING_END_CHILD => change.pvp_flag_pending_end_ns = Some(reader.u64()?),
+                    CHANGED_AT_CHILD => change.last_faction_change_ns = Some(reader.u64()?),
+                    CHANGES_CHILD => change.faction_change_count = Some(reader.u16()?),
+                    FFA_PENDING_END_CHILD => change.ffa_pending_end_ns = Some(reader.u64()?),
+                    FFA_CURSING_CHILD => change.ffa_anti_grouping_cursing = flag(reader)?,
+                    _ => {
+                        return Err(MessageError::Unsized {
+                            field: FIELD,
+                            byte: child,
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if slots & PUBLIC_SLOT != 0 {
+            read_children(&mut reader, FIELD, PUBLIC_CHILDREN, |reader, child| {
+                match child {
+                    FACTION_CHILD => change.faction = Some(reader.u8()?),
+                    PVP_FLAG_CHILD => change.pvp_flag = flag(reader)?,
+                    SANCTUARY_CHILD => change.has_sanctuary = flag(reader)?,
+                    // `ffaAntiGroupingCurseStacks` (child 4) has no field here.
+                    FFA_FLAG_CHILD => change.ffa_flag = flag(reader)?,
+                    _ => {
+                        reader.u8()?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(change)
+    }
+
     /// The own member of the change.
     ///
     /// # Errors
@@ -194,9 +246,10 @@ impl FactionStateChange {
 ///
 /// **Observed**: the card of another player holds `pvpFlag` and `ffaFlag` always and the
 /// faction of a player that has one (`04 0a 00 00` for no faction, the public part of both
-/// retail new characters; `04 0b <faction> 00 00` in `general-other-01`). Inferred:
-/// `hasSanctuary` goes with the card only when it is set (one retail card of a player in the
-/// free-for-all zone held it as 0, `04 0f 02 01 00 01`; the card of a new character does not).
+/// retail new characters; `04 0b <faction> 00 00` in `general-other-01`). `hasSanctuary` goes
+/// with the card once the player was in a sanctuary: 1 inside, 0 after it left (Observed: 11,266
+/// retail cards of other players held it as 0, `04 0f 02 01 00 01` among them; the card of a new
+/// character does not hold it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PublicFaction {
     /// `faction`.
@@ -205,6 +258,8 @@ pub struct PublicFaction {
     pub pvp_flag: bool,
     /// `hasSanctuary`.
     pub sanctuary: bool,
+    /// The player was in a sanctuary, so `hasSanctuary` was set once.
+    pub sanctuary_set: bool,
     /// `ffaFlag`.
     pub ffa_flag: bool,
 }
@@ -215,7 +270,7 @@ impl PublicFaction {
         FactionStateChange {
             faction: (self.faction != NO_FACTION).then_some(self.faction),
             pvp_flag: Some(self.pvp_flag),
-            has_sanctuary: self.sanctuary.then_some(true),
+            has_sanctuary: (self.sanctuary || self.sanctuary_set).then_some(self.sanctuary),
             ffa_flag: Some(self.ffa_flag),
             ..FactionStateChange::default()
         }
@@ -298,6 +353,19 @@ impl FactionChange {
 mod tests {
     use super::*;
 
+    /// The retail bodies of the module doc: the first join, a switch, and two logins.
+    #[test]
+    fn the_faction_reads_from_the_retail_bodies() {
+        let read = |body: &[u8]| FactionStateChange::read(body).expect("reads").faction;
+        assert_eq!(read(&[0x04, 0x01, 0x03]), Some(3));
+        assert_eq!(
+            read(&[0x06, 0x18, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 1, 1]),
+            Some(1)
+        );
+        assert_eq!(read(&[0x06, 0x41, 0, 0, 0x0b, 2, 0, 0]), Some(2));
+        assert_eq!(read(&[0x04, 0x0a, 0, 0]), None);
+    }
+
     #[test]
     fn a_join_and_a_switch_are_the_retail_bodies() {
         let join = FactionChange {
@@ -379,6 +447,24 @@ mod tests {
             ..change()
         };
         assert_eq!(toggle_off.body().expect("off"), [0x02, 0x03, 0x00, 0x01]);
+        for change in [toggle_on, entered, left, flagged, back_in, toggle_off] {
+            let body = change.body().expect("body");
+            assert_eq!(FactionStateChange::read(&body).expect("reads"), change);
+        }
+    }
+
+    /// The free-for-all bodies of the module doc: the flags go on, then off.
+    #[test]
+    fn the_free_for_all_flags_read_from_the_retail_bodies() {
+        let on =
+            FactionStateChange::read(&[0x06, 0x22, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x01, 0x01])
+                .expect("on");
+        assert_eq!(on.pvp_flag, Some(true));
+        assert_eq!(on.ffa_flag, Some(true));
+        assert_eq!(on.notify_pending, Some(true));
+        let off = FactionStateChange::read(&[0x06, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00, 0x00])
+            .expect("off");
+        assert_eq!((off.pvp_flag, off.ffa_flag), (Some(false), Some(false)));
     }
 
     #[test]
@@ -424,6 +510,7 @@ mod tests {
             faction: 2,
             pvp_flag: true,
             sanctuary: false,
+            sanctuary_set: false,
             ffa_flag: true,
         };
         assert_eq!(
@@ -443,6 +530,22 @@ mod tests {
             [0x04, 0x0a, 0x01, 0x01]
         );
         assert_eq!(flagged.change_from(&flagged), None);
+    }
+
+    #[test]
+    fn a_card_holds_has_sanctuary_0_after_the_player_left_one() {
+        let left = PublicFaction {
+            faction: 2,
+            pvp_flag: true,
+            sanctuary_set: true,
+            ffa_flag: true,
+            ..PublicFaction::default()
+        };
+        // The retail card `04 0f 02 01 00 01`.
+        assert_eq!(
+            left.card().body().expect("card"),
+            [0x04, 0x0f, 0x02, 0x01, 0x00, 0x01]
+        );
     }
 
     #[test]

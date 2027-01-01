@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The game mode entity of an expedition (`InstanceKind::Expedition`): its state, its objective,
-//! the run's score and times, and the mutation curse meter on it (findings
+//! The game mode entity of an expedition (`InstanceKind::Expedition`) and of a trial (module
+//! text): its state, its objective, the run's score and times, and the mutation curse meter on
+//! it (findings
 //! `2026-11-11-dungeon-gates-and-game-mode-state.md` section 5, `2026-11-13-catacomb-erosion.md`
 //! sections C11 to C15). The shared game mode entity code is [`super::game_mode_entity`]; the
 //! script values of each expedition are [`super::expedition_scripts`]; the meter runs on the
 //! shared affliction runtime ([`super::afflictions::AfflictionMeters`]).
 //!
-//! **Observed** (44 retail expedition ledgers of 12 expeditions, scratch
-//! `local-data/scratch-work/c14-expedition/runs/` and `c15-expedition/runs/`; seconds from each
-//! ledger's first record):
+//! **Observed** (44 retail expedition ledgers of 12 expeditions; seconds from each ledger's first
+//! record):
 //!
 //! - The instance has one game mode entity: a card with a `GdeRef` and no asset, the game mode
 //!   state (2343) on component 2 and the objectives (3857) on component 3 (Starstone 7.282 s).
@@ -27,44 +27,39 @@
 //!   times, or 7, 61 times), and with the bit 16 while in combat in a Fiendish run only (757
 //!   changes in `20261002-184508-050`, none in the 43 other ledgers; the curse script's rise
 //!   tests it). Inferred: bit 1 is the client in the game ([`Vitals::spawned`]).
-//! - The bit 2 is the player online (Observed, scratch `local-data/scratch-work/c16-expedition/`
-//!   `activetie.py`: 173 of 183 changes of it in 11 ledgers come within 0.21 s before to 0.26 s
-//!   after the social service's `OnPlayerOnlineStateChange` (4128) about that participant's
-//!   character, state 0 with the bit off and 1 with it on; the other 10 are dead or death's door
-//!   changes of an offline player, 1 to 5 or 9). A player whose connection ends stays in the
-//!   lists without it and gets it back when its character comes again
-//!   ([`SimWorld::expedition_went_offline`]); the 20 to 36 s drops every 2 to 3 minutes of two players are
-//!   their clients' own social connection drops. Inferred: an offline participant is never down
-//!   for a team wipe, and stays until the instance closes.
+//! - The bit 2 is the player online (Observed: 173 of 183 changes of it in 11 ledgers come within
+//!   0.21 s before to 0.26 s after the social service's `OnPlayerOnlineStateChange` (4128) about
+//!   that participant's character, state 0 with the bit off and 1 with it on; the other 10 are dead
+//!   or death's door changes of an offline player, 1 to 5 or 9). A player whose connection ends
+//!   stays in the lists without it and gets it back when its character comes again
+//!   ([`SimWorld::expedition_went_offline`]); the 20 to 36 s drops every 2 to 3 minutes of two
+//!   players are their clients' own social connection drops. Inferred: an offline participant is
+//!   never down for a team wipe, and stays until the instance closes.
 //! - Its participant state names the entity with the flags `11 00 07` and the mutation context:
 //!   empty in a normal run, the run's mutation in a mutated one.
 //! - The script state is the count of the objective's done tasks, which end in the script's
 //!   order (Starstone 360.171 s: 6 to 12, its ampitheater exit and the five mutation tasks of a
-//!   normal run at once; the Depths, which has no task 1: state 1 with task 2 done). A task of
-//!   [`ExpeditionScript::area_tasks`] ends when an online participant stands in its trigger
-//!   area. **Inferred**: retail ends each task in turn (every step is +1 but the mutation one);
-//!   the tasks before an area task whose own end the sim does not see (encounter ends,
-//!   interactions) end with it, and standing in the area counts, not only the entry. The task
-//!   list holds the done tasks and the root (`ConsecutiveTask`, progress the done count, state
-//!   active), in the order they first came: the first task, the root, then the others.
+//!   normal run at once; the Depths, which has no task 1: state 1 with task 2 done). It is the
+//!   state of the level's main script ([`super::level_scripts`]), which also gives the tasks, the
+//!   root's index and which runs have a task. The task list holds the done tasks and the root
+//!   (`ConsecutiveTask`, progress the done count, state active), in the order they first came: the
+//!   first task, the root, then the others.
 //! - `startTimeSeconds` (`9e97fe15`): the Unix second of its setting, when the first player
-//!   enters the level script's `AreaMutatorStart` trigger area
-//!   ([`START_AREA_ENTITY`] of [`nw_world::dungeon_scripts::LevelScript::trigger_areas`];
-//!   Observed, scratch
-//!   `c16-expedition/startcheck.py`: in 26 of 26 runs whose capture shows a player cross it,
-//!   the value is set between the first player place reported inside the area grown by the place
-//!   resolution of 2 m and the first one inside it, -0.75 to +0.37 s, e.g. Starstone 20.818 s;
-//!   the line `MutatorStartLine` is its visible edge). A level without one starts no clock.
-//! - The run's end (24 runs: the script state of the last boss task, then one more task after
-//!   the expedition's delay) sets `endTimeSeconds` (`e2100965`), the score `0b688bb2` to
-//!   score + 5 x (time to beat - run seconds) (`pointsPerSecondUnder` 5; Starstone 7230, Depths 8745,
-//!   Dynasty 9345 exact), `de23d4d2` to that times the multiplier `bc29d952`, and `MutatorRank`
-//!   (`9a03db12`) to the rank of that product (`rankSilverPts` 25,000, `rankGoldPts` 50,000:
-//!   0, 1 or 2 in all 26 ends). The score is `0b688bb2` with the sign flag `376e740b`.
+//!   enters the level's `AreaMutatorStart` trigger area (Observed: the game's score script writes
+//!   it then, `FUN_145de6770`; in 26 of 26 runs that show a player cross it, the value is set
+//!   between the first player place inside the area grown by the place resolution of 2 m and the
+//!   first one inside it, -0.75 to +0.37 s, e.g. Starstone 20.818 s; the line `MutatorStartLine`
+//!   is its visible edge). A level without the area has no clock.
+//! - The run's end (24 runs: the script wins it at its last boss, [`LevelAction::Won`], and its
+//!   last state comes after its own timer) sets `endTimeSeconds` (`e2100965`), the score
+//!   `0b688bb2` to score + 5 x (time to beat - run seconds) (`pointsPerSecondUnder` 5; Starstone
+//!   7230, Depths 8745, Dynasty 9345 exact), `de23d4d2` to that times the multiplier `bc29d952`,
+//!   and `MutatorRank` (`9a03db12`) to the rank of that product (`rankSilverPts` 25,000,
+//!   `rankGoldPts` 50,000: 0, 1 or 2 in all 26 ends). The score is `0b688bb2` with the sign flag `376e740b`.
 //! - A mutated run scores its kills (Observed: runs 16, 20 and 34; no normal run changes
 //!   `f963dc0c` or `4f6a27d3`): a normal kill the script's points
-//!   ([`ExpeditionScript::kill_points`], Empyrean 24, Tempest 20) up to its kills for bonus (85 and 100; later kills
-//!   count `f963dc0c` with 0), the last one sets `6974d92c` and the multiplier +1; a named kill
+//!   ([`nw_content::measured::ExpeditionRun::kill_points`], Empyrean 24, Tempest 20) up to its
+//!   kills for bonus (85 and 100; later kills count `f963dc0c` with 0), the last one sets `6974d92c` and the multiplier +1; a named kill
 //!   500 up to 12 (`namedEnemiesKilled` `4f6a27d3`), the 12th sets `d15dc70a` and the multiplier
 //!   +1 (Empyrean 151.752 s: the named fire knight's death, 4f6a27d3 1, +500). A death -500
 //!   (`pointsLostForIndividualDeath`) and counts `1fa74921`; past 3 deaths
@@ -74,11 +69,15 @@
 //!   15, 37, 40, 41); the run past its time to beat sets `5f770ef6` 1 to 0 and the multiplier -1
 //!   (run 40, 2400.009 s after the start). **Inferred**: a named kill is a kill of a mob of the
 //!   creature type `DungeonBoss` or `DungeonMiniBoss` (the client's score data names them; no
-//!   capture holds the named list's ids); a team wipe is every participant dead or at death's
-//!   door at once.
+//!   capture holds the named list's ids).
+//! - A team wipe is a fight that the level's script calls lost ([`LevelAction::FightLost`]): when
+//!   the last body, living or dead, leaves the area it counts. Observed (11 recordings, 41 counts):
+//!   the area became empty within 0.1 s of the count wherever it was in view; all dead at one time
+//!   out of a boss fight counts none (990 at 1,261 s). Inferred: each call counts one (990 rose by
+//!   two at 1,999.2 s).
 //! - `gatherablesCollected` (`8f3d2f0e`, its lower-case CRC) counts the resource nodes any
 //!   player of the run gathered, in normal and mutated runs, and each adds the expedition's
-//!   points ([`ExpeditionScript::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
+//!   points ([`nw_content::measured::ExpeditionRun::gatherable_points`]: Depths, Lazarus, Ennead, Genesis, Glacial,
 //!   Empyrean 400; Dynasty, Barnacles, Savage 350; Tempest 225; Starstone none). Each rise came
 //!   0.00 to 0.04 s after a `slices/gatherables/master_*` node went depleted (the Depths 90.603
 //!   and 513.603 s, its rises 90.635 and 513.635 s; 14 runs, scratch `batch-e/E2/gathertie.py`),
@@ -109,24 +108,53 @@
 //!   the only Fiendish ledger are all removals of a key the list never held (none adds it), so the
 //!   client's timers list is the same without them and the sim sends none.
 //!
-//! - A task of [`ExpeditionScript::event_tasks`] ends at its event: an encounter of the level
-//!   script succeeds or starts, or one of its stages succeeds (the managers' and stages'
-//!   statuses after the script's step, [`SimWorld::expedition_encounter_events`]) or a player's
-//!   gather of an object of its slice
-//!   ends ([`SimWorld::expedition_object_used`]); the tasks before it end with it, and a tie at
-//!   the next count with the same event ends that task too (Savage Divide's `hub2return` start
-//!   ends tasks 19 and 20 together, as retail did within 0.04 s).
-//!
 //! **Not built**: the spawner list and the level script's timer (`66281118`): no capture shows
-//! what fills them. The tasks that meet no event in every run (talks, cutscenes) end with the
-//! next task that ends, and the run's end does the rest at once.
+//! what fills them.
+//!
+//! **Trials** (`InstanceKind::SoloTrial` and `RaidTrial`) run a slayer script game mode too
+//! (Observed, scratch `local-data/scratch-work/bug-1579834367860023417/tm/`, `trialmode` on 30
+//! retail trial ledgers of 17 trials; Lost Legacy 138.692 s): the same game mode entity, first
+//! state (its `GameModeTimeout` the mode's `TimeoutSeconds`, 1800 s for `QuestGawain`; its
+//! `TimeLimit` the opening + 600 s), objectives, statuses `2` then `3`, and the participant
+//! state's empty mode list at the exit (347.550 s). A solo trial's state holds no value (17 of
+//! 17 solo trials); a raid trial's holds the expedition's 19 values (`RaidCutlassKeys00`, 5
+//! ledgers: time to beat 2400). A trial's player joins with the flags `11 00 00`
+//! (`DisableItemDurabilityLoss` and `AutoReviveOnExitedGameMode`, the client's flag list
+//! `FUN_1432d1d20`), and the third byte holds the script's listen flags ([`TRIAL_LISTEN_FLAGS`]:
+//! `TrialSeason04Q06` `02` from 3.868 s of `Eternal-Frost---SOUL-TRIAL`, `RaidCutlassKeys00` `03`
+//! from 589.870 s of `Hive gorgon raid first boss`; Inferred: they come at the join, retail sets
+//! them 0.2 s later, and a trial no ledger holds listens to none).
+//!
+//! - **`IsInBossFight`** (flag bit 13) and the other flags the script raises for a player
+//!   ([`LevelAction::Flag`]) join its participant flags.
+//!
+//! - **A dead or downed player who leaves** comes back to life with full health, so its exit
+//!   goes on (the flag `AutoReviveOnExitedGameMode` every trial and expedition player holds).
+//!   Inferred: no ledger shows a player leave while dead (the Dracula trial's player respawned at
+//!   1586.911 s and left at 1593.467 s); the flag `RestoreVitalsOnExitedGameMode` (bit 5) is off,
+//!   so the revive is a respawn's full health, not the vitals at the entry.
+//!
+//! - **The objective id** is the lower case CRC-32 of `SlayerScript ` and its instance, the game
+//!   mode entity's facet entity ([`slayer_objective`]; the client's objective maker
+//!   `FUN_143248d10` builds the name from `SlayerScript` and the entity id, `FUN_145ce6140`, and
+//!   takes its CRC, `FUN_1412f49b0`). Observed: it gives the objective of all 12 expeditions'
+//!   ledgers and of the 17 trials (Lost Legacy: entity `1b8e268f4cc3e384...`, instance
+//!   9575711966306405915, objective 1335203499). The client makes the objective from its own copy
+//!   of the entity, so the sim's objective follows the sim's entity.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
 use nw_content::afflictions::AfflictionGain;
+use nw_content::buff_buckets::AppliedEffect;
 use nw_content::instances::InstanceKind;
-use nw_content::mutations::{AppliedEffect, CurseExplosion, CurseFill, CurseMeter};
+use nw_content::mutations::{CurseExplosion, CurseFill, CurseMeter};
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::game_mode_participant::{MutationContextWire, PARTICIPANT_FLAGS_LEN};
+use nw_messages::game_mode_participant::{
+    GameModeParticipantState, MutationContextWire, PARTICIPANT_FLAGS_LEN,
+};
 use nw_messages::game_mode_state::{GameModeState, Keyed};
 use nw_messages::list_delta::{ListChange, ReplicatedList};
 use nw_messages::wire::RAW_ID_LEN;
@@ -134,20 +162,21 @@ use nw_messages::{
     BundleMember, MemberState, ObjectiveRecord, ObjectivesState, TaskEntry, TaskWireState,
 };
 use nw_sim_core::Position;
-use nw_world::dungeon_scripts::{Detector, START_AREA_ENTITY};
+use nw_sim_core::slayer_script::levels::{LevelAction, LevelObjective, Name};
 
 use super::afflictions::{AfflictionMeters, Change};
-use super::dungeon_script::DungeonRun;
-use super::encounter_roots::{
-    EncounterObjects, STATUS_IN_PROGRESS, STATUS_SUCCEEDED, STATUS_UNINITIALIZED,
-};
-use super::expedition_scripts::{AreaTask, ExpeditionScript, TaskEvent, expedition_script};
+use super::expedition_scripts::{ExpeditionScript, expedition_script};
 use super::game_mode_entity::{
-    FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, full, left_state,
-    match_joined_state, participant_lists,
+    FIRST_LIST_VERSION, GAME_MODE_COMPONENT, MatchEntry, MatchParticipant, ModeId, full,
+    left_state, match_joined_state, mode_facet, participant_lists,
 };
+use super::gates::merge_members;
+use super::level_scripts::Roster;
+use super::raids::run_raid_spec;
 use super::spell_areas::SpellArea;
-use super::{Body, Player, SimWorld, Vitals, unix_ns};
+use super::status_effects::Application;
+use super::trial_scripts::shields_cutscenes;
+use super::{Body, Placement, Player, SimWorld, Vitals, unix_ns};
 
 /// The namespace of the `GdeRef` of an expedition's game mode entity ("expemode").
 const NAMESPACE: u64 = 0x6578_7065_6d6f_6465;
@@ -159,6 +188,18 @@ const FIRST_SCRIPT_STATE: u8 = 0;
 const LINKED_MODE: u8 = 0;
 /// The participant flags of an expedition's player (Observed: `11 00 07`, Starstone 7.141 s).
 const JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x07, 0x00, 0x00, 0x00];
+/// The participant flags of a trial's player (module text).
+const TRIAL_JOINED_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x11, 0x00, 0x00, 0x00, 0x00, 0x00];
+/// The participant flag `AutoReviveOnExitedGameMode` in the first byte (bit 4, the client's
+/// flag list `FUN_1432d1d20`).
+const AUTO_REVIVE_ON_EXIT: u8 = 0x10;
+/// The byte of the participant flags that holds the event listen flags (bits 16 to 23).
+const LISTEN_FLAGS_BYTE: usize = 2;
+/// The trials whose script listens to events, and the listen flags byte it sets (module text).
+const TRIAL_LISTEN_FLAGS: [(&str, u8); 2] =
+    [("TrialSeason04Q06", 0x02), ("RaidCutlassKeys00", 0x03)];
+/// The start of the name whose CRC is a slayer script objective's id (module text).
+const SLAYER_OBJECTIVE_PREFIX: &str = "SlayerScript ";
 /// The status bit of a participant whose client is in the game (module text).
 const LOADED_BIT: u8 = 0x01;
 /// `eGameModeParticipantStatus_ActiveFlag`.
@@ -181,6 +222,10 @@ const DUNGEON_TIMEOUT_MS: u64 = 10_800_000;
 const TIME_LIMIT: u32 = 0x8f0e_9156;
 /// `TimerThresholdDefault` of every dungeon of build 25810808, ms.
 const TIME_LIMIT_MS: u64 = 600_000;
+/// How long after its players voted to leave it a run closes, ms (Observed: 10.0 s, `CAP-0029`).
+const ABANDONED_CLOSE_MS: u64 = 10_000;
+/// The 3455 value of a run its players voted to leave (Observed, `CAP-0029`).
+const ABANDONED_VALUE: u32 = 5;
 /// `timeToBeat` (the client's `mprogress.luac` names it).
 const TIME_TO_BEAT: u32 = 0x01e4_da88;
 /// The value that holds the time to beat with `timeToBeat` at the entry (name Unknown).
@@ -274,9 +319,6 @@ const NAMED_FOR_BONUS: u64 = 12;
 const ROOT_TASK: u32 = 0x91d8_155f;
 /// The progress of a done task (Observed: 1).
 const DONE_PROGRESS: u32 = 1;
-/// The mark of a task key of a mutated run only (Observed: Starstone's
-/// `@dungeon_everfall_task_mut_*`, tasks 8 to 12).
-const MUTATION_TASK_MARK: &str = "_task_mut_";
 /// How often the curse meter rises, ms (Observed: the script's 1.0 s timer, `DAT_147eff940`).
 const RISE_PERIOD_MS: u64 = 1_000;
 /// The rise ticks per extra Fiendish gain (Observed: `FUN_1461f2730`, tick / 10).
@@ -341,8 +383,6 @@ struct RunScore {
     gathered: u64,
     /// The bonuses still met.
     multiplier: u64,
-    /// Every participant is down now (a team wipe counted).
-    wiped: bool,
 }
 
 impl Default for RunScore {
@@ -357,38 +397,41 @@ impl Default for RunScore {
             kills: 0,
             gathered: 0,
             multiplier: FIRST_MULTIPLIER,
-            wiped: false,
         }
     }
 }
 
-/// The game mode entity of an expedition.
+/// The game mode entity of an expedition or a trial.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExpeditionMode {
     /// Its slot key and raw id.
     entity: (u64, [u8; RAW_ID_LEN]),
+    /// The instance of its objective and of its task entries: its facet entity.
+    instance: u64,
+    /// The participant flags of a player who joins it.
+    flags: [u8; PARTICIPANT_FLAGS_LEN],
     /// The CRC of the game mode (and of its map).
     mode_crc: u32,
     /// The expedition's script values; `None` for a game mode the table lacks.
     script: Option<&'static ExpeditionScript>,
+    /// The objective of the level's main script; without tasks until the script runs.
+    objective: LevelObjective,
     /// Its players, in arrival order.
     participants: Vec<MatchParticipant>,
     /// The characters of the participants that are offline (module text).
     offline: Vec<[u8; RAW_ID_LEN]>,
-    /// The level script's start area ([`START_AREA_ENTITY`]).
-    start_area: Option<Detector>,
-    /// The tasks that end in a trigger area, with the area's volume.
-    task_areas: Vec<(AreaTask, Detector)>,
-    /// The manager status of each encounter of the level script at the last script step.
-    managers: Vec<u32>,
-    /// The status of each stage of each encounter of the level script at the last script step.
-    stages: Vec<Vec<u32>>,
+    /// The participant flags the level's script raised: (player's number, flag).
+    raised: BTreeSet<(u64, u32)>,
+    /// The level's script won the run.
+    won: bool,
     /// The version of its lists, its objectives' too.
     version: u64,
     /// The timers of its first state.
     timers: Vec<Keyed>,
     /// When the `TimeLimit` timer ends (server ms), while it runs.
     time_limit_ends_ms: Option<u64>,
+    /// When the run closes (server ms) once its players voted to leave it.
+    abandoned_closes_ms: Option<u64>,
     /// Its values as they stand.
     values: Vec<Keyed>,
     /// The run's score and times.
@@ -397,8 +440,6 @@ pub(crate) struct ExpeditionMode {
     done: u8,
     /// The objective's task entries in their first order.
     tasks: Vec<TaskEntry>,
-    /// When the task after the run's end ends (server ms), while it waits.
-    victory_due_ms: Option<u64>,
     /// The curse meter of a mutated run.
     curse: Option<RunCurse>,
     /// The players (by number) who opened the run's end chest
@@ -450,28 +491,10 @@ impl ExpeditionMode {
         ]
     }
 
-    /// `done`, and past the mutation tasks that follow it: a normal run ends them with the
-    /// task before them (Observed: Starstone runs 3 and 30, 360.171 s, the state 6 to 12, its
-    /// `ampitheaterexit` and the five `_task_mut_` tasks).
-    fn past_mutation_tasks(&self, done: u8) -> u8 {
-        let Some(script) = self.script else {
-            return done;
-        };
-        let skipped = script
-            .tasks
-            .iter()
-            .skip(usize::from(done))
-            .take_while(|(_, key)| key.contains(MUTATION_TASK_MARK))
-            .count();
-        done.saturating_add(u8::try_from(skipped).unwrap_or(u8::MAX))
-    }
-
     /// The objective's entries with the first `done` tasks done (module text).
     fn tasks_done(&mut self, done: u8) {
-        let Some(script) = self.script else {
-            return;
-        };
-        let instance = script.instance;
+        let instance = self.instance;
+        let root_index = self.objective.root_index;
         let entry = |index, task, progress| TaskEntry {
             instance,
             index,
@@ -479,35 +502,45 @@ impl ExpeditionMode {
             progress,
             state: TaskWireState::Complete,
         };
-        let new = script
+        let new = self
+            .objective
             .tasks
             .iter()
             .take(usize::from(done))
             .skip(usize::from(self.done));
-        for &(index, key) in new {
-            self.tasks
-                .push(entry(index, lowercase_crc32(key), DONE_PROGRESS));
+        for task in new {
+            self.tasks.push(entry(task.index, task.key, DONE_PROGRESS));
         }
         let root = TaskEntry {
             state: TaskWireState::Active,
-            ..entry(script.root_index, ROOT_TASK, u32::from(done))
+            ..entry(root_index, ROOT_TASK, u32::from(done))
         };
-        match self
-            .tasks
-            .iter_mut()
-            .find(|task| task.index == script.root_index)
-        {
+        match self.tasks.iter_mut().find(|task| task.index == root_index) {
             Some(held) => *held = root,
             // The root comes after the first task (Observed: `[1, 27, 2, ...]`).
             None => self.tasks.insert(self.tasks.len().min(1), root),
         }
         self.done = done;
     }
+
+    /// The participant flags of player `number`: the joined flags with those the level's script
+    /// raised.
+    fn flags_of(&self, number: u64) -> [u8; PARTICIPANT_FLAGS_LEN] {
+        let mut flags = self.flags;
+        for (_, flag) in self.raised.iter().filter(|(player, _)| *player == number) {
+            if let Some(byte) = flags.get_mut((flag / u8::BITS) as usize) {
+                *byte |= 1 << (flag % u8::BITS);
+            }
+        }
+        flags
+    }
 }
 
 /// The time to beat of an expedition with the script values `script`, seconds.
 fn time_to_beat_s(script: Option<&ExpeditionScript>) -> u64 {
-    script.map_or(DEFAULT_TIME_TO_BEAT_S, |script| script.time_to_beat_s)
+    script.map_or(DEFAULT_TIME_TO_BEAT_S, |script| {
+        script.measured.time_to_beat_s
+    })
 }
 
 /// The values of the first state of an expedition with the script values `script` (module
@@ -540,10 +573,32 @@ fn first_state(mode_crc: u32, values: &[Keyed], timers: &[Keyed]) -> GameModeSta
     }
 }
 
-/// The first objectives of the expedition `script` opened at server ms `opened_ms`: no tracked
-/// objective, the active record, no task (module text).
-fn first_objectives(script: &ExpeditionScript, opened_ms: u64) -> ObjectivesState {
-    let mut record = ObjectiveRecord::available(script.objective, script.instance);
+/// The objective id of the slayer script game mode whose entity's facet entity is `instance`
+/// (module text).
+pub(super) fn slayer_objective(instance: u64) -> u32 {
+    lowercase_crc32(&format!("{SLAYER_OBJECTIVE_PREFIX}{instance}"))
+}
+
+/// The participant flags of a player who joins a game mode of kind `kind` and id `game_mode`
+/// (module text).
+fn joined_flags(kind: InstanceKind, game_mode: &str) -> [u8; PARTICIPANT_FLAGS_LEN] {
+    if kind == InstanceKind::Expedition {
+        return JOINED_FLAGS;
+    }
+    let mut flags = TRIAL_JOINED_FLAGS;
+    if let Some((_, listen)) = TRIAL_LISTEN_FLAGS
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(game_mode))
+    {
+        flags[LISTEN_FLAGS_BYTE] = *listen;
+    }
+    flags
+}
+
+/// The first objectives of the game mode whose entity's facet entity is `instance`, opened at
+/// server ms `opened_ms`: no tracked objective, the active record, no task (module text).
+fn first_objectives(instance: u64, opened_ms: u64) -> ObjectivesState {
+    let mut record = ObjectiveRecord::available(slayer_objective(instance), instance);
     record.accept_time = unix_ns(opened_ms);
     record.poi = true;
     ObjectivesState {
@@ -567,17 +622,7 @@ fn reach_m(from: Position, to: Position) -> f32 {
     (east * east + north * north + up * up).sqrt()
 }
 
-/// A change of the level script's encounters at a script step that may end an event task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RunEvent {
-    /// The encounter of this slice stem succeeded (`true`) or started (`false`).
-    Encounter(String, bool),
-    /// The stage of this index of the encounter of this slice stem succeeded.
-    StageSucceeded(String, usize),
-}
-
-/// The file name of slice path `path` without its folder and extension: the name an event
-/// task gives ([`TaskEvent`]).
+/// The file name of slice path `path` without its folder and extension.
 pub(super) fn slice_stem(path: &str) -> &str {
     let file = path.rsplit('/').next().unwrap_or(path);
     file.split('.').next().unwrap_or(file)
@@ -592,6 +637,15 @@ fn rank_of(score: i64) -> u64 {
 }
 
 impl SimWorld {
+    /// Whether a cutscene in this sim shields its player: in the open world, an expedition and
+    /// every trial but the four of [`super::trial_scripts`]'s no-shield list
+    /// ([`super::cutscene_shield`]).
+    pub(super) fn mode_shields_cutscenes(&self) -> bool {
+        self.instance_run
+            .as_ref()
+            .is_none_or(|run| shields_cutscenes(run.game_mode()))
+    }
+
     /// The game mode entity of this sim's expedition.
     fn expedition(&self) -> Option<&ExpeditionMode> {
         self.instance_run.as_ref()?.expedition()
@@ -604,15 +658,20 @@ impl SimWorld {
             .and_then(super::instances::InstanceRun::expedition_mut)
     }
 
-    /// Places the game mode entity of the expedition this sim opened (module text), at the
-    /// map's first teleport; nothing for another kind of instance.
+    /// Places the game mode entity of the expedition or trial this sim opened (module text), at
+    /// the map's first teleport; nothing for another kind of instance.
     pub(super) fn place_expedition_mode(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let Some(mode) = self
             .instance_run
             .as_ref()
             .and_then(|run| content.instances.by_id(run.game_mode()))
-            .filter(|mode| mode.kind == InstanceKind::Expedition)
+            .filter(|mode| {
+                matches!(
+                    mode.kind,
+                    InstanceKind::Expedition | InstanceKind::SoloTrial | InstanceKind::RaidTrial
+                )
+            })
         else {
             return;
         };
@@ -632,64 +691,73 @@ impl SimWorld {
             .map(|teleport| teleport.position)
             .unwrap_or_default();
         let script = expedition_script(&mode.id);
-        let level = content.dungeon_scripts.game_mode(&mode.id);
-        let start_area = level
-            .and_then(|level| level.trigger_area(START_AREA_ENTITY))
-            .cloned();
-        if start_area.is_none() && script.is_some_and(|script| script.scored) {
-            tracing::warn!(game_mode = %mode.id, "a scored expedition without a start area");
-        }
-        let task_areas: Vec<(AreaTask, Detector)> = script
-            .map_or(&[][..], |script| script.area_tasks)
-            .iter()
-            .filter_map(|task| {
-                let volume = level.and_then(|level| level.trigger_area(task.area)).cloned();
-                if volume.is_none() {
-                    tracing::warn!(game_mode = %mode.id, area = task.area, "a task area is missing");
-                }
-                Some((*task, volume?))
-            })
-            .collect();
-        let values = entry_values(script);
+        let values = if mode.kind == InstanceKind::SoloTrial {
+            Vec::new()
+        } else {
+            entry_values(script)
+        };
         let state = first_state(mode.crc, &values, &timers);
-        let objectives = script
-            .map(|script| BundleMember {
-                component: OBJECTIVES_COMPONENT,
-                state: MemberState::Objectives(first_objectives(script, opened_ms)),
-            })
-            .into_iter()
-            .collect();
+        let capital = content
+            .dungeon_gates
+            .of_mode(&mode.id)
+            .map(|gates| gates.capital)
+            .filter(|capital| *capital != 0);
         let entity = self.place_game_mode_entity_with(
             GAME_MODE_COMPONENT,
-            NAMESPACE,
+            capital.map_or(ModeId::Made(NAMESPACE), ModeId::Capital),
             None,
             Position { x, y, z },
             state,
-            objectives,
+            |gde_ref| {
+                vec![BundleMember {
+                    component: OBJECTIVES_COMPONENT,
+                    state: MemberState::Objectives(first_objectives(
+                        mode_facet(gde_ref),
+                        opened_ms,
+                    )),
+                }]
+            },
         );
-        tracing::info!(game_mode = %mode.id, "expedition game mode entity placed");
+        tracing::info!(game_mode = %mode.id, "slayer script game mode entity placed");
         if let Some(run) = self.instance_run.as_mut() {
             run.set_expedition(ExpeditionMode {
                 entity,
+                instance: mode_facet(&entity.1),
+                flags: joined_flags(mode.kind, &mode.id),
                 mode_crc: mode.crc,
                 script,
+                objective: LevelObjective::default(),
                 participants: Vec::new(),
                 offline: Vec::new(),
-                start_area,
-                task_areas,
-                managers: Vec::new(),
-                stages: Vec::new(),
+                raised: BTreeSet::new(),
+                won: false,
                 version: FIRST_LIST_VERSION,
                 timers,
                 time_limit_ends_ms: Some(time_limit_ends_ms),
+                abandoned_closes_ms: None,
                 values,
                 score: RunScore::default(),
                 done: 0,
                 tasks: Vec::new(),
-                victory_due_ms: None,
                 curse: None,
                 end_chest_openers: Vec::new(),
             });
+        }
+    }
+
+    /// The raw id of the level's own object, the game mode entity: it carries the states of the
+    /// scripts under the level's main one ([`super::level_scripts`]).
+    pub(super) fn level_object_ref(&self) -> Option<[u8; RAW_ID_LEN]> {
+        Some(self.expedition()?.entity.1)
+    }
+
+    /// The states `changed` of the level's own object go to its viewers, now and later.
+    pub(super) fn change_level_object(&mut self, changed: Vec<BundleMember>) {
+        if let Some(entity) = self.expedition().map(|expedition| expedition.entity.0)
+            && !changed.is_empty()
+        {
+            let merge = |members: &mut Vec<BundleMember>| merge_members(members, &changed);
+            self.stations.change_camp(entity, merge, changed.clone());
         }
     }
 
@@ -794,7 +862,7 @@ impl SimWorld {
             mode: expedition.mode_crc,
             map: expedition.mode_crc,
             phase,
-            flags: JOINED_FLAGS,
+            flags: expedition.flags_of(number),
             team: TEAM,
             list_version: expedition.version,
             eligible,
@@ -805,12 +873,33 @@ impl SimWorld {
         self.put_participant_state(entity, joined);
     }
 
-    /// Player `entity` leaves this sim's expedition (its exit): it goes from the lists and its
-    /// participant state names no mode (Observed: Starstone 913.618 s).
+    /// Player `entity` leaves this sim's expedition or trial (its exit): it goes from the lists,
+    /// a dead or downed one comes back to life (module text), and its participant state names
+    /// no mode (Observed: Starstone 913.618 s).
     pub(super) fn leave_expedition_mode(&mut self, entity: Entity) {
+        let revives = self
+            .expedition()
+            .is_some_and(|expedition| expedition.flags[0] & AUTO_REVIVE_ON_EXIT != 0);
         if let Some(version) = self.drop_expedition_participant(entity) {
+            if revives {
+                self.revive_on_exit(entity);
+            }
             self.put_participant_state(entity, left_state(version));
         }
+    }
+
+    /// Player `entity`, dead or downed, leaves a game mode that revives on exit: it comes back
+    /// with full health, as a respawn does (module text).
+    fn revive_on_exit(&mut self, entity: Entity) {
+        let Some(mut vitals) = self.world.get_mut::<Vitals>(entity) else {
+            return;
+        };
+        if !vitals.fallen() {
+            return;
+        }
+        vitals.health.refill();
+        vitals.rise();
+        tracing::info!(?entity, "player revived on its game mode exit");
     }
 
     /// A participant of this sim's expedition leaves the sim to another place (a handoff): it
@@ -864,7 +953,8 @@ impl SimWorld {
         let index = expedition.participants.iter().position(|participant| {
             participant.entity == entity && !expedition.offline.contains(&participant.character)
         })?;
-        expedition.participants.remove(index);
+        let number = expedition.participants.remove(index).number;
+        expedition.raised.retain(|(held, _)| *held != number);
         let lists = expedition.lists();
         let (version, slot) = (expedition.version, expedition.entity.0);
         self.change_game_mode_state(slot, lists);
@@ -872,8 +962,8 @@ impl SimWorld {
     }
 
     /// One tick of this sim's expedition: the participants' statuses and what they count, the
-    /// run's clock, the `TimeLimit` timer, the task after the end, and the curse meter (module
-    /// text).
+    /// run's clock, the `TimeLimit` timer, the curse meter (module text), and the close of a run
+    /// its players voted to leave ([`Self::run_abandoned`]).
     pub(super) fn tick_expedition_mode(&mut self) {
         if self.expedition().is_none() {
             return;
@@ -882,13 +972,68 @@ impl SimWorld {
         for _ in 0..died {
             self.score_run(DEATH_POINTS, |score| score.deaths += 1);
         }
-        self.count_team_wipe();
         self.run_clock();
-        self.end_area_tasks();
         self.end_time_limit();
-        self.victory_step();
         self.tick_run_curse();
         self.tick_curse_chain();
+        self.close_abandoned_run();
+    }
+
+    /// Whether the player of `connection` may start a vote to leave its run
+    /// (`nw_messages::social::group_calls`): in an expedition whose run has not ended (Inferred:
+    /// the `UpdateDungeon` of `mapmenu.luac` shows the vote; an ended run leaves nothing to
+    /// abandon).
+    pub fn may_abandon_run(&self, connection: &ConnectionRef) -> bool {
+        self.by_connection.contains_key(connection)
+            && self.instance_kind() == Some(InstanceKind::Expedition)
+            && self.expedition().is_some_and(|expedition| {
+                !expedition.score.ended && expedition.abandoned_closes_ms.is_none()
+            })
+    }
+
+    /// The members of raid entity `raid` voted to leave their run: this sim's expedition closes
+    /// [`ABANDONED_CLOSE_MS`] later when it is the raid's.
+    pub(super) fn run_abandoned(&mut self, raid: [u8; RAW_ID_LEN]) {
+        let closes_ms = self.server_ms.saturating_add(ABANDONED_CLOSE_MS);
+        let runs = self
+            .instance_run
+            .as_ref()
+            .is_some_and(|run| run_raid_spec(run.id()).entity == raid);
+        if let Some(expedition) = self.expedition_mut().filter(|_| runs) {
+            expedition.abandoned_closes_ms.get_or_insert(closes_ms);
+        }
+    }
+
+    /// Closes the run its players voted to leave once its time came: each player gets the 3455
+    /// [`ABANDONED_VALUE`] and the 5283 of its own member, then its loading screen (Observed:
+    /// `CAP-0029`, 10.0 s after the 6304).
+    fn close_abandoned_run(&mut self) {
+        let server_ms = self.server_ms;
+        let due = self.expedition_mut().is_some_and(|expedition| {
+            expedition
+                .abandoned_closes_ms
+                .take_if(|closes_ms| server_ms >= *closes_ms)
+                .is_some()
+        });
+        let Some(instance) = self
+            .instance_run
+            .as_ref()
+            .filter(|_| due)
+            .map(super::instances::InstanceRun::id)
+        else {
+            return;
+        };
+        let leaving: Vec<(Entity, u64, [u8; RAW_ID_LEN])> = self
+            .world
+            .query::<(Entity, &Player)>()
+            .iter(&self.world)
+            .filter(|(_, player)| player.arena.transfer.is_none())
+            .map(|(entity, player)| (entity, player.number, *player.character.as_bytes()))
+            .collect();
+        for (entity, number, character) in leaving {
+            self.send_mode_completed(entity, number, character, ABANDONED_VALUE);
+        }
+        self.close_instance(instance);
     }
 
     /// Sets each participant's status ([`Self::participant_status`]); the count of participants
@@ -908,10 +1053,14 @@ impl SimWorld {
         let now: Vec<u8> = participants
             .iter()
             .map(|participant| {
-                if offline.contains(&participant.character) {
-                    participant.status
-                } else {
+                // Retail: an offline player falls and dies as the others, 1 to 5 or 9.
+                let online = !offline.contains(&participant.character);
+                if online {
                     self.participant_status(participant.entity, combat)
+                } else if self.world.get::<Vitals>(participant.entity).is_some() {
+                    self.participant_status(participant.entity, combat) & !ACTIVE_BIT
+                } else {
+                    participant.status
                 }
             })
             .collect();
@@ -972,7 +1121,7 @@ impl SimWorld {
         count(&mut expedition.score);
         let kills_for_bonus = expedition
             .script
-            .map_or(u64::MAX, |script| script.kills_for_bonus);
+            .map_or(u64::MAX, |script| script.measured.kills_for_bonus);
         let score = &expedition.score;
         let mut changes = expedition.score_values().to_vec();
         changes.extend([
@@ -1013,25 +1162,9 @@ impl SimWorld {
         self.change_game_mode_state(slot, change);
     }
 
-    /// A team wipe counts when every participant is dead or at death's door, once until one of
-    /// them stands again; the first one costs the multiplier its wipe bonus (module text).
-    fn count_team_wipe(&mut self) {
-        let Some(expedition) = self.expedition_mut() else {
-            return;
-        };
-        let down = !expedition.participants.is_empty()
-            && expedition
-                .participants
-                .iter()
-                .all(|participant| participant.status & (DEAD_BIT | DEATHS_DOOR_BIT) != 0);
-        if !down {
-            expedition.score.wiped = false;
-            return;
-        }
-        if expedition.score.wiped {
-            return;
-        }
-        expedition.score.wiped = true;
+    /// A lost fight counts as a team wipe; the first one costs the multiplier its wipe bonus
+    /// (module text).
+    fn score_team_wipe(&mut self) {
         self.score_run(TEAM_WIPE_POINTS, |score| {
             if score.team_wipes == 0 {
                 score.multiplier = score.multiplier.saturating_sub(1);
@@ -1040,66 +1173,148 @@ impl SimWorld {
         });
     }
 
-    /// Whether an online participant of this sim's expedition stands in `area`.
-    fn participant_in(&self, area: &Detector) -> bool {
-        let Some(expedition) = self.expedition() else {
-            return false;
-        };
-        expedition
-            .participants
-            .iter()
-            .filter(|participant| !expedition.offline.contains(&participant.character))
-            .filter_map(|participant| self.world.get::<Body>(participant.entity))
-            .map(|body| body.motion.position())
-            .any(|at| area.contains([at.x, at.y, at.z]))
-    }
-
-    /// Whether a participant stands in the level's start area.
-    fn participant_in_start_area(&self) -> bool {
-        self.expedition()
-            .and_then(|expedition| expedition.start_area.as_ref())
-            .is_some_and(|area| self.participant_in(area))
-    }
-
-    /// A task of a trigger area that is not done ends, with the tasks before it, when a
-    /// participant stands in its area (module text).
-    fn end_area_tasks(&mut self) {
-        let Some(expedition) = self
-            .expedition()
-            .filter(|expedition| !expedition.score.ended)
-        else {
-            return;
-        };
-        let done = expedition.done;
-        let reached = expedition
-            .task_areas
-            .iter()
-            .filter(|(task, area)| task.done >= done && self.participant_in(area))
-            .map(|(task, _)| task.done)
-            .max();
-        if let Some(waiting) = reached {
-            self.advance_expedition_tasks(waiting.saturating_add(1));
+    /// What the level's scripts did to the run and its players, by `roster`, in one step: the
+    /// players' flags and effects, the lost fights, and the end of the run.
+    pub(super) fn act_on_run(&mut self, actions: &[(usize, LevelAction)], roster: &Roster) {
+        for (_, action) in actions {
+            match *action {
+                LevelAction::Flag {
+                    participant,
+                    flag,
+                    on,
+                } => {
+                    if let Some(number) = roster.player(participant) {
+                        self.raise_flag(number, flag, on);
+                    }
+                }
+                LevelAction::Effect {
+                    participant,
+                    effect,
+                    on,
+                    seconds,
+                } => {
+                    if let Some(number) = roster.player(participant) {
+                        self.script_effect(number, effect, on, seconds);
+                    }
+                }
+                LevelAction::FightLost => self.score_team_wipe(),
+                LevelAction::Won => {
+                    if let Some(expedition) = self.expedition_mut() {
+                        expedition.won = true;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
-    /// The run's clock: it starts when the first participant enters the level's start area
-    /// (module text), and the run past its time to beat loses the time bonus of the multiplier.
-    fn run_clock(&mut self) {
+    /// The level's script moves the players `moves` to their new places (its teleporters and its
+    /// checkpoints). **Inferred**: without a loading screen, as a door does.
+    pub(super) fn move_by_script(&mut self, moves: Vec<(u64, Position)>, now_ms: u64) {
+        for (number, to) in moves {
+            let Some(entity) = self.player_by_number(number) else {
+                continue;
+            };
+            tracing::info!(player = number, ?to, "the level script moves the player");
+            self.place_player(entity, to, None, Placement::Drop, now_ms);
+        }
+    }
+
+    /// The level's script raises flag `flag` of player `number`, or takes it down.
+    fn raise_flag(&mut self, number: u64, flag: u32, on: bool) {
+        let entity = self.player_by_number(number);
+        let Some((expedition, entity)) = self.expedition_mut().zip(entity) else {
+            return;
+        };
+        let before = expedition.flags_of(number);
+        if on {
+            expedition.raised.insert((number, flag));
+        } else {
+            expedition.raised.remove(&(number, flag));
+        }
+        if expedition.flags_of(number) != before {
+            self.send_participant_flags(number, entity);
+        }
+    }
+
+    /// The level's script puts `effect` on player `number`, for `seconds` or the effect's own
+    /// time, or takes it off.
+    pub(super) fn script_effect(
+        &mut self,
+        number: u64,
+        effect: Name,
+        on: bool,
+        seconds: Option<f32>,
+    ) {
+        let content = std::sync::Arc::clone(&self.content);
+        let server_ms = self.server_ms;
+        let Some(mut player) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get_mut::<Player>(entity))
+        else {
+            return;
+        };
+        if !on {
+            player.status_effects.remove(effect);
+            return;
+        }
+        let duration = seconds.and_then(|seconds| Duration::try_from_secs_f32(seconds).ok());
+        let application = Application {
+            duration_ms: duration
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)),
+            ..Application::plain(number)
+        };
+        let rules = &content.status_effects;
+        if !player
+            .status_effects
+            .add(rules, effect, application, server_ms)
+        {
+            tracing::warn!(player = number, effect, "the effect is not added");
+        }
+    }
+
+    /// The participant flags of player `number` go to its participant state.
+    fn send_participant_flags(&mut self, number: u64, entity: Entity) {
+        let Some(flags) = self
+            .expedition()
+            .map(|expedition| expedition.flags_of(number))
+        else {
+            return;
+        };
+        self.put_participant_state(
+            entity,
+            GameModeParticipantState {
+                flags: Some(flags),
+                ..GameModeParticipantState::default()
+            },
+        );
+    }
+
+    /// The scored run's clock starts, once (module text).
+    pub(super) fn start_run_clock(&mut self) {
         let unix_s = self.unix_s();
-        let entered = self.participant_in_start_area();
         let Some(expedition) = self
             .expedition_mut()
             .filter(|expedition| expedition.script.is_some_and(|script| script.scored))
+            .filter(|expedition| !expedition.score.ended && expedition.score.start_s.is_none())
+        else {
+            return;
+        };
+        expedition.score.start_s = Some(unix_s);
+        expedition.set_values(&[(START_TIME, unix_s)]);
+        self.send_expedition_values();
+    }
+
+    /// The run past its time to beat loses the time bonus of the multiplier.
+    fn run_clock(&mut self) {
+        let unix_s = self.unix_s();
+        let Some(expedition) = self
+            .expedition_mut()
             .filter(|expedition| !expedition.score.ended)
         else {
             return;
         };
         let Some(start_s) = expedition.score.start_s else {
-            if entered {
-                expedition.score.start_s = Some(unix_s);
-                expedition.set_values(&[(START_TIME, unix_s)]);
-                self.send_expedition_values();
-            }
             return;
         };
         let late = unix_s.saturating_sub(start_s) > time_to_beat_s(expedition.script);
@@ -1135,8 +1350,8 @@ impl SimWorld {
             } else {
                 (
                     expedition.score.kills,
-                    script.kill_points,
-                    script.kills_for_bonus,
+                    script.measured.kill_points,
+                    script.measured.kills_for_bonus,
                 )
             })
         }) else {
@@ -1162,7 +1377,7 @@ impl SimWorld {
         let Some(points) = self
             .expedition()
             .and_then(|expedition| expedition.script)
-            .map(|script| script.gatherable_points)
+            .map(|script| script.measured.gatherable_points)
             .filter(|points| *points > 0)
         else {
             return;
@@ -1172,153 +1387,33 @@ impl SimWorld {
         });
     }
 
-    /// The encounters of the instance's script `run` after its step: each stage that succeeded
-    /// and each encounter that succeeded or started since the last step ends its event tasks
+    /// The level's main script with `objective` is in state `state`: the tasks before it are done
     /// (module text).
-    pub(super) fn expedition_encounter_events(&mut self, run: &DungeonRun) {
-        let Some(expedition) = self.expedition_mut() else {
+    pub(super) fn follow_level_script(
+        &mut self,
+        state: Option<u32>,
+        objective: Option<&LevelObjective>,
+    ) {
+        let (Some(expedition), Some(objective)) = (self.expedition_mut(), objective) else {
             return;
         };
-        let encounters = &run.script().encounters;
-        expedition
-            .managers
-            .resize(encounters.len(), STATUS_UNINITIALIZED);
-        expedition.stages.resize_with(encounters.len(), Vec::new);
-        let mut events = Vec::new();
-        for (index, encounter) in encounters.iter().enumerate() {
-            let Some((manager, stages)) = run.client_status(index) else {
-                continue;
-            };
-            let stem = slice_stem(&encounter.slice);
-            let shown = &mut expedition.stages[index];
-            shown.resize(stages.len(), STATUS_UNINITIALIZED);
-            for (stage, (status, before)) in stages.into_iter().zip(shown.iter_mut()).enumerate() {
-                if status != *before {
-                    *before = status;
-                    if status == STATUS_SUCCEEDED {
-                        events.push(RunEvent::StageSucceeded(stem.to_owned(), stage));
-                    }
-                }
-            }
-            if manager == expedition.managers[index] {
-                continue;
-            }
-            expedition.managers[index] = manager;
-            match manager {
-                STATUS_SUCCEEDED => events.push(RunEvent::Encounter(stem.to_owned(), true)),
-                STATUS_IN_PROGRESS => events.push(RunEvent::Encounter(stem.to_owned(), false)),
-                _ => {}
-            }
+        if expedition.objective != *objective {
+            expedition.objective.clone_from(objective);
         }
-        for seen in events {
-            self.end_event_tasks(|event| match (&seen, event) {
-                (RunEvent::Encounter(stem, succeeded), TaskEvent::EncounterSucceeded(slice)) => {
-                    *succeeded && slice == stem
-                }
-                (RunEvent::Encounter(stem, succeeded), TaskEvent::EncounterStarted(slice)) => {
-                    !*succeeded && slice == stem
-                }
-                (RunEvent::StageSucceeded(stem, stage), TaskEvent::StageSucceeded(slice, at)) => {
-                    slice == stem && at == *stage
-                }
-                _ => false,
-            });
-        }
-    }
-
-    /// Undying: the level's own flow sent event `name` ([`super::depths`]): it ends its event
-    /// tasks.
-    pub(super) fn expedition_level_event(&mut self, name: &str) {
-        self.end_event_tasks(|event| matches!(event, TaskEvent::Level(level) if level == name));
-    }
-
-    /// A player's gather of object `object` (a start object of an encounter or a gate of the
-    /// level) ended: it ends the event tasks of its slice (module text).
-    pub(super) fn expedition_object_used(&mut self, object: u64) {
-        let content = std::sync::Arc::clone(&self.content);
-        let slice = if EncounterObjects::is_object(object) {
-            self.encounter_objects.slice_of(object).map(str::to_owned)
-        } else {
-            let gates = self.dungeon_gates.as_ref();
-            let level = self
-                .instance_run
-                .as_ref()
-                .and_then(|run| content.dungeon_gates.of_mode(run.game_mode()));
-            level.and_then(|level| {
-                level
-                    .gates
-                    .iter()
-                    .enumerate()
-                    .find(|(index, _)| gates.and_then(|gates| gates.number(*index)) == Some(object))
-                    .map(|(_, gate)| gate.slice.clone())
-            })
-        };
-        let Some(slice) = slice else {
-            return;
-        };
-        let stem = slice_stem(&slice).to_owned();
-        self.end_event_tasks(|event| matches!(event, TaskEvent::ObjectUsed(used) if used == stem));
-    }
-
-    /// The first event task at or after the done count that `meets` matches ends, with the
-    /// tasks before it; then a tie of the new count that `meets` matches ends its task too, and
-    /// so on (module text).
-    fn end_event_tasks(&mut self, meets: impl Fn(TaskEvent) -> bool) {
-        let mut first = true;
-        loop {
-            let Some(expedition) = self
-                .expedition()
-                .filter(|expedition| !expedition.score.ended)
-            else {
-                return;
-            };
-            let done = expedition.done;
-            let Some(waiting) = expedition
-                .script
-                .map_or(&[][..], |script| script.event_tasks)
-                .iter()
-                .filter(|task| {
-                    let due = if first {
-                        task.done >= done
-                    } else {
-                        task.done == done
-                    };
-                    due && meets(task.event)
-                })
-                .map(|task| task.done)
-                .min()
-            else {
-                return;
-            };
-            first = false;
-            self.advance_expedition_tasks(waiting.saturating_add(1));
-            let moved = self
-                .expedition()
-                .is_some_and(|expedition| expedition.done > done);
-            if !moved {
-                return;
-            }
+        if let Some(done) = state.and_then(|state| u8::try_from(state).ok()) {
+            self.advance_expedition_tasks(done);
         }
     }
 
     /// The expedition's tasks up to `done` end: the script state and the objective's task list
     /// change (module text).
     fn advance_expedition_tasks(&mut self, done: u8) {
-        let normal = self.instance_mutation().is_none();
         let Some(expedition) = self
             .expedition_mut()
-            .filter(|expedition| expedition.script.is_some())
+            .filter(|expedition| !expedition.objective.tasks.is_empty() && done > expedition.done)
         else {
             return;
         };
-        let done = if normal {
-            expedition.past_mutation_tasks(done)
-        } else {
-            done
-        };
-        if done <= expedition.done {
-            return;
-        }
         expedition.tasks_done(done);
         let version = expedition.next_version();
         let tasks = expedition.tasks.clone();
@@ -1339,18 +1434,11 @@ impl SimWorld {
         );
     }
 
-    /// Whether the run's last boss task ended and the run has not ended yet: the objective's
-    /// done tasks reached [`ExpeditionScript::end_done`] (Observed, module text: retail ends
-    /// the run at the last boss's task, 24 runs, while optional encounters still stand; our
-    /// run of 2026-11-23 09:14:25Z killed the Dynasty empress and never ended, as the sim
-    /// waited for every encounter of the level script).
+    /// Whether the level's script won the run and the run has not ended yet: the script ends it at
+    /// its last boss, while optional encounters may still stand (module text).
     pub(super) fn expedition_reached_end(&self) -> bool {
-        self.expedition().is_some_and(|expedition| {
-            !expedition.score.ended
-                && expedition
-                    .script
-                    .is_some_and(|script| expedition.done >= script.end_done)
-        })
+        self.expedition()
+            .is_some_and(|expedition| expedition.won && !expedition.score.ended)
     }
 
     /// The script values of this sim's expedition and whether its run ended; `None` outside
@@ -1375,32 +1463,22 @@ impl SimWorld {
         }
     }
 
-    /// The run ended (its last boss task, or the dungeon script's completion): the tasks up to
-    /// the last boss end, the end time and the final score go out, and the task after it waits
-    /// for the expedition's delay (module text).
-    pub(super) fn complete_expedition_run(&mut self, now_ms: u64) {
+    /// The run ended: a scored one's end time and final score go out (module text).
+    pub(super) fn complete_expedition_run(&mut self) {
         let unix_s = self.unix_s();
-        let Some(script) = self
-            .expedition()
+        let Some(expedition) = self
+            .expedition_mut()
             .filter(|expedition| !expedition.score.ended)
-            .and_then(|expedition| expedition.script)
         else {
             return;
         };
-        self.advance_expedition_tasks(script.end_done);
-        let Some(expedition) = self.expedition_mut() else {
-            return;
-        };
-        expedition.victory_due_ms = script
-            .victory_delay_ms
-            .map(|delay_ms| now_ms.saturating_add(delay_ms));
-        if !script.scored {
+        let Some(script) = expedition.script.filter(|script| script.scored) else {
             expedition.score.ended = true;
             return;
-        }
+        };
         let start_s = *expedition.score.start_s.get_or_insert(unix_s);
         let run_s = i64::try_from(unix_s.saturating_sub(start_s)).unwrap_or(i64::MAX);
-        let to_beat = i64::try_from(script.time_to_beat_s).unwrap_or(i64::MAX);
+        let to_beat = i64::try_from(script.measured.time_to_beat_s).unwrap_or(i64::MAX);
         let score = &mut expedition.score;
         score.points = score
             .points
@@ -1417,23 +1495,6 @@ impl SimWorld {
         changes.extend(expedition.score_values());
         expedition.set_values(&changes);
         self.send_expedition_values();
-    }
-
-    /// The task after the run's end ends at its delay.
-    fn victory_step(&mut self) {
-        let now_ms = self.server_ms;
-        let Some(expedition) = self.expedition_mut() else {
-            return;
-        };
-        if expedition
-            .victory_due_ms
-            .is_none_or(|due_ms| now_ms < due_ms)
-        {
-            return;
-        }
-        expedition.victory_due_ms = None;
-        let done = expedition.done.saturating_add(1);
-        self.advance_expedition_tasks(done);
     }
 
     /// At the end of the `TimeLimit` timer the timers go again without it (module text).
@@ -1695,14 +1756,28 @@ impl SimWorld {
             .map(|(number, at)| (number, at, reach_m(at, chain.from)))
             .filter(|(_, _, distance)| *distance <= radius_m)
             .min_by(|one, other| one.2.total_cmp(&other.2));
+        let Some((number, at, _)) = next.filter(|_| chain.jumps_left > 0) else {
+            if let Some(curse) = self
+                .expedition_mut()
+                .and_then(|expedition| expedition.curse.as_mut())
+            {
+                curse.chain = None;
+            }
+            return;
+        };
+        // no proof that a boss loses half its health: `Mut_<Cat>_Curse3_Minor` is `TargetTypes`
+        // `All` with `HealthModifierPercent` -0.5, boss vitals rows have no `ChainSpellImmune`
+        // and ignore `BossDebuff` at most, and no retail recording holds a desiccated run.
+        // our choice: a boss takes the jump and no effect
+        let boss = self
+            .mobs
+            .vitals_of(number)
+            .and_then(|vitals| self.content.kill_rewards.creature_type(vitals))
+            .is_some_and(crate::mob_ai::is_boss_type);
         let Some(curse) = self
             .expedition_mut()
             .and_then(|expedition| expedition.curse.as_mut())
         else {
-            return;
-        };
-        let Some((number, at, _)) = next.filter(|_| chain.jumps_left > 0) else {
-            curse.chain = None;
             return;
         };
         let mut chain = chain;
@@ -1714,6 +1789,7 @@ impl SimWorld {
             .explosion
             .effects
             .iter()
+            .filter(|_| !boss)
             .map(|status_id| {
                 (
                     number,
@@ -1782,7 +1858,7 @@ impl SimWorld {
                 let Some(row) = self
                     .combat
                     .data
-                    .mob_spell(spell)
+                    .spell_by_id(spell)
                     .map(|spell| spell.row.clone())
                 else {
                     tracing::warn!(spell = %spell, "the curse's spell has no row");
@@ -1847,10 +1923,11 @@ pub(super) mod tests {
     use nw_bus::{InstanceOpened, InstanceStay, StoredPoint};
     use nw_content::afflictions::AfflictionRules;
     use nw_content::instances::{InstanceCatalog, InstanceMode};
+    use nw_content::kill_rewards::{KillRewards, MobRow};
     use nw_content::status_effects::StatusEffectRules;
     use nw_messages::GlobalAffliction;
-    use nw_messages::game_mode_participant::GameModeParticipantState;
     use nw_messages::{LevelSpec, MemberState};
+    use nw_sim_core::slayer_script::levels::LevelTask;
     use uuid::Uuid;
 
     use super::*;
@@ -1858,7 +1935,7 @@ pub(super) mod tests {
     use crate::world::afflictions::tests::effect_row;
     use crate::world::catacombs::tests::held_state;
     use crate::world::game_mode_entity::PLAYING_STATUS;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, settings, slot};
+    use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, settings, slot};
 
     const PLAYER: u64 = 61;
     const OTHER: u64 = 62;
@@ -1876,6 +1953,7 @@ pub(super) mod tests {
     const MORTAR_FIRED: &str = "Blunderbuss_MortarShotFired";
     const EXHAUST_BUFF: &str = "Mut_Curse4_Major_Buff";
     const EXHAUST: &str = "Mut_Curse4_Major_Exhaust";
+    const CURSE3_DAMAGE: &str = "Mut_Fir_Curse3_Minor_Damage";
     /// `AfflictionCurse2`: `IntID` 11, `Max` 45, `AfflictedDrainTime` 8 s, `DrainDelay` 9,999 s.
     const CURSE_ID: u8 = 11;
     /// The status of a dead participant (Observed: Starstone 178.243 s, Ennead 179.702 s).
@@ -1930,6 +2008,7 @@ pub(super) mod tests {
             effect_row(EXHAUST, 3.0),
             effect_row(MORTAR_FIRED, 5.0),
             effect_row(WEARY, 8.0),
+            curse3_damage(),
         ];
         let ability = |value: serde_json::Value| -> nw_content::generated::AbilityData {
             serde_json::from_value(value).expect("ability row")
@@ -1976,6 +2055,13 @@ pub(super) mod tests {
         }
     }
 
+    /// `Mut_Fir_Curse3_Minor_Damage`: half of the maximum health at once
+    fn curse3_damage() -> nw_content::generated::StatusEffectData {
+        let mut row = effect_row(CURSE3_DAMAGE, 0.0);
+        row.health_modifier_percent = Some(-0.5);
+        row
+    }
+
     fn table<T>(rows: Vec<T>) -> Vec<nw_content::table::Table<T>> {
         vec![nw_content::table::Table {
             source_path: String::new(),
@@ -2001,7 +2087,7 @@ pub(super) mod tests {
 
     /// An instance sim that opened Starstone, with the Weary spell row.
     fn opened() -> SimWorld {
-        opened_with(starstone(), content())
+        opened_with(starstone(), content(), Vec::new())
     }
 
     /// A mutable expedition of [`nw_content::mutations::test_catalog`], Fiendish in its last
@@ -2015,6 +2101,11 @@ pub(super) mod tests {
     /// An instance sim that opened Barnacles and Black Powder with the retail mutation catalog cut
     /// for the tests ([`nw_content::mutations::test_catalog::catalog`]), for a mutated run.
     pub(in crate::world) fn opened_mutated() -> SimWorld {
+        opened_mutated_with(Vec::new())
+    }
+
+    /// [`opened_mutated`] with the level's vitals spawns `spawns`.
+    fn opened_mutated_with(spawns: Vec<nw_world::records::VitalsSpawn>) -> SimWorld {
         let mut mode = crate::world::instances::tests::mode(
             CUTLASS_KEYS,
             "NW_Dungeon_CutlassKeys_00",
@@ -2027,7 +2118,7 @@ pub(super) mod tests {
             mutations: nw_content::mutations::test_catalog::catalog(),
             ..content()
         };
-        opened_with(mode, content)
+        opened_with(mode, content, spawns)
     }
 
     /// Player `number` arrives in the run of [`opened_mutated`] at mutation difficulty
@@ -2053,7 +2144,11 @@ pub(super) mod tests {
 
     /// An instance sim of the instance role on `mode`'s level that opened `mode` with `content`
     /// and the Weary spell row.
-    fn opened_with(mode: InstanceMode, content: PlayerContent) -> SimWorld {
+    fn opened_with(
+        mode: InstanceMode,
+        content: PlayerContent,
+        spawns: Vec<nw_world::records::VitalsSpawn>,
+    ) -> SimWorld {
         let mut settings = settings(4, 4);
         settings.instance_role = true;
         settings.level = LevelSpec::instance(
@@ -2079,19 +2174,44 @@ pub(super) mod tests {
                 clear_on_exit: true,
                 clear_on_end: true,
                 secondary: None,
+                tertiary: None,
+                slice_lasting_ms: None,
+                attach_to_owner: false,
+                aim_spawn: None,
+                chains: false,
+                siphon: false,
+                ignores_self: false,
+                blasts: Vec::new(),
+                ahead_box: None,
+                slice_life_ms: None,
+                areas_from_ms: None,
+                keeps_old_life: false,
+                split: None,
+                pulses: Vec::new(),
+                structures: false,
+                spares_downed: false,
+                rain: None,
+                touch: None,
+                thrown: None,
+                gifts: Vec::new(),
+                trail: None,
+                casts: Vec::new(),
             },
-            flies: false,
+            ranged: false,
             table: None,
+            channel_s: None,
+            place: nw_content::combat::SpellPlace::default(),
         });
         let mut combat = crate::combat::tests::test_combat();
-        combat.data = std::sync::Arc::new(
+        combat.spawns = spawns.into();
+        combat.data = std::sync::Arc::new(crate::combat::test_support::with_runner_tables(
             nw_content::combat::CombatData::build(
                 source,
                 &nw_content::combat::CombatRows::default(),
             )
             .expect("data")
             .with_player_attacks(crate::combat::test_support::test_player_attacks()),
-        );
+        ));
         let mut world = SimWorld::new(
             settings,
             crate::login::WorldIds::random(0).expect("ids"),
@@ -2121,7 +2241,6 @@ pub(super) mod tests {
             game_mode: STARSTONE.to_owned(),
             phase: PHASE,
             return_level: "newworld_vitaeeterna".to_owned(),
-            return_layer: 1,
             return_position: StoredPoint::default(),
             activated_ns: 1,
             mutation_difficulty: None,
@@ -2141,6 +2260,76 @@ pub(super) mod tests {
         world.add_instance_member(Uuid::from_u128(INSTANCE), admit.character);
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         world.player_by_number(number).expect("player")
+    }
+
+    /// The type indices sent to player `number` since the last call.
+    fn sent_types(world: &mut SimWorld, number: u64) -> Vec<u64> {
+        let to = connection(number);
+        std::mem::take(&mut world.combat_messages)
+            .iter()
+            .filter(|sent| sent.connection == to)
+            .flat_map(|sent| &sent.envelopes)
+            .filter_map(|bytes| {
+                nw_reflect::Envelope::decode(bytes)
+                    .expect("envelope")
+                    .type_index()
+            })
+            .collect()
+    }
+
+    /// The run closes for every player 10 s after its players' vote passed (retail: 6304, then
+    /// 3455, 5283 and the loading screen 10.0 s later, `CAP-0029`).
+    #[test]
+    fn a_run_its_players_voted_to_leave_closes_ten_seconds_later() {
+        use nw_messages::social::groups::{
+            MEMBER_REMOVED_TYPE_INDEX, SIEGE_WARFARE_COMPLETED_TYPE_INDEX,
+        };
+        const OTHER_INSTANCE: u128 = 0xfeed;
+        let mut world = opened();
+        let players = [1, 2].map(|number| arrive(&mut world, number));
+        assert!(world.may_abandon_run(&connection(1)));
+        let voted = |world: &mut SimWorld, instance: u128| {
+            world.apply_social_states(&nw_bus::SocialDeliveries {
+                abandoned_runs: vec![run_raid_spec(Uuid::from_u128(instance)).entity],
+                ..nw_bus::SocialDeliveries::default()
+            });
+        };
+        voted(&mut world, OTHER_INSTANCE);
+        assert!(world.may_abandon_run(&connection(1)), "another run's vote");
+        voted(&mut world, INSTANCE);
+        assert!(!world.may_abandon_run(&connection(1)), "it passed already");
+        let leaves = |world: &SimWorld| {
+            players.map(|player| {
+                world
+                    .world
+                    .get::<Player>(player)
+                    .is_some_and(|player| player.arena.transfer.is_some())
+            })
+        };
+        world.server_ms += ABANDONED_CLOSE_MS - 1;
+        world.tick_expedition_mode();
+        assert_eq!(leaves(&world), [false; 2], "not before its time");
+        world.combat_messages.clear();
+        world.server_ms += 1;
+        world.tick_expedition_mode();
+        assert_eq!(leaves(&world), [true; 2]);
+        let sent = sent_types(&mut world, 2);
+        assert_eq!(
+            sent[..2],
+            [
+                SIEGE_WARFARE_COMPLETED_TYPE_INDEX,
+                MEMBER_REMOVED_TYPE_INDEX
+            ]
+        );
+        assert!(sent.len() > 2, "its loading screen: {sent:?}");
+    }
+
+    #[test]
+    fn no_vote_to_leave_starts_in_an_ended_run() {
+        let mut world = opened();
+        arrive(&mut world, 1);
+        world.complete_expedition_run();
+        assert!(!world.may_abandon_run(&connection(1)));
     }
 
     fn mode_entity(world: &SimWorld) -> u64 {
@@ -2296,10 +2485,13 @@ pub(super) mod tests {
         );
         let objectives = objectives_of(&world);
         let record = &objectives.active.expect("active").elements[0];
+        let (_, gde_ref) = world.expedition().expect("expedition").entity;
         assert_eq!(
-            (record.objective, record.instance),
-            (650_374_807, 3_812_856_275_804_359_371)
+            record.instance,
+            mode_facet(&gde_ref),
+            "the entity's own facet"
         );
+        assert_eq!(record.objective, slayer_objective(record.instance));
         assert_eq!(record.accept_time, unix_ns(opened_ms));
         assert!(record.poi && record.available);
         assert!(objectives.tracked.expect("tracked").elements.is_empty());
@@ -2307,6 +2499,109 @@ pub(super) mod tests {
             objectives.tasks.expect("tasks"),
             full(FIRST_LIST_VERSION, Vec::new())
         );
+    }
+
+    /// The objective ids of retail ledgers come from their instances: Starstone and Amrine (all
+    /// 12 expeditions match), Lost Legacy, the Dracula trial and the Gorgon raid trial.
+    #[test]
+    fn a_slayer_objective_is_the_crc_of_its_instance() {
+        for (instance, objective) in [
+            (3_812_856_275_804_359_371, 650_374_807),
+            (483_597_892_780_232_859, 3_960_058_765),
+            (9_575_711_966_306_405_915, 1_335_203_499),
+            (3_476_047_567_743_448_651, 1_169_973_173),
+            (1_559_853_485_782_713_595, 447_133_955),
+        ] {
+            assert_eq!(slayer_objective(instance), objective, "{instance}");
+        }
+    }
+
+    /// An instance sim that opened the trial `id` of kind `kind`.
+    fn opened_trial(id: &str, kind: InstanceKind) -> SimWorld {
+        let mut mode = crate::world::instances::tests::mode(id, "NW_Trial_DW_Dracula", kind);
+        mode.crc = lowercase_crc32(id);
+        mode.timeout_seconds = Some(TRIAL_TIMEOUT_S);
+        let content = PlayerContent {
+            instances: InstanceCatalog::build([mode.clone()]),
+            ..content()
+        };
+        opened_with(mode, content, Vec::new())
+    }
+
+    /// The `TimeoutSeconds` of the retail solo trials (`QuestGawain`, `QuestDracula`).
+    const TRIAL_TIMEOUT_S: u64 = 1_800;
+
+    /// Retail Lost Legacy 138.692 s: a solo trial's game mode entity has the first state with no
+    /// value, the timeout of its mode, the time limit and the objective of its own instance; its
+    /// player joins with `11 00 00` and leaves with no mode.
+    #[test]
+    fn an_opened_solo_trial_places_its_game_mode_entity_and_its_player_joins_it() {
+        let mut world = opened_trial("QuestDracula", InstanceKind::SoloTrial);
+        let entity = mode_entity(&world);
+        let state = held_state(&world, entity);
+        let crc = lowercase_crc32("QuestDracula");
+        assert_eq!((state.mode, state.map), (Some(crc), Some(crc)));
+        assert_eq!(state.script_state, Some(FIRST_SCRIPT_STATE));
+        assert!(state.values.expect("values").elements.is_empty());
+        let opened_ms = world.server_ms;
+        assert_eq!(
+            state.timers.expect("timers").elements,
+            [
+                (GAME_MODE_TIMEOUT, opened_ms + TRIAL_TIMEOUT_S * MS_PER_S),
+                (TIME_LIMIT, opened_ms + TIME_LIMIT_MS),
+            ]
+        );
+        let record = objectives_of(&world).active.expect("active").elements[0].clone();
+        let (_, gde_ref) = world.expedition().expect("expedition").entity;
+        assert_eq!(record.instance, mode_facet(&gde_ref));
+        assert_eq!(record.objective, slayer_objective(record.instance));
+        let player = arrive(&mut world, PLAYER);
+        assert_eq!(statuses(&world), [PLAYING_STATUS]);
+        let joined = participant_states(&mut world, player)
+            .into_iter()
+            .find(|state| state.active.is_some())
+            .expect("the joined state");
+        assert_eq!(joined.flags, Some(TRIAL_JOINED_FLAGS));
+        assert_eq!(joined.active.expect("active").elements[0].raw_id, gde_ref);
+        world.leave_expedition_mode(player);
+        assert!(statuses(&world).is_empty());
+        let left = participant_states(&mut world, player);
+        assert!(
+            left.iter()
+                .any(|state| state.flags == Some([0; PARTICIPANT_FLAGS_LEN]))
+        );
+    }
+
+    /// A dead player who leaves a trial comes back to life with full health (module text).
+    #[test]
+    fn a_dead_player_who_leaves_a_trial_comes_back_to_life() {
+        let mut world = opened_trial("QuestGawain", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        let mut vitals = world.world.get_mut::<Vitals>(player).expect("vitals");
+        let max = vitals.health.max();
+        vitals.health = nw_sim_core::Health::at(0, max);
+        vitals.dead_since_ms = Some(world.server_ms);
+        world.leave_expedition_mode(player);
+        let vitals = world.world.get::<Vitals>(player).expect("vitals");
+        assert!(!vitals.fallen());
+        assert_eq!(vitals.health.current(), max);
+    }
+
+    /// Retail Gorgon raid (`Hive gorgon raid first boss` 589.639 to 589.870 s): a raid trial's
+    /// state holds the expedition's values, and its script's listen flags join the player's.
+    #[test]
+    fn a_raid_trial_holds_the_expedition_values_and_its_listen_flags() {
+        let mut world = opened_trial("RaidCutlassKeys00", InstanceKind::RaidTrial);
+        let state = held_state(&world, mode_entity(&world));
+        let values = state.values.expect("values").elements;
+        assert_eq!(values.len(), ENTRY_VALUES.len());
+        assert_eq!(values[0], (TIME_TO_BEAT_TWIN, DEFAULT_TIME_TO_BEAT_S));
+        let player = arrive(&mut world, PLAYER);
+        let joined = participant_states(&mut world, player)
+            .into_iter()
+            .find(|state| state.active.is_some())
+            .expect("the joined state");
+        assert_eq!(joined.flags, Some([0x11, 0x00, 0x03, 0x00, 0x00, 0x00]));
     }
 
     /// Retail Starstone: an arriving player joins the lists with status 3 and its participant
@@ -2605,146 +2900,19 @@ pub(super) mod tests {
         assert_eq!(joined.mutation_context, Some(MutationContextWire::NONE));
     }
 
-    /// Retail Starstone (runs 3 and 30): the run's end leaves the script state 24 with the
-    /// tasks 1 to 24 done, listed as the first task, the root (`ConsecutiveTask`, progress 24,
-    /// active), then 2 to 24; 1.02 s later task 25 ends (state 25).
+    /// Retail Starstone run 3: the clock starts when the first player enters `AreaMutatorStart`
+    /// (20.818 s), not at the arrivals (7.141 and 11.852 s), and only once.
     #[test]
-    fn the_run_end_does_the_tasks_up_to_the_last_boss_then_the_victory_task() {
+    fn the_clock_starts_once() {
         let mut world = opened();
         arrive(&mut world, PLAYER);
-        let script = expedition_script(STARSTONE).expect("Starstone");
-        let id = |index: u8| {
-            script
-                .tasks
-                .iter()
-                .find(|(task, _)| *task == index)
-                .map(|(_, key)| lowercase_crc32(key))
-                .expect("task")
-        };
-        let now = world.server_ms;
-        world.complete_expedition_run(now);
-        let (state, tasks) = tasks_of(&world);
-        assert_eq!(state, 24);
-        assert_eq!(tasks.len(), 25);
-        assert_eq!(tasks[0], (1, id(1), DONE_PROGRESS, TaskWireState::Complete));
-        assert_eq!(tasks[1], (27, ROOT_TASK, 24, TaskWireState::Active));
-        assert_eq!(
-            tasks[24],
-            (24, id(24), DONE_PROGRESS, TaskWireState::Complete)
-        );
-        world.server_ms += 1_019;
         world.tick_expedition_mode();
-        assert_eq!(tasks_of(&world).0, 24, "not yet");
-        world.server_ms += 1;
-        world.tick_expedition_mode();
-        let (state, tasks) = tasks_of(&world);
-        assert_eq!(state, 25);
-        assert_eq!(tasks[1], (27, ROOT_TASK, 25, TaskWireState::Active));
-        assert_eq!(
-            tasks[25],
-            (25, id(25), DONE_PROGRESS, TaskWireState::Complete)
-        );
-        world.complete_expedition_run(now);
-        assert_eq!(tasks_of(&world).0, 25, "one end");
-    }
-
-    /// The Starstone start area: `AreaMutatorStart`'s 3 x 20 x 20 box at (942, 577, 317).
-    const START_AT: [f32; 3] = [942.0, 577.0, 317.0];
-    /// The Starstone arrival place (retail run 3, 7.141 s).
-    const SPAWN_AT: [f32; 3] = [966.2, 577.26, 317.0];
-
-    /// A box of half size `half_extents` at `at`.
-    fn box_at(at: [f32; 3], half_extents: [f32; 3]) -> Detector {
-        let mut place = nw_world::collision::IDENTITY_AFFINE;
-        for (row, value) in place.iter_mut().zip(at) {
-            row[3] = value;
-        }
-        Detector {
-            shape: nw_world::collision::Geometry::Box { half_extents },
-            place,
-        }
-    }
-
-    /// Gives the run of `world` the Starstone start area.
-    fn with_start_area(world: &mut SimWorld) {
-        world.expedition_mut().expect("expedition").start_area =
-            Some(box_at(START_AT, [1.5, 10.0, 10.0]));
-    }
-
-    /// Retail Starstone runs 3, 30 and 43: a player in `AreaSealedChamber` ends task 1
-    /// (82.914 s, the area 83.030 s); in `AreaObelisk` the tasks up to the ampitheater exit
-    /// (Inferred: with the ones before it the sim does not see end) and, in a normal run, the
-    /// five mutation tasks after it (state 12, 360.171 s); an area task that is done waits no
-    /// more.
-    #[test]
-    fn a_player_in_a_task_area_ends_the_task_and_the_ones_before_it() {
-        const CHAMBER_AT: [f32; 3] = [900.0, 600.0, 317.0];
-        const OBELISK_AT: [f32; 3] = [800.0, 500.0, 330.0];
-        const HALF: [f32; 3] = [4.0, 4.0, 4.0];
-        let mut world = opened();
-        let first = arrive(&mut world, PLAYER);
-        world.expedition_mut().expect("expedition").task_areas = vec![
-            (
-                AreaTask {
-                    done: 0,
-                    area: "AreaSealedChamber",
-                },
-                box_at(CHAMBER_AT, HALF),
-            ),
-            (
-                AreaTask {
-                    done: 6,
-                    area: "AreaObelisk",
-                },
-                box_at(OBELISK_AT, HALF),
-            ),
-        ];
-        stand_at(&mut world, first, SPAWN_AT);
-        world.tick_expedition_mode();
-        assert_eq!(tasks_of(&world).0, 0);
-        stand_at(&mut world, first, CHAMBER_AT);
-        world.tick_expedition_mode();
-        assert_eq!(tasks_of(&world).0, 1);
-        stand_at(&mut world, first, OBELISK_AT);
-        world.tick_expedition_mode();
-        let (state, tasks) = tasks_of(&world);
-        assert_eq!(state, 12, "task 7 and the five mutation tasks");
-        assert_eq!(tasks[1], (27, ROOT_TASK, 12, TaskWireState::Active));
-        stand_at(&mut world, first, CHAMBER_AT);
-        world.tick_expedition_mode();
-        assert_eq!(tasks_of(&world).0, 12, "a done area task waits no more");
-    }
-
-    /// Puts player `entity` at `at`.
-    fn stand_at(world: &mut SimWorld, entity: Entity, [x, y, z]: [f32; 3]) {
-        let limits = world.settings.limits;
-        world.world.get_mut::<Body>(entity).expect("body").motion =
-            super::super::Motion::new(Position { x, y, z }, NOW, &limits);
-    }
-
-    /// Starts the clock of `world`: its start area, `entity` in it, a tick.
-    fn start_clock(world: &mut SimWorld, entity: Entity) {
-        with_start_area(world);
-        stand_at(world, entity, START_AT);
-        world.tick_expedition_mode();
-    }
-
-    /// Retail Starstone run 3: the clock starts when the first player enters
-    /// `AreaMutatorStart` (20.818 s), not at the arrivals (7.141 and 11.852 s); a run without a
-    /// start area starts none.
-    #[test]
-    fn the_clock_starts_when_a_player_enters_the_start_area() {
-        let mut world = opened();
-        let first = arrive(&mut world, PLAYER);
-        world.tick_expedition_mode();
-        assert_eq!(value_of(&world, START_TIME), 0, "no start area");
-        with_start_area(&mut world);
-        stand_at(&mut world, first, SPAWN_AT);
-        world.tick_expedition_mode();
-        assert_eq!(value_of(&world, START_TIME), 0, "at the spawn");
-        stand_at(&mut world, first, START_AT);
-        world.tick_expedition_mode();
-        assert_eq!(value_of(&world, START_TIME), world.unix_s());
+        assert_eq!(value_of(&world, START_TIME), 0, "not at the arrival");
+        let start_s = world.unix_s();
+        world.start_run_clock();
+        world.server_ms += MS_PER_S;
+        world.start_run_clock();
+        assert_eq!(value_of(&world, START_TIME), start_s);
     }
 
     /// Retail Starstone (run 3): the clock starts at the start area; a death costs 500 and
@@ -2755,7 +2923,7 @@ pub(super) mod tests {
         let mut world = opened();
         let first = arrive(&mut world, PLAYER);
         arrive(&mut world, OTHER);
-        start_clock(&mut world, first);
+        world.start_run_clock();
         let start_s = world.unix_s();
         assert_eq!(value_of(&world, START_TIME), start_s);
         set_dead(&mut world, first, true);
@@ -2764,11 +2932,10 @@ pub(super) mod tests {
         assert_eq!(value_of(&world, SCORE), 500);
         assert_eq!(value_of(&world, SCORE_NEGATIVE), 1);
         assert_eq!(value_of(&world, DEATHS), 1);
-        assert_eq!(value_of(&world, TEAM_WIPES), 0, "one player stands");
+        assert_eq!(value_of(&world, TEAM_WIPES), 0, "a death is no wipe");
         set_dead(&mut world, first, false);
         world.server_ms += 854 * MS_PER_S;
-        let now = world.server_ms;
-        world.complete_expedition_run(now);
+        world.complete_expedition_run();
         assert_eq!(value_of(&world, END_TIME), start_s + 854);
         assert_eq!(value_of(&world, SCORE), 7_230);
         assert_eq!(value_of(&world, SCORE_NEGATIVE), 0);
@@ -2789,7 +2956,7 @@ pub(super) mod tests {
         let mut world = opened();
         let first = arrive(&mut world, PLAYER);
         let second = arrive(&mut world, OTHER);
-        start_clock(&mut world, first);
+        world.start_run_clock();
         let wipe = |world: &mut SimWorld| {
             set_dead(world, first, true);
             set_dead(world, second, true);
@@ -2797,6 +2964,7 @@ pub(super) mod tests {
             set_dead(world, first, false);
             set_dead(world, second, false);
             world.tick_expedition_mode();
+            act(world, &[LevelAction::FightLost]);
         };
         wipe(&mut world);
         assert_eq!(value_of(&world, TEAM_WIPES), 1);
@@ -2836,18 +3004,24 @@ pub(super) mod tests {
         let mut world = opened_mutated();
         arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
         let script = expedition_script(CUTLASS_KEYS).expect("Barnacles");
-        for _ in 1..script.kills_for_bonus {
+        for _ in 1..script.measured.kills_for_bonus {
             world.score_expedition_kill(false);
         }
         assert_eq!(value_of(&world, KILL_BONUS), 0);
         world.score_expedition_kill(false);
-        assert_eq!(value_of(&world, NORMAL_KILLS), script.kills_for_bonus);
+        assert_eq!(
+            value_of(&world, NORMAL_KILLS),
+            script.measured.kills_for_bonus
+        );
         assert_eq!(value_of(&world, KILL_BONUS), BONUS_MET);
         assert_eq!(value_of(&world, MULTIPLIER), FIRST_MULTIPLIER + 1);
-        let kills = script.kill_points * script.kills_for_bonus;
+        let kills = script.measured.kill_points * script.measured.kills_for_bonus;
         assert_eq!(value_of(&world, SCORE), kills);
         world.score_expedition_kill(false);
-        assert_eq!(value_of(&world, NORMAL_KILLS), script.kills_for_bonus + 1);
+        assert_eq!(
+            value_of(&world, NORMAL_KILLS),
+            script.measured.kills_for_bonus + 1
+        );
         assert_eq!(
             value_of(&world, SCORE),
             kills,
@@ -2895,6 +3069,30 @@ pub(super) mod tests {
         );
     }
 
+    /// Retail: a downed player whose client left was dead in the same message.
+    #[test]
+    fn a_downed_player_who_goes_offline_is_dead_in_the_lists() {
+        const LETHAL: u32 = 1_000_000;
+        let mut world = opened();
+        for player in [PLAYER, OTHER] {
+            arrive(&mut world, player);
+        }
+        world.tick_expedition_mode();
+        let entity = world.player_by_number(PLAYER).expect("player");
+        let now_ms = world.last_now_ms;
+        let mut vitals = world.world.get_mut::<Vitals>(entity).expect("vitals");
+        vitals.health.take(LETHAL);
+        vitals.open_deaths_door(None, now_ms);
+        world.tick_expedition_mode();
+        assert_eq!(
+            statuses(&world),
+            [PLAYING_STATUS | DEATHS_DOOR_BIT, PLAYING_STATUS]
+        );
+        world.leave(&connection(PLAYER)).expect("left");
+        world.tick_expedition_mode();
+        assert_eq!(statuses(&world), [LOADED_BIT | DEAD_BIT, PLAYING_STATUS]);
+    }
+
     /// Retail `gatherablesCollected`: each resource node gathered counts and adds the script's
     /// points (Barnacles 350, run 13), with no cap; Starstone counts none (runs 3 and 30).
     #[test]
@@ -2911,6 +3109,7 @@ pub(super) mod tests {
         arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
         let points = expedition_script(CUTLASS_KEYS)
             .expect("Barnacles")
+            .measured
             .gatherable_points;
         const NODES: u64 = 11;
         for _ in 0..NODES {
@@ -2921,49 +3120,51 @@ pub(super) mod tests {
         assert_eq!(value_of(&world, MULTIPLIER), FIRST_MULTIPLIER, "no bonus");
     }
 
-    /// The opened expedition of game mode `game_mode` (its CRC, one teleport) with one player.
-    fn opened_expedition(game_mode: &str) -> SimWorld {
-        let mut mode = crate::world::instances::tests::mode(
-            game_mode,
-            "NW_Dungeon_Test",
-            InstanceKind::Expedition,
-        );
-        mode.crc = lowercase_crc32(game_mode);
-        let content = PlayerContent {
-            instances: InstanceCatalog::build([mode.clone()]),
-            ..content()
-        };
-        let mut world = opened_with(mode, content);
-        arrive_in(
-            &mut world,
-            PLAYER,
-            InstanceStay {
-                game_mode: game_mode.to_owned(),
-                ..stay()
-            },
-        );
-        world
+    /// The objective of a made level script: the tasks of `keys` in turn, below the root 9.
+    fn objective(keys: &[&str]) -> LevelObjective {
+        LevelObjective {
+            root_index: ROOT_INDEX,
+            tasks: (1..)
+                .zip(keys)
+                .map(|(index, key)| LevelTask::new(index, lowercase_crc32(key)))
+                .collect(),
+        }
     }
 
-    /// Retail Starstone (runs 3, 30, 43): the ancient shrine encounter's success ends task 17
-    /// with the ones before it, the azoth shrine's use task 20; an event of a task already done
-    /// or of no tie changes nothing.
+    /// The index of the root task of [`objective`].
+    const ROOT_INDEX: u8 = 9;
+    const TASKS: [&str; 3] = ["@test_task_find", "@test_task_fight", "@test_task_leave"];
+
+    /// The state of the level's main script is the count of the done tasks (Observed: Starstone
+    /// 360.171 s, the state goes from 6 to 12 at once); the root comes after the first task. A
+    /// state already passed changes nothing.
     #[test]
-    fn an_encounter_end_or_an_object_use_ends_its_task_and_the_ones_before() {
+    fn the_scripts_state_ends_the_tasks_before_it() {
         let mut world = opened();
         arrive(&mut world, PLAYER);
-        world.end_event_tasks(|event| {
-            event == TaskEvent::EncounterSucceeded("dg_enc_everfall_00_ancientshrine")
-        });
-        assert_eq!(tasks_of(&world).0, 17);
-        world.end_event_tasks(|event| event == TaskEvent::ObjectUsed("shattered_monolith"));
-        assert_eq!(tasks_of(&world).0, 17, "a done task's event");
-        world.end_event_tasks(|event| event == TaskEvent::ObjectUsed("an_unknown_object"));
-        assert_eq!(tasks_of(&world).0, 17);
-        world.end_event_tasks(|event| {
-            event == TaskEvent::ObjectUsed("dungeon_everfall_00_azoth_shrine")
-        });
-        assert_eq!(tasks_of(&world).0, 20);
+        let tasks = objective(&TASKS);
+        world.follow_level_script(Some(0), Some(&tasks));
+        assert_eq!(tasks_of(&world), (0, Vec::new()));
+        world.follow_level_script(Some(2), Some(&tasks));
+        let done = |index: u8| {
+            let key = lowercase_crc32(TASKS[usize::from(index) - 1]);
+            (index, key, DONE_PROGRESS, TaskWireState::Complete)
+        };
+        let root = (ROOT_INDEX, ROOT_TASK, 2, TaskWireState::Active);
+        assert_eq!(tasks_of(&world), (2, vec![done(1), root, done(2)]));
+        world.follow_level_script(Some(1), Some(&tasks));
+        world.follow_level_script(None, Some(&tasks));
+        assert_eq!(tasks_of(&world).0, 2);
+    }
+
+    /// A level without a script, or one whose script gives no task, has no task done.
+    #[test]
+    fn a_level_without_an_objective_ends_no_task() {
+        let mut world = opened();
+        arrive(&mut world, PLAYER);
+        world.follow_level_script(Some(2), None);
+        world.follow_level_script(Some(2), Some(&LevelObjective::default()));
+        assert_eq!(tasks_of(&world).0, 0);
     }
 
     /// Live 2026-11-24 04:43:54Z: a group's end chest went `Depleted` for the other players
@@ -2979,9 +3180,10 @@ pub(super) mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let node = nw_content::gathering::Gatherable {
             loot_container: false,
@@ -2994,293 +3196,36 @@ pub(super) mod tests {
         assert!(!open.run_container(&chest), "the open world");
     }
 
-    /// Retail Starstone (runs 3 and 30): the regent's encounter success ends task 24, the last
-    /// boss task, and the run ends then, with encounters of the level script still open; the
-    /// run's end is once.
+    /// What the level's main script did in one step, with the player [`PLAYER`] as participant 0.
+    fn act(world: &mut SimWorld, actions: &[LevelAction]) {
+        let actions: Vec<_> = actions.iter().map(|action| (0, *action)).collect();
+        let mut roster = Roster::default();
+        world.level_people(&mut roster);
+        world.act_on_run(&actions, &roster);
+    }
+
+    /// The level's script wins the run at its last boss, with encounters of the level still
+    /// open, and the run ends once.
     #[test]
-    fn the_last_boss_task_ends_the_run() {
-        const REGENT: TaskEvent =
-            TaskEvent::EncounterSucceeded("dg_enc_everfall_00_ancientheavyboss");
+    fn the_script_wins_the_run_once() {
         let mut world = opened();
         arrive(&mut world, PLAYER);
-        world.end_event_tasks(|event| {
-            event == TaskEvent::EncounterSucceeded("dg_enc_everfall_00_ancientshrine")
-        });
-        assert!(!world.expedition_reached_end(), "an earlier task");
-        world.end_event_tasks(|event| event == REGENT);
-        assert_eq!(tasks_of(&world).0, 24);
+        assert!(!world.expedition_reached_end());
+        act(&mut world, &[LevelAction::Won]);
         assert!(world.expedition_reached_end());
-        let now = world.server_ms;
-        world.complete_expedition_run(now);
+        world.complete_expedition_run();
         assert!(!world.expedition_reached_end(), "the run ended");
     }
 
-    /// Retail Glacial Tarn (runs 19 and 40): the first locked azoth seal switch ends task 4,
-    /// the second task 9; one use ends one of them. Retail Savage Divide (runs 18 and 36): the
-    /// `hub2return` start ends tasks 19 and 20 at once.
-    #[test]
-    fn one_event_ends_the_next_tie_and_a_tie_right_after_it() {
-        const SWITCH: TaskEvent = TaskEvent::ObjectUsed("interactobject_switch_azothseal_locked");
-        let mut glacial = opened_expedition("DungeonGreatCleave00");
-        glacial.end_event_tasks(|event| event == SWITCH);
-        assert_eq!(tasks_of(&glacial).0, 4);
-        glacial.end_event_tasks(|event| event == SWITCH);
-        assert_eq!(tasks_of(&glacial).0, 9);
-        let mut savage = opened_expedition("DungeonFirstLight01");
-        savage.advance_expedition_tasks(18);
-        savage.end_event_tasks(|event| {
-            event == TaskEvent::EncounterStarted("dg_enc_firstlight_01_hub2return")
-        });
-        assert_eq!(tasks_of(&savage).0, 20);
-    }
-
-    /// Undying (retail `EXP-The-Depths`, the June run): The Depths' level events end their
-    /// tasks: the way to Thorpe task 7, the core room's first visit task 10, the ring task 12,
-    /// the return to the core room task 17.
-    #[test]
-    fn the_depths_level_events_end_their_tasks() {
-        use super::super::depths::{CORE_CLEARED, CORE_RETURN, RING_DONE, SEARCH_THORPE};
-        let mut world = opened_expedition("DungeonRestlessShores01");
-        world.advance_expedition_tasks(5);
-        world.expedition_level_event(SEARCH_THORPE);
-        assert_eq!(tasks_of(&world).0, 7, "June: one event ends tasks 6 and 7");
-        world.advance_expedition_tasks(9);
-        world.expedition_level_event(CORE_CLEARED);
-        assert_eq!(tasks_of(&world).0, 10);
-        world.advance_expedition_tasks(11);
-        world.expedition_level_event(RING_DONE);
-        assert_eq!(tasks_of(&world).0, 12);
-        world.advance_expedition_tasks(16);
-        world.expedition_level_event(RING_DONE);
-        assert_eq!(tasks_of(&world).0, 16, "a past event ends nothing");
-        world.expedition_level_event(CORE_RETURN);
-        assert_eq!(tasks_of(&world).0, 17);
-    }
-
-    /// Retail Starstone (runs 3, 30, 43): a player's gather of the azoth shrine (a start object
-    /// of its slice) ends task 20; a gather of an object that is neither a start object nor a
-    /// gate changes nothing.
-    #[test]
-    fn a_used_objects_slice_ends_its_task() {
-        const SHRINE: &str =
-            "slices/dungeon/everfall/dungeon_everfall_00_azoth_shrine.dynamicslice";
-        /// A gate's slot key in no gate list.
-        const NO_GATE: u64 = 1;
-        let mut world = opened();
-        arrive(&mut world, PLAYER);
-        world.advance_expedition_tasks(19);
-        let table = nw_content::town_props::TownProps::parse(&format!(
-            r#"{{"props": [{{"asset": "11223344556677889900aabbccddeeff", "slice": "{SHRINE}",
-            "members": ["030c010104"]}}]}}"#
-        ))
-        .expect("table");
-        world.encounter_objects = EncounterObjects::build(&table);
-        world.expedition_object_used(NO_GATE);
-        assert_eq!(tasks_of(&world).0, 19);
-        let shrine = world
-            .encounter_objects
-            .spawn(SHRINE, [0.0; 3], 0.0)
-            .expect("start object");
-        world.expedition_object_used(shrine);
-        assert_eq!(tasks_of(&world).0, 20);
-    }
-
-    /// A minimal script host: nothing spawns, every mob is gone.
-    struct NoHost;
-
-    impl crate::world::dungeon_script::ScriptHost for NoHost {
-        fn spawn(
-            &mut self,
-            _mob: &nw_world::dungeon_scripts::TargetMob,
-            _at: [f32; 3],
-            _waypoints: Option<&nw_world::records::PatrolPath>,
-        ) -> Option<u64> {
-            None
-        }
-        fn spawn_object(
-            &mut self,
-            _slice: (&str, Option<[u8; nw_world::slice_data::GUID_LEN]>),
-            _at: [f32; 3],
-            _yaw_deg: f32,
-        ) -> Option<u64> {
-            None
-        }
-        fn remove(&mut self, _entity: u64) {}
-        fn afflict(
-            &mut self,
-            _sphere: ([f32; 3], f32),
-            _effects: &[String],
-            _source_at: (u64, u64),
-            _skip: &[u64],
-        ) -> Vec<u64> {
-            Vec::new()
-        }
-        fn end_effects(
-            &mut self,
-            _players: &[u64],
-            _effects: &[String],
-            _source: u64,
-            _now_ms: u64,
-        ) {
-        }
-        fn health(&self, _entity: u64) -> Option<u32> {
-            None
-        }
-        fn boss_phase(&self, _entity: u64) -> Option<u32> {
-            None
-        }
-        fn pick(&mut self, _below: u32) -> u32 {
-            0
-        }
-    }
-
-    /// The instance script's encounter `dg_enc_everfall_00_ancientshrine` succeeds in its first
-    /// step (one stage without objectives): the managers after the step end task 17.
-    #[test]
-    fn the_instance_scripts_encounter_success_ends_its_task() {
-        use nw_world::dungeon_scripts::{Encounter, LevelScript, Stage};
-        let mut world = opened();
-        arrive(&mut world, PLAYER);
-        let script = LevelScript {
-            encounters: vec![Encounter {
-                name: "Shrine".to_owned(),
-                slice: "slices/dungeon/everfall/dg_enc_everfall_00_ancientshrine.dynamicslice"
-                    .to_owned(),
-                auto_activate: true,
-                top_stages: vec![0],
-                stages: vec![Stage::default()],
-                ..Encounter::default()
-            }],
-            ..LevelScript::default()
-        };
-        let mut run = DungeonRun::new(Uuid::from_u128(INSTANCE), script);
-        world.expedition_encounter_events(&run);
-        assert_eq!(tasks_of(&world).0, 0, "not started");
-        let now = world.server_ms;
-        run.tick(
-            &mut NoHost,
-            &crate::world::dungeon_script::ScriptView::default(),
-            &[],
-            now,
-        );
-        world.expedition_encounter_events(&run);
-        assert_eq!(tasks_of(&world).0, 17);
-    }
-
-    /// Retail Amrine (runs 2, 29 and 38): the boss encounter's stage 3 (`Phase 0 Wait`)
-    /// succeeds while the encounter still runs, and that ends task 12; the boss stage that
-    /// waits on goes on.
-    #[test]
-    fn a_stage_success_ends_its_task() {
-        use nw_world::dungeon_scripts::{
-            Encounter, LevelScript, ObjectiveSpec, Stage, StageObjective,
-        };
-        const AMRINE: &str = "DungeonAmrine";
-        /// An encounter event no mob of the test sends.
-        const NO_EVENT: &str = "an_event_no_tree_sends";
-        let mut mode = crate::world::instances::tests::mode(
-            AMRINE,
-            "NW_Dungeon_Windsward_00",
-            InstanceKind::Expedition,
-        );
-        mode.crc = lowercase_crc32(AMRINE);
-        let content = PlayerContent {
-            instances: InstanceCatalog::build([mode.clone()]),
-            ..content()
-        };
-        let mut world = opened_with(mode, content);
-        arrive_in(
-            &mut world,
-            PLAYER,
-            InstanceStay {
-                game_mode: AMRINE.to_owned(),
-                ..stay()
-            },
-        );
-        world.advance_expedition_tasks(11);
-        let boss_fight = Stage {
-            objectives: vec![StageObjective {
-                time_limit_s: 0,
-                succeed_on_timeout: false,
-                failure: false,
-                kind: ObjectiveSpec::EncounterEvent {
-                    event: NO_EVENT.to_owned(),
-                },
-            }],
-            ..Stage::default()
-        };
-        let script = LevelScript {
-            encounters: vec![Encounter {
-                name: "EncounterBoss".to_owned(),
-                slice:
-                    "slices/dungeon_eventmanager/encounters/dg_enc_windsward_00_boss.dynamicslice"
-                        .to_owned(),
-                auto_activate: true,
-                top_stages: vec![3, 0],
-                stages: vec![
-                    boss_fight,
-                    Stage::default(),
-                    Stage::default(),
-                    Stage::default(),
-                ],
-                ..Encounter::default()
-            }],
-            ..LevelScript::default()
-        };
-        let mut run = DungeonRun::new(Uuid::from_u128(INSTANCE), script);
-        world.expedition_encounter_events(&run);
-        assert_eq!(tasks_of(&world).0, 11, "not started");
-        let now = world.server_ms;
-        run.tick(
-            &mut NoHost,
-            &crate::world::dungeon_script::ScriptView::default(),
-            &[],
-            now,
-        );
-        assert_eq!(
-            run.client_status(0).map(|(manager, _)| manager),
-            Some(STATUS_IN_PROGRESS),
-            "the boss fight goes on"
-        );
-        world.expedition_encounter_events(&run);
-        assert_eq!(tasks_of(&world).0, 12);
-        world.expedition_encounter_events(&run);
-        assert_eq!(tasks_of(&world).0, 12, "a stage ends its task once");
-    }
-
-    /// Retail Amrine (4 runs): its script keeps no score, so no value changes; its end leaves
-    /// the script state 13 with no task after it.
+    /// Retail Amrine (4 runs): its script keeps no score, so no value changes.
     #[test]
     fn amrine_keeps_no_score() {
-        const AMRINE: &str = "DungeonAmrine";
-        let mut mode = crate::world::instances::tests::mode(
-            AMRINE,
-            "NW_Dungeon_Windsward_00",
-            InstanceKind::Expedition,
-        );
-        mode.crc = lowercase_crc32(AMRINE);
-        let content = PlayerContent {
-            instances: InstanceCatalog::build([mode.clone()]),
-            ..content()
-        };
-        let mut world = opened_with(mode, content);
-        arrive_in(
-            &mut world,
-            PLAYER,
-            InstanceStay {
-                game_mode: AMRINE.to_owned(),
-                ..stay()
-            },
-        );
-        world.tick_expedition_mode();
+        let mut world = opened_trial("DungeonAmrine", InstanceKind::Expedition);
+        arrive(&mut world, PLAYER);
+        world.start_run_clock();
         assert_eq!(value_of(&world, START_TIME), 0);
-        let now = world.server_ms;
-        world.complete_expedition_run(now);
+        world.complete_expedition_run();
         assert_eq!(value_of(&world, END_TIME), 0);
-        assert_eq!(tasks_of(&world).0, 13);
-        world.server_ms += 60 * MS_PER_S;
-        world.tick_expedition_mode();
-        assert_eq!(tasks_of(&world).0, 13, "no task after the end");
     }
 
     /// Client `FUN_1461f2370` and `FUN_1461f2170`: a full Desiccated meter marks the living
@@ -3345,66 +3290,141 @@ pub(super) mod tests {
         assert!(world.take_mutation_effects().is_empty(), "no target left");
     }
 
-    /// The run's end gives every player the expedition's difficulty progression: rank 1 after a
-    /// normal run (retail: 18 of 18 runs of a player without it), the next difficulty after a
-    /// mutated one, at most its top; the client offers the difficulties up to that rank.
-    #[test]
-    fn a_run_end_raises_the_difficulty_progression_the_client_offers_by() {
-        const RANKS: &str = "DungeonCutlass00DifficultyExp23";
-        const TOP: i64 = 3;
-        // The test catalog has difficulty 3 only: a top of 5 shows the next difficulty.
-        const HIGHER_TOP: i64 = 5;
-        let world_of = |top: i64| {
-            let mut mode = crate::world::instances::tests::mode(
-                CUTLASS_KEYS,
-                "NW_Dungeon_CutlassKeys_00",
-                InstanceKind::Expedition,
-            );
-            mode.crc = lowercase_crc32(CUTLASS_KEYS);
-            mode.mutable = true;
-            mode.difficulty_progression = Some(RANKS.to_owned());
-            let content = PlayerContent {
-                instances: InstanceCatalog::build([mode.clone()]),
-                mutations: nw_content::mutations::test_catalog::catalog(),
-                progression: nw_content::progression::Progression::default().with_progressions([
-                    nw_content::progression::ProgressionSource {
-                        id: RANKS.to_owned(),
-                        max_level: top,
-                        auto_rank_up: true,
-                        ranks: (0..=top).map(|rank| (rank, 1)).collect(),
-                    },
-                ]),
-                ..content()
-            };
-            (opened_with(mode.clone(), content), mode)
+    /// the mob's health before and after a marked player's explosion next to it, the mob's
+    /// vitals row of `CreatureType` `creature_type`
+    fn explosion_next_to(creature_type: &str) -> (u32, u32) {
+        let at = {
+            let mut world = opened_mutated();
+            let player = arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
+            world
+                .world
+                .get::<Body>(player)
+                .expect("body")
+                .motion
+                .position()
         };
-        let rank = |world: &SimWorld, entity: Entity, mode: &InstanceMode| {
-            let player = world.world.get::<Player>(entity).expect("player");
-            world.difficulty_rank(player, mode)
-        };
-
-        let (mut world, mode) = world_of(TOP);
-        let normal = arrive_in(
-            &mut world,
-            71,
-            InstanceStay {
-                game_mode: CUTLASS_KEYS.to_owned(),
-                ..stay()
-            },
+        let mut world = opened_mutated_with(vec![nw_world::records::VitalsSpawn {
+            vitals_id: lowercase_crc32(crate::combat::test_support::TEST_MOB),
+            level: crate::combat::test_support::TEST_LEVEL,
+            position: [at.x, at.y, at.z],
+            ..nw_world::records::VitalsSpawn::default()
+        }]);
+        std::sync::Arc::make_mut(&mut world.content).kill_rewards = KillRewards::build(
+            [MobRow {
+                vitals_id: crate::combat::test_support::TEST_MOB,
+                creature_type: Some(creature_type),
+                no_exp_no_coin: None,
+                kill_event_override: None,
+            }],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [],
         );
-        assert_eq!(rank(&world, normal, &mode), Some(0), "no entry: no difficulty");
-        world.raise_difficulty_progression();
-        assert_eq!(rank(&world, normal, &mode), Some(1));
-        world.raise_difficulty_progression();
-        assert_eq!(rank(&world, normal, &mode), Some(1), "a second end changes nothing");
+        arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
+        world.mobs.set_cells(|_| true);
+        let mob = crate::mobs::mob_entity(0);
+        if let Some(expedition) = world.expedition_mut() {
+            expedition.curse = None;
+        }
+        world.start_run_curse(CurseMeter {
+            fill: Some(CurseFill::MarkLowestHealth {
+                mark: WEARY.to_owned(),
+                weaken: None,
+                explosion: Some(CurseExplosion {
+                    cast: BLOOD_OFFERING.to_owned(),
+                    effects: vec![CURSE3_DAMAGE.to_owned()],
+                    radius_m: 4.0,
+                    jumps: 4,
+                    delay_ms: 250,
+                }),
+            }),
+            rise_needs_combat: false,
+            rise_escalates: false,
+            ..fiendish()
+        });
+        world.run_curse_gain(
+            AfflictionGain {
+                kind: lowercase_crc32(CURSE2),
+                amount: CURSE_MAX,
+            },
+            world.server_ms,
+        );
+        let before = world.mobs.get(mob).expect("mob").health.current();
+        world.server_ms += 8_000;
+        world.tick_expedition_mode();
+        world.tick_status_effects(world.server_ms);
+        (before, world.mobs.get(mob).expect("mob").health.current())
+    }
 
-        let (mut world, mode) = world_of(HIGHER_TOP);
-        let mutated = arrive_mutated(&mut world, 72, 3);
-        world.raise_difficulty_progression();
-        assert_eq!(rank(&world, mutated, &mode), Some(4), "the next difficulty");
-        let (mut world, mode) = world_of(TOP);
-        let top = arrive_mutated(&mut world, 73, 3);
-        world.raise_difficulty_progression();
-        assert_eq!(rank(&world, top, &mode), Some(3), "at most the top");
+    #[test]
+    fn a_marked_players_explosion_takes_no_health_from_a_boss() {
+        let (before, after) = explosion_next_to("Elite");
+        assert_eq!(after, before / 2);
+        let (before, after) = explosion_next_to("DungeonBoss");
+        assert_eq!(after, before);
+    }
+
+    /// The script puts a player in the boss fight (flag 13) and takes it out: its participant
+    /// flags change with the joined flags kept, once for each change (Observed: Eternal Frost
+    /// 19.176 s and 115.225 s), and the exit takes them all away.
+    #[test]
+    fn the_scripts_flags_join_the_participant_flags() {
+        const IS_IN_BOSS_FIGHT: u32 = 13;
+        let flag = |on| LevelAction::Flag {
+            participant: 0,
+            flag: IS_IN_BOSS_FIGHT,
+            on,
+        };
+        let mut world = opened_trial("TrialSeason04Q06", InstanceKind::SoloTrial);
+        let player = arrive(&mut world, PLAYER);
+        let sent = |world: &mut SimWorld| -> Vec<[u8; PARTICIPANT_FLAGS_LEN]> {
+            participant_states(world, player)
+                .iter()
+                .filter_map(|state| state.flags)
+                .collect()
+        };
+        sent(&mut world);
+        act(&mut world, &[flag(true), flag(true)]);
+        assert_eq!(sent(&mut world), [[0x11, 0x20, 0x02, 0x00, 0x00, 0x00]]);
+        act(&mut world, &[flag(false)]);
+        assert_eq!(sent(&mut world), [[0x11, 0x00, 0x02, 0x00, 0x00, 0x00]]);
+        act(&mut world, &[flag(true)]);
+        world.leave_expedition_mode(player);
+        assert_eq!(sent(&mut world).last(), Some(&[0; PARTICIPANT_FLAGS_LEN]));
+    }
+
+    /// The script gives a player an effect, which its next look at the player shows, and takes
+    /// it off (the orb of Savage Divide: its script takes the orb back without the effect).
+    #[test]
+    fn the_scripts_effects_come_and_go() {
+        let effect = |on| LevelAction::Effect {
+            participant: 0,
+            effect: lowercase_crc32(WEARY),
+            on,
+            seconds: None,
+        };
+        let mut world = opened_mutated();
+        let player = arrive_mutated(&mut world, PLAYER, CATALOG_DIFFICULTY);
+        act(&mut world, &[effect(true)]);
+        assert!(holds(&world, player, WEARY));
+        act(&mut world, &[effect(false)]);
+        assert!(!holds(&world, player, WEARY));
+    }
+
+    /// Retail: a cutscene in `QuestDracula` gives no shield (14 starts), one in `QuestGawain`
+    /// does (151.218 s); an expedition's does (`DungeonEbonscale00`).
+    #[test]
+    fn a_dracula_cutscene_gives_no_shield_and_a_lost_legacy_one_does() {
+        for (id, kind, shields) in [
+            ("QuestDracula", InstanceKind::SoloTrial, false),
+            ("QuestGawain", InstanceKind::SoloTrial, true),
+            ("DungeonEbonscale00", InstanceKind::Expedition, true),
+        ] {
+            let world = opened_trial(id, kind);
+            assert_eq!(world.mode_shields_cutscenes(), shields, "{id}");
+        }
     }
 }

@@ -1,0 +1,5 @@
+# Copy to the Linux/GPU host as local-data/headless.toml. This file holds no secrets.
+api_base = "https://login.lan.projectundying.com:8443"
+host_tcp_ports = [8443, 8080, 33435]
+# Bot accounts need game_master. Put passwords in the host environment, not here.
+bot_account_prefix = "headless"

@@ -2,10 +2,11 @@
 //! Pak archives: standard ZIP files whose entries use store (0), deflate (8) or Oodle (15).
 
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
+use zip::read::{ArchiveOffset, Config};
 use zip::{CompressionMethod, ZipArchive};
 
 /// ZIP method number that New World uses for Oodle entries.
@@ -19,6 +20,12 @@ pub const MAX_ENTRY_SIZE: u64 = 1 << 30;
 pub const ASSETS_DIR: &str = "assets";
 /// File extension of pak archives.
 pub const PAK_EXTENSION: &str = "pak";
+/// The file name end of our own patched copy of an official pak: older launchers and patch scripts
+/// wrote `DataStrm-part3.blighted.pak` next to `DataStrm-part3.pak`, and it can still be there.
+/// It holds the official pak's entries again, one of them changed by us, so it is not retail
+/// data: [`find_paks`] leaves it out (with it, every datasheet, map tile and action list of the
+/// official pak was read twice).
+pub const PATCHED_PAK_SUFFIX: &str = ".blighted.pak";
 
 /// Decodes Oodle entry data. Implemented outside this crate (see `nw-oodle`).
 pub trait Decompressor {
@@ -156,10 +163,61 @@ pub enum PakError {
     },
 }
 
+/// ZIP alternates small reads with absolute and relative seeks across each
+/// central directory. BufReader::seek discards even a buffer containing the
+/// requested offset. Consume forward skips inside the buffer without I/O.
+struct PakReader<R> {
+    inner: BufReader<R>,
+    position: u64,
+}
+
+impl<R: Read + Seek> PakReader<R> {
+    fn new(mut reader: R) -> io::Result<Self> {
+        let position = reader.stream_position()?;
+        Ok(Self {
+            inner: BufReader::new(reader),
+            position,
+        })
+    }
+}
+
+impl<R: Read> Read for PakReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Read + Seek> Seek for PakReader<R> {
+    fn stream_position(&mut self) -> io::Result<u64> {
+        Ok(self.position)
+    }
+
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let target = match from {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            SeekFrom::End(_) => None,
+        };
+        if let Some(pos) = target
+            && let Some(skip) = pos.checked_sub(self.position)
+            && let Ok(skip) = usize::try_from(skip)
+            && skip <= self.inner.buffer().len()
+        {
+            self.inner.consume(skip);
+            self.position = pos;
+        } else {
+            self.position = self.inner.seek(from)?;
+        }
+        Ok(self.position)
+    }
+}
+
 /// An open pak archive.
 pub struct PakArchive<R> {
     label: PathBuf,
-    zip: ZipArchive<R>,
+    zip: ZipArchive<PakReader<R>>,
 }
 
 impl PakArchive<File> {
@@ -174,9 +232,17 @@ impl PakArchive<File> {
 }
 
 impl<R: Read + Seek> PakArchive<R> {
-    /// Reads the ZIP central directory from `reader`. `label` names the pak in errors.
+    /// Reads the ZIP central directory from `reader`. `label` names the pak in errors. A pak
+    /// starts at byte 0: a detected start scans the whole file for header signatures.
     pub fn from_reader(reader: R, label: &Path) -> Result<Self, PakError> {
-        let zip = ZipArchive::new(reader).map_err(|source| PakError::Zip {
+        let reader = PakReader::new(reader).map_err(|source| PakError::Io {
+            path: label.to_path_buf(),
+            source,
+        })?;
+        let config = Config {
+            archive_offset: ArchiveOffset::Known(0),
+        };
+        let zip = ZipArchive::with_config(config, reader).map_err(|source| PakError::Zip {
             path: label.to_path_buf(),
             source,
         })?;
@@ -186,7 +252,7 @@ impl<R: Read + Seek> PakArchive<R> {
         })
     }
 
-    /// Lists all entries in central directory order.
+    /// Lists all entries in central directory order. Only [`Self::read`] reads local headers.
     pub fn entries(&mut self) -> Result<Vec<PakEntry>, PakError> {
         let label = &self.label;
         let zip_error = |source| PakError::Zip {
@@ -196,7 +262,9 @@ impl<R: Read + Seek> PakArchive<R> {
         let count = self.zip.len();
         (0..count)
             .map(|index| {
-                let file = self.zip.by_index_raw(index).map_err(zip_error)?;
+                // Listing needs only the central directory. Seek to local headers
+                // only when read() actually needs the entry payload.
+                let file = self.zip.by_index_data(index).map_err(zip_error)?;
                 let path = file.name().map_err(zip_error)?.into_owned();
                 Ok(PakEntry {
                     index,
@@ -300,7 +368,8 @@ impl<R: Read + Seek> PakArchive<R> {
     }
 }
 
-/// Lists every `.pak` file under `<game_dir>/assets`, sorted by path.
+/// Lists every official `.pak` file under `<game_dir>/assets`, sorted by path: our patched copies
+/// ([`PATCHED_PAK_SUFFIX`]) are left out.
 pub fn find_paks(game_dir: &Path) -> Result<Vec<PathBuf>, PakError> {
     let mut paks = Vec::new();
     collect_paks(&game_dir.join(ASSETS_DIR), &mut paks)?;
@@ -320,6 +389,10 @@ fn collect_paks(dir: &Path, paks: &mut Vec<PathBuf>) -> Result<(), PakError> {
         } else if path
             .extension()
             .is_some_and(|extension| extension == PAK_EXTENSION)
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(PATCHED_PAK_SUFFIX))
         {
             paks.push(path);
         }
@@ -342,6 +415,7 @@ fn entry_method(method: CompressionMethod) -> EntryMethod {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::io::{Cursor, Write};
 
     const ZIP_STORE: u16 = 0;
@@ -494,6 +568,108 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct IoCounts {
+        bytes: Cell<usize>,
+        calls: Cell<usize>,
+    }
+
+    struct CountingReader<'a> {
+        inner: Cursor<Vec<u8>>,
+        counts: &'a IoCounts,
+    }
+
+    impl Read for CountingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.counts.calls.update(|n| n + 1);
+            let read = self.inner.read(buf)?;
+            self.counts.bytes.update(|n| n + read);
+            Ok(read)
+        }
+    }
+
+    impl Seek for CountingReader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.counts.calls.update(|n| n + 1);
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn opening_a_pak_reads_its_directory_not_its_body() {
+        const BODY_LEN: usize = 1 << 20;
+        const MOST_READ: usize = BODY_LEN / 16;
+        let body: &'static [u8] = Box::leak(vec![0; BODY_LEN].into_boxed_slice());
+        let counts = IoCounts::default();
+        let reader = CountingReader {
+            inner: Cursor::new(build_zip(&[
+                stored("big.bin", body),
+                stored("a.txt", b"hello"),
+            ])),
+            counts: &counts,
+        };
+        let mut pak = PakArchive::from_reader(reader, Path::new("big.pak")).unwrap();
+        let bytes = counts.bytes.get();
+        assert!(bytes < MOST_READ, "read {bytes} bytes");
+        let before = counts.calls.get();
+        let entries = pak.entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(counts.calls.get(), before, "listing touched the reader");
+        assert_eq!(pak.read(&entries[1], &TestDecompressor).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn opening_a_large_directory_batches_reads_and_seeks() {
+        let paths: Vec<_> = (0..1024).map(|i| format!("dir/file{i}")).collect();
+        let entries: Vec<_> = paths.iter().map(|path| stored(path, b"x")).collect();
+        let counts = IoCounts::default();
+        let reader = CountingReader {
+            inner: Cursor::new(build_zip(&entries)),
+            counts: &counts,
+        };
+        let mut pak = PakArchive::from_reader(reader, Path::new("many.pak")).unwrap();
+        let calls = counts.calls.get();
+        assert!(calls < entries.len(), "{calls} reads and seeks");
+        let listed = pak.entries().unwrap();
+        assert_eq!(listed.len(), paths.len());
+        for (entry, path) in listed.iter().zip(paths) {
+            assert_eq!(entry.path, path);
+        }
+    }
+
+    #[test]
+    fn a_bad_local_header_fails_when_read() {
+        let mut bytes = build_zip(&[stored("bad", b"x"), stored("good", b"y")]);
+        bytes[0] = 0;
+        let mut pak = PakArchive::from_reader(Cursor::new(bytes), Path::new("bad.pak")).unwrap();
+        let entries = pak.entries().unwrap();
+        assert!(matches!(
+            pak.read(&entries[0], &TestDecompressor),
+            Err(PakError::Zip { .. })
+        ));
+        assert_eq!(pak.read(&entries[1], &TestDecompressor).unwrap(), b"y");
+    }
+
+    #[test]
+    fn buffered_seeks_track_the_logical_position() {
+        let mut source = Cursor::new(b"abcdefgh");
+        source.set_position(1);
+        let mut reader = PakReader::new(source).unwrap();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(reader.seek(SeekFrom::Current(2)).unwrap(), 4);
+        assert_eq!(reader.seek(SeekFrom::Start(5)).unwrap(), 5);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'f']);
+        assert_eq!(reader.seek(SeekFrom::Current(-4)).unwrap(), 2);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'c']);
+        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), 7);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'h']);
+        assert_eq!(reader.stream_position().unwrap(), 8);
+    }
+
     #[test]
     fn reads_stored_entry() {
         assert_eq!(read_first(&[stored("a.txt", b"hello")]).unwrap(), b"hello");
@@ -594,11 +770,12 @@ mod tests {
     }
 
     #[test]
-    fn find_paks_lists_pak_files_recursively_sorted() {
+    fn find_paks_lists_official_pak_files_recursively_sorted() {
         let root = tempfile::tempdir().unwrap();
         let assets = root.path().join(ASSETS_DIR);
         std::fs::create_dir_all(assets.join("levels/x")).unwrap();
         std::fs::write(assets.join("b.pak"), b"").unwrap();
+        std::fs::write(assets.join(format!("b{PATCHED_PAK_SUFFIX}")), b"").unwrap();
         std::fs::write(assets.join("levels/x/a.pak"), b"").unwrap();
         std::fs::write(assets.join("notes.txt"), b"").unwrap();
         let paks = find_paks(root.path()).unwrap();

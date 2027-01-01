@@ -1,0 +1,181 @@
+# Settings of the admin site (mists-admin serve): the world map, the capture viewer, the live
+# panel, the studio and, in server mode, the staff tools. docs/admin-site.md explains how to use
+# it.
+#
+# This file holds no secret. In server mode, the global database password and the Discord client
+# secret come from the environment variables that the [access] keys name. A GitHub token for the
+# issue import of the Issues page comes from the variable that studio.github_token_env names. The live panel gives
+# its bot batches the NW_SECRET_ lines of live.bot_env_file.
+# config/servers.env.example lists every variable the servers read.
+#
+# Any key here can also be set with an environment variable: CURSED_MISTS_ADMIN_ and the key in
+# capitals. Join the keys of a section with "__", for example CURSED_MISTS_ADMIN_LIVE__MAX_BOTS=100.
+#
+# The game data comes from the content folder: the environment variable NW_CONTENT_DIR,
+# local-data/content when it is not set. The site reads the merged world file and the content
+# bundle of the pinned build (`just content`), and the map tiles of `just map-tiles` from
+# <content folder>/map/. The capture viewer reads typeindex.json from the game install folder
+# that NW_GAME_DIR names.
+
+# The address of the admin pages. In local mode, only a loopback address (127.0.0.1) is
+# allowed, because local mode has no login.
+listen = "127.0.0.1:9181"
+# How much the site logs: "error", "warn", "info", "debug" or "trace", or a filter per module.
+log_filter = "info"
+# The file that names the game client build.
+client_build_config = "config/client-build.toml"
+# The level that the map shows.
+level = "newworld_vitaeeterna"
+# The most spawn points that one map request returns.
+max_spawns_per_request = 5000
+
+# The capture viewer.
+[captures]
+# The folder with the capture files (ledger.bin). The viewer looks in every folder below it.
+captures_dir = "local-data/captures"
+# The saved Discord threads that name the open-world capture sessions.
+discord_dir = "local-data/captures/ow captures og"
+# The saved copy of the packet catalog site (made by local-data/packet-catalog/archive.py).
+packet_catalog_dir = "local-data/packet-catalog"
+# The game's message type table, in the game install folder (NW_GAME_DIR).
+type_index = "typeindex.json"
+# The class names of the Aeternum-World project (AGPL-3.0).
+type_names = "local-data/Aeternum-World-main/Catalog/uuid_to_class.json"
+
+# The live panel (/live): the running servers, players, mobs and bot batches. Leave this section
+# out and the live pages are off.
+[live]
+# The message bus and the world of config/world-director.toml.
+nats_url = "nats://127.0.0.1:4222"
+world_id = "8d0f4c2e-0000-4000-8000-000000000001"
+# The metrics pages of config/rep-gateway.toml, config/sim.toml and config/world-director.toml.
+metrics_urls = ["http://127.0.0.1:9101/metrics", "http://127.0.0.1:9102/metrics", "http://127.0.0.1:9103/metrics"]
+# How often, in milliseconds, the panel reads the metrics and the CPU use.
+scrape_interval_ms = 1000
+# How often, in milliseconds, the panel sends a new state to the page, 100 or more.
+state_interval_ms = 250
+# The programs that the CPU tile shows.
+processes = ["sim", "rep-gateway", "world-director", "edge-http", "client-bot"]
+# The bot batches. Each batch is `client-bot fleet` (the light bot), running until you stop
+# it. The program and its settings file come only from here, never from the page. A batch gets only the
+# NW_SECRET_ lines of bot_env_file.
+bot_bin = "target/release/client-bot"
+bot_config = "local-data/client-bot.toml"
+bot_env_file = "local-data/m3-test.env"
+# The start of the account and character names of the bots. Each batch adds its own letters
+# (a, b, ... z, ba, ...), because character names may hold letters only.
+bot_account_prefix = "adminbot"
+bot_character_prefix = "Adminbot"
+# The start of the character names of bots that run outside this panel. The panel marks players
+# with these names, and with bot_character_prefix, as bots.
+other_bot_prefixes = ["Swarm", "Mobsb", "Walker", "Fighter"]
+# The most bots the panel may run.
+max_bots = 10000
+# A sim that is silent for heartbeat_interval_ms x heartbeat_misses has stopped. Use the same
+# values as config/world-director.toml.
+heartbeat_interval_ms = 1000
+heartbeat_misses = 3
+
+# The studio: the team's design files and the Apply button. Leave this section out and the
+# studio pages are off.
+[studio]
+# The team's design files. Apply merges them over the retail files of the content folder
+# (<build>/retail/, from `just bundle` and `just world`) and writes the result into the build
+# folder of the content folder.
+design_dir = "content"
+# How Apply restarts the world after it writes the game data:
+# - "pipe" (the default): through the control pipe that `just live` (scripts/live-stack.sh)
+#   reads, `control_fifo` below.
+# - "command": runs `restart_command`, the program and then its arguments, for a stack that
+#   live-stack.sh does not run (for example restart_command = ["systemctl", "restart", "sims"]).
+# - "none": restarts nothing. The button says "Save and check"; restart the world yourself.
+# Windows LAN uses the PowerShell restart script. Linux live-stack keeps "pipe".
+restart = "command"
+restart_command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/lan-restart-sims.ps1"]
+# The control pipe that `just live` (scripts/live-stack.sh) reads.
+control_fifo = "local-data/logs/live/control"
+# The longest wait, in seconds, for every sim to start again after Apply. Each sim reads the
+# world files at its start. From a slow disk with a cold cache, that can take several minutes.
+restart_timeout_s = 600
+# The GitHub API that the Issues page imports a GitHub issue from. Left out, it is
+# "https://api.github.com".
+# github_api_url = "https://api.github.com"
+# The name of the environment variable that holds a GitHub token. You need it only for the
+# issues of a private repository.
+# github_token_env = "NW_SECRET_GITHUB_TOKEN"
+
+# Who can use the site.
+#   "local"   loopback only, no login, every right. Use it on a team member's own PC.
+#   "server"  HTTPS, login with the game accounts, staff ranks and an audit log. Use it on the
+#             community server. See "Admin tools" in README.md.
+# Server mode also needs these keys in this section:
+#   hosts = ["admin.example.org"]
+#   global_database = { url = "postgres://nw@127.0.0.1:5432/nw_global", max_connections = 5 }
+#   global_database_password_env = "NW_SECRET_GLOBAL_DATABASE_PASSWORD"
+#   tls = { certificate_pem_path = "...", private_key_pem_path = "..." }
+# hosts lists the names (and ports) the site is reached by. The site refuses a request for
+# another name.
+#
+# Relay (optional, server mode only). To serve the browsers from another machine, take out
+# listen and tls, and add the section below. This site then connects to the relay
+# (`mists-admin relay`, config/mists-admin-relay.toml). See "Admin site on another machine"
+# in README.md.
+#   [access.relay]
+#   address = "admin-relay.example.org:9191"
+#   server_name = "admin-relay.example.org"
+#   relay_certificate_pem_path = "local-data/admin-relay/relay.pem"
+#   certificate_pem_path = "local-data/admin-relay/agent.pem"
+#   private_key_pem_path = "local-data/admin-relay/agent-key.pem"
+# address is the relay's agent_listen address. server_name is the name in the relay's
+# certificate. The site connects only to a relay that shows exactly relay_certificate_pem_path.
+# certificate_pem_path and private_key_pem_path are this site's own certificate and key.
+#
+# Discord login (optional, server mode only). Use the Discord app of the game login.
+#   [access.discord]
+#   client_id = "<Discord application id>"
+#   client_secret_env = "NW_SECRET_DISCORD_CLIENT_SECRET"
+[access]
+mode = "local"
+# Local mode still uses the global database for the audit log, durable sessions, and staff.
+global_database = { url = "postgres://nw@127.0.0.1:5432/nw_global", max_connections = 5 }
+global_database_password_env = "NW_SECRET_GLOBAL_DATABASE_PASSWORD"
+contact_key_file = "local-data/secrets/contact.key"
+
+# The staff page (/staff): the player reports queue, the world audit log, the coin and item rows
+# of a character, and warn, mute, kick, jail, bans and rollbacks. Leave this section out and the
+# staff routes are off. It needs [live] (its world and the sims) and the global database of
+# [access] (bans, mutes, jails, closed reports and rolled back rows are kept there). The site
+# reads the reports and the audit rows from the world database of the [live] world:
+#   [staff]
+#   world_database = { url = "postgres://nw@127.0.0.1:5432/nw_world_1", max_connections = 2 }
+#   world_database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
+[staff]
+world_database = { url = "postgres://nw@127.0.0.1:5432/nw_world_1", max_connections = 2 }
+world_database_password_env = "NW_SECRET_WORLD_1_DATABASE_PASSWORD"
+contact_key_file = "local-data/secrets/contact.key"
+# Use the world_database of config/sim.toml. The public website never reads these databases.
+# contact_key_file is this machine's contact key, the same file as [auth] contact_key_file of
+# config/edge.toml (`edge-http make-contact-key` makes it, mode 600; never copy it to a tracked
+# file). With it the staff page lists and adds login bans (address, email, Discord user), shows
+# the opened email and last address of an account, and clears an authenticator.
+
+# An outside issue list the Issues page can import (off while this section is commented out).
+# The address answers a JSON list of { "id", "title", "status", "link", "updated" }; a second
+# import changes the same rows. Status words such as commented, fixed or not-a-bug are mapped.
+# [issues]
+# import_url = "https://triage.example.test/issues.json"
+# import_name = "triage"
+
+# The coverage list of the Issues page: one row per message type, what retail sends (the capture
+# index), what our sims handled and sent since they started (their metrics pages, read by the
+# live panel) and the retail-bot proof. judge_runs is the folder of the `retail-bot run --out`
+# folders; without it every row is "not judged".
+[coverage]
+capture_index = "local-data/capture-index.tsv"
+# judge_runs = "local-data/retail-bot-runs"
+
+# The folders the Settings page (/settings) may pick the captures folder and the retail-bot
+# results folder from: only these folders and the folders below them, never the rest of the
+# disk. Off while this section is commented out. A picked folder is kept in the global database.
+[folders]
+roots = ["local-data"]

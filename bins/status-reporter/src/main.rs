@@ -12,7 +12,7 @@ const DEFAULT_CONFIG: &str = "config/status-reporter.toml";
 #[derive(Parser)]
 #[command(
     name = "status-reporter",
-    about = "Sends the world status and leaderboards of the Blighted New World emulator to the \
+    about = "Sends the world status and leaderboards of the Cursed Mists to the \
              public website."
 )]
 struct Cli {

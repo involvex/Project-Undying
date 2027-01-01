@@ -1,0 +1,75 @@
+name = "door_enter"
+action = "door_enter"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/04-everfall-498a1a5e690e1920/99a_msq_15_ritual-The-Ritual/ledger.bin"
+connection = "1365646880:0"
+from_ms = 1790416406020
+to_ms = 1790416406200
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "messages: 2473 is read and written back by nw-messages; the bot fills the object and the interaction id (checked by the gate)",
+]
+note = "the Enter press of the open menu of a solo trial door (interaction kind 72, EnterDungeon; name @arena_solo_enter; mask bit 8 names the object), 1.7 s after use_door opened it (kind 71): one more menu frame, the lobby counts (5463), two frames of kind 72 (1790416406074 ms), then the menu closes (6211 off, 2473 end, 2617); the bot writes kind 72 in each interaction frame; the server answers 3743, then 6776 Success 38 ms after the first kind 72 frame and the own arena state 52 ms after it; the 5037 and 946 of dungeon_teleport follow 1.97 s later; recorded inputs: 344 PlayerActionMapDisabled, and 59, 159, 315, 359, 536, 567, 590 (names not in the use_door list)"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 5463
+record = 10812
+after_frame = 0
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "interaction"
+interaction = true
+recorded = [344]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [315, 359, 536]
+stretch = false
+
+[[steps]]
+kind = "send"
+type_index = 6211
+record = 10823
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2473
+record = 10823
+after_frame = 3
+
+[[steps]]
+kind = "send"
+type_index = 2617
+record = 10823
+after_frame = 3
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [59, 159, 567, 590]
+stretch = false

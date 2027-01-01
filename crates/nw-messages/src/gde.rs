@@ -12,6 +12,30 @@ use crate::wire::{MessageError, RAW_ID_LEN, Reader, Writer, entity_of_raw_id, ra
 pub const GDE_METADATA_TYPE_INDEX: u64 = 10;
 /// Length of a raw id.
 pub const GDE_ID_LEN: usize = RAW_ID_LEN;
+
+/// The asset GUID of a slice from its 32 lowercase hex digits (the GUID part of an [`AssetId`]).
+///
+/// # Panics
+///
+/// Panics (at compile time in a `const`) when `hex` is not 32 lowercase hex digits.
+pub const fn asset_guid(hex: &str) -> [u8; RAW_ID_LEN] {
+    const fn nibble(digit: u8) -> u8 {
+        match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            _ => panic!("not a hex digit"),
+        }
+    }
+    let digits = hex.as_bytes();
+    let mut id = [0; RAW_ID_LEN];
+    let mut index = 0;
+    while index < RAW_ID_LEN {
+        id[index] = nibble(digits[2 * index]) << 4 | nibble(digits[2 * index + 1]);
+        index += 1;
+    }
+    id
+}
+
 /// The component index of the spawn card in a bundle member: 0 on every captured card.
 pub const GDE_METADATA_COMPONENT: u64 = 0;
 /// The `AssetId` sub id of a `.dynamicslice` product in the asset catalog.
@@ -48,6 +72,17 @@ pub const LOOT_BAG_ASSET: AssetId = AssetId {
     id: [
         0x98, 0x44, 0xf2, 0xde, 0xc3, 0xb1, 0x5b, 0xd3, 0x98, 0xfa, 0x87, 0x68, 0xb5, 0x44, 0x59,
         0x06,
+    ],
+    sub_id: 2,
+};
+
+/// The slice asset of the bag of cursed items a free-for-all death drops at the body, whose
+/// `GdeRef` is the bag id (Observed: retail `FFA_KillPlayerAndLoot` 183.924 s,
+/// `FFA_KillNamedThenDie` 326.666 s and 629.012 s, `FFA_BallLightningDeath` 108.698 s).
+pub const CURSED_DROP_ASSET: AssetId = AssetId {
+    id: [
+        0x23, 0x12, 0x4d, 0x17, 0x95, 0x77, 0x55, 0x89, 0x88, 0x78, 0xd7, 0x1c, 0xa5, 0xa5, 0xcf,
+        0x5d,
     ],
     sub_id: 2,
 };

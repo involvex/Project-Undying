@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The quest walk's character: a test player that plays one quest in a world of its own
 //! (`sim quest-walk`). It takes the quest, plays its steps and turns it in through the calls a
-//! game client makes (the talk with the NPC, the accept, the territory entries, the finished
-//! topics, the cinematics and screens, the faction pick, the turn-in). A step whose client flow
+//! game client makes (the talk with the NPC, the accept, the finished topics, the cinematics and screens, the faction pick, the turn-in). A step whose client flow
 //! it does not drive (a kill, a gather, a craft, a catch) is played as the game event the server
 //! makes of that flow, after a check that the level holds what the step needs: a mob of the
 //! type, a gatherable or another source of the item, a recipe, a place. A step it cannot check
@@ -30,6 +29,11 @@ use crate::player_content::requirement_met;
 
 /// The time of one world tick.
 const TICK_MS: u64 = 33;
+/// The items of its stack that the walk's equip call puts on.
+const EQUIP_QUANTITY: u32 = 1;
+/// The last byte of an equip call (`ClientFacetMsg::EquipItem`): 0 in all 57 equip calls of
+/// retail `equipping_gear-items`.
+const EQUIP_FLAG: u8 = 0;
 /// The ticks after each round of steps.
 const TICKS_PER_ROUND: u64 = 3;
 /// The time a round waits when its steps changed nothing: a timer or a patrol ends meanwhile.
@@ -289,6 +293,15 @@ pub(crate) struct WaitingStep {
     /// Whether a task of its quest, waiting or not, drops the step's item from containers
     /// ([`crate::objectives::ObjectiveRun::drops_from_containers`]).
     container_item: bool,
+}
+
+/// The tasks of `steps`, each with its kind: `Task_A (Timer), Task_B (Objective)`.
+fn step_list(steps: &[WaitingStep]) -> String {
+    steps
+        .iter()
+        .map(|step| format!("{} ({})", step.task, step.kind.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The connection of walk character `number` on gateway `gateway`.
@@ -645,11 +658,7 @@ impl SimWorld {
                         Outcome::Broken,
                         format!(
                             "no step progresses after the walk did what each asks: {}",
-                            steps
-                                .iter()
-                                .map(|step| format!("{} ({})", step.task, step.kind.name()))
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                            step_list(&steps)
                         ),
                     )
                 }),
@@ -659,7 +668,10 @@ impl SimWorld {
             return;
         }
         walk.outcome = Outcome::Broken;
-        walk.stop = Some(format!("still running after {MAX_ROUNDS} rounds"));
+        walk.stop = Some(format!(
+            "still running after {MAX_ROUNDS} rounds; it waits at: {}",
+            step_list(&self.walk_waiting(number))
+        ));
     }
 
     /// The stop of `step` when it counts only in an instance game mode this sim does not run
@@ -668,7 +680,21 @@ impl SimWorld {
     /// encounter of its script is broken. `None` for a step without a game mode, with one the
     /// content does not know, or with the one this sim runs.
     fn walk_other_game_mode(&self, level: &QuestGuide, step: &WaitingStep) -> Option<StepPlan> {
-        let mode = step.game_mode.as_deref()?;
+        let enemy = match &step.kind {
+            TaskKind::KillContribution { enemy, .. } => Some(enemy.as_str()),
+            _ => None,
+        };
+        self.walk_in_game_mode(level, step.game_mode.as_deref()?, enemy)
+    }
+
+    /// The stop of a step played in game mode `mode`, as [`Self::walk_other_game_mode`]: for a
+    /// kill of `enemy`, broken when that mode spawns no such mob.
+    fn walk_in_game_mode(
+        &self,
+        level: &QuestGuide,
+        mode: &str,
+        enemy: Option<&str>,
+    ) -> Option<StepPlan> {
         let found = self.content.instances.by_id(mode)?;
         let inside = self
             .instance_run
@@ -677,7 +703,7 @@ impl SimWorld {
         if inside {
             return None;
         }
-        if let TaskKind::KillContribution { enemy, .. } = &step.kind {
+        if let Some(enemy) = enemy {
             let Some(spawns) = level.instance_spawns.get(&found.id.to_lowercase()) else {
                 return Some(StepPlan::Stop(
                     Outcome::Broken,
@@ -759,6 +785,7 @@ impl SimWorld {
                 y: at.y,
                 z: at.z,
             },
+            facing: None,
             login: true,
             handoffs: 0,
             bundles_sent: 0,
@@ -769,11 +796,13 @@ impl SimWorld {
             quests: PlayerQuests::default(),
             progression: PlayerProgression::default(),
             game_master: false,
+            tester: false,
             account_in_probation: false,
+            steam_id: None,
             entitlements: Vec::new(),
             balances: nw_bus::AccountBalances::default(),
             holds: nw_bus::StaffHolds::default(),
-            layer: nw_bus::FIRST_LAYER,
+            layer: nw_bus::PlayerLayer::default(),
         };
         self.admit(&admit, *now_ms, *now_ms)
             .map_err(|error| format!("the character was not admitted: {error}"))?;
@@ -805,7 +834,10 @@ impl SimWorld {
     }
 
     /// What gives achievement `name` on this level: a quest's end or step, a lore note of the
-    /// level, or an archetype pick.
+    /// level, an archetype pick, a recipe's craft (its first craft or unlock achievement: the
+    /// artifact quests wait for `FC_Artifact_*`, [`super::crafting`] sets it at the craft's end),
+    /// or an item's salvage (its salvage achievement, or the achievement of its salvage game
+    /// event: `EF_Tour_0` waits for the mount reward box's, [`super::salvage`]).
     pub(super) fn walk_achievement_source(&self, level: &QuestGuide, name: &str) -> Option<String> {
         if let Some(source) = level.achievement_sources.get(&name.to_lowercase()) {
             return Some(source.clone());
@@ -817,11 +849,28 @@ impl SimWorld {
                 .first(note.id)
                 .map(|_| format!("the lore note {} of the level", note.title));
         }
-        self.content
+        if let Some((backstory, _)) = self
+            .content
             .archetype_unlocks
             .iter()
             .find(|(_, unlock)| unlock.eq_ignore_ascii_case(name))
-            .map(|(backstory, _)| format!("the archetype pick {backstory}"))
+        {
+            return Some(format!("the archetype pick {backstory}"));
+        }
+        if let Some(recipe) = self.content.recipes.setting(name) {
+            return Some(format!("the craft of recipe {}", recipe.id));
+        }
+        let event_sets = |event: &str| {
+            self.content
+                .event_grants
+                .get(event)
+                .and_then(|grant| grant.achievement.as_deref())
+                .is_some_and(|set| set.eq_ignore_ascii_case(name))
+        };
+        self.content
+            .salvage
+            .item_setting(name, event_sets)
+            .map(|item| format!("the salvage of item {item}"))
     }
 
     /// Runs the world for [`TICKS_PER_ROUND`] ticks from `now_ms` on.
@@ -917,7 +966,9 @@ impl SimWorld {
             kind: TALK_KIND,
             gatherable: None,
         };
-        let name = format!("{NPC_MARK}{npc}");
+        // the client names the npc by its talk name, which its variants share
+        let talk_name = self.content.npc_talk_names.talk_name(npc).unwrap_or(npc);
+        let name = format!("{NPC_MARK}{talk_name}");
         self.interact(connection, request, name.as_bytes(), now_ms);
     }
 
@@ -1376,8 +1427,12 @@ impl SimWorld {
             TaskKind::Consecutive
             | TaskKind::Partial
             | TaskKind::Simple
-            | TaskKind::Timer { .. }
-            | TaskKind::FailTimer => StepPlan::Wait,
+            | TaskKind::Timer { .. } => StepPlan::Wait,
+            // A fail timer never ends its branch: as a pin, its container ends through its other
+            // steps (`09A_M15_SoulTrial_Fail` beside the trial fight), and when nothing else moves
+            // the round's "no step progresses" stop names it (`M_task_courier_timer_Xs` of the
+            // courier templates, whose simple container waits for all its steps).
+            TaskKind::FailTimer => StepPlan::Pin,
             TaskKind::UnlockAchievement(_)
             | TaskKind::LockAchievement(_)
             | TaskKind::TemporaryUnlock(_)
@@ -1428,8 +1483,13 @@ impl SimWorld {
                     "the server has no puzzle of slayer script {script}"
                 )),
             },
+            // The achievements with a source are given; the step holds when they meet its
+            // expression: of an `||`, one with a source is enough (`Task_Craft_Artifact_*` waits
+            // for `FC_Artifact_X || FC_Artifact_X_GS725`, and only the first has a recipe that
+            // sets it; the second is that recipe's `HiddenByAchievementId`).
             TaskKind::HasAchievement(expression) => {
                 let mut given = Vec::new();
+                let mut without_source = None;
                 for (name, negated) in expression_names(expression) {
                     if negated {
                         continue;
@@ -1437,14 +1497,20 @@ impl SimWorld {
                     match self.walk_achievement_source(level, &name) {
                         Some(source) => given.push((name, source)),
                         None => {
-                            return StepPlan::Stop(
-                                Outcome::NeedsLook,
-                                format!("waits for achievement {name}; no quest or step gives it"),
-                            );
+                            without_source.get_or_insert(name);
                         }
                     }
                 }
-                StepPlan::Achievements(given)
+                let met = requirement_met(expression, |id| {
+                    given.iter().any(|(name, _)| name.eq_ignore_ascii_case(id))
+                });
+                match without_source {
+                    Some(name) if !met => StepPlan::Stop(
+                        Outcome::NeedsLook,
+                        format!("waits for achievement {name}; no quest or step gives it"),
+                    ),
+                    _ => StepPlan::Achievements(given),
+                }
             }
             TaskKind::CinematicStart(cinematic) => {
                 StepPlan::Client(ClientStep::CinematicStart(*cinematic))
@@ -1687,6 +1753,13 @@ impl SimWorld {
                 }
             }
             TaskKind::UseItems { item, count } => event(FlowEvent::Used(item.clone()), *count),
+            // A tracked objective that has no row never starts, so the step never ends (content
+            // bundle 25810808: `9804_C_0001_RankUp` tracks `0402_0401_factionhandoff`).
+            TaskKind::Objective(objective) if self.content.quests.quest(objective).is_none() => {
+                broken(format!(
+                    "tracks objective {objective}, which has no objective row"
+                ))
+            }
             TaskKind::Objective(_) => StepPlan::Wait,
             TaskKind::GoToTerritory { territory, poi } => {
                 let Ok(territory) = u16::try_from(*territory) else {
@@ -1818,9 +1891,9 @@ impl SimWorld {
                     None => broken(format!("no path of quick course {course}")),
                 }
             }
-            TaskKind::OwnHouses(houses) => StepPlan::Stop(
+            TaskKind::HouseScore(target) => StepPlan::Stop(
                 Outcome::NotWalked,
-                format!("owns {houses} houses: the walk does not buy houses"),
+                format!("house decoration score {target}: the walk does not buy or furnish houses"),
             ),
             TaskKind::Die { count } => event(FlowEvent::Died, *count),
             TaskKind::ControlPoint { territory, count } => {
@@ -2290,14 +2363,6 @@ impl SimWorld {
         }
     }
 
-    /// The gatherable of the start object of slice `slice` that stands at `place`: the one its
-    /// slice is named after (`io_worldevent_09a_s17_protectranger` is `09A_S17_ProtectRanger`;
-    /// Inferred from the names, as the slice's gatherable controller is not in the content),
-    /// else a quest gatherable whose point is there, not a tradeskill node at the same place
-    /// (`1434_0103`: `Wolf_Elemental_Wood` stands at the pyre and asks a rank). Live 2026-11-22
-    /// 21:31:38: the first quest gatherable at the wagon was `09A_S17_WagonSupplies`, a later
-    /// step's object, and the sim refused that gather (`NotOnQuest`); A's run had named
-    /// `09A_S17_ProtectRanger` (the order of a hash table).
     /// The gatherable of a breach's core or fissure object of slice `slice`: the row its slice
     /// names, as the retail client gathers it (`darkness_core_major_portal_dt1` is
     /// `DarknessMajorPortalDT1`, Observed in `Corrupted-Breaches-Portal-Big-lvl25` 170.1 s;
@@ -2308,18 +2373,36 @@ impl SimWorld {
         self.content.gatherables.get(lowercase_crc32(&id))
     }
 
+    /// The gatherable of the start object of slice `slice` that stands at `place`: the one its
+    /// slice names in the dungeon scripts (`DungeonScripts::slice_gatherable`:
+    /// `io_worldevent_syndicate01_wolflure` is `98_Syndicate_01_WolfLure`, the retail client's
+    /// gather in `factionintro_syndicate_01` at 101.407 s); in a table from
+    /// before that field, the one its slice is named after (`io_worldevent_09a_s17_protectranger`
+    /// is `09A_S17_ProtectRanger`; Inferred from the names); else a quest gatherable whose point
+    /// is there, not a tradeskill node at the same place
+    /// (`1434_0103`: `Wolf_Elemental_Wood` stands at the pyre and asks a rank). Live 2026-11-22
+    /// 21:31:38: the first quest gatherable at the wagon was `09A_S17_WagonSupplies`, a later
+    /// step's object, and the sim refused that gather (`NotOnQuest`); A's run had named
+    /// `09A_S17_ProtectRanger` (the order of a hash table).
     pub(super) fn start_object_gatherable(
         &self,
         slice: &str,
         place: Position,
     ) -> Option<&nw_content::gathering::Gatherable> {
-        let named = slice
-            .rsplit('/')
-            .next()
-            .and_then(|file| file.strip_suffix(SLICE_SUFFIX))
-            .and_then(|stem| stem.strip_prefix(START_OBJECT_PREFIX))
+        let own = self
+            .content
+            .dungeon_scripts
+            .slice_gatherable(slice)
             .and_then(|id| self.content.gatherables.get(lowercase_crc32(id)));
-        named.or_else(|| {
+        let named = || {
+            slice
+                .rsplit('/')
+                .next()
+                .and_then(|file| file.strip_suffix(SLICE_SUFFIX))
+                .and_then(|stem| stem.strip_prefix(START_OBJECT_PREFIX))
+                .and_then(|id| self.content.gatherables.get(lowercase_crc32(id)))
+        };
+        own.or_else(named).or_else(|| {
             self.content
                 .gatherables
                 .iter()
@@ -2380,7 +2463,13 @@ impl SimWorld {
                                 .kill_types
                                 .of(lowercase_crc32(&mob.vitals_id))
                                 .is_some_and(|(vitals_id, categories)| {
-                                    kills_count(enemy, vitals_id, categories, &[])
+                                    let spawner = lowercase_crc32(&mob.category_id);
+                                    kills_count(
+                                        enemy,
+                                        vitals_id,
+                                        categories,
+                                        &self.content.kill_types.spawn_categories(Some(spawner)),
+                                    )
                                 })
                         })?;
                     Some((
@@ -2393,8 +2482,11 @@ impl SimWorld {
                                 .first()
                                 .copied()
                                 .unwrap_or(encounter.position),
+                            yaw_rad: 0.0,
                             is_encounter: true,
                             territory_ids: Vec::new(),
+                            respawn: None,
+                            luck: None,
                         },
                         encounter.slice.clone(),
                     ))
@@ -2474,6 +2566,15 @@ impl SimWorld {
                     encounter,
                 }
             }
+            // A point of interest of an instance is played in its game mode (retail
+            // `FM_Raid_0314`: the Corrupted of `dungeon_forge_40351`, whose territory row names
+            // `DungeonGreatCleave01`; that expedition's level spawns them).
+            None if let Some(plan) = place
+                .and_then(|place| self.content.poi_tags.game_mode_of(place))
+                .and_then(|mode| self.walk_in_game_mode(level, mode, Some(enemy))) =>
+            {
+                plan
+            }
             None => {
                 let where_ = place
                     .map(|place| format!(" in POI {place}"))
@@ -2537,6 +2638,7 @@ impl SimWorld {
             content: None,
             player: None,
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
@@ -2732,17 +2834,12 @@ impl SimWorld {
                 self.conversation_call(connection, finished, now_ms);
                 Play::Done(npc.is_none().then(|| "no NPC holds its topic".to_owned()))
             }
-            StepPlan::Go { at, territory } => {
+            StepPlan::Go { at, .. } => {
                 self.walk_go(number, at, now_ms);
-                if let Some(territory) = territory {
-                    self.walk_territory(number, connection, territory, true, now_ms);
-                }
                 Play::Done(None)
             }
             StepPlan::Leave(territories) => {
-                for territory in territories {
-                    self.walk_territory(number, connection, territory, false, now_ms);
-                }
+                self.walk_leave(number, &territories, now_ms);
                 Play::Done(None)
             }
             StepPlan::Kill {
@@ -2754,9 +2851,8 @@ impl SimWorld {
             } => {
                 let content = std::sync::Arc::clone(&self.content);
                 self.walk_go(number, position_of(spawn.position), now_ms);
-                if let Some(territory) = territory {
-                    self.walk_territory(number, connection, territory, true, now_ms);
-                    // The territory list feeds the places at the next tick.
+                if territory.is_some() {
+                    // The tick sets the body's territories, and they feed the places.
                     let _ = self.tick(now_ms, now_ms);
                 }
                 let Some((vitals_id, categories)) = content.kill_types.of(spawn.vitals_id) else {
@@ -2834,6 +2930,27 @@ impl SimWorld {
                 }
                 Play::Done(Some(format!("progression {id} set to {target}")))
             }
+            // An equip step is the client's equip call of the item put in the bag: a
+            // stay-active equip step (the 73 artifact `Task_Equip_*`) holds only while the item
+            // is worn (`sync_unworn`, retail `equipping_gear-items`), so its event alone does not
+            // end it. An item with no paperdoll slot is played as its event.
+            StepPlan::Event(FlowEvent::Equipped(item), count) => {
+                self.give_loot(
+                    number,
+                    vec![(item.clone(), count)],
+                    ItemReason::GmGive,
+                    now_ms,
+                );
+                let entity = self.player_by_number(number);
+                match self.equip_from_bag(entity, StepPlan::Event(FlowEvent::Equipped(item), count))
+                {
+                    StepPlan::Event(flow, count) => {
+                        let note = self.walk_flow(number, &flow, count, now_ms);
+                        Play::Done(Some(format!("{note}, by event")))
+                    }
+                    equip => self.walk_act(level, number, connection, equip, now_ms),
+                }
+            }
             StepPlan::Event(flow, count) => {
                 let note = self.walk_flow(number, &flow, count, now_ms);
                 Play::Done(Some(format!("{note}, by event")))
@@ -2844,9 +2961,24 @@ impl SimWorld {
                 let note = self.walk_flow(number, &FlowEvent::Interacted(tag), count, now_ms);
                 Play::Done(Some(format!("{note}, by event (object {object:016x})")))
             }
-            StepPlan::Equip { item, slot, .. } => {
-                let note = self.walk_flow(number, &FlowEvent::Equipped(item), 1, now_ms);
-                Play::Done(Some(format!("{note}, by event (slot {slot})")))
+            StepPlan::Equip {
+                item,
+                bag_slot,
+                instance,
+                slot,
+            } => {
+                let equip = ClientFacetMsg::EquipItem {
+                    header: header(number),
+                    bag_slot,
+                    equip_slot: slot,
+                    quantity: EQUIP_QUANTITY,
+                    instance,
+                    flag: EQUIP_FLAG,
+                };
+                let _ = self.facet_message(connection, equip, now_ms);
+                Play::Done(Some(format!(
+                    "{item} equipped from bag slot {bag_slot} into slot {slot}"
+                )))
             }
             StepPlan::Encounter { event, .. } | StepPlan::Start { event, .. } => {
                 self.walk_act(level, number, connection, *event, now_ms)
@@ -2854,8 +2986,17 @@ impl SimWorld {
             StepPlan::Skin { item, .. } | StepPlan::Loot { item, .. } => {
                 self.walk_act(level, number, connection, *item, now_ms)
             }
-            StepPlan::Gather { event, .. }
-            | StepPlan::Camp { event, .. }
+            // The end of a gather is also the use of the puzzle object it is, as the server's
+            // gather end (`super::gathering`) plays it: the altars of `PuzzleMSQAttackMentally`
+            // give their achievements so (retail `99g_msq_sm_attackmentally`, 176.082 s).
+            StepPlan::Gather {
+                gatherable, event, ..
+            } => {
+                let play = self.walk_act(level, number, connection, *event, now_ms);
+                self.puzzle_gathered(number, &gatherable, now_ms);
+                play
+            }
+            StepPlan::Camp { event, .. }
             | StepPlan::Craft { event, .. }
             | StepPlan::Fish { event, .. }
             | StepPlan::Pvp { event, .. }
@@ -2873,7 +3014,7 @@ impl SimWorld {
     /// Plays `flow` `count` times for walk character `number` as the game event the server
     /// makes of it, and names what it played.
     fn walk_flow(&mut self, number: u64, flow: &FlowEvent, count: u32, now_ms: u64) -> String {
-        if let FlowEvent::Equipped(item) | FlowEvent::Used(item) = flow {
+        if let FlowEvent::Used(item) = flow {
             self.give_loot(
                 number,
                 vec![(item.clone(), count)],
@@ -3006,8 +3147,8 @@ impl SimWorld {
     }
 
     /// `plan`, with an equip step whose item is in the bag of player `entity` as the equip call
-    /// that puts it on ([`StepPlan::Equip`]); any other plan as it is. The walk plays the equip
-    /// as its event; a bot sends the call.
+    /// that puts it on ([`StepPlan::Equip`]); any other plan as it is. The walk and a bot send
+    /// the call.
     fn equip_from_bag(&self, entity: Option<bevy_ecs::entity::Entity>, plan: StepPlan) -> StepPlan {
         let StepPlan::Event(FlowEvent::Equipped(item), count) = plan else {
             return plan;
@@ -3774,7 +3915,7 @@ impl SimWorld {
                                 let spawns_object =
                                     encounter.targets.get(spawn.target).is_some_and(|target| {
                                         target.slices.iter().any(|slice| {
-                                            self.encounter_objects.is_kind(&slice.path)
+                                            self.encounter_objects.spawns_object(slice)
                                         })
                                     });
                                 let spawned_at = if spawn.locations.is_empty() {
@@ -4096,35 +4237,23 @@ impl SimWorld {
         }
     }
 
-    /// Walk character `number`'s client tells it entered (or left) territory `territory`.
-    fn walk_territory(
-        &mut self,
-        number: u64,
-        connection: &ConnectionRef,
-        territory: u16,
-        entered: bool,
-        now_ms: u64,
-    ) {
-        let area = [0; nw_messages::wire::RAW_ID_LEN];
-        let message = if entered {
-            ClientFacetMsg::TerritoryEntered {
-                header: header(number),
-                area,
-                area_entity: 0,
-                extra: 0,
-                territory,
-                unknown: 0,
-            }
-        } else {
-            ClientFacetMsg::TerritoryExited {
-                header: header(number),
-                area,
-                area_entity: 0,
-                extra: 0,
-                territory,
-            }
+    /// Walk character `number` goes out of each of the territories `territories`: east of all
+    /// their polygons ([`crate::territory_map::TerritoryMap::outside`]); the next tick sees its
+    /// body out of them.
+    fn walk_leave(&mut self, number: u64, territories: &[u16], now_ms: u64) {
+        let Some(mut at) = self
+            .player_by_number(number)
+            .and_then(|entity| self.world.get::<super::Body>(entity))
+            .map(|body| body.motion.position())
+        else {
+            return;
         };
-        let _ = self.facet_message(connection, message, now_ms);
+        for territory in territories {
+            if let Some([x, y]) = self.content.territory_map.outside(*territory, at.x, at.y) {
+                at = Position { x, y, ..at };
+            }
+        }
+        self.walk_go(number, at, now_ms);
     }
 }
 
@@ -4165,7 +4294,10 @@ fn breach_core_gatherable_id(slice: &str) -> Option<String> {
 mod tests {
     use std::sync::Arc;
 
+    use nw_content::crafting::{Recipe, RecipeDetails, Recipes};
     use nw_content::poi_tags::PoiTags;
+    use nw_content::rewards::{EventGrant, EventGrants};
+    use nw_content::salvage::{Salvage, SalvageRow};
     use nw_sim_core::test_support::NoGround;
 
     use super::super::tests::{CELL_M, MANY, MAX_PLAYERS, NOW, settings, slot, table, test_spawn};
@@ -4175,11 +4307,14 @@ mod tests {
     use crate::login::WorldIds;
     use crate::objectives::{KillTypes, TaskBook, TaskRow};
     use crate::placed_points::PlacedPoints;
-    use crate::player_content::{LoreNote, LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use crate::player_content::{LoreNotes, ObjectiveRow, PlayerContent, QuestBook};
+    use nw_content::lore::LoreNote;
 
     const NPC: &str = "Walk_Npc";
     const CAMP: &str = "walk_camp";
     const CAMP_TERRITORY: u16 = 4_242;
+    /// Half the side of the camp's square shape around its spot.
+    const CAMP_HALF_M: f32 = 10.0;
     const GOOD: &str = "walk_good";
     const NO_MOB: &str = "walk_dragon";
     const NO_NPC: &str = "walk_gone";
@@ -4230,6 +4365,37 @@ mod tests {
     const LORE_ID: &str = "Walk_Note";
     const LORE_TITLE: &str = "@Walk_Note_Title";
     const LORE_ACHIEVEMENT: &str = "Lore_unlock_Walk_Note";
+    /// A quest that waits for the first craft achievement of a recipe (retail
+    /// `Objective_Artifact_Set1_1hFlail`: `FC_Artifact_Set1_1hFlail` of recipe
+    /// `Artifact_Set1_1hFlail`).
+    const CRAFT_QUEST: &str = "walk_craft";
+    const CRAFT_RECIPE: &str = "Walk_Artifact";
+    const CRAFT_ACHIEVEMENT: &str = "FC_Walk_Artifact";
+    /// The other name of the step's `||`, which no recipe sets (retail
+    /// `FC_Artifact_Set1_1hFlail_GS725`, the recipe's `HiddenByAchievementId`).
+    const CRAFT_HIDDEN_BY: &str = "FC_Walk_Artifact_GS725";
+    /// A quest that waits for the achievement of a box's salvage game event (retail `EF_Tour_0`:
+    /// `MountItem_MountReward_Box_1` fires `Reward_MountReward_Box_1`, which sets
+    /// `AwardAchievement_Mount_Horse_1`).
+    const BOX_QUEST: &str = "walk_box";
+    const BOX_ITEM: &str = "Walk_RewardBox";
+    const BOX_EVENT: &str = "Walk_Reward_Box";
+    const BOX_ACHIEVEMENT: &str = "Walk_Award";
+    /// A town board goal that no mission row names, whose simple container holds a fail timer
+    /// (retail `CM_merchant_transport_item`: `M_task_courier_timer_Xs`).
+    const COURIER: &str = "walk_courier";
+    /// A quest that tracks an objective without a row (retail `9804_C_0001_RankUp`:
+    /// `0402_0401_factionhandoff`).
+    const HANDOFF: &str = "walk_handoff";
+    const GONE_OBJECTIVE: &str = "walk_gone_handoff";
+    /// A quest whose kill counts only in a point of interest whose territory row names the
+    /// trial's game mode (retail `FM_Raid_0314`: `dungeon_forge_40351`, `DungeonGreatCleave01`).
+    const FORGE_QUEST: &str = "walk_forge";
+    const FORGE: &str = "walk_forge_poi";
+    const FORGE_TERRITORY: u16 = 4_343;
+    /// A quest whose timer outlasts the walk's rounds.
+    const LOOP_QUEST: &str = "walk_loop";
+    const LOOP_TIMER_S: f64 = 1.0e7;
 
     fn gateway() -> BusId {
         BusId::try_from("gw-walk".to_owned()).expect("id")
@@ -4287,6 +4453,15 @@ mod tests {
                 objective(LOOT_QUEST, "k_root", None),
                 objective(MODE_WYRM, "y_root", None),
                 objective(MODE_BOAR, "x_root", None),
+                objective(CRAFT_QUEST, "u_root", None),
+                objective(BOX_QUEST, "v_root", None),
+                ObjectiveRow {
+                    kind: "CommunityGoal".to_owned(),
+                    ..objective(COURIER, "f_root", None)
+                },
+                objective(HANDOFF, "h_root", None),
+                objective(LOOP_QUEST, "z_root", None),
+                objective(FORGE_QUEST, "i_root", None),
                 ObjectiveRow {
                     schedule: Some(EVENT_SCHEDULE.to_owned()),
                     resets_at_schedule_end: true,
@@ -4411,6 +4586,41 @@ mod tests {
                     target_qty: Some(3),
                     ..task("w_kill", "TaskKillContribution", &[])
                 },
+                task("u_root", "ConsecutiveTaskContainer", &["u_crafted"]),
+                TaskRow {
+                    item_name: Some(format!("{CRAFT_ACHIEVEMENT} || {CRAFT_HIDDEN_BY}")),
+                    ..task("u_crafted", "TaskAchievement", &[])
+                },
+                task("v_root", "ConsecutiveTaskContainer", &["v_opened"]),
+                TaskRow {
+                    item_name: Some(BOX_ACHIEVEMENT.to_owned()),
+                    ..task("v_opened", "TaskAchievement", &[])
+                },
+                task("f_root", "SimpleTaskContainer", &["f_loot", "f_fail"]),
+                task("f_loot", "TaskHaveAndReturnItems", &[]),
+                TaskRow {
+                    duration: Some(1.0),
+                    fail_on_condition: Some("1".to_owned()),
+                    ..task("f_fail", "TaskTimer", &[])
+                },
+                task("h_root", "ConsecutiveTaskContainer", &["h_push"]),
+                TaskRow {
+                    item_name: Some(GONE_OBJECTIVE.to_owned()),
+                    ..task("h_push", "TaskObjective", &[])
+                },
+                task("i_root", "ConsecutiveTaskContainer", &["i_kill"]),
+                TaskRow {
+                    kill_enemy_type: Some(WYRM.to_owned()),
+                    target_qty: Some(1),
+                    poi_tag: Some(FORGE.to_owned()),
+                    enforce_location: true,
+                    ..task("i_kill", "TaskKillContribution", &[])
+                },
+                task("z_root", "ConsecutiveTaskContainer", &["z_wait"]),
+                TaskRow {
+                    duration: Some(LOOP_TIMER_S),
+                    ..task("z_wait", "TaskTimer", &[])
+                },
             ]),
         );
         let mut combat = test_combat();
@@ -4445,7 +4655,25 @@ mod tests {
                     (TEST_MOB.to_owned(), "Boar,Hostile".to_owned()),
                     (WYRM_MOB.to_owned(), format!("{WYRM},Hostile")),
                 ]),
-                poi_tags: PoiTags::build([(u32::from(CAMP_TERRITORY), CAMP.to_owned())]),
+                poi_tags: PoiTags::build([
+                    (u32::from(CAMP_TERRITORY), CAMP.to_owned()),
+                    (u32::from(FORGE_TERRITORY), FORGE.to_owned()),
+                ])
+                .with_game_modes([(
+                    u32::from(FORGE_TERRITORY),
+                    super::super::instances::tests::trial().id,
+                )]),
+                territory_map: crate::territory_map::TerritoryMap::build(
+                    vec![crate::territory_map::tests::square(
+                        CAMP_TERRITORY,
+                        {
+                            let spot = level.territory_spots[&CAMP_TERRITORY];
+                            [spot.x, spot.y, spot.z]
+                        },
+                        CAMP_HALF_M,
+                    )],
+                    [],
+                ),
                 gather_points: PlacedPoints::of([
                     (lowercase_crc32(ORB_OBJECT), at(CELL_M / 2.0 + 20.0)),
                     (lowercase_crc32(RESCUE_GATHERABLE), at(CELL_M / 2.0 + 25.0)),
@@ -4463,6 +4691,39 @@ mod tests {
                     lowercase_crc32(LORE_ID),
                     at(CELL_M / 2.0 + 35.0),
                 )]),
+                recipes: Recipes::build(
+                    [Recipe {
+                        id: CRAFT_RECIPE.to_owned(),
+                        item: CRAFT_RECIPE.to_owned(),
+                        quantity: 1,
+                        ingredients: Vec::new(),
+                        stations: Vec::new(),
+                    }],
+                    [],
+                )
+                .with_details([(
+                    CRAFT_RECIPE.to_owned(),
+                    RecipeDetails {
+                        first_craft_achievement: Some(CRAFT_ACHIEVEMENT.to_owned()),
+                        ..RecipeDetails::default()
+                    },
+                )]),
+                salvage: Salvage::build(
+                    [SalvageRow {
+                        item: BOX_ITEM.to_owned(),
+                        salvageable: true,
+                        event: Some(BOX_EVENT.to_owned()),
+                        ..SalvageRow::default()
+                    }],
+                    [],
+                ),
+                event_grants: EventGrants::build([(
+                    BOX_EVENT.to_owned(),
+                    EventGrant {
+                        achievement: Some(BOX_ACHIEVEMENT.to_owned()),
+                        ..EventGrant::default()
+                    },
+                )]),
                 gatherables: nw_content::gathering::Gatherables::build([
                     nw_content::gathering::Gatherable {
                         id: BOAR_GATHERABLE.to_owned(),
@@ -4472,9 +4733,10 @@ mod tests {
                         loot_container: false,
                         tradeskill: Some(super::super::gathering::SKINNING_TRADESKILL.to_owned()),
                         tool_required: false,
-                        by_hand: false,
+                        gathering_type: Some("Mining".to_owned()),
                         game_event: None,
-                        animation: None,
+                        action: None,
+                        fragment: None,
                     },
                     nw_content::gathering::Gatherable {
                         id: RESCUE_GATHERABLE.to_owned(),
@@ -4484,9 +4746,10 @@ mod tests {
                         loot_container: false,
                         tradeskill: None,
                         tool_required: false,
-                        by_hand: true,
+                        gathering_type: None,
                         game_event: Some(RESCUE_EVENT.to_owned()),
-                        animation: None,
+                        action: None,
+                        fragment: None,
                     },
                 ]),
                 ..PlayerContent::default()
@@ -4606,6 +4869,79 @@ mod tests {
     }
 
     #[test]
+    fn an_achievement_step_is_given_by_the_craft_or_the_salvage_that_sets_it() {
+        /// The bit of the craft achievement: an `||` step reads the player's achievements.
+        const CRAFT_ACHIEVEMENT_BIT: u32 = 5;
+        let (mut world, level) = walk_world();
+        world.achievement_rules = super::super::level_flow::AchievementRules::of(
+            &nw_content::achievements::AchievementIndexes::build([(
+                CRAFT_ACHIEVEMENT.to_owned(),
+                CRAFT_ACHIEVEMENT_BIT,
+            )]),
+            &[],
+        );
+        let mut now = NOW;
+        for (number, quest, source) in [
+            (
+                1,
+                CRAFT_QUEST,
+                format!("the craft of recipe {CRAFT_RECIPE}"),
+            ),
+            (
+                2,
+                BOX_QUEST,
+                format!("the salvage of item {}", BOX_ITEM.to_lowercase()),
+            ),
+        ] {
+            let walked = world.walk_quest(&level, &gateway(), number, quest, &mut now);
+            assert_eq!(walked.outcome, Outcome::Completed, "{walked:?}");
+            assert!(
+                walked.notes.iter().any(|note| note.contains(&source)),
+                "{walked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_never_ends_stops_the_walk_with_its_name() {
+        let (mut world, level) = walk_world();
+        let mut now = NOW;
+        let courier = world.walk_quest(&level, &gateway(), 1, COURIER, &mut now);
+        assert_eq!(
+            courier.outcome,
+            Outcome::NotOffered,
+            "no mission row gives the board goal: {courier:?}"
+        );
+        assert!(
+            courier
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("no step progresses")
+                    && stop.contains("f_fail (FailTimer)")),
+            "the fail timer holds its simple container: {courier:?}"
+        );
+        let handoff = world.walk_quest(&level, &gateway(), 2, HANDOFF, &mut now);
+        assert_eq!(handoff.outcome, Outcome::Broken);
+        assert!(
+            handoff
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains(&format!(
+                    "tracks objective {GONE_OBJECTIVE}, which has no objective row"
+                ))),
+            "{handoff:?}"
+        );
+        let looped = world.walk_quest(&level, &gateway(), 3, LOOP_QUEST, &mut now);
+        assert_eq!(looped.outcome, Outcome::Broken);
+        assert!(
+            looped.stop.as_deref().is_some_and(|stop| stop
+                .contains(&format!("still running after {MAX_ROUNDS} rounds"))
+                && stop.contains("z_wait (Timer)")),
+            "the stop names the step it waits at: {looped:?}"
+        );
+    }
+
+    #[test]
     fn a_quest_of_a_closed_schedule_is_refused_and_the_walk_opens_the_schedule_for_it() {
         const PLAYER: u64 = 1;
         const WALKER: u64 = 2;
@@ -4706,6 +5042,38 @@ mod tests {
                 |stop| stop.contains("x_kill") && stop.contains("needs a run of game mode")
             ),
             "{boar:?}"
+        );
+    }
+
+    #[test]
+    fn a_kill_in_a_point_of_interest_of_an_instance_is_checked_against_its_game_mode() {
+        let (mut world, mut level) = walk_world();
+        let mode = super::super::instances::tests::trial().id.to_lowercase();
+        let mut now = NOW;
+        level.instance_spawns.insert(mode.clone(), Vec::new());
+        let no_mob = world.walk_quest(&level, &gateway(), 1, FORGE_QUEST, &mut now);
+        assert_eq!(no_mob.outcome, Outcome::Broken, "{no_mob:?}");
+        assert!(
+            no_mob
+                .stop
+                .as_deref()
+                .is_some_and(|stop| stop.contains("no mob that counts as Wyrm spawns in level")),
+            "{no_mob:?}"
+        );
+        level.instance_spawns.insert(
+            mode,
+            vec![VitalsSpawn {
+                vitals_id: lowercase_crc32(WYRM_MOB),
+                ..test_spawn(0.0)
+            }],
+        );
+        let wyrm = world.walk_quest(&level, &gateway(), 2, FORGE_QUEST, &mut now);
+        assert_eq!(wyrm.outcome, Outcome::NotWalked, "{wyrm:?}");
+        assert!(
+            wyrm.stop.as_deref().is_some_and(
+                |stop| stop.contains("i_kill") && stop.contains("needs a run of game mode")
+            ),
+            "{wyrm:?}"
         );
     }
 
@@ -4836,9 +5204,10 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points =
             PlacedPoints::of([(lowercase_crc32(STONE), at(CELL_M / 2.0 + 20.0))]);
@@ -4907,9 +5276,10 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }
         }));
         content.gather_points =
@@ -5620,6 +5990,9 @@ mod tests {
                             [0.0, 0.0, 1.0, 184.5],
                         ],
                     },
+                    off: false,
+                    script: 0,
+                    struck: false,
                 }],
                 ..LevelScript::default()
             },
@@ -5861,9 +6234,10 @@ mod tests {
             loot_container: false,
             tradeskill: tradeskill.map(str::to_owned),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(format!("{id}_Interact")),
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let start_at = Position {
             x: 8732.3,
@@ -5936,9 +6310,10 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{START}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         let interact = Stage {
             spawns: vec![Spawn {
@@ -6093,9 +6468,10 @@ mod tests {
                     loot_container: false,
                     tradeskill: None,
                     tool_required: false,
-                    by_hand: true,
+                    gathering_type: None,
                     game_event: Some(format!("{START}_Interact")),
-                    animation: None,
+                    action: None,
+                    fragment: None,
                 }]);
             content.interact_tags = InteractTags::build(&HashMap::new(), [], []).with_gatherables(
                 only_on_quest.then(|| {
@@ -6210,9 +6586,10 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{SWITCH}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(SWITCH), at)]);
         world.content = Arc::new(content);
@@ -6322,9 +6699,10 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: event,
-                animation: None,
+                action: None,
+                fragment: None,
             }
         };
         let mut content = (*world.content).clone();
@@ -6387,8 +6765,8 @@ mod tests {
         content.gather_rules = GatherRules::build([(
             FIRE.to_owned(),
             GatherRule {
-                required_rank: 0,
                 required_item: Some((WATER_ITEM.to_owned(), WATER_FOR_A_FIRE)),
+                ..GatherRule::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -6458,9 +6836,10 @@ mod tests {
                 loot_container: false,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(BOARD_EVENT.to_owned()),
-                animation: None,
+                action: None,
+                fragment: None,
             }
         }));
         content.gather_points = PlacedPoints::of(BOARDS.map(|board| (lowercase_crc32(board), at)));
@@ -6546,9 +6925,10 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: Some(format!("{KILL}_Interact")),
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(KILL), place)]);
         let setup = Stage::default();
@@ -6640,9 +7020,10 @@ mod tests {
             loot_container: true,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: Some(format!("{id}_Interact")),
-            animation: None,
+            action: None,
+            fragment: None,
         };
         content.gatherables =
             nw_content::gathering::Gatherables::build([quest_object(WAGON), quest_object(RANGER)]);
@@ -6663,11 +7044,80 @@ mod tests {
         );
     }
 
+    /// The gatherable a start object's slice names in the dungeon scripts comes before the name
+    /// rule and the points: the wolf lure's slice names `98_Syndicate_01_WolfLure`, which no
+    /// name rule finds (the retail client gathered it, `factionintro_syndicate_01` 101.407 s).
+    #[test]
+    fn a_start_object_s_gatherable_is_the_one_its_slice_names() {
+        use nw_world::dungeon_scripts::{
+            DungeonScripts, Encounter, LevelScript, Target, TargetSlice,
+        };
+        const LURE: &str = "98_Syndicate_01_WolfLure";
+        const NEAR: &str = "98_Syndicate_01_Other";
+        const SLICE: &str =
+            "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+        let place = Position {
+            x: 9291.0,
+            y: 4505.0,
+            z: 141.2,
+        };
+        let (mut world, _) = walk_world();
+        let mut content = (*world.content).clone();
+        let quest_object = |id: &str| nw_content::gathering::Gatherable {
+            id: id.to_owned(),
+            gather_ms: 0,
+            respawn_ms: (0, 0),
+            loot_table: None,
+            loot_container: true,
+            tradeskill: None,
+            tool_required: false,
+            gathering_type: None,
+            game_event: Some(format!("{id}_Interact")),
+            action: None,
+            fragment: None,
+        };
+        content.gatherables =
+            nw_content::gathering::Gatherables::build([quest_object(NEAR), quest_object(LURE)]);
+        content.gather_points = PlacedPoints::of([(lowercase_crc32(NEAR), place)]);
+        content.dungeon_scripts = DungeonScripts {
+            game_modes: [(
+                OPEN_WORLD_LEVEL.to_owned(),
+                LevelScript {
+                    encounters: vec![Encounter {
+                        targets: vec![Target {
+                            slices: vec![TargetSlice {
+                                path: SLICE.to_owned(),
+                                gatherable: Some(LURE.to_owned()),
+                                ..TargetSlice::default()
+                            }],
+                            ..Target::default()
+                        }],
+                        ..Encounter::default()
+                    }],
+                    ..LevelScript::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        world.content = Arc::new(content);
+        assert_eq!(
+            world
+                .start_object_gatherable(SLICE, place)
+                .map(|gatherable| gatherable.id.as_str()),
+            Some(LURE)
+        );
+    }
+
     /// A world whose quest `QUEST` waits, in a simple container, on the slayer script task
     /// `script` and on the achievement steps `achievements`, with the gatherable points
     /// `points`; player 1 is on it.
-    fn puzzle_world(script: &str, achievements: &[&str], points: &[(&str, Position)]) -> SimWorld {
-        let (mut world, _) = walk_world();
+    fn puzzle_world(
+        script: &str,
+        achievements: &[&str],
+        points: &[(&str, Position)],
+    ) -> (SimWorld, QuestGuide) {
+        let (mut world, level) = walk_world();
         world
             .admit(
                 &super::super::tests::admit_at(1, CELL_M / 2.0, true),
@@ -6706,7 +7156,7 @@ mod tests {
         );
         world.content = Arc::new(content);
         world.start_quest(1, PUZZLE_QUEST, NOW).expect("start");
-        world
+        (world, level)
     }
 
     const PUZZLE_QUEST: &str = "walk_puzzle";
@@ -6722,7 +7172,7 @@ mod tests {
             ("99F_MSQ_02_Puzzle2", gong(8288.1, 6693.65)),
             ("99F_MSQ_02_Puzzle3", gong(8263.46, 6684.7)),
         ];
-        let mut world = puzzle_world("PuzzleMSQGong", &[], &gongs);
+        let (mut world, _) = puzzle_world("PuzzleMSQGong", &[], &gongs);
         assert_eq!(
             world.quest_plan_lines(1, PUZZLE_QUEST),
             [
@@ -6762,7 +7212,7 @@ mod tests {
             y: 8993.15,
             z: 645.97,
         };
-        let mut world = puzzle_world(
+        let (mut world, _) = puzzle_world(
             "PuzzleMSQAttackMentally",
             &["99G_MSQ_SM_AttackMentally_Altar_A"],
             &[(ALTARS[0], altar_at)],
@@ -6793,6 +7243,31 @@ mod tests {
         assert!(!world.walk_finished(1, PUZZLE_QUEST), "the 15 s run");
         world.solve_puzzles_due(third + super::super::puzzles::PUZZLES[1].solved_after_ms);
         assert!(world.walk_finished(1, PUZZLE_QUEST));
+    }
+
+    /// Retail `99g_msq_sm_attackmentally`: the walk's gather of each altar ends the way the
+    /// server's gather end does, so the altar gives its achievement, and the quest ends 15.07 s
+    /// after the third altar (the walk looped at `PuzzleAchievement1` when it played only the
+    /// altar's game event).
+    #[test]
+    fn the_walk_gathers_the_altars_to_the_end_of_the_altar_puzzle() {
+        const WALKER: u64 = 2;
+        let (mut world, level) = puzzle_world(
+            "PuzzleMSQAttackMentally",
+            &[
+                "99G_MSQ_SM_AttackMentally_Altar_A",
+                "99G_MSQ_SM_AttackMentally_Altar_B",
+                "99G_MSQ_SM_AttackMentally_Altar_C",
+            ],
+            &[],
+        );
+        let mut now = NOW;
+        let walked = world.walk_quest(&level, &gateway(), WALKER, PUZZLE_QUEST, &mut now);
+        assert_eq!(walked.outcome, Outcome::Completed, "{walked:?}");
+        assert!(
+            now >= NOW + super::super::puzzles::PUZZLES[1].solved_after_ms,
+            "the 15 s run"
+        );
     }
 
     /// The fight at an open world encounter stays in its volume (`YonasRetreat` reset when the
@@ -6884,9 +7359,10 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(VISTA), at(CELL_M / 2.0))]);
         world.content = Arc::new(content);
@@ -6933,14 +7409,15 @@ mod tests {
                 loot_container: false,
                 tradeskill: Some(super::super::gathering::SKINNING_TRADESKILL.to_owned()),
                 tool_required: false,
-                by_hand: false,
+                gathering_type: Some("Mining".to_owned()),
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         let prefab = format!(
             r#"[{{"vitals_id":{},"vitals_name":null,"asset":"{}","sub_id":2,
-                "alc_component":5,"vitals_component":9,"first_members":[],"death_members":[],
-                "seen":1}}]"#,
+                "alc_component":5,"vitals_component":9,"look_component":null,"first_members":[],"death_members":[],
+                "drawn_members":[]}}]"#,
             lowercase_crc32(TEST_MOB),
             hex::encode(PIG_ASSET)
         );
@@ -6958,13 +7435,20 @@ mod tests {
                     default_tags: Vec::new(),
                     fragment_ticks: std::collections::BTreeMap::new(),
                     reaction_paces: std::collections::BTreeMap::new(),
+                    reactions: None,
+                    falls: Vec::new(),
+                    grit_windows: std::collections::BTreeMap::new(),
+                    passes_players: false,
                     collider_radius_mm: None,
-                    skinnable: true,
+                    collider_offset_mm: None,
+                    collider_line_mm: None,
+                    collider_heights_mm: None,
+                    named_bodies: Vec::new(),
+                    repulsors: Vec::new(),
+                    hit_volumes: Vec::new(),
                     skin_gatherable: Some(PIG_GATHERABLE.to_owned()),
                     spawned_vitals: Vec::new(),
                     weapon_animation_database: None,
-                    reactions: Vec::new(),
-                    blocked_reactions: Vec::new(),
                 },
             ])
             .expect("creatures");
@@ -6985,18 +7469,18 @@ mod tests {
         );
     }
 
-    /// Client rows of `1605_0501_miraclesmadness`: `HaveAndReturn_3_CharmionsJournal` drops
-    /// nothing itself; its sibling journal tasks drop the journals from containers.
+    /// Client rows of `16_Side_29_BathSalts`: the kill row's sand also comes from the
+    /// containers of its sibling loot row.
     #[test]
     fn an_item_that_a_task_of_the_quest_drops_from_containers_is_a_container_drop() {
-        const JOURNAL: &str = "1651_0101_CharmionsJournal";
-        const COUNT: u32 = 3;
+        const SAND: &str = "16_Side_29_EmbalmingSand";
+        const COUNT: u32 = 5;
         let (world, level) = walk_world();
         let step = |container_item| WaitingStep {
-            quest: "1605_0501_miraclesmadness".to_owned(),
-            task: "1605_0501_d_02_02_01_HaveAndReturn_3_CharmionsJournal".to_owned(),
+            quest: "16_Side_29_BathSalts".to_owned(),
+            task: "16_Side_29_BathSalts_2a_collectsalts_kill".to_owned(),
             kind: TaskKind::HaveItems {
-                item: JOURNAL.to_owned(),
+                item: SAND.to_owned(),
                 count: COUNT,
                 returned: true,
                 drop: None,
@@ -7009,7 +7493,7 @@ mod tests {
         assert_eq!(
             world.walk_plan(&level, &step(true), at(CELL_M / 2.0)),
             StepPlan::Item {
-                item: JOURNAL.to_owned(),
+                item: SAND.to_owned(),
                 count: COUNT,
                 gathered: false,
                 source: "a container drop".to_owned(),
@@ -7049,9 +7533,10 @@ mod tests {
                 loot_container: true,
                 tradeskill: None,
                 tool_required: false,
-                by_hand: true,
+                gathering_type: None,
                 game_event: None,
-                animation: None,
+                action: None,
+                fragment: None,
             }]);
         content.gather_points = PlacedPoints::of([(lowercase_crc32(FLOWERS), at(CELL_M / 2.0))]);
         world.content = Arc::new(content);
@@ -7414,9 +7899,10 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         };
         let (mut world, _) = walk_world();
         let mut content = (*world.content).clone();
@@ -7452,7 +7938,7 @@ mod tests {
             TREE.to_owned(),
             nw_content::gathering::GatherRule {
                 required_rank: 1,
-                required_item: None,
+                ..Default::default()
             },
         )]);
         world.content = Arc::new(content);
@@ -7565,5 +8051,281 @@ mod tests {
                 ("C".to_owned(), false)
             ]
         );
+    }
+}
+
+/// The Syndicate join chain's object steps on the retail data, played as a client plays them:
+/// the gathers of the wolf lure and of the level's quest objects.
+#[cfg(all(test, feature = "local-data"))]
+mod syndicate_chain {
+    use super::*;
+
+    const QUEST: &str = "FactionIntro_Syndicate_01";
+    const KILL_THE_ALPHA: &str = "FactionIntro_Syndicate_01_KillTheAlpha";
+    const ENCOUNTER: &str = "WorldEvent_SpawnGroup_98_Syndicate_WolfWaves";
+    const LURE_SLICE: &str =
+        "slices/worldevents/everfall/io_worldevent_syndicate01_wolflure.dynamicslice";
+    const LURE_GATHERABLE: &str = "98_Syndicate_01_WolfLure";
+    /// The lure's row in `Gatherable_Quest` of 25810808 (row 673 is
+    /// `98_Marauders_03_ExplosivePlacementA`, the row of the retail ledger's older build).
+    const LURE_ROW: u16 = 675;
+    /// The lure's place (its spawn in the ledger: 9291.0, 4505.0, 141.2).
+    const LURE_AT: Position = Position {
+        x: 9291.0,
+        y: 4505.0,
+        z: 141.2,
+    };
+    /// The player's place when the quest starts, and beside the lure.
+    const START_AT: Position = Position {
+        x: 9301.6,
+        y: 4490.0,
+        z: 141.5,
+    };
+    const BESIDE_LURE: Position = Position {
+        x: 9292.0,
+        y: 4506.0,
+        z: 141.2,
+    };
+    const LURE_SEARCH_M: f32 = 5.0;
+    const PLAYER: u64 = 77;
+    const GATHERER: u64 = 78;
+    const START_MS: u64 = 1_000_000;
+    /// The cell size of the test's one-sim table, metres.
+    const CELL_M: f32 = 2048.0;
+    /// A hit that kills any wolf of the encounter at once.
+    const KILLING_HIT: u32 = 1_000_000;
+    const HIT_THREAT: u64 = 1;
+    /// The walk rounds of the encounter (3 ticks each); retail took 47.4 s from the gather to
+    /// the alpha's death, and the test's run ends in about 200 rounds.
+    const MAX_ROUNDS: usize = 2_000;
+
+    /// How far from a gatherable's first point the test looks for more of its points, metres.
+    const POINT_SEARCH_M: f32 = 200.0;
+    /// The bytes of a test point id that hold the point's index.
+    const POINT_INDEX_LEN: usize = 8;
+    /// The walk rounds a gather may take (3 ticks each; the longest gather here is 5 s).
+    const MAX_GATHER_ROUNDS: usize = 200;
+
+    /// The table of one sim, `world`, that owns every cell of its level.
+    fn own_every_cell(world: &mut SimWorld) {
+        let bounds = world.settings.bounds;
+        let grid = nw_sim_core::CellGrid::new(bounds.max_x, bounds.max_y, CELL_M).expect("grid");
+        let size = (grid.columns(), grid.rows());
+        let table = nw_bus::CellTable::one_sim(world.me.clone(), size, CELL_M);
+        world.set_table(&table).expect("table");
+    }
+
+    /// The wolf lure, played as retail played it (`factionintro_syndicate_01`): the lure stands
+    /// at its POI with the card of its own variant, a player gathers it (101.4 s), three waves
+    /// of wolves come, the fifth death of the third wave brings the alpha (141.7 s), and the
+    /// alpha's death ends `KillTheAlpha` (148.9 s).
+    #[test]
+    fn the_wolf_lure_shows_its_own_row_and_its_gather_brings_the_alpha() {
+        let (_, mut world) = crate::quest_walk::tests::retail_world("syndicate-wolf-lure");
+        own_every_cell(&mut world);
+        let gateway = BusId::try_from("gw-1".to_owned()).expect("id");
+        let connection = walk_connection(&gateway, PLAYER);
+        let mut now = START_MS;
+        world
+            .walk_admit(PLAYER, &connection, START_AT, None, &mut now)
+            .expect("admit");
+        world
+            .accept_quest(PLAYER, QUEST, None, now)
+            .expect("quest taken");
+        world.walk_ticks(&mut now);
+        assert_eq!(
+            world.encounter_objects.variation_row(LURE_SLICE),
+            Some(LURE_ROW),
+            "the lure's card names its own variant's row"
+        );
+        let (index, lure_target) = {
+            let script = world
+                .world_events
+                .as_ref()
+                .expect("open world run")
+                .script();
+            let index = script
+                .encounters
+                .iter()
+                .position(|encounter| encounter.name == ENCOUNTER)
+                .expect("the wolf waves");
+            let lure_target = script.encounters[index]
+                .targets
+                .iter()
+                .position(|target| target.slices.iter().any(|slice| slice.path == LURE_SLICE))
+                .expect("the lure target");
+            (index, lure_target)
+        };
+        let (object, _) = world
+            .encounter_objects
+            .fresh_within(LURE_AT, LURE_SEARCH_M)
+            .next()
+            .expect("the lure stands");
+        world.walk_go(PLAYER, BESIDE_LURE, now);
+        world.walk_ticks(&mut now);
+        let (target, target_entity) = world.encounter_objects.card_id_of(object).expect("id");
+        world.interact(
+            &connection,
+            InteractionRequest {
+                target,
+                target_entity,
+                interaction: now,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(lowercase_crc32(LURE_GATHERABLE)),
+            },
+            b"",
+            now,
+        );
+        assert!(!world.open_gathers.is_empty(), "the gather is taken");
+        let done = |world: &SimWorld| {
+            world
+                .quests_of_player(PLAYER)
+                .iter()
+                .find(|quest| quest.def.id == QUEST)
+                .is_some_and(|quest| quest.run.is_done(KILL_THE_ALPHA))
+        };
+        let mut wolves_killed = 0;
+        for _ in 0..MAX_ROUNDS {
+            if done(&world) {
+                break;
+            }
+            world.walk_ticks(&mut now);
+            let wolves: Vec<u64> = world
+                .world_events
+                .as_ref()
+                .expect("run")
+                .living_mobs_of(index)
+                .into_iter()
+                .filter(|(_, target)| *target != lure_target)
+                .map(|(mob, _)| mob)
+                .collect();
+            for wolf in wolves {
+                world.apply_hit(wolf, PLAYER, KILLING_HIT, HIT_THREAT, now);
+                wolves_killed += 1;
+            }
+        }
+        assert!(
+            done(&world),
+            "KillTheAlpha ends after {wolves_killed} wolves"
+        );
+    }
+
+    /// Gathers point `nth` of gatherable `gatherable` of the level, as a client does: walks to
+    /// it and asks to gather it, then ticks until the gather ends.
+    fn gather_level_point(
+        world: &mut SimWorld,
+        connection: &ConnectionRef,
+        number: u64,
+        gatherable: &str,
+        nth: usize,
+        now: &mut u64,
+    ) {
+        let kind = lowercase_crc32(gatherable);
+        let first = world
+            .content
+            .gather_points
+            .first(kind)
+            .unwrap_or_else(|| panic!("no point of {gatherable} on the level"));
+        let points = world
+            .content
+            .gather_points
+            .within(kind, first, POINT_SEARCH_M);
+        let (point, at) = *points
+            .get(nth)
+            .unwrap_or_else(|| panic!("{} points of {gatherable}", points.len()));
+        world.walk_go(number, at, *now);
+        world.walk_ticks(now);
+        // A client names each level point by its own static id.
+        let mut target = [0; nw_messages::wire::RAW_ID_LEN];
+        target[..POINT_INDEX_LEN]
+            .copy_from_slice(&u64::try_from(point).expect("index").to_be_bytes());
+        world.interact(
+            connection,
+            InteractionRequest {
+                target,
+                target_entity: 0,
+                interaction: *now,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(kind),
+            },
+            b"",
+            *now,
+        );
+        assert!(
+            !world.open_gathers.is_empty(),
+            "the gather of {gatherable} is taken"
+        );
+        for _ in 0..MAX_GATHER_ROUNDS {
+            if world.open_gathers.is_empty() {
+                return;
+            }
+            world.walk_ticks(now);
+        }
+        panic!("the gather of {gatherable} does not end");
+    }
+
+    /// The level's quest objects of `FactionIntro_Syndicate_02` and `_03`: the azoth tree's water
+    /// ends `AzothWater`; the two wells end `PourDraught_A` and `_B`; three water barrels end
+    /// `BreakBarrels`. Each gather fires its `GameEventID`. The level's wells are
+    /// `98_Syndicate_03_Well_01` and `_02` (`javelindata_questgatherables`, the tasks' interact
+    /// tags), whose events are those of `Well_A` and `Well_B`; the level holds no point of
+    /// `Well_A` or `Well_B`.
+    #[test]
+    fn the_syndicate_quest_objects_end_their_steps_by_their_gathers() {
+        const SECOND: &str = "FactionIntro_Syndicate_02";
+        const THIRD: &str = "FactionIntro_Syndicate_03";
+        const BARRELS: usize = 3;
+        let steps: [(&str, &str, usize, &str); 4] = [
+            (
+                SECOND,
+                "98_Syndicate_02_AzothTreeWater",
+                1,
+                "FactionIntro_Syndicate_02_AzothWater",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_Well_01",
+                1,
+                "FactionIntro_Syndicate_03_PourDraught_A",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_Well_02",
+                1,
+                "FactionIntro_Syndicate_03_PourDraught_B",
+            ),
+            (
+                THIRD,
+                "98_Syndicate_03_WaterBarrel",
+                BARRELS,
+                "FactionIntro_Syndicate_03_BreakBarrels",
+            ),
+        ];
+        let (_, mut world) = crate::quest_walk::tests::retail_world("syndicate-objects");
+        let gateway = BusId::try_from("gw-1".to_owned()).expect("id");
+        let connection = walk_connection(&gateway, GATHERER);
+        let mut now = START_MS;
+        world
+            .walk_admit(GATHERER, &connection, START_AT, None, &mut now)
+            .expect("admit");
+        let mut started = Vec::new();
+        for (quest, gatherable, gathers, step) in steps {
+            if !started.contains(&quest) {
+                world
+                    .start_quest(GATHERER, quest, now)
+                    .expect("quest started");
+                started.push(quest);
+                world.walk_ticks(&mut now);
+            }
+            for nth in 0..gathers {
+                gather_level_point(&mut world, &connection, GATHERER, gatherable, nth, &mut now);
+            }
+            let done = world
+                .quests_of_player(GATHERER)
+                .iter()
+                .find(|run| run.def.id == quest)
+                .is_some_and(|run| run.run.is_done(step));
+            assert!(done, "{step} ends after {gathers} gathers of {gatherable}");
+        }
     }
 }

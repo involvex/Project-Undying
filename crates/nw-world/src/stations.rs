@@ -14,6 +14,7 @@ use nw_formats::objectstream::{Element, lowercase_crc32};
 use serde::{Deserialize, Serialize};
 
 use crate::records::Position;
+use crate::travel_slices::{UUID_LEN, descendants, find, uuid};
 
 /// `Javelin::BuildableController`: `m_initialState`, `m_structureName`.
 pub(crate) const BUILDABLE_CONTROLLER: [u8; UUID_LEN] =
@@ -23,26 +24,21 @@ pub const OWNERSHIP: [u8; UUID_LEN] = uuid(0x2a33_3c23_a549_bc11_1a9a_ae90_5170_
 /// The crafting station component: `m_craftingStationReference.m_craftingStationEntry`.
 const CRAFTING_STATION: [u8; UUID_LEN] = uuid(0x5200_15fd_2674_49e1_b862_e737_1ae6_0043);
 /// The interact name component: `m_name`, the name the station's interaction answer carries.
-const INTERACT_NAME: [u8; UUID_LEN] = uuid(0x76e2_6125_7e1c_32f4_c1d0_b841_d643_12ad);
+pub const INTERACT_NAME: [u8; UUID_LEN] = uuid(0x76e2_6125_7e1c_32f4_c1d0_b841_d643_12ad);
 /// `Javelin::PlacementObstructionComponent`.
 pub(crate) const PLACEMENT_OBSTRUCTION: [u8; UUID_LEN] =
     uuid(0xfecc_8785_5d77_7138_0bdf_573d_e220_d90e);
 /// `Javelin::TerritoryInterfaceComponent`.
 const TERRITORY_INTERFACE: [u8; UUID_LEN] = uuid(0xe1d7_8b60_b892_4d25_9e5e_5ac8_c398_fcab);
 /// `Javelin::BuildableGridComponent`: `m_gridHeightsData`.
-const BUILDABLE_GRID: [u8; UUID_LEN] = uuid(0xf25b_009b_5108_84df_4f5b_1019_4fc1_7c6a);
+pub const BUILDABLE_GRID: [u8; UUID_LEN] = uuid(0xf25b_009b_5108_84df_4f5b_1019_4fc1_7c6a);
 /// The delayed event component (the station's ruin timer).
-pub(crate) const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3841_fbca);
+pub const DELAYED_EVENT: [u8; UUID_LEN] = uuid(0xd353_f7e8_4266_f749_19a1_aa2c_3841_fbca);
 /// The detector filter of a buildable's completion obstruction (the campfire slice has one, a
 /// town station's none; retail `hasCompletionObstruction` 1 and 0).
 const COMPLETION_OBSTRUCTION_FILTER: &str = "CompletionObstructionCast";
 /// The four sides of a grid height entry, in data order.
-const GRID_SIDES: [&str; 4] = ["m_frontSide", "m_backSide", "m_rightSide", "m_leftSide"];
-const UUID_LEN: usize = 16;
-
-const fn uuid(value: u128) -> [u8; UUID_LEN] {
-    value.to_be_bytes()
-}
+pub const GRID_SIDES: [&str; 4] = ["m_frontSide", "m_backSide", "m_rightSide", "m_leftSide"];
 
 /// One side of a station's grid: its `m_side`, its grid point count, and whether a point is
 /// active.
@@ -128,24 +124,6 @@ impl Names {
             active: lowercase_crc32("m_active"),
         }
     }
-}
-
-/// Every element under `root` (itself first), depth first.
-fn descendants(root: &Element) -> Vec<&Element> {
-    let mut found = Vec::new();
-    let mut stack = vec![root];
-    while let Some(element) = stack.pop() {
-        found.push(element);
-        stack.extend(element.children.iter().rev());
-    }
-    found
-}
-
-/// The first element named `name` under `root`.
-pub(crate) fn find(root: &Element, name: u32) -> Option<&Element> {
-    descendants(root)
-        .into_iter()
-        .find(|element| element.name_crc == Some(name))
 }
 
 pub(crate) fn text(element: Option<&Element>) -> String {

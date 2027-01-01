@@ -133,8 +133,8 @@ pub struct PropGate {
 }
 
 /// One encounter a slot may spawn, with its weight: how many entries of the slot's alias name
-/// its slice (Observed: `catacombs_gameplay_tile_boss.aliasasset` names its 25 encounter slices
-/// 144 times in all; one entry for a slot of one slice).
+/// its slice (Observed: the three tile aliases, `boss`, `hallway` and `namedenemy`, name their
+/// 8, 5 and 6 slices once each, all with the same `Percent`; one entry for a slot of one slice).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TileEncounter {
     /// The entries naming it.
@@ -362,7 +362,7 @@ impl CatacombTile {
     pub fn of(
         slice: &str,
         root: &Element,
-        root_of: impl Fn(&str) -> Option<Element>,
+        root_of: impl Fn(&str) -> Option<Arc<Element>>,
         asset_of: impl Fn(&str) -> Option<[u8; GUID_LEN]>,
         length_of: impl Fn(&str) -> f32,
     ) -> Result<Self, CatacombTilesError> {
@@ -493,6 +493,9 @@ fn tile_place(place: &Transform) -> TilePlace {
     }
 }
 
+/// The origin of a frame: an offset turned about it stays an offset.
+const FRAME_ORIGIN: [f32; 3] = [0.0; 3];
+
 /// The world place of `offset` (tile frame) in a tile whose centre stands at `centre`, turned
 /// by `yaw_deg` counter-clockwise.
 pub fn turned_point(offset: [f32; 3], centre: [f32; 3], yaw_deg: f32) -> [f32; 3] {
@@ -520,7 +523,12 @@ fn turned_affine(place: &Affine, centre: [f32; 3], yaw_deg: f32) -> Affine {
 }
 
 /// `encounter` (in a tile's frame) in the tile at `centre` turned by `yaw_deg`: its place, its
-/// detector, its spawn locations and its targets' patrol paths turn with the tile.
+/// detector, its marks, its spawn locations and its targets' patrol paths turn with the tile. A patrol path
+/// holds offsets from its spawn's place (the script adds the place to them,
+/// [`crate::dungeon_scripts::TargetSlice::waypoints`]): they turn with the tile and do not move
+/// with its centre. Before (live 2026-12-13 05:43Z, `nw_catacomb_00`): each point was moved to
+/// the tile's centre and then got the spawn's place on top, so the mobs' waypoints stood 590 m
+/// to 1,000 m away and the mobs reset their leash 5,481 times in the run.
 pub fn placed_encounter(encounter: &Encounter, centre: [f32; 3], yaw_deg: f32) -> Encounter {
     let point = |offset: [f32; 3]| turned_point(offset, centre, yaw_deg);
     let mut placed = encounter.clone();
@@ -528,6 +536,10 @@ pub fn placed_encounter(encounter: &Encounter, centre: [f32; 3], yaw_deg: f32) -
     placed.yaw_deg = encounter.yaw_deg + yaw_deg;
     if let Some(detector) = placed.detector.as_mut() {
         detector.place = turned_affine(&detector.place, centre, yaw_deg);
+    }
+    for mark in &mut placed.marks {
+        mark.position = point(mark.position);
+        mark.yaw_deg += yaw_deg;
     }
     for spawn in placed
         .stages
@@ -538,14 +550,19 @@ pub fn placed_encounter(encounter: &Encounter, centre: [f32; 3], yaw_deg: f32) -
             *location = point(*location);
         }
     }
-    for path in placed
+    for slice in placed
         .targets
         .iter_mut()
         .flat_map(|target| target.slices.iter_mut())
-        .filter_map(|slice| slice.waypoints.as_mut())
     {
-        for waypoint in &mut path.points {
-            *waypoint = point(*waypoint);
+        let member_paths = slice
+            .members
+            .iter_mut()
+            .filter_map(|member| member.waypoints.as_mut());
+        for path in slice.waypoints.iter_mut().chain(member_paths) {
+            for waypoint in &mut path.points {
+                *waypoint = turned_point(*waypoint, FRAME_ORIGIN, yaw_deg);
+            }
         }
     }
     placed
@@ -734,6 +751,7 @@ mod tests {
                 }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
             ..LevelCollision::default()
         };
@@ -1003,6 +1021,14 @@ mod tests {
         );
     }
 
+    /// A patrol path of one point, `point`.
+    fn path_of(point: [f32; 3]) -> crate::records::PatrolPath {
+        crate::records::PatrolPath {
+            points: vec![point],
+            ..crate::records::PatrolPath::default()
+        }
+    }
+
     #[test]
     fn a_point_and_an_encounter_turn_with_their_tile() {
         let centre = [128.0, 768.0, 120.0];
@@ -1024,6 +1050,22 @@ mod tests {
                 shape: crate::collision::Geometry::Sphere { radius: 5.0 },
                 place: crate::collision::IDENTITY_AFFINE,
             }),
+            marks: vec![crate::dungeon_scripts::StandingMark {
+                position: [0.0, 3.0, -2.0],
+                yaw_deg: 10.0,
+                ..crate::dungeon_scripts::StandingMark::default()
+            }],
+            targets: vec![crate::dungeon_scripts::Target {
+                slices: vec![crate::dungeon_scripts::TargetSlice {
+                    waypoints: Some(path_of([4.0, 0.0, 1.0])),
+                    members: vec![crate::dungeon_scripts::SpawnerMember {
+                        waypoints: Some(path_of([0.0, 4.0, 0.0])),
+                        ..crate::dungeon_scripts::SpawnerMember::default()
+                    }],
+                    ..crate::dungeon_scripts::TargetSlice::default()
+                }],
+                ..crate::dungeon_scripts::Target::default()
+            }],
             ..Encounter::default()
         };
         let placed = placed_encounter(&encounter, centre, 90.0);
@@ -1036,6 +1078,28 @@ mod tests {
         assert!(
             (location[0] - 125.0).abs() < 1e-3,
             "3 m north turns to west: {location:?}"
+        );
+        let mark = &placed.marks[0];
+        assert_eq!(mark.position, location, "a mark turns as a spawn location");
+        assert!((mark.yaw_deg - 100.0).abs() < 1e-3);
+        let path = &placed.targets[0].slices[0]
+            .waypoints
+            .as_ref()
+            .expect("waypoints")
+            .points;
+        assert!(
+            (path[0][0] - 0.0).abs() < 1e-3 && (path[0][1] - 4.0).abs() < 1e-3,
+            "a waypoint 4 m east of its spawn turns to 4 m north of it, not to the tile: {path:?}"
+        );
+        assert!((path[0][2] - 1.0).abs() < 1e-3);
+        let member_path = &placed.targets[0].slices[0].members[0]
+            .waypoints
+            .as_ref()
+            .expect("member waypoints")
+            .points;
+        assert!(
+            (member_path[0][0] + 4.0).abs() < 1e-3 && member_path[0][1].abs() < 1e-3,
+            "a member's waypoint turns too: {member_path:?}"
         );
         let detector = placed.detector.expect("detector");
         assert!(detector.contains([128.0, 768.0, 120.0]));

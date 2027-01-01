@@ -7,7 +7,7 @@
 //!
 //! Labels: **Observed**, **Inferred**, **Unknown**.
 //!
-//! - Mob (Observed, the rule of `ftue_entities`): a bundle group whose spawn card names an asset
+//! - Mob (Observed): a bundle group whose spawn card names an asset
 //!   other than the player slice and a `GdeRef`, with a vitals id in the same group. Its lifetime
 //!   is one `(connection context, interest)` slot from that card until the slot is stopped by the
 //!   bundle index block, another mob's card takes the slot, the connection starts again, or the
@@ -19,14 +19,14 @@
 //!   reads, from the payload start; a member of a class that only [`extra_members`] reads is
 //!   passed with it, and the walk goes on in the same group. Where neither reads a member, the
 //!   walk looks for the next group one byte at a time and takes it when its first group is whole
-//!   and ends at a group boundary (the rule of `ftue_entities`, whose walker is private, so this
-//!   module has its own smallest one).
+//!   and ends at a group boundary (this
+//!   module has its own small walker).
 //! - State number (Observed: client text "Absolute portion in delta compression"; own-player
 //!   position note): `idAbs` (child 25) is the high byte, `idRel` (child 0) the low byte; a child
 //!   that a state does not send keeps its last value.
 //! - Position: the last `pos10` (child 27, read by [`AlcState::read`]) plus the last
-//!   `worldPosRel` (child 10) offset of [`nw_messages::offset_metres`] per axis (4/255 m per step
-//!   from `0x7f`, `0xff` being no offset). The rule is Observed to hold: see the player hits below.
+//!   `worldPosRel` (child 10) as [`Anchor::moved`] reads it (255 steps over the half range of
+//!   child 53 to each side, with ff ff ff reserved for zero displacement).
 //! - Facing (Observed, rotation note; `nw_messages::alc::rotation_bytes` re-encodes all 3,648
 //!   retail values): the `rotation` quat (child 11) in smallest-three form; yaw 0 faces north
 //!   (+y) and a positive yaw turns to the west (counter-clockwise seen from above).
@@ -48,21 +48,27 @@
 //! - Player hits (Observed, swing note in `nw_messages::combat`): every `OnDamage` (type 3601)
 //!   names the attacker's facet entity and where the attacker stood; the attacker is the mob whose
 //!   card `GdeRef` has that facet entity.
+//! - Gatherable (Inferred from the retail gatherable groups: card, gatherable controller and
+//!   variation members, no vitals): a group whose spawn card has no vitals id in the same group
+//!   and that has a `GatherableControllerReplicatedState` member. Its lifetime is one slot, ended
+//!   as a mob's is; a later group of the slot with another card ends it too. Each change of its
+//!   `gatherableState` is kept with its time. A level gatherable's card names it by its level
+//!   GDE id (the capital's tag 3, a spawned slice's tag 7, a distribution row's tag 1).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use nw_capture::{Decoder, SERVER_TO_CLIENT, ledger_records};
 use nw_content::creature_animations::CreatureRow;
-use nw_content::ftue_entities::{FACET_LEN, GDE_REF_LEN, facet_of};
 use nw_messages::{
-    AlcState, BodyCodec, BundleMember, BundlePayload, DEPLETED_GATHERABLE,
-    GdeMetadataReplicatedState, InputPosition, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX,
-    LOCAL_PLAYER_INTEREST, MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET,
-    POS_REL_CHILD, REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags, ReplicatedStateBundle,
-    ScopeEntry, Writer,
+    AlcState, Anchor, BodyCodec, BundleMember, BundlePayload, DEPLETED_GATHERABLE,
+    GdeMetadataReplicatedState, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, LOCAL_PLAYER_INTEREST,
+    MemberState, ON_DAMAGE_TYPE_INDEX, OnDamageMsg, PLAYER_SLICE_ASSET, POS_REL_CHILD, RAW_ID_LEN,
+    REPLICATED_STATE_BUNDLE_TYPE_INDEX, Reader, RemoteFlags, ReplicatedStateBundle, ScopeEntry,
+    Writer, facet_of_raw_id,
 };
 use nw_reflect::decode_type_id;
 use serde::Serialize;
@@ -76,7 +82,7 @@ pub const DEFAULT_TRACE_PATH: &str =
 /// The low 16 bits of a group integer are the interest id (bundle note).
 const INTEREST_MASK: u64 = 0xFFFF;
 /// The component of the own player's ALC state (payload note: always 16 in the captures).
-const OWN_ALC_COMPONENT: u64 = 16;
+pub(crate) const OWN_ALC_COMPONENT: u64 = 16;
 /// ALC slot-0 child `idRel`: the low byte of the state number.
 const ID_REL_CHILD: usize = 0;
 /// ALC slot-0 child `rotation`: the facing quat.
@@ -91,24 +97,6 @@ const SCOPE_INFO_CHILD: usize = 33;
 const FACING_GAP_CHILD: usize = 35;
 /// Axes of a position.
 const AXES: usize = 3;
-/// One quat byte: `byte × QUAT_STEP - QUAT_OFFSET` (`FUN_14087a8d0`: sqrt(2) / 255 and
-/// 1 / sqrt(2)).
-const QUAT_STEP: f32 = std::f32::consts::SQRT_2 / 255.0;
-const QUAT_OFFSET: f32 = std::f32::consts::FRAC_1_SQRT_2;
-/// Parts of a quat (x, y, z, w).
-const QUAT_PARTS: usize = 4;
-/// Quat part indexes.
-const QUAT_X: usize = 0;
-const QUAT_Y: usize = 1;
-const QUAT_Z: usize = 2;
-const QUAT_W: usize = 3;
-/// The bit of a quat tag where the index of the derived (largest) part starts, and its mask.
-const QUAT_DERIVED_SHIFT: u8 = 5;
-const QUAT_DERIVED_MASK: u8 = 0b11;
-/// Set in a quat tag when the derived part is negative.
-const QUAT_NEGATIVE: u8 = 1;
-/// The quat tag flag of part 0 being zero; part `i` is this flag shifted by `i`.
-const QUAT_ZERO_FLAG: u8 = 0b10;
 /// The scope whose entry is the mob's main animation.
 const FULL_BODY_SCOPE: &str = "FullBody";
 
@@ -139,6 +127,8 @@ pub struct AiTrace {
     pub player_hits: Vec<PlayerHit>,
     /// The own player's mount states, in time order.
     pub player_mount: Vec<MountSample>,
+    /// One entry per gatherable lifetime, in order of the first card.
+    pub gatherables: Vec<GatherableTrace>,
     /// Counts of the walk.
     pub stats: TraceStats,
 }
@@ -169,6 +159,48 @@ pub struct MobTrace {
     pub depleted_ms: Option<u64>,
     /// Its ALC states, in time order.
     pub samples: Vec<MobSample>,
+}
+
+/// One gatherable lifetime in the interest of a connection.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GatherableTrace {
+    /// The connection context of the ledger records.
+    pub context: u64,
+    /// The interest id (entity slot) of its groups.
+    pub interest: u16,
+    /// The facet entity of its card's `GdeRef` (a level object's GDE id).
+    pub entity: u64,
+    /// Time of its card, in ms from the first ledger record.
+    pub first_ms: u64,
+    /// Time its slot ended, in ms from the first ledger record (`None`: at the ledger's end).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    /// Each change of its `gatherableState`, in time order.
+    pub states: Vec<GatherableSample>,
+}
+
+/// One `gatherableState` of a gatherable from a time on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GatherableSample {
+    /// Ms from the first ledger record.
+    pub time_ms: u64,
+    /// The `gatherableState` ([`nw_messages::HEALTHY_GATHERABLE`], [`DEPLETED_GATHERABLE`], ...).
+    pub state: u8,
+}
+
+impl GatherableTrace {
+    /// Its `gatherableState` at `time_ms`: `None` when the time is outside its lifetime or before
+    /// its first state.
+    pub fn state_at(&self, time_ms: u64) -> Option<u8> {
+        if time_ms < self.first_ms || self.end_ms.is_some_and(|end_ms| time_ms >= end_ms) {
+            return None;
+        }
+        self.states
+            .iter()
+            .take_while(|sample| sample.time_ms <= time_ms)
+            .last()
+            .map(|sample| sample.state)
+    }
 }
 
 /// One ALC state of a mob.
@@ -276,9 +308,20 @@ pub struct TraceStats {
 
 /// One group of a payload: its interest and the members that were read.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReadGroup {
-    pub(crate) interest: u16,
-    pub(crate) members: Vec<BundleMember>,
+pub struct ReadGroup {
+    /// The interest id of the entity slot.
+    pub interest: u16,
+    /// Its members that were read.
+    pub members: Vec<BundleMember>,
+}
+
+/// What the walk of [`payload_groups`] does with a member that only [`extra_members`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraMembers {
+    /// Passes it.
+    Skip,
+    /// Keeps it in its group as a recorded state (its class and body bytes).
+    Keep,
 }
 
 /// A group whose members go on at a payload offset: its interest and the members still unread.
@@ -302,58 +345,18 @@ struct Pass {
 }
 
 /// The groups of `payload`. The walk starts at the payload start; a member whose class
-/// `nw-messages` cannot read is passed with [`extra_members::read_body`]; when that fails too,
-/// the walk looks for the next group one byte at a time ([`resync_pass`]).
-pub(crate) fn payload_groups(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
-    let mut groups = Vec::new();
-    let mut at = 0;
-    let mut open = None;
-    let mut in_chain = true;
-    while at < payload.len() {
-        let pass = if in_chain {
-            pass(payload, at, open)
-        } else {
-            resync_pass(payload, at)
-        };
-        let Some(pass) = pass.filter(|pass| pass.end > at || pass.open.is_some()) else {
-            if in_chain {
-                stats.resyncs += 1;
-            }
-            (at, open, in_chain) = (at + 1, None, false);
-            continue;
-        };
-        groups.extend(pass.groups);
-        at = pass.end;
-        open = pass.open;
-        in_chain = true;
-        let Some(mut group) = open else {
-            if at < payload.len() {
-                stats.resyncs += 1;
-                (at, in_chain) = (at + 1, false);
-            }
-            continue;
-        };
-        match pass_extra_member(payload, at) {
-            Some(next) => {
-                at = next;
-                group.left -= 1;
-                open = (group.left > 0).then_some(group);
-            }
-            None => {
-                stats.resyncs += 1;
-                (at, open, in_chain) = (at + 1, None, false);
-            }
-        }
-    }
-    groups
-}
-
-/// Undying (dng-amrine): [`payload_groups`] that keeps each member read by
-/// [`extra_members`] as a recorded state (its class and body bytes) in its group.
-pub(crate) fn payload_groups_keeping(payload: &[u8], stats: &mut TraceStats) -> Vec<ReadGroup> {
+/// `nw-messages` cannot read is read with [`extra_members::read_body`] and passed or kept
+/// (`extra`); when that fails too, the walk looks for the next group one byte at a time
+/// ([`resync_pass`]). With [`ExtraMembers::Keep`] the members of one group stay in one
+/// [`ReadGroup`] around a kept member.
+pub fn payload_groups(
+    payload: &[u8],
+    extra: ExtraMembers,
+    stats: &mut TraceStats,
+) -> Vec<ReadGroup> {
     let mut groups: Vec<ReadGroup> = Vec::new();
     let mut at = 0;
-    let mut open: Option<OpenGroup> = None;
+    let mut open = None;
     let mut in_chain = true;
     while at < payload.len() {
         let pass = if in_chain {
@@ -371,7 +374,12 @@ pub(crate) fn payload_groups_keeping(payload: &[u8], stats: &mut TraceStats) -> 
         let continued = open.map(|group| group.interest);
         for (index, group) in pass.groups.into_iter().enumerate() {
             match groups.last_mut() {
-                Some(last) if index == 0 && continued == Some(group.interest) && last.interest == group.interest => {
+                Some(last)
+                    if extra == ExtraMembers::Keep
+                        && index == 0
+                        && continued == Some(group.interest)
+                        && last.interest == group.interest =>
+                {
                     last.members.extend(group.members);
                 }
                 _ => groups.push(group),
@@ -387,27 +395,25 @@ pub(crate) fn payload_groups_keeping(payload: &[u8], stats: &mut TraceStats) -> 
             }
             continue;
         };
-        let mut reader = Reader::new(&payload[at..]);
-        let read = extra_members::read_member_header(&mut reader).and_then(|(component, class)| {
-            let start = payload.len() - reader.remaining();
-            extra_members::read_body(class, &mut reader)?;
-            let end = payload.len() - reader.remaining();
-            Some((component, class, payload[start..end].to_vec(), end))
-        });
-        match read {
-            Some((component, class, body, next)) => {
-                let member = BundleMember {
-                    component,
-                    state: MemberState::Recorded { class, body },
-                };
-                match groups.last_mut() {
-                    Some(last) if last.interest == group.interest => last.members.push(member),
-                    _ => groups.push(ReadGroup {
-                        interest: group.interest,
-                        members: vec![member],
-                    }),
+        match extra_member(payload, at) {
+            Some((component, class, body)) => {
+                if extra == ExtraMembers::Keep {
+                    let member = BundleMember {
+                        component,
+                        state: MemberState::Recorded {
+                            class,
+                            body: payload[body.clone()].to_vec(),
+                        },
+                    };
+                    match groups.last_mut() {
+                        Some(last) if last.interest == group.interest => last.members.push(member),
+                        _ => groups.push(ReadGroup {
+                            interest: group.interest,
+                            members: vec![member],
+                        }),
+                    }
                 }
-                at = next;
+                at = body.end;
                 group.left -= 1;
                 open = (group.left > 0).then_some(group);
             }
@@ -420,12 +426,18 @@ pub(crate) fn payload_groups_keeping(payload: &[u8], stats: &mut TraceStats) -> 
     groups
 }
 
-/// The payload offset after the member at `at`, when [`extra_members`] reads its class.
-fn pass_extra_member(payload: &[u8], at: usize) -> Option<usize> {
+/// The member at `at`, when [`extra_members`] reads its class: its component, its class and
+/// the payload range of its body (the member ends where the body ends).
+fn extra_member(payload: &[u8], at: usize) -> Option<(u64, u64, Range<usize>)> {
     let mut reader = Reader::new(payload.get(at..)?);
-    let (_, class) = extra_members::read_member_header(&mut reader)?;
+    let (component, class) = extra_members::read_member_header(&mut reader)?;
+    let body_start = payload.len() - reader.remaining();
     extra_members::read_body(class, &mut reader)?;
-    Some(payload.len() - reader.remaining())
+    Some((
+        component,
+        class,
+        body_start..payload.len() - reader.remaining(),
+    ))
 }
 
 /// A pass from `at`, inside `open` when the members of that group go on there (a group header
@@ -537,32 +549,6 @@ fn is_boundary(payload: &[u8], at: usize) -> bool {
         && decode_type_id(reader.rest()).is_ok()
 }
 
-/// The yaw of a `rotation` quat in smallest-three form: a tag with the index of the derived part
-/// in bits 5 and 6, its sign in bit 0 and a zero flag per part in bits 1 to 4, then one byte per
-/// other part that is not zero.
-pub(crate) fn quat_yaw(bytes: &[u8]) -> Option<f32> {
-    let (&tag, mut rest) = bytes.split_first()?;
-    let derived = usize::from(tag >> QUAT_DERIVED_SHIFT & QUAT_DERIVED_MASK);
-    let mut parts = [0.0_f32; QUAT_PARTS];
-    for (index, part) in parts.iter_mut().enumerate() {
-        if index == derived || tag & (QUAT_ZERO_FLAG << index) != 0 {
-            continue;
-        }
-        let (&byte, more) = rest.split_first()?;
-        *part = f32::from(byte) * QUAT_STEP - QUAT_OFFSET;
-        rest = more;
-    }
-    let others: f32 = parts.iter().map(|part| part * part).sum();
-    let size = (1.0 - others).max(0.0).sqrt();
-    parts[derived] = if tag & QUAT_NEGATIVE == 0 {
-        size
-    } else {
-        -size
-    };
-    let [x, y, z, w] = [parts[QUAT_X], parts[QUAT_Y], parts[QUAT_Z], parts[QUAT_W]];
-    Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
-}
-
 /// The entries of a `scopeInfoBlob`: its byte count, then entries of a `u16` start, a prefixed
 /// fragment, a prefixed action, a `u16` speed and a `u8` tail.
 fn scope_entries(blob: &[u8]) -> Option<Vec<ScopeEntry>> {
@@ -592,13 +578,13 @@ fn name_of(names: &[String], number: u16) -> Option<String> {
     names.get(usize::from(number).checked_sub(1)?).cloned()
 }
 
-/// The delta-compressed ALC values of one mob.
+/// The delta-compressed ALC values of one mob (or of the own player).
 #[derive(Debug, Default)]
-struct AlcTrack {
+pub struct AlcTrack {
     id_abs: Option<u8>,
     id_rel: Option<u8>,
-    pos10: Option<InputPosition>,
-    rel: [u8; AXES],
+    anchor: Option<Anchor>,
+    offset: Option<[u8; AXES]>,
     scope_mask: Option<u64>,
     full_body: Option<ScopeEntry>,
 }
@@ -608,20 +594,86 @@ struct AlcTrack {
 struct LiveMob {
     /// Index in the trace.
     index: usize,
-    gde_ref: [u8; GDE_REF_LEN],
+    gde_ref: [u8; RAW_ID_LEN],
     /// The component of its ALC member, once seen.
     alc_component: Option<u64>,
     alc: AlcTrack,
+}
+
+/// A gatherable in view.
+#[derive(Debug)]
+struct LiveGatherable {
+    /// Index in the trace.
+    index: usize,
+    gde_ref: [u8; RAW_ID_LEN],
+}
+
+/// The longest time from a level info message (1635) to the own player's card of the same level
+/// load (Observed: 1,113 of 1,381 later own cards within 1 s, 2 more within 2 s; an own card that
+/// comes later is a repeat, and the entities stay).
+const LOAD_MS: u64 = 2_000;
+
+/// Tells a real level load from a repeated level info message (1635). The server sends 1635 again
+/// about 5 s after a load, and every entity stays. So 1635 ends nothing by itself: the entities
+/// from before it end when the own player's card follows it, on the same or a new connection.
+#[derive(Debug, Default)]
+pub struct LevelLoads {
+    /// The slots that got a card, and whether that was before the last 1635.
+    cards: HashMap<(u64, u16), bool>,
+    /// The time of the last 1635, until the own card of its load.
+    level_info_ms: Option<u64>,
+}
+
+impl LevelLoads {
+    /// A new connection of `context`: its cards are gone.
+    pub fn connected(&mut self, context: u64) {
+        self.cards.retain(|(of, _), _| *of != context);
+    }
+
+    /// Message 1635.
+    pub fn level_info(&mut self, time_ms: u64) {
+        self.level_info_ms = Some(time_ms);
+        self.cards.values_mut().for_each(|before| *before = true);
+    }
+
+    /// Takes `group` of `slot`; the slots whose entity ends now, when it is the own player's
+    /// card after a level load.
+    pub fn group(&mut self, time_ms: u64, slot: (u64, u16), group: &ReadGroup) -> Vec<(u64, u16)> {
+        let has_card = group.members.iter().any(|member| {
+            matches!(&member.state, MemberState::GdeMetadata(card)
+                if card.asset.is_some() && card.gde_ref.is_some())
+        });
+        if !has_card {
+            return Vec::new();
+        }
+        let loaded = slot.1 == LOCAL_PLAYER_INTEREST
+            && self
+                .level_info_ms
+                .take()
+                .is_some_and(|at| time_ms.saturating_sub(at) <= LOAD_MS);
+        let ended = if loaded {
+            self.cards
+                .extract_if(|_, before| *before)
+                .map(|(slot, _)| slot)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.cards.insert(slot, false);
+        ended
+    }
 }
 
 /// The walk of one ledger.
 struct Tracer<'a> {
     creatures: HashMap<String, &'a CreatureRow>,
     live: HashMap<(u64, u16), LiveMob>,
+    gatherables: HashMap<(u64, u16), LiveGatherable>,
     /// The own player's ALC values, by connection context.
     own: HashMap<u64, AlcTrack>,
+    level_loads: LevelLoads,
     /// Mob index by facet entity, the newest lifetime.
-    facets: HashMap<[u8; FACET_LEN], usize>,
+    facets: HashMap<u64, usize>,
     /// The interest of the group that carries the own mount state, once a ride was sent.
     own_mount_interest: Option<u16>,
     trace: AiTrace,
@@ -635,7 +687,9 @@ impl<'a> Tracer<'a> {
                 .map(|row| (row.asset.clone(), row))
                 .collect(),
             live: HashMap::new(),
+            gatherables: HashMap::new(),
             own: HashMap::new(),
+            level_loads: LevelLoads::default(),
             facets: HashMap::new(),
             own_mount_interest: None,
             trace: AiTrace::default(),
@@ -651,15 +705,26 @@ impl<'a> Tracer<'a> {
             let stops = usize::try_from(block.stop_count).unwrap_or(usize::MAX);
             for interest in block.indexes.iter().take(stops) {
                 self.live.remove(&(context, *interest));
+                self.end_gatherable((context, *interest), time_ms);
             }
         }
-        for group in payload_groups(&bundle.payload, &mut self.trace.stats) {
+        for group in payload_groups(&bundle.payload, ExtraMembers::Skip, &mut self.trace.stats) {
             self.trace.stats.groups += 1;
             self.group(context, time_ms, &group);
         }
     }
 
     fn group(&mut self, context: u64, time_ms: u64, group: &ReadGroup) {
+        for ended in self
+            .level_loads
+            .group(time_ms, (context, group.interest), group)
+        {
+            self.live.remove(&ended);
+            self.end_gatherable(ended, time_ms);
+            if ended.1 == LOCAL_PLAYER_INTEREST {
+                self.own.remove(&ended.0);
+            }
+        }
         self.own_mount(time_ms, group);
         if group.interest == LOCAL_PLAYER_INTEREST {
             self.own_states(context, time_ms, group);
@@ -679,6 +744,7 @@ impl<'a> Tracer<'a> {
             self.card(slot, time_ms, card, vitals_id);
         }
         let Some(mob) = self.live.get_mut(&slot) else {
+            self.gatherable(slot, time_ms, group, vitals_id.is_some());
             return;
         };
         let entry = &mut self.trace.mobs[mob.index];
@@ -735,6 +801,7 @@ impl<'a> Tracer<'a> {
             return;
         }
         self.live.remove(&slot);
+        self.end_gatherable(slot, time_ms);
         let asset_hex = hex::encode(asset.id);
         let creature = self.creatures.get(&asset_hex).copied();
         if asset == PLAYER_SLICE_ASSET {
@@ -753,7 +820,7 @@ impl<'a> Tracer<'a> {
             depleted_ms: None,
             samples: Vec::new(),
         });
-        self.facets.insert(facet_of(&gde_ref), index);
+        self.facets.insert(facet_of_raw_id(&gde_ref), index);
         self.live.insert(
             slot,
             LiveMob {
@@ -763,6 +830,77 @@ impl<'a> Tracer<'a> {
                 alc: AlcTrack::default(),
             },
         );
+    }
+
+    /// Takes `group` of a slot that holds no mob for a gatherable: its card (with no vitals id,
+    /// `has_vitals`) and gatherable controller start a lifetime; a later card of another
+    /// `GdeRef` ends it.
+    fn gatherable(&mut self, slot: (u64, u16), time_ms: u64, group: &ReadGroup, has_vitals: bool) {
+        let (mut gde_ref, mut controller, mut state) = (None, false, None);
+        for member in &group.members {
+            match &member.state {
+                MemberState::GdeMetadata(card) => gde_ref = card.gde_ref,
+                MemberState::GatherableController(controller_state) => {
+                    controller = true;
+                    state = controller_state.gatherable_state;
+                }
+                _ => {}
+            }
+        }
+        let same = self
+            .gatherables
+            .get(&slot)
+            .is_some_and(|live| gde_ref.is_none_or(|card| card == live.gde_ref));
+        if !same {
+            self.end_gatherable(slot, time_ms);
+            let Some(card) = gde_ref.filter(|_| controller && !has_vitals) else {
+                return;
+            };
+            self.gatherables.insert(
+                slot,
+                LiveGatherable {
+                    index: self.trace.gatherables.len(),
+                    gde_ref: card,
+                },
+            );
+            self.trace.gatherables.push(GatherableTrace {
+                context: slot.0,
+                interest: slot.1,
+                entity: facet_of_raw_id(&card),
+                first_ms: time_ms,
+                end_ms: None,
+                states: Vec::new(),
+            });
+        }
+        let Some(live) = self.gatherables.get(&slot) else {
+            return;
+        };
+        let entry = &mut self.trace.gatherables[live.index];
+        if let Some(state) = state
+            && entry.states.last().is_none_or(|last| last.state != state)
+        {
+            entry.states.push(GatherableSample { time_ms, state });
+        }
+    }
+
+    /// Ends the gatherable lifetime of `slot`, if any, at `time_ms`.
+    fn end_gatherable(&mut self, slot: (u64, u16), time_ms: u64) {
+        if let Some(live) = self.gatherables.remove(&slot) {
+            self.trace.gatherables[live.index].end_ms = Some(time_ms);
+        }
+    }
+
+    /// Ends at `time_ms` every gatherable lifetime of the connection `context`.
+    fn end_gatherables(&mut self, time_ms: u64, context: u64) {
+        let ended: Vec<(u64, u16)> = self
+            .gatherables
+            .keys()
+            .filter(|(of, _)| *of == context)
+            .copied()
+            .collect();
+        for slot in ended {
+            self.end_gatherable(slot, time_ms);
+        }
     }
 
     /// The own player's mount states in `group`: the ride (`m_isMounted`) and the dash of what
@@ -824,15 +962,14 @@ impl<'a> Tracer<'a> {
         let Ok(damage) = OnDamageMsg::decode(body) else {
             return;
         };
-        let facet = damage.u64_c.to_be_bytes();
-        let mob = self.facets.get(&facet).copied();
+        let mob = self.facets.get(&damage.u64_c).copied();
         if mob.is_none() {
             self.trace.stats.unknown_attackers += 1;
         }
         self.trace.player_hits.push(PlayerHit {
             time_ms,
             mob,
-            attacker_facet: hex::encode(facet),
+            attacker_facet: hex::encode(damage.u64_c.to_be_bytes()),
             attacker_at: damage.triple.map(f32::from_bits),
             amount: damage.items.iter().map(|item| item.amount).sum(),
         });
@@ -842,7 +979,7 @@ impl<'a> Tracer<'a> {
 impl AlcTrack {
     /// Applies one state (`card_state` when it came with the card), its slot-0 `children` and
     /// its `pos10`, and gives its sample.
-    fn apply(
+    pub fn apply(
         &mut self,
         time_ms: u64,
         card_state: bool,
@@ -861,17 +998,17 @@ impl AlcTrack {
             full_body: None,
         };
         let mut scope_blob = None;
-        self.pos10 = state.pos10.or(self.pos10);
+        self.anchor = state.anchor(self.anchor);
         for (child, bytes) in children {
             match *child {
                 ID_REL_CHILD => self.id_rel = bytes.first().copied(),
                 ID_ABS_CHILD => self.id_abs = bytes.first().copied(),
                 POS_REL_CHILD => {
                     if let Ok(rel) = <[u8; AXES]>::try_from(bytes.as_slice()) {
-                        self.rel = rel;
+                        self.offset = Some(rel);
                     }
                 }
-                ROTATION_CHILD => sample.yaw = quat_yaw(bytes),
+                ROTATION_CHILD => sample.yaw = nw_messages::alc::rotation_yaw(bytes),
                 SCOPE_DATA_CHILD => {
                     self.scope_mask = Reader::new(bytes).prefixed().ok();
                 }
@@ -887,9 +1024,10 @@ impl AlcTrack {
         if let (Some(abs), Some(rel)) = (self.id_abs, self.id_rel) {
             sample.state_id = Some(u16::from_be_bytes([abs, rel]));
         }
-        sample.position = self.pos10.map(|anchor| {
-            let [dx, dy, dz] = self.rel.map(nw_messages::offset_metres);
-            [anchor.x + dx, anchor.y + dy, anchor.z() + dz]
+        sample.position = self.anchor.map(|anchor| {
+            let Anchor { pos10, .. } = anchor;
+            self.offset
+                .map_or([pos10.x, pos10.y, pos10.z()], |offset| anchor.moved(offset))
         });
         if let (Some(blob), Some(creature)) = (scope_blob, creature) {
             match self.full_body_entry(blob, creature) {
@@ -954,7 +1092,9 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
             tracer
                 .live
                 .retain(|(context, _), _| *context != record.context);
+            tracer.end_gatherables(time_ms, record.context);
             tracer.own.remove(&record.context);
+            tracer.level_loads.connected(record.context);
         }
         for delivered in &output.envelopes {
             let body = &delivered.envelope.body;
@@ -968,10 +1108,7 @@ pub fn trace_ledger(bytes: &[u8], creatures: &[CreatureRow]) -> AiTrace {
                 REPLICATED_STATE_BUNDLE_TYPE_INDEX => {
                     tracer.bundle(record.context, time_ms, body);
                 }
-                LEVEL_INFO_CHANGED_MSG_TYPE_INDEX => {
-                    tracer.live.clear();
-                    tracer.own.clear();
-                }
+                LEVEL_INFO_CHANGED_MSG_TYPE_INDEX => tracer.level_loads.level_info(time_ms),
                 ON_DAMAGE_TYPE_INDEX => tracer.damage(time_ms, body),
                 _ => {}
             }
@@ -1012,47 +1149,52 @@ pub fn write_trace(path: &Path, trace: &AiTrace) -> Result<(), AiTraceError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use nw_capture::test_support::{envelope, record_at, server_datagram_at};
-    use nw_messages::alc::rotation_bytes;
+    use nw_messages::raw_id_of_entity;
     use nw_messages::{
-        AlcStamp, AssetId, BundleGroup, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT, MeleeDamage,
-        MobAnimation, MobStep, OWN_SPEED, StepPlace, StepScope, VitalsState,
+        AlcStamp, AssetId, BundleGroup, DamageItem, FRAG_TAGS_LEN, GDE_METADATA_COMPONENT,
+        GatherableControllerState, HEALTHY_GATHERABLE, InputPosition, MeleeDamage, MobAnimation,
+        MobStep, OWN_SPEED, StepPlace, StepScope, VitalsState,
     };
     use nw_reflect::{TypeId, encode_type_id};
 
     use super::*;
 
     const CLIENT_CONTEXT: u8 = 2;
-    const MOB_INTEREST: u16 = 6;
-    const LONE_CARD_INTEREST: u16 = 7;
+    pub(crate) const MOB_INTEREST: u16 = 6;
+    pub(crate) const LONE_CARD_INTEREST: u16 = 7;
+    const GATHERABLE_INTEREST: u16 = 8;
+    const GATHERABLE_COMPONENT: u64 = 14;
+    const GATHERABLE_NUMBER: u64 = 0x2122_2324_2526_2728;
+    const NEXT_GATHERABLE_NUMBER: u64 = 0x3132_3334_3536_3738;
     const ALC_COMPONENT: u64 = 5;
     const VITALS_COMPONENT: u64 = 9;
-    const EXTRA_COMPONENT: u64 = 12;
+    pub(crate) const EXTRA_COMPONENT: u64 = 12;
     const UNREAD_COMPONENT: u64 = 13;
     /// A class with no reader here or in `extra_members`. 3451 is the group data state.
     const UNREAD_CLASS: u64 = 65_000;
     /// Body bytes of the unread member.
     const UNREAD_BODY: [u8; 4] = [0; 4];
     /// A loot drop body: slot 0, child 0, a `u32`.
-    const LOOT_DROP_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x07];
+    pub(crate) const LOOT_DROP_BODY: [u8; 6] = [0x01, 0x01, 0x00, 0x00, 0x00, 0x07];
     const MOB_NUMBER: u64 = 0x0102_0304_0506_0708;
     const PLAYER_NUMBER: u64 = 0x1112_1314_1516_1718;
-    const MOB_ASSET: [u8; GDE_REF_LEN] = [0xe3; GDE_REF_LEN];
+    const MOB_ASSET: [u8; RAW_ID_LEN] = [0xe3; RAW_ID_LEN];
     const SUB_ID: u32 = 2;
-    const MOB_VITALS_ID: u32 = 0x8869_82c9;
+    pub(crate) const MOB_VITALS_ID: u32 = 0x8869_82c9;
     const HEALTH: u32 = 100;
     const CATEGORY_ID: u32 = 1;
-    const LEVEL: u32 = 3;
+    pub(crate) const LEVEL: u32 = 3;
     const ANCHOR_US: u64 = 1_000_000;
     const FIRST_ID: u16 = 0x0102;
     const AT: [f32; AXES] = [484.0, 848.0, 91.0];
     const MOVED: [f32; AXES] = [485.0, 847.5, 91.0];
     const YAW: f32 = 1.2;
     const FACING_GAP: f32 = 0.5;
-    const PLAYER_AT: [f32; AXES] = [490.0, 850.0, 92.0];
+    pub(crate) const PLAYER_AT: [f32; AXES] = [490.0, 850.0, 92.0];
     const ATTACKER_AT: [f32; AXES] = [484.5, 848.5, 91.0];
     const DAMAGE: f32 = 13.0;
     const PLAYER_MAX_HEALTH: f32 = 200.0;
@@ -1060,13 +1202,13 @@ mod tests {
     const ARMOR_SCALE: f32 = 0.6;
     /// The first record: the trace's times count from it.
     const START_MS: u64 = 0;
-    const CARD_MS: u64 = 100;
-    const MOVE_MS: u64 = 200;
+    pub(crate) const CARD_MS: u64 = 100;
+    pub(crate) const MOVE_MS: u64 = 200;
     const RESYNC_MS: u64 = 250;
     const ATTACK_MS: u64 = 300;
     const SAME_MS: u64 = 350;
-    const HIT_MS: u64 = 400;
-    const STOP_MS: u64 = 500;
+    pub(crate) const HIT_MS: u64 = 400;
+    pub(crate) const STOP_MS: u64 = 500;
     const AFTER_STOP_MS: u64 = 600;
     /// Fragment and action numbers of the two animations.
     const IDLE: (u16, u16) = (2, 3);
@@ -1075,7 +1217,6 @@ mod tests {
     const POSITION_TOLERANCE: f32 = nw_messages::POS_REL_STEP_M;
     /// The largest yaw error of a quat byte.
     const YAW_TOLERANCE: f32 = 0.01;
-    const TEST_YAWS: [f32; 7] = [0.0, 0.3, -0.3, 1.5, -1.5, 3.0, -3.0];
 
     fn creatures() -> Vec<CreatureRow> {
         let names = |prefix: &str, count: usize| -> Vec<String> {
@@ -1091,13 +1232,20 @@ mod tests {
             default_tags: Vec::new(),
             fragment_ticks: BTreeMap::new(),
             reaction_paces: BTreeMap::new(),
+            reactions: None,
+            falls: Vec::new(),
+            grit_windows: BTreeMap::new(),
+            passes_players: false,
             collider_radius_mm: None,
-            skinnable: false,
+            collider_offset_mm: None,
+            collider_line_mm: None,
+            collider_heights_mm: None,
+            named_bodies: Vec::new(),
+            repulsors: Vec::new(),
+            hit_volumes: Vec::new(),
             skin_gatherable: None,
             spawned_vitals: Vec::new(),
             weapon_animation_database: None,
-            reactions: Vec::new(),
-            blocked_reactions: Vec::new(),
         }]
     }
 
@@ -1143,6 +1291,7 @@ mod tests {
             scope,
             awake: false,
             stamina_segments: None,
+            fighting: None,
         };
         BundleMember {
             component,
@@ -1160,6 +1309,15 @@ mod tests {
                 },
                 number,
             )),
+        }
+    }
+
+    fn gatherable_state(state: u8) -> BundleMember {
+        BundleMember {
+            component: GATHERABLE_COMPONENT,
+            state: MemberState::GatherableController(GatherableControllerState {
+                gatherable_state: Some(state),
+            }),
         }
     }
 
@@ -1234,7 +1392,7 @@ mod tests {
         }
     }
 
-    fn ledger() -> Vec<u8> {
+    pub(crate) fn ledger() -> Vec<u8> {
         let mut ledger = Ledger {
             bytes: Vec::new(),
             sequence: 1,
@@ -1258,7 +1416,7 @@ mod tests {
             LOCAL_PLAYER_INTEREST,
         ));
         ledger.bundle(CARD_MS, Vec::new(), payload);
-        let moved = StepPlace::of(Some(position(AT)), position(MOVED));
+        let moved = StepPlace::of(Some(Anchor::normal(position(AT))), position(MOVED));
         let step = alc(FIRST_ID + 1, Some(moved), None)
             .encode()
             .expect("member");
@@ -1280,12 +1438,13 @@ mod tests {
             PLAYER_NUMBER,
             &MeleeDamage {
                 attacker: MOB_NUMBER,
-                amount: DAMAGE,
                 max_health: PLAYER_MAX_HEALTH,
                 attacker_at: ATTACKER_AT,
-                tag: DAMAGE_TAG,
-                scale: ARMOR_SCALE,
-                fire: None,
+                items: vec![DamageItem {
+                    tag: DAMAGE_TAG,
+                    amount: DAMAGE,
+                    scale: ARMOR_SCALE,
+                }],
             },
         );
         ledger.server(HIT_MS, ON_DAMAGE_TYPE_INDEX, hit.encode().expect("hit"));
@@ -1358,14 +1517,101 @@ mod tests {
         assert!(trace.stats.resyncs > 0);
     }
 
+    /// A mob and the own player get cards, 1635 comes, then the mob moves: the mob after the 1635
+    /// alone, and the mob after the own player's new card.
     #[test]
-    fn quat_yaw_reads_every_rotation_the_server_writes() {
-        for yaw in TEST_YAWS {
-            let found = quat_yaw(&rotation_bytes(yaw)).expect("quat");
-            let gap = (found - yaw).sin().abs();
-            assert!(gap < YAW_TOLERANCE, "{yaw}: {found}");
+    fn a_level_info_message_ends_a_mob_only_with_the_own_card_of_its_load() {
+        const AFTER_MS: u64 = MOVE_MS + 2 * LOAD_MS;
+        let trace_of = |own_card_ms: Option<u64>| {
+            let mut ledger = Ledger {
+                bytes: Vec::new(),
+                sequence: 1,
+            };
+            ledger.bundle(START_MS, Vec::new(), Vec::new());
+            let own_card = || encoded(vec![card(PLAYER_NUMBER), vitals()], LOCAL_PLAYER_INTEREST);
+            let first = alc(FIRST_ID, Some(StepPlace::Anchor(position(AT))), None);
+            let mut payload = encoded(vec![card(MOB_NUMBER), vitals(), first], MOB_INTEREST);
+            payload.extend(own_card());
+            ledger.bundle(CARD_MS, Vec::new(), payload);
+            ledger.server(MOVE_MS, LEVEL_INFO_CHANGED_MSG_TYPE_INDEX, Vec::new());
+            if let Some(own_card_ms) = own_card_ms {
+                ledger.bundle(own_card_ms, Vec::new(), own_card());
+            }
+            let moved = encoded(vec![alc(FIRST_ID + 1, None, None)], MOB_INTEREST);
+            ledger.bundle(AFTER_MS, Vec::new(), moved);
+            trace_ledger(&ledger.bytes, &creatures())
+        };
+        let times = |trace: AiTrace| -> Vec<u64> {
+            let samples = trace.mobs[0].samples.iter();
+            samples.map(|sample| sample.time_ms).collect()
+        };
+        let repeated = MOVE_MS + LOAD_MS + 1;
+        assert_eq!(times(trace_of(None)), vec![CARD_MS, AFTER_MS]);
+        assert_eq!(times(trace_of(Some(repeated))), vec![CARD_MS, AFTER_MS]);
+        assert_eq!(times(trace_of(Some(MOVE_MS))), vec![CARD_MS]);
+    }
+
+    #[test]
+    fn a_gatherable_lifetime_keeps_its_id_and_each_state_change() {
+        let mut ledger = Ledger {
+            bytes: Vec::new(),
+            sequence: 1,
+        };
+        ledger.bundle(START_MS, Vec::new(), Vec::new());
+        let first = vec![
+            card(GATHERABLE_NUMBER),
+            gatherable_state(HEALTHY_GATHERABLE),
+        ];
+        ledger.bundle(CARD_MS, Vec::new(), encoded(first, GATHERABLE_INTEREST));
+        for (time_ms, state) in [
+            (MOVE_MS, DEPLETED_GATHERABLE),
+            (RESYNC_MS, DEPLETED_GATHERABLE),
+            (ATTACK_MS, HEALTHY_GATHERABLE),
+        ] {
+            let group = encoded(vec![gatherable_state(state)], GATHERABLE_INTEREST);
+            ledger.bundle(time_ms, Vec::new(), group);
         }
-        assert_eq!(quat_yaw(&[]), None);
+        ledger.bundle(STOP_MS, vec![GATHERABLE_INTEREST], Vec::new());
+        let next = vec![
+            card(NEXT_GATHERABLE_NUMBER),
+            gatherable_state(HEALTHY_GATHERABLE),
+        ];
+        ledger.bundle(
+            AFTER_STOP_MS,
+            Vec::new(),
+            encoded(next, GATHERABLE_INTEREST),
+        );
+        let trace = trace_ledger(&ledger.bytes, &creatures());
+        assert!(trace.mobs.is_empty(), "no mob: {:?}", trace.mobs);
+        let [stopped, next] = trace.gatherables.as_slice() else {
+            panic!("two gatherables: {:?}", trace.gatherables);
+        };
+        assert_eq!(
+            (stopped.interest, stopped.first_ms, stopped.end_ms),
+            (GATHERABLE_INTEREST, CARD_MS, Some(STOP_MS))
+        );
+        assert_eq!(
+            stopped.entity,
+            facet_of_raw_id(&raw_id_of_entity(GATHERABLE_NUMBER))
+        );
+        let states: Vec<(u64, u8)> = stopped
+            .states
+            .iter()
+            .map(|sample| (sample.time_ms, sample.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                (CARD_MS, HEALTHY_GATHERABLE),
+                (MOVE_MS, DEPLETED_GATHERABLE),
+                (ATTACK_MS, HEALTHY_GATHERABLE)
+            ]
+        );
+        assert_eq!(stopped.state_at(START_MS), None);
+        assert_eq!(stopped.state_at(RESYNC_MS), Some(DEPLETED_GATHERABLE));
+        assert_eq!(stopped.state_at(SAME_MS), Some(HEALTHY_GATHERABLE));
+        assert_eq!(stopped.state_at(STOP_MS), None);
+        assert_eq!((next.first_ms, next.end_ms), (AFTER_STOP_MS, None));
     }
 
     #[test]

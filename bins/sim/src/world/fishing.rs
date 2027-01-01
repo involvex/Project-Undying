@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
+use nw_common::logging::PLAY_TARGET;
 use nw_content::fishing::{
     Behavior, DayPhase, FISHING_DATA, FISHING_TRADESKILL, FishStateMultipliers, FishingStats, Pole,
     Range, RollModifiers, WaitRanges, WaterType,
@@ -127,7 +128,7 @@ pub(super) const FISHING_PLACE_SEARCH_M: f32 = 300.0;
 const FISHING_PLACE_STEP_M: f32 = 6.0;
 /// The views it tries at each place: an eighth of a circle apart.
 const FISHING_PLACE_YAWS: u16 = 8;
-/// The hold of the planned cast: the test bot holds the key 1.5 s (`nw-testclient`
+/// The hold of the planned cast: the test bot holds the key 1.5 s (`client-bot`
 /// `fishing::CAST_HOLD`).
 const FISHING_PLACE_HOLD_MS: u64 = 1_500;
 /// How much shorter or longer a cast may fly than planned and still land in water: a bot's hold
@@ -141,6 +142,8 @@ pub(super) struct FishingKeys {
     pub(super) toggle: bool,
     /// The bait window key was pressed.
     pub(super) bait_window: bool,
+    /// The input was recorded while the client still showed the bait window.
+    from_bait_window: bool,
     /// The attack key was pressed.
     pub(super) press: bool,
     /// The attack key is held.
@@ -155,6 +158,8 @@ impl FishingKeys {
         Self {
             toggle: record.fishing_toggle_pressed(),
             bait_window: record.bait_window_pressed(),
+            from_bait_window: record.row_14.map(u32::from)
+                == Some(FishingState::ApplyingBait.value()),
             press: record.attack_pressed(),
             held: record.attack_held(),
             release: record.attack_released(),
@@ -311,6 +316,10 @@ pub(super) enum FishingAction {
 struct Steps {
     /// The next step's sequence.
     next: u16,
+    /// The states of the steps of the client's newest acknowledgement, the ones it went through
+    /// taken off; empty after a handoff, until it has a step of this sim: the giver's steps are
+    /// not here.
+    acknowledged: Vec<FishingState>,
     /// The steps the client has not acknowledged.
     unacknowledged: Vec<StateTransition>,
     /// The version of the newest list sent.
@@ -323,6 +332,7 @@ impl Default for Steps {
     fn default() -> Self {
         Self {
             next: 0,
+            acknowledged: vec![FishingState::FishingUnequipped],
             unacknowledged: Vec::new(),
             version: FIRST_VERSION,
             changed: false,
@@ -334,6 +344,8 @@ impl Default for Steps {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PlayerFishing {
     phase: Phase,
+    /// The newest state entered: what the action lists' `IfFishingIsInState` reads.
+    state: FishingState,
     steps: Steps,
     /// The counter of the newest input record read.
     last_counter: Option<u16>,
@@ -351,6 +363,7 @@ impl Default for PlayerFishing {
     fn default() -> Self {
         Self {
             phase: Phase::Unequipped,
+            state: FishingState::FishingUnequipped,
             steps: Steps::default(),
             last_counter: None,
             held: false,
@@ -362,17 +375,18 @@ impl Default for PlayerFishing {
 }
 
 impl PlayerFishing {
-    /// Undying: a sim border carries the newest record read: the taker reads none twice.
-    pub(super) const fn continue_from(&mut self, input_counter: Option<u16>) {
-        self.last_counter = input_counter;
-    }
-
-    /// The fishing of a player whose client expects step `next_sequence` next (a handoff's;
-    /// 0 for a join).
-    pub(super) fn continuing(next_sequence: u16, bait: Option<String>) -> Self {
+    /// The fishing of a player whose client expects step `next_sequence` next and has the step
+    /// list of version `list_version` (a handoff's; 0 and 0 for a join): the steps go on above.
+    pub(super) fn continuing(next_sequence: u16, list_version: u64, bait: Option<String>) -> Self {
         Self {
             steps: Steps {
                 next: next_sequence,
+                acknowledged: if next_sequence == 0 {
+                    vec![FishingState::FishingUnequipped]
+                } else {
+                    Vec::new()
+                },
+                version: list_version.max(FIRST_VERSION),
                 ..Steps::default()
             },
             bait,
@@ -380,14 +394,14 @@ impl PlayerFishing {
         }
     }
 
+    /// The version of the newest step list sent.
+    pub(super) const fn list_version(&self) -> u64 {
+        self.steps.version
+    }
+
     /// The sequence of the next step.
     pub(super) const fn next_sequence(&self) -> u16 {
         self.steps.next
-    }
-
-    /// Undying: a cast, a bite or a fight runs: a crossing waits for its end.
-    pub(super) const fn crossing_busy(&self) -> bool {
-        !matches!(self.phase, Phase::Unequipped | Phase::Equipped)
     }
 
     /// Whether the pole is out or coming out: the attack key fishes.
@@ -406,6 +420,7 @@ impl PlayerFishing {
     }
 
     fn enter(&mut self, state: FishingState) {
+        self.state = state;
         self.steps.unacknowledged.push(StateTransition {
             sequence: self.steps.next,
             state,
@@ -416,9 +431,38 @@ impl PlayerFishing {
 
     /// The client has every step before `next_sequence`: they leave the list.
     pub(super) fn acknowledge(&mut self, next_sequence: u16) {
-        self.steps
-            .unacknowledged
-            .retain(|step| next_sequence.wrapping_sub(step.sequence) as i16 <= 0);
+        let steps = &mut self.steps;
+        let waits = |step: &StateTransition| next_sequence.wrapping_sub(step.sequence) as i16 <= 0;
+        let (unacknowledged, had): (Vec<_>, Vec<_>) =
+            steps.unacknowledged.drain(..).partition(waits);
+        steps.unacknowledged = unacknowledged;
+        if !had.is_empty() {
+            steps.acknowledged = had.iter().map(|step| step.state).collect();
+        }
+    }
+
+    /// The fishing state the next input record counts for, which claims `claim`: the claim when it
+    /// is a state the server gave the client and the client may be in, else the newest state. The
+    /// client acknowledges the steps of a list at once and goes through them one record at a time
+    /// (retail, two fishing sessions: 7 of 2,897 records claim the first of two steps right after
+    /// the acknowledgement of both).
+    pub(super) fn record_state(&mut self, claim: Option<u8>) -> FishingState {
+        let Steps {
+            acknowledged,
+            unacknowledged,
+            ..
+        } = &mut self.steps;
+        let counts = claim
+            .and_then(|claim| FishingState::of(claim.into()))
+            .filter(|state| {
+                acknowledged.is_empty()
+                    || acknowledged.contains(state)
+                    || unacknowledged.iter().any(|step| step.state == *state)
+            });
+        if acknowledged.len() > 1 {
+            acknowledged.remove(0);
+        }
+        counts.unwrap_or(self.state)
     }
 
     /// The own fishing state for the next bundle: the whole list with the first card, the list
@@ -460,7 +504,7 @@ impl PlayerFishing {
         if keys.toggle {
             self.toggle(pole, now_ms, &mut actions);
         } else if keys.bait_window {
-            self.bait_window();
+            self.bait_window(keys.from_bait_window);
         } else if keys.press {
             self.press(now_ms, &mut actions);
         } else if keys.release
@@ -496,18 +540,32 @@ impl PlayerFishing {
         }
     }
 
-    fn bait_window(&mut self) {
+    fn bait_window(&mut self, from_bait_window: bool) {
         match self.phase {
-            Phase::Equipped => {
+            // Observed in 25810808 fishing.luac: OnApplyBaitPressed sends
+            // RequestApplyBait and closes the window via RequestCloseBaitBox.
+            // The toggle can arrive after 2309 has already closed the window.
+            // Row 14 only vetoes a stale press. It cannot set the server phase.
+            Phase::Equipped if !from_bait_window && !self.bait_close_in_flight() => {
                 self.enter(FishingState::ApplyingBait);
                 self.phase = Phase::ApplyingBait;
             }
-            Phase::ApplyingBait => {
-                self.enter(FishingState::FishingEquipped);
-                self.phase = Phase::Equipped;
-            }
+            Phase::ApplyingBait => self.apply_bait(None),
             _ => {}
         }
+    }
+
+    /// Until the client acknowledges the close, another toggle can belong to
+    /// the old window even when that input has no fishing state.
+    fn bait_close_in_flight(&self) -> bool {
+        let Some((last, earlier)) = self.steps.unacknowledged.split_last() else {
+            return false;
+        };
+        let previous = earlier
+            .last()
+            .map(|step| step.state)
+            .or_else(|| self.steps.acknowledged.last().copied());
+        last.state == FishingState::FishingEquipped && previous == Some(FishingState::ApplyingBait)
     }
 
     /// The bait window closes on bait `item` (2309); `None` for a bait the player does not carry,
@@ -944,14 +1002,6 @@ impl SimWorld {
         }
     }
 
-    /// Whether the attack key of the client of `connection` fishes: its pole is out.
-    pub fn fishing_holds_attack(&self, connection: &ConnectionRef) -> bool {
-        self.by_connection
-            .get(connection)
-            .and_then(|entity| self.world.get::<Player>(*entity))
-            .is_some_and(|player| player.fishing.pole_out())
-    }
-
     /// A fishing call of the client of `connection`: an acknowledgement, or a bait to apply (557
     /// answers a bait the player carries).
     pub fn fishing_call(&mut self, connection: &ConnectionRef, call: FishingClientMsg) {
@@ -1135,7 +1185,7 @@ impl SimWorld {
                     if let Some(mut player) = self.world.get_mut::<Player>(entity)
                         && let Some(gear) = player.gear.as_mut()
                     {
-                        gear.put_away(time_ns, None);
+                        gear.put_away(time_ns);
                     }
                 }
                 FishingAction::PoleInHand(in_hand) => {
@@ -1383,7 +1433,7 @@ impl SimWorld {
             .and_then(|bait| bait.loot_table.clone())
             .or_else(|| hotspot.map(|hotspot| hotspot.loot_table.clone()))
             .unwrap_or_else(|| FISHING_LOOT_TABLE.to_owned());
-        let mut tags = rules.territory_tags(&territories);
+        let mut tags = self.territory_loot_tags(number);
         tags.push(water.tag().to_owned());
         tags.extend(hotspot.map(|hotspot| hotspot.loot_tag.clone()));
         let luck = self
@@ -1503,6 +1553,7 @@ impl SimWorld {
             return;
         };
         let number = player.number;
+        let mut rank_events = Vec::new();
         if let Some(mastery) = content.progression.tradeskill(FISHING_TRADESKILL) {
             // The held effects' share (`EXP_Fishing`: the summer medley foods) is Inferred, in
             // the form the gathers have (`Token_Gather_1`, `Playthrough_Part_02`).
@@ -1516,9 +1567,12 @@ impl SimWorld {
                 ONCE,
                 content.gameplay.xp.progression(FISHING_TRADESKILL) * bonus,
             );
-            gain_progression(&mut player, &content, mastery, gain);
+            rank_events = gain_progression(&mut player, &content, mastery, gain);
         }
-        tracing::debug!(player = number, item = %fight.item, "fish caught");
+        tracing::info!(target: PLAY_TARGET, player = number, item = %fight.item, "fish caught");
+        for rank_event in rank_events {
+            self.fire_game_event(number, &rank_event, now_ms);
+        }
         self.give_loot(
             number,
             vec![(fight.item.clone(), ONCE)],
@@ -1662,6 +1716,71 @@ mod tests {
         );
         fishing.acknowledge(fishing.steps.next);
         (fishing, 2)
+    }
+
+    #[test]
+    fn applying_bait_and_closing_the_window_work_in_either_order() {
+        // Observed in Fishing, 1782652288392..1782652290576 (fish_bait.toml):
+        // toggleFishingBaitWindow (265) and ApplyBait (2309). Exercise both
+        // arrival orders, including a late close after acknowledgement.
+        use nw_messages::ClientControls;
+
+        let idle = ClientControls::default();
+        let press = idle.clone().with_recorded(&[265]);
+        let mut record = InputRecord::of_controls(1, &press, &idle);
+        let toggle = FishingKeys::of(&record);
+        record.row_14 = Some(u8::try_from(FishingState::ApplyingBait.value()).expect("state"));
+        let close = FishingKeys::of(&record);
+        for apply_first in [true, false] {
+            let (mut fishing, n) = equipped();
+            fishing.keys(n, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+            fishing.acknowledge(fishing.next_sequence());
+            let item = "BaitFreshFireflyT3";
+            if apply_first {
+                fishing.apply_bait(Some(item.to_owned()));
+                fishing.keys(n + 1, close, true, NOW);
+            } else {
+                fishing.keys(n + 1, close, true, NOW);
+                fishing.apply_bait(Some(item.to_owned()));
+            }
+            assert_eq!(fishing.bait(), Some(item));
+            assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+            fishing.acknowledge(fishing.next_sequence());
+            fishing.keys(n + 2, close, true, NOW);
+            assert!(
+                states(&fishing).is_empty(),
+                "late close after acknowledgement"
+            );
+            fishing.keys(n + 3, toggle, true, NOW);
+            assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
+        }
+    }
+
+    #[test]
+    fn repeated_cancel_waits_for_the_close_ack_and_keeps_the_bait() {
+        // client Lua fishing.lua ToggleBaitWindow: each press flips the window, a close sends
+        // RequestCloseBaitBox. waiting for the close ack is our own choice, not proven on retail
+        let (mut fishing, n) = equipped();
+        fishing.apply_bait(Some("BaitFreshFireflyT3".to_owned()));
+        let toggle = FishingKeys {
+            bait_window: true,
+            ..FishingKeys::default()
+        };
+        for offset in 0..5 {
+            fishing.keys(n + offset, toggle, true, NOW);
+        }
+        assert_eq!(
+            states(&fishing),
+            [FishingState::ApplyingBait, FishingState::FishingEquipped]
+        );
+        fishing.acknowledge(fishing.next_sequence().wrapping_sub(1));
+        fishing.keys(n + 5, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::FishingEquipped]);
+        assert_eq!(fishing.bait(), Some("BaitFreshFireflyT3"));
+        fishing.acknowledge(fishing.next_sequence());
+        fishing.keys(n + 6, toggle, true, NOW);
+        assert_eq!(states(&fishing), [FishingState::ApplyingBait]);
     }
 
     #[test]
@@ -1908,6 +2027,57 @@ mod tests {
             ))
         );
         assert_eq!(member.component, FISHING_COMPONENT);
+    }
+
+    /// The states that count when the next record claims them.
+    fn counted(fishing: &PlayerFishing) -> Vec<FishingState> {
+        (0..=u8::MAX)
+            .filter_map(|claim| FishingState::of(claim.into()).map(|state| (claim, state)))
+            .filter(|(claim, state)| fishing.clone().record_state(Some(*claim)) == *state)
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// a record's fishing state counts from the step the client may still be in to the newest one,
+    /// also with two steps at once; any other claim reads as the newest state
+    #[test]
+    fn a_claimed_fishing_state_counts_only_while_the_client_may_be_in_it() {
+        use FishingState::{
+            CastStart, FishingEnded, FishingEquipped, FishingStarted, FishingUnequipped,
+        };
+        let mut fishing = PlayerFishing::default();
+        assert_eq!(counted(&fishing), [FishingUnequipped]);
+        fishing.enter(FishingStarted);
+        fishing.acknowledge(1);
+        assert_eq!(counted(&fishing), [FishingStarted]);
+        fishing.end();
+        assert_eq!(
+            counted(&fishing),
+            [FishingEquipped, FishingStarted, FishingEnded]
+        );
+        for claim in [None, Some(u8::MAX), u8::try_from(CastStart.value()).ok()] {
+            assert_eq!(fishing.record_state(claim), FishingEquipped, "{claim:?}");
+        }
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped, FishingEnded]);
+        let ended = u8::try_from(FishingEnded.value()).ok();
+        assert_eq!(fishing.record_state(ended), FishingEnded);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+        fishing.acknowledge(3);
+        assert_eq!(counted(&fishing), [FishingEquipped]);
+    }
+
+    /// after a handoff the claim counts until the client has a step of the new sim
+    #[test]
+    fn a_claimed_fishing_state_goes_over_a_handoff() {
+        use FishingState::{FishingEquipped, FishingUnequipped, StartedEquippingFishing};
+        const NEXT: u16 = 4;
+        let mut fishing = PlayerFishing::continuing(NEXT, FIRST_VERSION, None);
+        assert!(counted(&fishing).contains(&FishingEquipped));
+        assert_eq!(fishing.record_state(None), FishingUnequipped);
+        fishing.enter(StartedEquippingFishing);
+        fishing.acknowledge(NEXT + 1);
+        assert_eq!(counted(&fishing), [StartedEquippingFishing]);
     }
 
     /// A shore along x: dry land west of [`SHORE_X`], a lake east of it.
@@ -2173,8 +2343,8 @@ mod tests {
     /// A musket in weapon option 1, then the fishing key (retail `Fishing`: the pole in the
     /// gather hand at `FishingEquipped`, 1782652225355, and back in its slot at
     /// `FishingUnequipped`, 1782652274088): the musket goes away, the pole is in slot 9 and in
-    /// the hand while it is out, the attack key fishes (no shot: the server reads no attack
-    /// key and holds no drawn weapon), and the put-away takes the pole out of the hand.
+    /// the hand while it is out with no weapon drawn, and the put-away takes the pole out of the
+    /// hand.
     #[test]
     fn the_pole_is_in_the_gather_hand_while_it_is_out_and_the_musket_stays_away() {
         use nw_content::fishing::FishingRules;
@@ -2248,6 +2418,10 @@ mod tests {
                 .map(|item| item.item_index);
             (shown, gear.hands().drawn, gear.drawn())
         };
+        let pole_out = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.fishing.pole_out()
+        };
         let toggle = FishingKeys {
             toggle: true,
             ..FishingKeys::default()
@@ -2269,10 +2443,7 @@ mod tests {
             (Some(pole.item_index), Some(slot::GATHERABLE_HAND), None),
             "the pole is in the gather hand"
         );
-        assert!(
-            world.fishing_holds_attack(&player_connection),
-            "the attack key casts"
-        );
+        assert!(pole_out(&world), "the attack key casts");
         press(&mut world, 2, NOW + EQUIP_MS);
         world.tick_fishing(NOW + EQUIP_MS + UNEQUIP_MS);
         assert_eq!(
@@ -2280,7 +2451,7 @@ mod tests {
             (None, None, None),
             "the pole is back in its slot; the musket stays away"
         );
-        assert!(!world.fishing_holds_attack(&player_connection));
+        assert!(!pole_out(&world));
         assert!(world.wears_pole(entity));
     }
 

@@ -13,10 +13,12 @@ use uuid::Uuid;
 
 use crate::cms::CmsRouters;
 use crate::config::{EdgeConfig, ShopConfig};
+use crate::contact_keys::ContactKeys;
 use crate::discord::DiscordHttp;
 use crate::game::GameState;
 use crate::host::{ServiceRouters, edge_router};
 use crate::launcher::LauncherState;
+use crate::layers::{LayersState, layers_router};
 use crate::password::PasswordHasher;
 use crate::pg::{PgAccounts, PgCharacters};
 use crate::secrets::SigningKey;
@@ -29,6 +31,9 @@ pub const DEFAULT_TEST_VALKEY_URL: &str = "redis://127.0.0.1:6379";
 /// Entry ticket key of tests.
 pub const TEST_SIGNING_KEY_HEX: &str =
     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+/// Contact key of tests (made up; never a key of a machine).
+pub const TEST_CONTACT_KEY_HEX: &str =
+    "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f";
 /// Stands for the `[aws_mirror]` certificate; the launcher API passes it on as text.
 pub const TEST_AWS_MIRROR_CERTIFICATE_PEM: &str =
     "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n";
@@ -48,6 +53,15 @@ pub fn test_valkey_url() -> String {
 /// Never: the constant is a valid key.
 pub fn test_signing_key() -> SigningKey {
     SigningKey::from_hex(TEST_SIGNING_KEY_HEX).expect("test signing key")
+}
+
+/// The contact keys of [`TEST_CONTACT_KEY_HEX`].
+///
+/// # Panics
+///
+/// Never: the constant is a valid key.
+pub fn test_contact_keys() -> ContactKeys {
+    ContactKeys::from_hex(TEST_CONTACT_KEY_HEX).expect("test contact key")
 }
 
 /// A peer address no other test run uses, so the per-IP limits in the shared Valkey stay low.
@@ -80,7 +94,7 @@ pub fn edge_app(
         discord: None::<DiscordHttp>,
         hasher: PasswordHasher::new(ONE_HASH_AT_A_TIME).expect("hasher"),
         aws_mirror_certificate_pem: TEST_AWS_MIRROR_CERTIFICATE_PEM.into(),
-        pii: Some(crate::pii::PiiKey::from_hex(crate::pii::TEST_KEY_HEX).expect("test key")),
+        contact_keys: test_contact_keys(),
     };
     let game = GameState {
         config,
@@ -89,13 +103,22 @@ pub fn edge_app(
         limits: valkey.clone(),
         queue: valkey,
         signing_key: test_signing_key(),
-        world_list: crate::game::WorldListCache::default(),
+        bus: None,
+        contact_keys: test_contact_keys(),
+        ticket_key: crate::steam_ticket::TicketKey::valve(),
     };
+    let layers = layers_router(LayersState {
+        config: launcher.config.clone(),
+        accounts: launcher.accounts.clone(),
+        contact_keys: launcher.contact_keys.clone(),
+        layers: game.queue.clone(),
+    });
     edge_router(
         launcher,
         game,
         ServiceRouters::on_postgres(
             global,
+            layers,
             Arc::new(StoreTable::default()),
             Arc::new(ShopConfig::default()),
             crate::analytics::AnalyticsConfig::default(),

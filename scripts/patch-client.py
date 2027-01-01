@@ -2,9 +2,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Make the patched copy of the New World client that the emulator needs.
 
-This tool writes a patched copy, ``BlightedNewWorld.exe``, next to the official
-``NewWorld.exe`` (which it never modifies). The copy has six changes, and a
-seventh one with ``--aws-proxy``:
+This tool writes a patched copy, ``CursedMistsNewWorld.exe``, next to the official
+``NewWorld.exe`` (which it never modifies). It needs plain Python 3 and nothing
+else, on Windows and on Linux. With no path it finds the game in the Steam
+libraries. The launcher starts only a copy that this tool made: the tool writes a
+record next to the copy (``CursedMistsNewWorld.patch.json``), and the launcher
+compares the files with it.
+
+The copy has six changes, and on Windows a seventh one:
 
 1. Certificate bypass. The real client refuses the emulator's self-signed
    game-server certificate. The tool finds OpenSSL ``SSL_CTX_set_verify`` by a
@@ -20,22 +25,14 @@ seventh one with ``--aws-proxy``:
    are found by byte signatures; the vtable slot is the single pointer to the
    Steam function.
 
-3. Offline Steam ticket. The Steam auth manager asks the Steam client for a
-   web API auth ticket and waits for a Steam callback. While the Steam client is
-   offline that callback never comes, and the game stays at "press any button".
-   Our ``/steam`` route does not read the ticket. The tool replaces the request
-   in ``GetTicket`` with a direct call of the ticket handler with an empty ticket
-   (handle 0, result OK, length 0), so the login goes on at once whether Steam is
-   online or not. Both functions are found by byte signatures.
-
-4. Typed chat. The client holds typed chat back until a privacy check (the
+3. Typed chat. The client holds typed chat back until a privacy check (the
    console variable ``javelin.social.enable-vpc-restrictions``, default on)
    gets an answer from a platform service the emulator setup does not have, so
    nothing typed is ever sent. The settings function creates that variable
    with ``MOV R8B,1`` as its default; the tool makes the immediate 0. The site
    is found by the variable's name and the shape of its creation.
 
-5. Amazon account link. At character select the client opens the Amazon Games
+4. Amazon account link. At character select the client opens the Amazon Games
    iD link pop-up for a shadow account: a platform account that Amazon's token
    service knows with no Amazon Games iD linked (the client still asks that
    service for its session). The Omni auth backend's shadow account check
@@ -43,7 +40,7 @@ seventh one with ``--aws-proxy``:
    tool makes that ``MOV AL,1`` a ``MOV AL,0``, so no account is a shadow
    account. The check is found by a byte signature.
 
-6. Amazon account link gates. The character-select Lua also reads three
+5. Amazon account link gates. The character-select Lua also reads three
    console variables that the server can reach: ``javelin.enable-agid-account-
    linking`` (a bool that must be true for the pop-up to fire),
    ``javelin.agid-link-modal-cooldown-secs`` (the between-shows cooldown)
@@ -56,7 +53,14 @@ seventh one with ``--aws-proxy``:
    the same as the typed-chat one, with the name's single occurrence in
    .rdata as the anchor.
 
-7. AWS proxy (``--aws-proxy``, for Windows only: Wine's WinHTTP cannot use the
+6. Paste filter. A paste (Ctrl+V) into a text field goes in only when the whole
+   clipboard text matches ``[a-zA-Z0-9_ .+=()[\\]~-]+``, so one comma, quote or
+   slash drops all of it. The tool writes ``[^\\x00-\\x1f\\x7f]+`` (any text
+   without control characters) over that pattern and fills the rest of its 24
+   bytes with NUL. The site is the pattern's one copy, NUL on each side. The
+   server's own chat text checks stay as they are.
+
+7. AWS proxy (on by default on Windows only: Wine's WinHTTP cannot use the
    proxy, so a Linux client reaches these names through the launcher's private
    hosts file instead; docs/client-patch.md). The remote-config (S3), analytics
    (Kinesis), analytics-credentials (STS) and news (CMS) clients call fixed
@@ -76,19 +80,28 @@ No change alters the file length. See ``docs/client-patch.md`` for the
 procedure, the reasoning, and how to re-derive a signature if a build changes it.
 
 Usage:
-    scripts/patch-client.py <Bin64-directory> [--aws-proxy]
-    scripts/patch-client.py <Bin64-directory> --verify [--aws-proxy]
-    scripts/patch-client.py <Bin64-directory> --revert
+    python3 scripts/patch-client.py             make the copy (Windows: py scripts\\patch-client.py)
+    python3 scripts/patch-client.py --verify    only check the copy
+    python3 scripts/patch-client.py --revert    delete the copy
+    python3 scripts/patch-client.py <folder>    the game folder, when the tool does not find it
 """
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
 import struct
-import subprocess
 import sys
 from typing import NoReturn
+
+# The revision of the edit set. Raise it when an edit is added, removed or changed, together with
+# PATCH_REVISION in bins/launcher/src/patch_check.rs: the launcher then asks for a new copy.
+PATCH_REVISION = 3
+# The client build the emulator is made for, and the SHA-256 of its official NewWorld.exe.
+EXPECTED_BUILD = "25810808"
+EXPECTED_SHA256 = "30fe6461f929ba44178376a72f0765dc5da28ccba20e5006a60a229babd74033"
 
 # SSL_CTX_set_verify(ctx, mode, callback):
 #   MOV dword ptr [RCX + 0x158], EDX   89 91 58 01 00 00   <- the verify_mode write (patched out)
@@ -117,83 +130,6 @@ STEAM_END_SESSION = re.compile(
     re.DOTALL,
 )
 
-# Offline Steam ticket patch. Four wildcard bytes are a RIP-relative or call offset.
-REL32 = b".{4}"
-# The Steam auth manager's ticket handle (HAuthTicket) and ticket length fields.
-TICKET_HANDLE_FIELD = 0x2F0
-TICKET_LENGTH_FIELD = 0x388
-# The response the patched GetTicket hands to the handler at once (steam_api.h):
-# k_HAuthTicketInvalid, k_EResultOK and an empty ticket. Our /steam route does not read the ticket.
-NO_TICKET_HANDLE = 0
-STEAM_RESULT_OK = 1
-EMPTY_TICKET_LENGTH = 0
-# GetTicket's epilogue: ADD RSP,0x20 / POP RBX / RET.
-GET_TICKET_EPILOGUE = bytes.fromhex("4883c420" "5b" "c3")
-# Steam auth manager GetTicket (build 25810808: FUN_145aa0d10). After it logs "Getting steam auth
-# session ticket." (the request group) it cancels the old ticket (ISteamUser vtable +0x88,
-# CancelAuthTicket), clears the old ticket, calls ISteamUser::GetAuthTicketForWebApi(NULL) (vtable
-# +0x70) and stores the handle. The ticket comes later in a Steam callback, and only while the
-# Steam client is connected to Steam.
-STEAM_GET_TICKET = re.compile(
-    re.escape(bytes.fromhex("4053" "4883ec20" "488bd9" "c681e802000001" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("488d15"))
-    + REL32
-    + b"\xe8"
-    + REL32
-    + b"(?P<request>"
-    + re.escape(bytes.fromhex("83bb") + struct.pack("<I", TICKET_HANDLE_FIELD) + bytes.fromhex("00" "743d" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("ff15"))
-    + REL32
-    + re.escape(
-        bytes.fromhex("8b93") + struct.pack("<I", TICKET_HANDLE_FIELD)
-        + bytes.fromhex("488b08" "488b01" "ff9088000000" "488d8b8c030000" "33d2" "41b8000a0000" "e8")
-    )
-    + REL32
-    + re.escape(bytes.fromhex("c783") + struct.pack("<II", TICKET_LENGTH_FIELD, EMPTY_TICKET_LENGTH) + bytes.fromhex("488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("ff15"))
-    + REL32
-    + re.escape(
-        bytes.fromhex("33d2" "488b08" "488b01" "ff5070" "8983") + struct.pack("<I", TICKET_HANDLE_FIELD)
-        + GET_TICKET_EPILOGUE
-    )
-    + b")",
-    re.DOTALL,
-)
-# The Steam auth manager's GetTicketForWebApiResponse_t handler (build 25810808: FUN_145a94820,
-# "OnAuthSessionTicket"; the Steam callback object at this+0x1A8 enters it through the thunk at
-# 0x145A9F750). RCX is the manager, RDX the response. It reads the handle (+0), the result (+4)
-# and the ticket length (+8), and copies that many ticket bytes from +12. A handle other than the
-# stored one is ignored; a result other than OK reports a Steam error; then it calls our /steam
-# route with the hex ticket.
-ON_AUTH_SESSION_TICKET = re.compile(
-    re.escape(
-        bytes.fromhex(
-            "48895c2410" "4889742418" "48897c2420" "55" "4154" "4155" "4156" "4157"
-            "488dac2450faffff" "4881ecb0060000" "488bf2" "488bd9" "4533ff" "4489bde0050000"
-            "448b32" "8b7a04" "4488bde0050000" "488d05"
-        )
-    )
-    + REL32
-    + re.escape(bytes.fromhex("4889442440" "44897c2448" "0f28442440" "660f7f442450" "4c8d05"))
-    + REL32
-    + re.escape(bytes.fromhex("488d542450" "488d8de0050000" "e8"))
-    + REL32
-    + re.escape(bytes.fromhex("b802000000" "4438bde0050000" "0f45f8" "488d0d"))
-    + REL32
-    + re.escape(bytes.fromhex("443bb3") + struct.pack("<I", TICKET_HANDLE_FIELD) + bytes.fromhex("7411")),
-    re.DOTALL,
-)
-# The response goes in GetTicket's home space: after PUSH RBX / SUB RSP,0x20 it is [RSP+0x30], which
-# the handler (it saves registers in its own home space, [RSP+0x08] to [RSP+0x20] here) never uses.
-TICKET_RESPONSE_STACK = 0x30
-MOV_DWORD_RBX = bytes.fromhex("c783")
-MOV_DWORD_RSP8 = bytes.fromhex("c74424")
-LEA_RDX_RSP8 = bytes.fromhex("488d5424")
-MOV_RCX_RBX = bytes.fromhex("488bcb")
-
 # Typed chat patch. The settings function (build 25810808: FUN_14616d7b0) creates each console
 # variable as LEA RDX,[name] / LEA RCX,[RBP+var] / CALL / MOV R8B,<default> / LEA RDX,[RBP+var].
 CHAT_RESTRICTION_VARIABLE = b"javelin.social.enable-vpc-restrictions"
@@ -214,6 +150,11 @@ VARIABLE_CREATION = re.compile(
 # The length of a RIP-relative LEA (opcode, ModRM, rel32): the first instruction of a creation.
 LEA_RIP_LEN = 7
 DEFAULT_OFF = b"\x00"
+
+# The paste filter of the text fields (FUN_140704c10, build 25810808: file offset 133291992), and
+# the pattern that takes its place: every character but the control characters.
+PASTE_FILTER = rb"[a-zA-Z0-9_ .+=()[\]~-]+"
+WIDE_PASTE_FILTER = rb"[^\x00-\x1f\x7f]+"
 
 # Amazon account link patch. The Omni auth backend's shadow account check (build 25810808:
 # FUN_145a8ef00, vtable slot 0x90; GameRequestsBus GetIsShadowAccount) returns MOV AL,1 when the
@@ -244,7 +185,6 @@ AGID_ENABLE_VARIABLE = b"javelin.enable-agid-account-linking"
 AGID_COOLDOWN_SECS_VARIABLE = b"javelin.agid-link-modal-cooldown-secs"
 AGID_BUTTON_COOLDOWN_VARIABLE = b"javelin.agid-link-modal-button-cooldown"
 MOV_R8D_IMM32 = bytes.fromhex("41b8")
-INT32_LEN = 4
 # The largest signed 32-bit integer, about 68 years in seconds. A cooldown
 # this long never elapses while the client is running, so once a cooldown
 # starts (if it ever starts) the Lua gate never clears again.
@@ -282,7 +222,6 @@ CONFIG_CONSTRUCTOR = re.compile(
     + re.escape(bytes.fromhex("90" "c7472001000000")),
     re.DOTALL,
 )
-CALL_OPCODE = 0xE8
 JUMP_OPCODE = b"\xe9"
 NOP = b"\x90"
 CALL_LEN = 5
@@ -324,18 +263,41 @@ MOV_DWORD_RAX = bytes.fromhex("c780")
 MOV_QWORD_RAX = bytes.fromhex("48c780")
 MOV_BYTE_RAX = bytes.fromhex("c680")
 DWORD_LEN = 4
-POINTER_LEN = 8
 
 OFFICIAL_NAME = "NewWorld.exe"
 BACKUP_NAME = "NewWorld.exe.orig"
-PATCHED_NAME = "BlightedNewWorld.exe"
+PATCHED_NAME = "CursedMistsNewWorld.exe"
+# What the launcher compares the copy with; bins/launcher/src/patch_check.rs reads it.
+RECORD_NAME = "CursedMistsNewWorld.patch.json"
+TEMPORARY_SUFFIX = ".tmp"
 
-# The Lua pak patch tool runs as a sibling script against the client's assets/
-# directory, which sits next to Bin64/. It turns the TryShowAGIDLink closure
-# in landingscreenv2.luac into an early return so the Amazon account-link
-# pop-up cannot open from Lua even if a native gate changes.
-LUA_PATCH_SCRIPT = "patch-client-lua.py"
-ASSETS_DIR_NAME = "assets"
+# Files that older launchers and scripts made and nothing reads now, by folder of the game. The
+# game opened the pak copy too, but always took the official pak's files (docs/client-patch.md).
+BIN_DIR = "Bin64"
+ASSETS_DIR = "assets"
+OLD_FILES = (
+    (BIN_DIR, ".blighted.patched"),
+    (BIN_DIR, ".blighted.shadow.patched"),
+    (ASSETS_DIR, ".blighted.lua-patched"),
+    (ASSETS_DIR, "DataStrm-part3.blighted.pak"),
+)
+# The backup of the official pak that they made: named to the player, never deleted.
+OLD_PAK_BACKUP = (ASSETS_DIR, "DataStrm-part3.pak.orig")
+
+# Where Steam and its libraries are; bins/launcher/src/steam.rs looks in the same places.
+WINDOWS_PLATFORMS = ("win32", "cygwin", "msys")
+STEAM_HOME_DIRS = (
+    ".local/share/Steam",
+    ".steam/steam",
+    ".var/app/com.valvesoftware.Steam/data/Steam",
+)
+STEAM_USER_KEY = ("Software\\Valve\\Steam", "SteamPath")
+STEAM_MACHINE_KEY = ("SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath")
+PROGRAM_FILES_VARIABLE = "ProgramFiles(x86)"
+STEAM_PROGRAM_DIR = "Steam"
+LIBRARY_LIST = os.path.join("steamapps", "libraryfolders.vdf")
+LIBRARY_PATH = re.compile(r'^\s*"path"\s+"(.*)"\s*$', re.MULTILINE)
+GAME_DIR = os.path.join("steamapps", "common", "New World")
 
 SEE_DOC = "see docs/client-patch.md"
 
@@ -351,12 +313,16 @@ SECTION_CHARACTERISTICS_OFFSET = 36
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 
 
+class PatchError(Exception):
+    """Why the tool stopped, in words for the player."""
+
+
 def fail(message: str) -> NoReturn:
-    sys.exit(f"error: {message} ({SEE_DOC})")
+    raise PatchError(f"{message} ({SEE_DOC})")
 
 
 def find_unique_match(data: bytes, pattern: "bytes | re.Pattern[bytes]", what: str) -> "re.Match[bytes]":
-    """The single match of `pattern`, or exit with an error."""
+    """The single match of `pattern`, or a PatchError."""
     if isinstance(pattern, bytes):
         pattern = re.compile(re.escape(pattern), re.DOTALL)
     matches = list(pattern.finditer(data))
@@ -368,7 +334,7 @@ def find_unique_match(data: bytes, pattern: "bytes | re.Pattern[bytes]", what: s
 
 
 def find_unique(data: bytes, pattern: "bytes | re.Pattern[bytes]", what: str) -> int:
-    """Offset of the single match of `pattern`, or exit with an error."""
+    """Offset of the single match of `pattern`, or a PatchError."""
     return find_unique_match(data, pattern, what).start()
 
 
@@ -394,7 +360,7 @@ def sections(data: bytes) -> "list[tuple[int, int, int, int, int]]":
 
 
 def virtual_address(data: bytes, file_offset: int) -> int:
-    """The virtual address of `file_offset` in the PE image `data`, or exit with an error."""
+    """The virtual address of `file_offset` in the PE image `data`, or a PatchError."""
     for address, raw_start, raw_size, _, _ in sections(data):
         if raw_start <= file_offset < raw_start + raw_size:
             return address + file_offset - raw_start
@@ -413,7 +379,7 @@ def rel32(source: int, length: int, target: int) -> bytes:
 
 def cave_start(data: bytes) -> int:
     """File offset of the first aligned byte of the first INT3 run of CAVE_RUN_MIN bytes that lies
-    in the loaded part of a code section, or exit with an error."""
+    in the loaded part of a code section, or a PatchError."""
     run = re.compile(re.escape(bytes([INT3])) + b"{%d,}" % CAVE_RUN_MIN, re.DOTALL)
     for address, raw_start, raw_size, virtual_size, characteristics in sections(data):
         if not characteristics & IMAGE_SCN_MEM_EXECUTE:
@@ -479,29 +445,9 @@ def plan_aws_proxy(data: bytes) -> "list[tuple[str, int, bytes]]":
     return edits
 
 
-def plan_offline_ticket(data: bytes) -> "list[tuple[str, int, bytes]]":
-    """The edit that makes GetTicket hand an empty ticket to its handler at once, instead of
-    asking the Steam client and waiting for a callback that never comes while Steam is offline."""
-    request = find_unique_match(data, STEAM_GET_TICKET, "Steam GetTicket")
-    handler = virtual_address(data, find_unique(data, ON_AUTH_SESSION_TICKET, "Steam OnAuthSessionTicket"))
-    site = request.start("request")
-    length = request.end("request") - site
-    code = MOV_DWORD_RBX + struct.pack("<II", TICKET_HANDLE_FIELD, NO_TICKET_HANDLE)
-    response = (NO_TICKET_HANDLE, STEAM_RESULT_OK, EMPTY_TICKET_LENGTH)
-    for index, value in enumerate(response):
-        code += MOV_DWORD_RSP8 + bytes([TICKET_RESPONSE_STACK + index * DWORD_LEN])
-        code += struct.pack("<I", value)
-    code += LEA_RDX_RSP8 + bytes([TICKET_RESPONSE_STACK]) + MOV_RCX_RBX
-    call = virtual_address(data, site) + len(code)
-    code += bytes([CALL_OPCODE]) + rel32(call, CALL_LEN, handler) + GET_TICKET_EPILOGUE
-    if len(code) > length:
-        fail("the offline Steam ticket code is larger than the request it replaces")
-    return [("offline Steam ticket", site, code + bytes([INT3]) * (length - len(code)))]
-
-
 def default_site(data: bytes, variable: bytes, creation: "re.Pattern[bytes]", what: str) -> int:
     """File offset of the default immediate of the one `creation` of the variable named `variable`:
-    the match whose first instruction, a RIP-relative LEA, loads the name; or exit with an error."""
+    the match whose first instruction, a RIP-relative LEA, loads the name; or a PatchError."""
     name = virtual_address(data, find_unique(data, NUL + variable + NUL, f"{what} name") + len(NUL))
     sites = [
         match.start("default")
@@ -519,6 +465,13 @@ def plan_typed_chat(data: bytes) -> "list[tuple[str, int, bytes]]":
     ``javelin.social.enable-vpc-restrictions`` becomes 0."""
     site = default_site(data, CHAT_RESTRICTION_VARIABLE, VARIABLE_CREATION, "chat restriction")
     return [("typed chat", site, DEFAULT_OFF)]
+
+
+def plan_paste_filter(data: bytes) -> "list[tuple[str, int, bytes]]":
+    """The edit that lets a paste hold any text without control characters: the paste filter
+    becomes ``WIDE_PASTE_FILTER``, NUL to the old pattern's length."""
+    site = find_unique(data, NUL + PASTE_FILTER + NUL, "paste filter") + len(NUL)
+    return [("paste filter", site, WIDE_PASTE_FILTER.ljust(len(PASTE_FILTER), NUL))]
 
 
 def plan_account_link(data: bytes) -> "list[tuple[str, int, bytes]]":
@@ -565,10 +518,10 @@ def plan_patches(data: bytes, aws_proxy: bool) -> "list[tuple[str, int, bytes]]"
     edits = [
         ("certificate bypass", verify_site, NOPS),
         ("exit to desktop", slot, struct.pack("<Q", sonic)),
-        *plan_offline_ticket(data),
         *plan_typed_chat(data),
         *plan_account_link(data),
         *plan_account_link_gates(data),
+        *plan_paste_filter(data),
     ]
     return edits + plan_aws_proxy(data) if aws_proxy else edits
 
@@ -588,129 +541,294 @@ def is_patched(original: bytes, data: bytes, aws_proxy: bool) -> bool:
     )
 
 
-def make_patched(official: str, backup: str, patched: str, aws_proxy: bool) -> None:
-    """Back up the official exe once and write the patched copy from its bytes."""
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_build(original: bytes, any_build: bool) -> None:
+    """Refuse an official exe of a build the emulator is not made for, unless `any_build`."""
+    if any_build or sha256(original) == EXPECTED_SHA256:
+        return
+    fail(
+        f"your {OFFICIAL_NAME} is not the one of game build {EXPECTED_BUILD}, which the emulator "
+        "needs. In Steam, open the properties of New World, then Installed Files, and press "
+        "'Verify integrity of game files'. If that does not help, get the newest source code of "
+        "the emulator and run this tool again"
+    )
+
+
+def write_file(path: str, data: bytes) -> None:
+    """Write `data` to `path` through a temporary file, so `path` is never half written."""
+    temporary = path + TEMPORARY_SUFFIX
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except OSError:
+        remove_file(temporary)
+        raise
+
+
+def remove_file(path: str) -> bool:
+    """Delete the file at `path`; whether there was one."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def file_facts(path: str, data: bytes) -> "dict[str, object]":
+    """The size, time and SHA-256 of the file at `path`, which holds `data`."""
+    return {"size": len(data), "mtime_ns": os.stat(path).st_mtime_ns, "sha256": sha256(data)}
+
+
+def patch_record(official: str, original: bytes, patched: str, copy: bytes, aws_proxy: bool
+                 ) -> "dict[str, object]":
+    """What the launcher needs to know about the copy."""
+    return {
+        "patch_revision": PATCH_REVISION,
+        "aws_proxy": aws_proxy,
+        "official": file_facts(official, original),
+        "patched": file_facts(patched, copy),
+    }
+
+
+def read_record(path: str) -> object:
+    """The record at `path`; None when it is missing or unreadable."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return None
+
+
+def make_patched(bin64: str, aws_proxy: bool, any_build: bool) -> None:
+    """Back up the official exe once, write the patched copy from its bytes, then its record."""
+    official, patched, record = (
+        os.path.join(bin64, name) for name in (OFFICIAL_NAME, PATCHED_NAME, RECORD_NAME)
+    )
+    backup = os.path.join(bin64, BACKUP_NAME)
     original = read_file(official)
+    check_build(original, any_build)
     edits = plan_patches(original, aws_proxy)
     for name, site, _ in edits:
-        print(f"{name}: patch site at file offset 0x{site:X}")
+        print(f"  {name}: file offset 0x{site:X}")
 
     if not os.path.exists(backup):
         shutil.copy2(official, backup)
-        print(f"backup written: {backup}")
-    else:
-        print(f"backup kept: {backup}")
+        print(f"Backup of the official file: {backup}")
 
     buffer = bytearray(original)
     for _, site, new in edits:
         buffer[site : site + len(new)] = new
-    temporary = patched + ".tmp"
-    with open(temporary, "wb") as handle:
-        handle.write(buffer)
-        handle.flush()
-        os.fsync(handle.fileno())
-    shutil.copymode(official, temporary)
-    os.replace(temporary, patched)
+    # No record while the copy changes: a run that stops halfway leaves no copy the launcher takes.
+    remove_file(record)
+    write_file(patched, bytes(buffer))
+    shutil.copymode(official, patched)
 
-    if not is_patched(original, read_file(patched), aws_proxy):
-        sys.exit("error: verification of the patched copy failed")
-    print(f"wrote {patched} ({', '.join(name for name, _, _ in edits)})")
-
-
-def verify_patched(official: str, patched: str, aws_proxy: bool) -> int:
-    """Return 0 when the patched copy is present and correctly patched, else 1."""
-    if not os.path.isfile(patched):
-        print(f"missing: {patched}")
-        return 1
-    good = is_patched(read_file(official), read_file(patched), aws_proxy)
-    print("patched copy:", "OK" if good else "WRONG")
-    return 0 if good else 1
+    copy = read_file(patched)
+    if copy != buffer:
+        fail(f"the written copy {patched} is not what it must be; check the disk and run again")
+    facts = patch_record(official, original, patched, copy, aws_proxy)
+    write_file(record, (json.dumps(facts, indent=2) + "\n").encode())
 
 
-def revert(patched: str) -> None:
-    if os.path.exists(patched):
-        os.remove(patched)
-        print(f"removed: {patched}")
-    else:
-        print("nothing to remove")
-
-
-def assets_dir(bin64: str) -> str:
-    """The `assets` directory next to a `Bin64` directory, where the Lua pak lives."""
-    return os.path.join(os.path.dirname(os.path.abspath(bin64)), ASSETS_DIR_NAME)
-
-
-def lua_patch_argv(bin64: str, mode: str) -> "list[str]":
-    """The argv for the Lua pak patch tool in mode `""`, `"--verify"` or `"--revert"`."""
-    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), LUA_PATCH_SCRIPT)
-    argv = [sys.executable, script, assets_dir(bin64)]
-    if mode:
-        argv.append(mode)
-    return argv
-
-
-def run_lua_patch(bin64: str, mode: str) -> int:
-    """Run the Lua pak patch tool in mode `""`, `"--verify"` or `"--revert"`. Returns its
-    exit code."""
-    return subprocess.call(lua_patch_argv(bin64, mode))
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Make BlightedNewWorld.exe, the patched client copy the emulator needs."
+def copy_fault(bin64: str, aws_proxy: bool) -> "str | None":
+    """What is wrong with the patched copy or its record; None when both are good."""
+    official, patched, record = (
+        os.path.join(bin64, name) for name in (OFFICIAL_NAME, PATCHED_NAME, RECORD_NAME)
     )
-    parser.add_argument("bin64", help="the game Bin64 directory that holds NewWorld.exe")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
+    if not os.path.isfile(patched):
+        return f"there is no {PATCHED_NAME}"
+    original, copy = read_file(official), read_file(patched)
+    facts = read_record(record)
+    made_for_proxy = facts.get("aws_proxy") if isinstance(facts, dict) else None
+    if made_for_proxy is not None and made_for_proxy != aws_proxy:
+        return f"{PATCHED_NAME} was made for {'Windows' if made_for_proxy else 'Linux'}"
+    if not is_patched(original, copy, aws_proxy):
+        return f"{PATCHED_NAME} does not have the patches for this {OFFICIAL_NAME}"
+    if facts != patch_record(official, original, patched, copy, aws_proxy):
+        return f"{RECORD_NAME} is missing or does not fit the files"
+    return None
+
+
+def remove_old_files(bin64: str) -> None:
+    """Delete the files that older launchers and scripts made next to the game."""
+    game = os.path.dirname(os.path.abspath(bin64))
+    for folder, name in OLD_FILES:
+        path = os.path.join(bin64 if folder == BIN_DIR else os.path.join(game, folder), name)
+        if remove_file(path):
+            print(f"Old file removed: {path}")
+    backup = os.path.join(game, *OLD_PAK_BACKUP)
+    if os.path.exists(backup):
+        print(f"You can delete this old backup, nothing uses it: {backup}")
+
+
+def revert(bin64: str) -> None:
+    """Delete the patched copy and its record; the official exe and its backup stay."""
+    names = (
+        RECORD_NAME,
+        PATCHED_NAME,
+        "UndyingNewWorld.exe",
+        "UndyingNewWorld.patch.json",
+        "BlightedNewWorld.exe",
+        "BlightedNewWorld.patch.json",
+    )
+    removed = [name for name in names if remove_file(os.path.join(bin64, name))]
+    remove_old_files(bin64)
+    print("Done. Removed: " + ", ".join(removed) if removed else "Done. There was no patched copy.")
+
+
+def needs_aws_proxy(platform: str) -> bool:
+    """Whether the game on `platform` (a `sys.platform`) needs the AWS proxy edits."""
+    return platform in WINDOWS_PLATFORMS
+
+
+def registry_steam_folders() -> "list[str]":
+    """The Steam folders that Steam wrote in the Windows registry."""
+    import winreg
+
+    folders = []
+    for root, (key, value) in (
+        (winreg.HKEY_CURRENT_USER, STEAM_USER_KEY),
+        (winreg.HKEY_LOCAL_MACHINE, STEAM_MACHINE_KEY),
+    ):
+        try:
+            with winreg.OpenKey(root, key) as handle:
+                folders.append(str(winreg.QueryValueEx(handle, value)[0]))
+        except OSError:
+            continue
+    return folders
+
+
+def steam_folders() -> "list[str]":
+    """The folders where Steam can be on this PC, the likeliest first."""
+    if sys.platform == "win32":
+        program_files = os.environ.get(PROGRAM_FILES_VARIABLE)
+        default = [os.path.join(program_files, STEAM_PROGRAM_DIR)] if program_files else []
+        return [folder for folder in registry_steam_folders() if folder] + default
+    home = os.path.expanduser("~")
+    return [os.path.join(home, folder) for folder in STEAM_HOME_DIRS]
+
+
+def library_folders(steam: str) -> "list[str]":
+    """The Steam libraries: the Steam folder itself, then those of its library list."""
+    try:
+        with open(os.path.join(steam, LIBRARY_LIST), encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return [steam]
+    return [steam] + [path.replace("\\\\", "\\") for path in LIBRARY_PATH.findall(text)]
+
+
+def find_bin64(steams: "list[str]") -> "str | None":
+    """The game's Bin64 folder in the libraries of `steams`: the first with a patched copy, else
+    the first. The launcher picks the same one."""
+    found = [
+        bin64
+        for steam in steams
+        for library in library_folders(steam)
+        for bin64 in [os.path.join(library, GAME_DIR, BIN_DIR)]
+        if os.path.isfile(os.path.join(bin64, OFFICIAL_NAME))
+    ]
+    with_copy = [bin64 for bin64 in found if os.path.isfile(os.path.join(bin64, PATCHED_NAME))]
+    return next(iter(with_copy + found), None)
+
+
+def bin64_of(folder: "str | None") -> str:
+    """The Bin64 folder the player named (the game folder is good too), or the one in Steam."""
+    if folder is None:
+        found = find_bin64(steam_folders())
+        if found is None:
+            fail(
+                "New World was not found in your Steam libraries. Install it in Steam, or give "
+                "this tool the game folder: in Steam, open the properties of New World, then "
+                "Installed Files, then Browse, and put that folder in quotes after the command"
+            )
+        return found
+    for bin64 in (folder, os.path.join(folder, BIN_DIR)):
+        if os.path.isfile(os.path.join(bin64, OFFICIAL_NAME)):
+            return bin64
+    fail(f"there is no {OFFICIAL_NAME} in {folder}")
+
+
+def run(arguments: argparse.Namespace) -> None:
+    bin64 = bin64_of(arguments.folder)
+    print(f"Game folder: {bin64}")
+    if arguments.revert:
+        revert(bin64)
+        return
+    aws_proxy = arguments.aws_proxy
+    if aws_proxy is None:
+        aws_proxy = needs_aws_proxy(sys.platform)
+    if arguments.verify:
+        fault = copy_fault(bin64, aws_proxy)
+        if fault is not None:
+            fail(f"{fault}. Run this tool again without --verify")
+        print("Done. The patched copy is good.")
+        return
+    make_patched(bin64, aws_proxy, arguments.any_build)
+    remove_old_files(bin64)
+    print(f"Done. {PATCHED_NAME} is ready. Start the launcher and press PLAY.")
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=f"Make {PATCHED_NAME}, the patched client copy the emulator needs."
+    )
+    parser.add_argument(
+        "folder", nargs="?",
+        help="the game folder or its Bin64 folder (default: the one in your Steam libraries)",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--verify", action="store_true", help="only check the patched copy; write nothing"
     )
-    group.add_argument(
+    mode.add_argument(
         "--revert", action="store_true", help="delete the patched copy (keeps the official exe)"
     )
-    parser.add_argument(
-        "--aws-proxy",
-        action="store_true",
-        help="also send the remote-config, Kinesis, STS, news and region ping clients through "
-        "the launcher's loopback proxy (Windows only)",
+    proxy = parser.add_mutually_exclusive_group()
+    proxy.add_argument(
+        "--aws-proxy", dest="aws_proxy", action="store_true", default=None,
+        help="make the copy for Windows: its Amazon calls go through the launcher's loopback "
+        "proxy (the default on Windows)",
+    )
+    proxy.add_argument(
+        "--no-aws-proxy", dest="aws_proxy", action="store_false", default=None,
+        help="make the copy for Linux (the default on Linux)",
     )
     parser.add_argument(
-        "--skip-lua",
-        action="store_true",
-        help="skip the Lua pak patch (defense-in-depth stub of TryShowAGIDLink); "
-        "use when the Oodle helper tool is not available",
+        "--any-build", action="store_true",
+        help=f"for developers: also patch a client that is not build {EXPECTED_BUILD}",
     )
-    arguments = parser.parse_args()
+    return parser.parse_args()
 
-    skip_lua = arguments.skip_lua
-    if not skip_lua and sys.platform == "win32":
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
+    arguments = parse_arguments()
+    try:
+        run(arguments)
+    except PatchError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
         print(
-            "note: Lua pak patch skipped on Windows (its Oodle helper is Linux only); "
-            "the four exe-side account-link patches are still applied",
+            f"error: {error}. Close the game and the launcher, check that the disk is not full, "
+            "then run this tool again",
             file=sys.stderr,
         )
-        skip_lua = True
-
-    official = os.path.join(arguments.bin64, OFFICIAL_NAME)
-    backup = os.path.join(arguments.bin64, BACKUP_NAME)
-    patched = os.path.join(arguments.bin64, PATCHED_NAME)
-
-    if arguments.revert:
-        revert(patched)
-        if not skip_lua:
-            run_lua_patch(arguments.bin64, "--revert")
-        return
-    if not os.path.isfile(official):
-        sys.exit(f"error: not found: {official}")
-    if arguments.verify:
-        exe_result = verify_patched(official, patched, arguments.aws_proxy)
-        lua_result = 0 if skip_lua else run_lua_patch(arguments.bin64, "--verify")
-        sys.exit(exe_result or lua_result)
-    make_patched(official, backup, patched, arguments.aws_proxy)
-    if not skip_lua:
-        lua_result = run_lua_patch(arguments.bin64, "")
-        if lua_result != 0:
-            sys.exit(lua_result)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    exit_code = main()
+    # a double click on Windows opens a window that closes with the tool
+    if sys.platform == "win32" and len(sys.argv) == 1 and sys.stdin.isatty():
+        input("Press Enter to close this window.")
+    sys.exit(exit_code)

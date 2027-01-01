@@ -98,6 +98,8 @@ pub struct Seen {
     pub entity: u64,
     /// Where it is.
     pub position: Position,
+    /// Where its body faces (yaw, radians), when known.
+    pub facing: Option<f32>,
 }
 
 /// What the caller does after a step.
@@ -140,8 +142,22 @@ pub struct ChaseBrain {
     last_attack_ms: Option<u64>,
 }
 
-/// Walks from `from` up to `max_m` toward `to`, inside the circle of `leash_m` around `spawn`;
-/// the point reached, at the height of `from`.
+/// The point up to `max_m` from `from` toward `to`, at the height of `from`.
+pub fn step_toward(from: Position, to: Position, max_m: f32) -> Position {
+    let distance = from.horizontal_distance(to);
+    if distance <= max_m {
+        return Position { z: from.z, ..to };
+    }
+    let share = max_m / distance;
+    Position {
+        x: from.x + (to.x - from.x) * share,
+        y: from.y + (to.y - from.y) * share,
+        z: from.z,
+    }
+}
+
+/// Walks from `from` up to `max_m` toward `to` ([`step_toward`]), inside the circle of `leash_m`
+/// around `spawn`; the point reached, at the height of `from`.
 pub fn walk_within(
     from: Position,
     to: Position,
@@ -149,17 +165,7 @@ pub fn walk_within(
     spawn: Position,
     leash_m: f32,
 ) -> Position {
-    let distance = from.horizontal_distance(to);
-    let mut next = if distance <= max_m {
-        Position { z: from.z, ..to }
-    } else {
-        let share = max_m / distance;
-        Position {
-            x: from.x + (to.x - from.x) * share,
-            y: from.y + (to.y - from.y) * share,
-            z: from.z,
-        }
-    };
+    let mut next = step_toward(from, to, max_m);
     let from_spawn = next.horizontal_distance(spawn);
     if from_spawn > leash_m {
         let share = leash_m / from_spawn;
@@ -228,8 +234,8 @@ impl ChaseBrain {
 
     /// The target to chase now: the top threat that is still near, else the nearest player in
     /// sight. Threat of an attacker that is not near is dropped.
-    fn choose_target(&mut self, at: Position, seen: &[Seen]) -> Option<Seen> {
-        while let Some(top) = self.threat.top() {
+    fn choose_target(&mut self, at: Position, seen: &[Seen], now_ms: u64) -> Option<Seen> {
+        while let Some(top) = self.threat.top(now_ms) {
             if let Some(found) = seen.iter().find(|player| player.entity == top) {
                 return Some(*found);
             }
@@ -294,7 +300,7 @@ impl ChaseBrain {
         reach: &dyn Fn(f32) -> f32,
         settings: &ChaseSettings,
     ) -> BrainAction {
-        let Some(target) = self.choose_target(at, seen) else {
+        let Some(target) = self.choose_target(at, seen, now_ms) else {
             self.target = None;
             if self.state != ChaseState::Idle {
                 self.enter(ChaseState::Return);
@@ -354,6 +360,11 @@ impl ChaseBrain {
             self.enter(ChaseState::Chase);
         }
         true
+    }
+
+    /// `attacker` taunts the mob ([`Threat::taunt`]).
+    pub fn taunt(&mut self, attacker: u64, threat: (u64, f64), until_ms: u64) {
+        self.threat.taunt(attacker, threat, until_ms);
     }
 
     /// The mob died.
@@ -424,7 +435,11 @@ mod tests {
     }
 
     fn seen(entity: u64, position: Position) -> Seen {
-        Seen { entity, position }
+        Seen {
+            entity,
+            position,
+            facing: None,
+        }
     }
 
     /// A mob and where it stands.

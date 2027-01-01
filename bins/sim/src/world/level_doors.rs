@@ -10,7 +10,7 @@
 //! entry `3:0:9491a96ab8bb2c8b` in `99a_msq_15_ritual` at 122.513 s gave the Amrine barrier the
 //! tail `9491a96ab8bb2c8b` from 122.564 s; zero on the Dunwood gates of unphased sectors). This
 //! server runs one open-world phase whose level entities take the zero tail
-//! ([`super::crafting::gde_ref_of`]), so the doors do too (Inferred).
+//! ([`nw_messages::entity_ids::gde_ref_of`]), so the doors do too (Inferred).
 //!
 //! **The states** (Observed per component kind; the finding's table):
 //! - the door: `Closed` (`01 01 01`) in all 5,012 door lives of the captures;
@@ -40,9 +40,10 @@ use nw_messages::{
 };
 use nw_sim_core::Position;
 
-use super::crafting::{CARD_COMPONENT, Station, Stations, gde_ref_of};
+use super::crafting::{CARD_COMPONENT, Station, Stations};
 use super::encounter_roots::recorded;
 use super::gates::timeline_member;
+use nw_messages::entity_ids::gde_ref_of;
 
 /// Type index of `MB::SlayerScriptReplicatedState`.
 pub(super) const SLAYER_SCRIPT_TYPE_INDEX: u64 = 3362;
@@ -82,7 +83,7 @@ fn member(door: &LevelDoor, component: u64, kind: DoorComponentKind) -> Option<B
             MemberState::PlacementObstruction(RETAIL_OBSTRUCTION)
         }
         DoorComponentKind::Gatherable => {
-            if !door.slice.contains(SWAPPED_SLICE_PART) {
+            if !swapped(door) {
                 return None;
             }
             MemberState::GatherableController(GatherableControllerState {
@@ -91,6 +92,27 @@ fn member(door: &LevelDoor, component: u64, kind: DoorComponentKind) -> Option<B
         }
     };
     Some(BundleMember { component, state })
+}
+
+/// Whether `door` is a swapped door slice, whose gatherable goes out `Depleted`.
+fn swapped(door: &LevelDoor) -> bool {
+    door.slice.contains(SWAPPED_SLICE_PART)
+}
+
+/// The GDE ids of the door capitals of `doors` whose gatherable goes out `Depleted`: their
+/// solids stand as the depleted entity's ([`super::SimWorld::set_entity_state`]).
+pub(super) fn depleted_capitals(doors: &LevelDoors) -> impl Iterator<Item = u64> + '_ {
+    doors
+        .doors
+        .iter()
+        .filter(|door| {
+            swapped(door)
+                && door
+                    .components_of(DoorComponentKind::Gatherable)
+                    .next()
+                    .is_some()
+        })
+        .map(|door| door.capital)
 }
 
 /// The level entity of `door`: its card and its components' spawn states.

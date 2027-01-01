@@ -10,6 +10,16 @@
 //! attribute (count, then `u32` id and `u32` points pairs) and `m_chosenMagnifyBehavior`
 //! (`u32`). Retail (newchar 2026-09-18) sends all four at login, children 1 to 3 at each level
 //! up, and all four after each spend.
+//!
+//! `attributeBonuses` holds the points the held status effects add (their `MOD*` columns: food,
+//! an artifact's `InherentAttributes`), only the attributes above 0, highest id first; the client
+//! shows each attribute as its final value and its bonus (`attributemodifier.lua` `UpdateValue`:
+//! `GetAttributeBaseLevel` + `GetAttributeBonusLevel`; `FUN_142781a20` adds the bonus map entry to
+//! the placing bonus of `FUN_1427822d0`, Inferred: slots 10 and 11 of `vtable_1480bb590`, the
+//! bus slots `0x50` and `0x58`). Retail (Observed, `CATACOMBS` 865.056 s: Dexterity 9 to
+//! 57 as `FoodDEXT5` of 48 comes, 873.270 s back to 9 as it goes; `20261203-131304-193`
+//! 1533.157 s: Strength 20 to none as `FoodSTRT3` ends) sends children 1 and 2 alone, with a new
+//! version, at each change of the bonuses.
 
 use crate::items::FullList;
 use crate::list_delta::{ReplicatedList, write_child};
@@ -20,6 +30,10 @@ use crate::wire::{MessageError, Reader, Writer};
 pub const ATTRIBUTE_TYPE_INDEX: u64 = 129;
 /// The player component of the attributes.
 pub const ATTRIBUTE_COMPONENT: u64 = 27;
+/// The target constant of the attribute component on the player's main entity: an attribute
+/// spend (1502) goes to `entity + ATTRIBUTE_TARGET` (Observed: the 1502 sends of the 57 retail
+/// ledgers that hold one, 13 players).
+pub const ATTRIBUTE_TARGET: u64 = 0x4e80_27de_60fe_2efd;
 
 /// Children of slot 0.
 const CHILDREN: u8 = 4;
@@ -73,7 +87,8 @@ impl PersistentAttributes {
 pub struct AttributeState {
     /// Child 0: the final value of each attribute.
     pub attributes: Option<Vec<AttributeValue>>,
-    /// Child 1: the bonuses of effects (attribute food).
+    /// Child 1: the points the held effects add (attribute food), above 0 only, highest id
+    /// first.
     pub bonuses: Option<ReplicatedList<AttributeValue>>,
     /// Child 2: one placing bonus per attribute.
     pub placing_bonuses: Option<ReplicatedList<u32>>,
@@ -83,16 +98,17 @@ pub struct AttributeState {
 
 impl AttributeState {
     /// The whole state, the lists with `version` (retail: at login and after a spend):
-    /// `attributes` final values, no effect bonuses, `placing_bonuses` and `persistent`.
+    /// `attributes` final values, the effect `bonuses`, `placing_bonuses` and `persistent`.
     pub fn full(
         version: u64,
         attributes: Vec<AttributeValue>,
+        bonuses: Vec<AttributeValue>,
         placing_bonuses: Vec<u32>,
         persistent: PersistentAttributes,
     ) -> Self {
         Self {
             attributes: Some(attributes),
-            ..Self::points(version, placing_bonuses, persistent)
+            ..Self::points(version, bonuses, placing_bonuses, persistent)
         }
     }
 
@@ -100,14 +116,24 @@ impl AttributeState {
     /// unspent points changed).
     pub fn points(
         version: u64,
+        bonuses: Vec<AttributeValue>,
         placing_bonuses: Vec<u32>,
         persistent: PersistentAttributes,
     ) -> Self {
         Self {
-            attributes: None,
-            bonuses: Some(full_list(version, Vec::new())),
-            placing_bonuses: Some(full_list(version, placing_bonuses)),
             persistent: Some(persistent),
+            ..Self::bonuses(version, bonuses, placing_bonuses)
+        }
+    }
+
+    /// Children 1 and 2, the lists with `version` (retail: when only the effect `bonuses`
+    /// changed, a food that comes or goes).
+    pub fn bonuses(version: u64, bonuses: Vec<AttributeValue>, placing_bonuses: Vec<u32>) -> Self {
+        Self {
+            attributes: None,
+            bonuses: Some(full_list(version, bonuses)),
+            placing_bonuses: Some(full_list(version, placing_bonuses)),
+            persistent: None,
         }
     }
 
@@ -239,6 +265,25 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05,
     ];
     const RETAIL_LEVEL_UP_VERSION: u64 = 12_276;
+    /// Retail `CATACOMBS` 865.056 s (Observed): the bonuses of an artifact's
+    /// `InherentAttributes` (9 each) and of `FoodDEXT5` (Dexterity 48), children 1 and 2 alone.
+    const RETAIL_FOOD_BONUS: [u8; 74] = [
+        0x01, 0x06, 0x00, 0x01, 0xd3, 0x1a, 0x03, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x09, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x39, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x00, 0x09, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x09, 0x00, 0x01, 0xd3, 0x1a, 0x03, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    const RETAIL_FOOD_BONUS_VERSION: u64 = 25_427;
+    /// Retail `CATACOMBS` 865.056 s: the artifact's 9 for each attribute, Dexterity 9 + 48.
+    const RETAIL_FOOD_BONUSES: [AttributeValue; 5] = [(4, 9), (3, 57), (2, 9), (1, 9), (0, 9)];
+    /// Retail `20261203-131304-193` 1533.157 s (Observed): `FoodSTRT3` ends, no bonus is left.
+    const RETAIL_FOOD_END: [u8; 34] = [
+        0x01, 0x06, 0x00, 0x01, 0xd4, 0x30, 0x07, 0x00, 0x00, 0x01, 0xd4, 0x30, 0x07, 0x05, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+    const RETAIL_FOOD_END_VERSION: u64 = 58_900;
 
     fn values(of: impl Fn(u32) -> u32) -> Vec<AttributeValue> {
         RETAIL_ORDER.iter().map(|id| (*id, of(*id))).collect()
@@ -271,6 +316,7 @@ mod tests {
         let state = AttributeState::full(
             FIRST_VERSION,
             values(|_| BASE),
+            Vec::new(),
             vec![0; 5],
             persistent(0, Vec::new()),
         );
@@ -282,11 +328,30 @@ mod tests {
     fn a_level_up_is_the_retail_body() {
         let state = AttributeState::points(
             RETAIL_LEVEL_UP_VERSION,
+            Vec::new(),
             vec![0; 5],
             persistent(10, Vec::new()),
         );
         assert_eq!(encode(&state), RETAIL_LEVEL_UP);
         assert_eq!(decode(&RETAIL_LEVEL_UP), state);
+    }
+
+    #[test]
+    fn a_food_bonus_is_the_retail_body() {
+        let state = AttributeState::bonuses(
+            RETAIL_FOOD_BONUS_VERSION,
+            RETAIL_FOOD_BONUSES.to_vec(),
+            vec![0; 5],
+        );
+        assert_eq!(encode(&state), RETAIL_FOOD_BONUS);
+        assert_eq!(decode(&RETAIL_FOOD_BONUS), state);
+    }
+
+    #[test]
+    fn the_end_of_a_food_is_the_retail_body() {
+        let state = AttributeState::bonuses(RETAIL_FOOD_END_VERSION, Vec::new(), vec![0; 5]);
+        assert_eq!(encode(&state), RETAIL_FOOD_END);
+        assert_eq!(decode(&RETAIL_FOOD_END), state);
     }
 
     #[test]
@@ -296,6 +361,7 @@ mod tests {
         let state = AttributeState::full(
             SPENT_VERSION,
             values(|id| BASE + spent.iter().find(|(s, _)| *s == id).map_or(0, |(_, p)| *p)),
+            Vec::new(),
             vec![0; 5],
             persistent(0, spent.clone()),
         );

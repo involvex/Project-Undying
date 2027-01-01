@@ -162,7 +162,7 @@ pub fn code_looks_valid(code: &str, enrolling: bool) -> bool {
 /// The text of the recovery codes file the player may save.
 pub fn recovery_file_text(codes: &[String]) -> String {
     let mut text = String::from(
-        "Project Undying recovery codes\r\n\
+        "Cursed Mists recovery codes\r\n\
          Each code works once in place of the authenticator code.\r\n\r\n",
     );
     for code in codes {
@@ -239,7 +239,7 @@ mod tests {
             secret: "JBSWY3DP".to_owned(),
             qr: String::new(),
             account_name: "ada".to_owned(),
-            issuer: "Project Undying".to_owned(),
+            issuer: "Cursed Mists".to_owned(),
         };
         let text = format!("{step:?} {:?}", step.view());
         assert!(

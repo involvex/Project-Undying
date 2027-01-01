@@ -3,10 +3,13 @@
 //! towers (findings `2026-11-12-wars-and-sieges.md`, "Control points and towers"; the shared
 //! state in the world database, [`nw_db::control_points`]).
 //!
+//! **Layers**: a point has one owner on every layer. A capture runs on the layer of its players,
+//! and only that layer shows it.
+//!
 //! **The claims' list** (Observed, every retail 3086): `replicatedFactionControlPointData` holds
 //! [`CONTROL_POINT_BYTES`] bytes, two four-bit entries each, the low one first; an entry's bit 0
 //! is contested, bit 1 active and bits 2 to 3 the owner faction. Entries 0 to 12 are the forts
-//! of claims 0 to 12, 18 to 56 the towers ([`crate::control_point_rules`]). Entries 13 to 17
+//! of claims 0 to 12, 18 to 56 the towers ([`nw_world::control_point_rules`]). Entries 13 to 17
 //! never changed in 1,108 ledgers (their first values differ from world to world; 9 ledgers
 //! start with all five zero) and no client code reads them (Observed): the reader
 //! (`FUN_142f9e110`) gives entry `i` the key `FUN_142f820d0(i)`, the claim key for the claims'
@@ -72,10 +75,11 @@ use nw_sim_core::Position;
 
 use super::attack::Vitals;
 use super::crafting::{Station, dynamic_ref};
-use super::land_claims::CLAIM_POSITIONS;
+use super::tradeskill::ONE_FIRING;
 use super::war_fight::claim_ownership;
 use super::{Body, Player, SimWorld};
 use crate::objectives::Event;
+use nw_messages::land_claim::CLAIM_POSITIONS;
 
 /// The bytes of the claims' list (Observed: 29 in every retail 3086).
 pub(super) const CONTROL_POINT_BYTES: usize = 29;
@@ -96,6 +100,17 @@ const FACTIONS: [u8; 3] = [1, 2, 3];
 /// How often the captures move on (Inferred: retail's progress moved in steps of whole
 /// seconds).
 const CAPTURE_TICK_MS: u64 = 1_000;
+/// The game event a take fires for each capturer ([`SimWorld::grant_event`]). Observed (retail
+/// `fort_capping_pvp_flagged`): the fort's progress went to 0 at 572.162 s and its capturer got,
+/// in the bundle of 572.179 s, the log entry of `PvP_FortTakeover` (territory 10, standing 423)
+/// with its row's grants: territory standing, `MarauderTokens`, `PvP_XP` and
+/// `AzothSalt_Currency` (the faction's reputation was at its cap). The row's loot limit
+/// `PvP_FortTakeover_Limit` holds it to 10 a day.
+const FORT_TAKEOVER_EVENT: &str = "PvP_FortTakeover";
+/// The game event of a tower's take. Inferred from its name and its loot limit's text
+/// (`PvP_InfluenceTowerTakeover_Limit`, `@ui_reached_max_influencetower_takeover_rewards`), as
+/// the fort's: no retail ledger holds a tower take.
+const TOWER_TAKEOVER_EVENT: &str = "PvP_InfluenceTowerTakeover";
 /// The highest capture percent a running capture shows (Observed: the last hot values of a
 /// capture are 97 to 99).
 const TOP_PERCENT: u64 = 99;
@@ -152,25 +167,43 @@ const FORT_NAMESPACE: u64 = 0x6663_7066_6f72_7473;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct ControlPointStore {
     points: BTreeMap<u8, ControlPoint>,
+    /// The faction of each capture that runs on this layer.
+    captures: BTreeMap<u8, u8>,
     /// The changes not yet given to a territory job.
-    writes: Vec<ControlPoint>,
+    writes: Vec<ControlChange>,
     data: Option<Vec<u8>>,
     locks: Option<Vec<u16>>,
     anchor_ms: Option<u64>,
 }
 
+/// A change of a control point that this sim stores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlChange {
+    /// A faction took the point.
+    Taken(ControlPoint),
+    /// The capture of `faction` runs at point `entry` of this layer; 0: none runs.
+    Capture { entry: u8, faction: u8 },
+}
+
 impl ControlPointStore {
-    /// Takes the rows a job read; the changes made since the job started stay.
-    pub(super) fn read(&mut self, rows: Vec<ControlPoint>) {
+    /// Takes the points and the captures of this layer a job read; the changes made since the
+    /// job started stay.
+    pub(super) fn read(&mut self, rows: Vec<ControlPoint>, captures: BTreeMap<u8, u8>) {
         self.points = rows.into_iter().map(|point| (point.index, point)).collect();
-        for point in &self.writes {
-            self.points.insert(point.index, *point);
+        self.captures = captures;
+        for change in std::mem::take(&mut self.writes) {
+            self.store(change);
         }
     }
 
     /// The changes to store with the next job.
-    pub(super) fn take_writes(&mut self) -> Vec<ControlPoint> {
+    pub(super) fn take_writes(&mut self) -> Vec<ControlChange> {
         std::mem::take(&mut self.writes)
+    }
+
+    /// The faction whose capture runs at point `entry` of this layer, 0 for none.
+    fn capturing(&self, entry: u8) -> u8 {
+        self.captures.get(&entry).copied().unwrap_or(NO_FACTION)
     }
 
     /// Whether changes wait for a job.
@@ -178,9 +211,16 @@ impl ControlPointStore {
         !self.writes.is_empty()
     }
 
-    fn store(&mut self, point: ControlPoint) {
-        self.points.insert(point.index, point);
-        self.writes.push(point);
+    fn store(&mut self, change: ControlChange) {
+        match change {
+            ControlChange::Taken(point) => {
+                self.points.insert(point.index, point);
+            }
+            ControlChange::Capture { entry, faction } => {
+                self.captures.insert(entry, faction);
+            }
+        }
+        self.writes.push(change);
     }
 
     /// The claims' list the clients get.
@@ -493,8 +533,9 @@ impl SimWorld {
     }
 
     /// One capture tick of point `entry` of `territory`, with the flagged players `flagged`
-    /// (faction, place, player number). A take is a quest event of each player of the taking
-    /// faction in the shape ([`Event::ControlPointTaken`]).
+    /// (faction, place, player number). A take fires the takeover game event
+    /// ([`FORT_TAKEOVER_EVENT`], [`TOWER_TAKEOVER_EVENT`]) for each player of the taking faction
+    /// in the shape, and is a quest event of each ([`Event::ControlPointTaken`]).
     fn capture_point(
         &mut self,
         entry: u8,
@@ -506,7 +547,7 @@ impl SimWorld {
         let (owner, active, _) = self.point_status(entry, territory, now_ms);
         if !active {
             self.faction_control.runs.remove(&entry);
-            self.store_capturing(entry, territory, owner, NO_FACTION);
+            self.store_capture(entry, NO_FACTION);
             return;
         }
         let mut counts = [0; 3];
@@ -543,47 +584,54 @@ impl SimWorld {
                 faction = run.faction,
                 "control point taken"
             );
-            self.territories.control_mut().store(ControlPoint {
+            self.store_capture(entry, NO_FACTION);
+            let point = ControlPoint {
                 index: entry,
                 territory,
                 owner: run.faction,
                 captured_ms: now_ms,
-                capturing: NO_FACTION,
                 locked_until_ms,
-            });
+            };
+            let control = self.territories.control_mut();
+            control.store(ControlChange::Taken(point));
             let taken = Event::ControlPointTaken {
                 territory: u32::from(territory),
             };
+            let takeover = if is_tower(entry) {
+                TOWER_TAKEOVER_EVENT
+            } else {
+                FORT_TAKEOVER_EVENT
+            };
+            let sim_now_ms = self.last_now_ms;
             for (faction, at, number) in flagged {
                 if *faction == run.faction && shape.holds(*at) {
-                    self.quest_event(*number, taken, self.last_now_ms);
+                    self.grant_event(*number, takeover, ONE_FIRING, sim_now_ms);
+                    self.quest_event(*number, Event::GameEvent(takeover), sim_now_ms);
+                    self.quest_event(*number, taken, sim_now_ms);
                 }
             }
             return;
         }
         self.faction_control.runs.insert(entry, run);
-        self.store_capturing(entry, territory, owner, run.faction);
+        self.store_capture(entry, run.faction);
     }
 
-    /// Stores that `capturing` takes point `entry` of `owner` now, when that changed.
-    fn store_capturing(&mut self, entry: u8, territory: u16, owner: u8, capturing: u8) {
+    /// Stores that `faction` takes point `entry` on this layer now (0: nobody), when that
+    /// changed.
+    fn store_capture(&mut self, entry: u8, faction: u8) {
         let control = self.territories.control_mut();
-        let stored = control.points.get(&entry).copied();
-        if stored.map_or(NO_FACTION, |point| point.capturing) == capturing {
-            return;
+        if control.capturing(entry) != faction {
+            control.store(ControlChange::Capture { entry, faction });
         }
-        let point = stored.map_or(
-            ControlPoint {
-                index: entry,
-                territory,
-                owner,
-                captured_ms: 0,
-                capturing,
-                locked_until_ms: 0,
-            },
-            |point| ControlPoint { capturing, ..point },
-        );
-        control.store(point);
+    }
+
+    /// Where the forts and towers stand that players take on this sim now.
+    pub(super) fn capture_places(&self) -> impl Iterator<Item = Position> + '_ {
+        let runs = &self.faction_control.runs;
+        self.control_point_shapes()
+            .into_iter()
+            .filter(|(entry, _, _)| runs.get(entry).is_some_and(|run| run.faction != NO_FACTION))
+            .map(|(_, _, shape)| shape.place)
     }
 
     /// The fort entity of claim `entry` in this sim's cells, as the fort is now.
@@ -719,13 +767,11 @@ impl SimWorld {
         let mut lock_ends = Vec::new();
         for (entry, territory, _) in self.control_point_shapes() {
             let (owner, active, locked) = self.point_status(entry, territory, now_ms);
-            let capturing = self
-                .territories
-                .control()
-                .points
-                .get(&entry)
-                .map_or(NO_FACTION, |point| point.capturing);
-            let capturing = if active { capturing } else { NO_FACTION };
+            let capturing = if active {
+                self.territories.control().capturing(entry)
+            } else {
+                NO_FACTION
+            };
             if usize::from(entry) < ENTRIES {
                 set_entry(
                     &mut data,
@@ -777,9 +823,9 @@ mod tests {
     use nw_db::TerritoryConflict;
 
     use super::*;
-    use crate::control_point_rules::TowerPoint;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, table, world_with_spawns};
     use nw_sim_core::Motion;
+    use nw_world::control_point_rules::TowerPoint;
 
     const PLAYER: u64 = 3;
     /// Claim 0 is territory 10; tower entry 23 is one of territory 6's.
@@ -973,7 +1019,19 @@ mod tests {
             world.territories.control().anchor_ms(),
             Some(point.captured_ms)
         );
-        assert!(world.territories.control().has_writes());
+        let writes = world.territories.control_mut().take_writes();
+        let capture = |faction| ControlChange::Capture {
+            entry: CLAIM,
+            faction,
+        };
+        assert_eq!(
+            writes,
+            [
+                capture(CAPTURER),
+                capture(NO_FACTION),
+                ControlChange::Taken(point)
+            ]
+        );
         let fort = &world.faction_control.forts[&CLAIM];
         assert_eq!(fort.cold.kind, KIND_LOCKED);
     }
@@ -1026,6 +1084,111 @@ mod tests {
         run_seconds(&mut world, FORT_CAPTURE_MS / CAPTURE_TICK_MS + 1);
         assert_eq!(world.territories.control().points[&CLAIM].owner, CAPTURER);
         assert!(step_done(&world), "the take counted for the capturer");
+    }
+
+    /// Retail `fort_capping_pvp_flagged` 572.179 s: the take gave its capturer the grants of
+    /// `PvP_FortTakeover` (content bundle 25810808: standing 375, tokens 2,000, PvP experience
+    /// 1,000, azoth salt 300) and its log entry; the artifact perk tasks count the event
+    /// (`TaskGameEvent` `PvP_FortTakeover`).
+    #[test]
+    fn a_fort_take_fires_the_takeover_event_for_its_capturer() {
+        use nw_content::progression::{Progression, ProgressionSource};
+        use nw_content::rewards::{EventGrant, EventGrants};
+
+        use crate::objectives::{TaskBook, TaskRow};
+        use crate::player_content::{ObjectiveRow, PlayerContent, QuestBook};
+        use crate::world::game_event_log::PVP_XP;
+        use crate::world::tradeskill::AZOTH_SALT_CURRENCY;
+        const TOKENS: &str = "MarauderTokens";
+        const QUEST: &str = "q_takeover";
+        const STEP: &str = "t_takeover";
+        const HIGH_CAP: i64 = 10_000_000;
+        let territory = CLAIM_KEYS[usize::from(CLAIM)];
+        let currency = |id: &str| ProgressionSource {
+            id: id.to_owned(),
+            max_level: 0,
+            auto_rank_up: false,
+            ranks: vec![(0, HIGH_CAP)],
+        };
+        let mut world = world_with_player_at(CLAIM_POSITIONS[usize::from(CLAIM)]);
+        let reputation = nw_content::factions::faction_name(CAPTURER).expect("faction");
+        world.content = Arc::new(PlayerContent {
+            progression: Progression::default().with_progressions([
+                currency(PVP_XP),
+                currency(AZOTH_SALT_CURRENCY),
+                currency(TOKENS),
+                currency(&territory.to_string()),
+            ]),
+            event_grants: EventGrants::build([(
+                FORT_TAKEOVER_EVENT.to_owned(),
+                EventGrant {
+                    territory_standing: 375.0,
+                    faction_tokens: 2_000.0,
+                    pvp_xp: 1_000.0,
+                    azoth_salt: 300.0,
+                    ..EventGrant::default()
+                },
+            )])
+            .with_faction_currencies([(reputation.to_owned(), TOKENS.to_owned())]),
+            quests: QuestBook::build(
+                [ObjectiveRow {
+                    id: QUEST.to_owned(),
+                    root: "t_root".to_owned(),
+                    turn_in: Some("Test_Giver".to_owned()),
+                    ..ObjectiveRow::default()
+                }],
+                TaskBook::new(vec![
+                    TaskRow {
+                        task_id: "t_root".to_owned(),
+                        kind: "ConsecutiveTaskContainer".to_owned(),
+                        sub_tasks: vec![STEP.to_owned()],
+                        ..TaskRow::default()
+                    },
+                    TaskRow {
+                        task_id: STEP.to_owned(),
+                        kind: "TaskGameEvent".to_owned(),
+                        kill_enemy_type: Some(FORT_TAKEOVER_EVENT.to_owned()),
+                        target_qty: Some(1),
+                        ..TaskRow::default()
+                    },
+                ]),
+            ),
+            ..(*world.content).clone()
+        });
+        let entity = world.player_by_number(PLAYER).expect("player");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![territory];
+        world.start_quest(PLAYER, QUEST, NOW).expect("start");
+        let points = |world: &SimWorld, id: &str| {
+            let mastery = world
+                .content
+                .progression
+                .categorical(id)
+                .expect("progression");
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.masteries.experience(mastery)
+        };
+        let logged = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.game_events.has_change()
+        };
+        run_seconds(&mut world, 1);
+        assert_eq!(points(&world, PVP_XP), 0, "the capture runs");
+        assert!(!logged(&world));
+        run_seconds(&mut world, FORT_CAPTURE_MS / CAPTURE_TICK_MS + 1);
+        assert_eq!(world.territories.control().points[&CLAIM].owner, CAPTURER);
+        assert_eq!(points(&world, PVP_XP), 1_000);
+        assert_eq!(points(&world, AZOTH_SALT_CURRENCY), 300);
+        assert_eq!(points(&world, TOKENS), 2_000);
+        assert_eq!(points(&world, &territory.to_string()), 375);
+        assert!(logged(&world), "the take has its log entry");
+        assert!(
+            world.quests_of_player(PLAYER)[0].run.is_done(STEP),
+            "the take counted as the event for the capturer's quest"
+        );
     }
 
     #[test]

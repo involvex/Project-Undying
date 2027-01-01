@@ -7,9 +7,6 @@ pub enum DbError {
     /// That username is already registered.
     #[error("username is already registered")]
     DuplicateUsername,
-    /// Undying: that email address is already registered.
-    #[error("email is already registered")]
-    DuplicateEmail,
     /// The account already has a Discord login of another Discord user.
     #[error("account already has a Discord login")]
     AccountHasDiscordLogin,
@@ -39,6 +36,9 @@ pub enum DbError {
         /// The column.
         field: &'static str,
     },
+    /// A value could not be sealed with the contact key, or a sealed value does not open.
+    #[error("sealed value")]
+    Seal(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// PostgreSQL returned an error.
     #[error("database error")]
     Database(#[source] Box<sqlx::Error>),

@@ -20,14 +20,14 @@ use nw_content::level_doors::{
 use nw_formats::asset_catalog::{ASSET_CATALOG_ENTRY, AssetCatalogError, AssetKey, paths_of};
 use nw_formats::objectstream::{Element, lowercase_crc32};
 use nw_formats::pak::PakError;
-use nw_world::capitals::capital_id;
+use nw_world::capitals::{capital_asset, capital_id};
 use nw_world::level_script::{
     DELAYED_EVENT_TYPE, GATHERABLE_CONTROLLER_TYPE, PLACEMENT_OBSTRUCTION_TYPE, REPLICA_INDEX_NAME,
-    TIMELINE_TYPE,
+    SLAYER_SCRIPT_TYPE, TIMELINE_TYPE,
 };
 use nw_world::records::WorldFile;
 
-use crate::collision::{PakIndex, capital_asset};
+use crate::collision::PakIndex;
 use crate::world::{WorldBuildError, stream_of};
 
 /// `{0FF532C2-E078-4F5F-A559-3473A4AEB5B5}`: the door component (Observed: the entity
@@ -36,11 +36,6 @@ use crate::world::{WorldBuildError, stream_of};
 /// `CustomMQ_0517_AncientTowerDoor_01`).
 pub const DOOR_TYPE: [u8; 16] = [
     0x0f, 0xf5, 0x32, 0xc2, 0xe0, 0x78, 0x4f, 0x5f, 0xa5, 0x59, 0x34, 0x73, 0xa4, 0xae, 0xb5, 0xb5,
-];
-/// `{3D939617-3F24-41DC-A05F-2F298E8F4CB8}`: the slayer script component (Observed: replica 2 of
-/// the 17DW gate slices, the component of retail's `SlayerScriptReplicatedState` member).
-pub const SLAYER_SCRIPT_TYPE: [u8; 16] = [
-    0x3d, 0x93, 0x96, 0x17, 0x3f, 0x24, 0x41, 0xdc, 0xa0, 0x5f, 0x2f, 0x29, 0x8e, 0x8f, 0x4c, 0xb8,
 ];
 /// How many base classes deep a component's replica index may sit (the level script reader's
 /// field depth).
@@ -179,19 +174,16 @@ pub fn level_doors(
         .collect()
 }
 
-/// Builds the level doors file of level `level` (world file `world`) from the paks of `index`
-/// into `layout`.
+/// The pak path of the slice of each capital asset of `world`, by the asset catalog of `index`
+/// (the world builder's way).
 ///
 /// # Errors
 ///
-/// Returns [`LevelDoorsBuildError`] when the catalog or a slice cannot be read or parsed, or the
-/// file cannot be written or reads back other.
-pub fn build_level_doors(
+/// Returns [`LevelDoorsBuildError`] when the paks have no catalog or it cannot be read.
+pub(crate) fn capital_slices(
     index: &PakIndex,
     world: &WorldFile,
-    level: &str,
-    layout: &ContentLayout,
-) -> Result<LevelDoorsReport, LevelDoorsBuildError> {
+) -> Result<HashMap<AssetKey, String>, LevelDoorsBuildError> {
     let wanted: HashSet<AssetKey> = world
         .capitals
         .iter()
@@ -206,7 +198,11 @@ pub fn build_level_doors(
         path: catalog_path,
         source,
     })?;
-    let slices = paths_of(&catalog, &wanted)?;
+    Ok(paths_of(&catalog, &wanted)?)
+}
+
+/// The distinct slice paths of `slices`, sorted.
+pub(crate) fn slice_paths(slices: &HashMap<AssetKey, String>) -> Vec<String> {
     let mut paths: Vec<String> = slices
         .values()
         .cloned()
@@ -214,6 +210,24 @@ pub fn build_level_doors(
         .into_iter()
         .collect();
     paths.sort();
+    paths
+}
+
+/// Builds the level doors file of level `level` (world file `world`) from the paks of `index`
+/// into `layout`.
+///
+/// # Errors
+///
+/// Returns [`LevelDoorsBuildError`] when the catalog or a slice cannot be read or parsed, or the
+/// file cannot be written or reads back other.
+pub fn build_level_doors(
+    index: &PakIndex,
+    world: &WorldFile,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<LevelDoorsReport, LevelDoorsBuildError> {
+    let slices = capital_slices(index, world)?;
+    let paths = slice_paths(&slices);
     let mut components = HashMap::new();
     for (path, read) in index.read_each(&paths, |path, bytes| {
         stream_of(path, &bytes).map(|root| door_components(&root))

@@ -1,4 +1,4 @@
-# Infrastructure for the Blighted New World emulator (spec 3, 7, 12 M0).
+# Infrastructure for the Cursed Mists (spec 3, 7, 12 M0).
 # Start with: just infra-up   Test with: just infra-test
 name: nw-emu
 

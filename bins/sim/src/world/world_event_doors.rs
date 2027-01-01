@@ -26,16 +26,16 @@
 //! the root's components 5 to 10 in the slice's stream order (Cleanup, Interact, Setup, Holdout,
 //! Get Out, Subwave): at 180.442 s Setup is done and Interact runs; the glyph is gathered at
 //! 242.566 s (3746); at 245.585 s Interact is done and Holdout and Subwave run; at 245.635 s the
-//! solid door is gone and the one-way door spawns: variation `01 02 02 aa`, position, gatherable
-//! controller 4 and door `Closed` on components 1, 2, 3 and 7, at (8550.913, 4278.253), turned
+//! solid door is gone and the one-way door spawns: variation `01 02 02 aa` (an older build's
+//! row), position, gatherable controller 4 and door `Closed` on components 1, 2, 3 and 7, at (8550.913, 4278.253), turned
 //! 90 degrees clockwise from the encounter; at 305.600 s Holdout and Subwave are done and Get
 //! Out runs. The door's slot stopped at 378.650 s, 10 s after the end the stage times give (the
 //! spawner's respawn, [`super::dungeon_script`]).
 //!
 //! **The stronghold siren** (Observed, retail `Playthrough_Part_18` 4558.190 s; the slice
-//! `slices/worldevents/elite_stronghold_siege/siren/enc_worldevent_stronghold_siren`): no client
-//! data places it, so the content tool places it at its retail root
-//! (`RETAIL_PLACED_ENCOUNTERS` of the content tool). Its two doors are no entities of their own:
+//! `slices/worldevents/elite_stronghold_siege/siren/enc_worldevent_stronghold_siren`): a siren
+//! spawner of the world file spawns it through a container, which the content tool does not follow,
+//! so the tool places it at its retail root (`RETAIL_PLACED_ENCOUNTERS`). Its two doors are no entities of their own:
 //! they are the slice's `Door_Teleport` entities, members 67 and 71 of the root group, `Closed`,
 //! and a player passes them by the door interaction (kind 67, [`super::travel`]).
 //!
@@ -49,9 +49,12 @@
 mod tests {
     use std::collections::HashMap;
 
+    use nw_content::ContentBundle;
     use nw_content::layout::{ContentLayout, ENCOUNTER_OBJECTS, ENCOUNTER_ROOTS, repo_layout};
     use nw_content::town_props::TownProps;
+    use nw_content::variation_rows::VariationRows;
     use nw_messages::position::{PositionInTheWorldReplicatedState, RotationComponent};
+    use nw_messages::variation_state::variation_body;
     use nw_messages::{BundleGroup, MemberState};
     use nw_sim_core::Position;
     use nw_world::dungeon_scripts::{
@@ -64,9 +67,9 @@ mod tests {
     };
     use crate::world::encounter_roots::{
         ENCOUNTER_OBJECT_ENTITY_BASE, ENCOUNTER_ROOT_ENTITY_BASE, EncounterObjects, EncounterRoots,
-        STATUS_IN_PROGRESS, STATUS_SUCCEEDED,
     };
     use crate::world::slots::Slot;
+    use nw_messages::encounter_state::{STATUS_IN_PROGRESS, STATUS_SUCCEEDED};
 
     /// The holdout's encounter slice.
     const HOLDOUT_SLICE: &str =
@@ -82,9 +85,15 @@ mod tests {
     const SOLID_DOOR: &str = "8a2a7910e55f59829aa7ed0e20395355";
     const DOOR_ANIM: &str = "6ab34715226a58ceb7e3f58ceb6c4871";
     const ONE_WAY_DOOR: &str = "3c3da2f604a75c39a2a16e0fdd1add89";
-    /// The retail one-way door (245.635 s): its variation, gatherable controller and door
-    /// members, its place and the rotation's z.
-    const RETAIL_VARIATION: &str = "010e010202aa";
+    /// The variation table of the one-way door and its variant in it. The recorded card names row
+    /// 682, the row of an older build; this build's table has two more rows before it
+    /// ([`nw_content::variation_rows`]).
+    const DOOR_VARIATION_TABLE: &str = "Gatherable_Quest";
+    const DOOR_VARIANT: &str = "Holdout_OnewayDoor";
+    /// The variation's member head: component 1, class 14.
+    const DOOR_VARIATION_HEAD: &str = "010e";
+    /// The retail one-way door (245.635 s): its gatherable controller and door members, its
+    /// place and the rotation's z.
     const RETAIL_GATHERABLE: &str = "030c010104";
     const RETAIL_DOOR: &str = "079a24010101";
     /// The one-way door's components (Observed): variation, position, gatherable, door.
@@ -487,8 +496,8 @@ mod tests {
             self.objects.spawn(slice, at, yaw_deg)
         }
 
-        fn is_start_object(&self, slice: &str) -> bool {
-            self.objects.is_kind(slice)
+        fn stands_as_object(&self, slice: &str) -> bool {
+            self.objects.stands_as_object(slice)
         }
 
         fn remove(&mut self, entity: u64) {
@@ -519,13 +528,13 @@ mod tests {
             &mut self,
             _sphere: ([f32; 3], f32),
             _effects: &[String],
-            _source_at: (u64, u64),
+            _source: u64,
             _skip: &[u64],
         ) -> Vec<u64> {
             Vec::new()
         }
 
-        fn end_effects(&mut self, _players: &[u64], _effects: &[String], _: u64, _: u64) {}
+        fn end_effects(&mut self, _players: &[u64], _effects: &[String], _: u64) {}
 
         fn health(&self, entity: u64) -> Option<u32> {
             if EncounterObjects::is_object(entity) {
@@ -564,11 +573,8 @@ mod tests {
         ScriptView {
             living: vec![at],
             everyone: vec![at],
-            by_x: vec![at],
             present: true,
-            events: Vec::new(),
-            cutscenes_ended: Vec::new(),
-            cutscenes_playing: Vec::new(),
+            ..ScriptView::default()
         }
     }
 
@@ -774,7 +780,14 @@ mod tests {
         assert_eq!(doors.len(), 1, "the one-way door spawns");
         let (door, group) = &doors[0];
         assert!(*door >= ENCOUNTER_OBJECT_ENTITY_BASE);
-        assert_eq!(hex_of(group, DOOR_VARIATION_COMPONENT), RETAIL_VARIATION);
+        let bundle = ContentBundle::load(&layout).expect("bundle");
+        let row = VariationRows::from_tables(&bundle.tables)
+            .row(DOOR_VARIATION_TABLE, DOOR_VARIANT)
+            .expect("the door's variant");
+        assert_eq!(
+            hex_of(group, DOOR_VARIATION_COMPONENT),
+            format!("{DOOR_VARIATION_HEAD}{}", hex::encode(variation_body(row)))
+        );
         assert_eq!(hex_of(group, DOOR_GATHERABLE_COMPONENT), RETAIL_GATHERABLE);
         assert_eq!(hex_of(group, DOOR_COMPONENT), RETAIL_DOOR);
         let (x, y, z_raw, turn) = place_of(group, DOOR_POSITION_COMPONENT);
@@ -865,6 +878,8 @@ mod tests {
         let layout = repo_layout();
         let encounter = open_world_encounter(&layout, SIREN_SLICE, SIREN_X, SIREN_Y);
         assert_eq!(encounter.stages.len(), SIREN_STAGES);
+        // its start area has its floor there
+        let floor_z = encounter.position[2];
         let roots_table = TownProps::load(&layout, ENCOUNTER_ROOTS).expect("roots table");
         let mut roots = EncounterRoots::build(&roots_table, std::slice::from_ref(&encounter));
         assert_eq!(roots.len(), 1, "the root of the siren's slice");
@@ -878,7 +893,7 @@ mod tests {
         let at = Position {
             x: SIREN_X,
             y: SIREN_Y,
-            z: 0.0,
+            z: floor_z,
         };
         run_until(
             &mut run,

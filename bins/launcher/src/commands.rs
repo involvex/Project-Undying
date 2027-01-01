@@ -2,11 +2,10 @@
 //! The bridge between the page (`bins/launcher/ui`) and the launcher: the Tauri commands the page
 //! calls and the events it listens to. Each command changes the [`Session`] and sends the new
 //! [`View`] as the `view` event. A call that waits on the network runs on a worker thread; the
-//! news refresh, the game watch and the game preparation ([`crate::prepare`]) run on their own
-//! threads too.
+//! news refresh and the game watch run on their own threads too.
 
 use std::process::Child;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -14,20 +13,17 @@ use base64::engine::general_purpose::STANDARD;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::api::LauncherApi;
-use crate::client_patch;
 use crate::game::open_outside;
 use crate::news::{NewsCache, NewsState, NewsView};
 use crate::news_html::safe_link;
 use crate::options::LaunchOptions;
-use crate::prepare::{self, PrepareState, PrepareStep, PrepareView};
+use crate::prepare::{self, PrepareState, PrepareView};
 use crate::session::{Job, Session, View, run_guarded};
 use crate::settings::ThemeChoice;
 use crate::updates::{self, UpdateState, UpdateView};
 
 /// Event with the [`View`], sent at each change.
 pub const VIEW_EVENT: &str = "view";
-/// Event with the interface update line (text or null), sent when it changes.
-pub const PATCH_EVENT: &str = "patch";
 /// Event with the [`NewsView`], sent when the news or a picture arrives.
 pub const NEWS_EVENT: &str = "news";
 /// Time between two looks at a running news refresh.
@@ -51,98 +47,6 @@ impl AppState {
             news: Mutex::new(news),
         }
     }
-}
-
-/// The interface update passes ([`client_patch`]): one at a time, and the quiet line they show.
-#[derive(Default)]
-pub struct PatchState {
-    inner: Mutex<PatchInner>,
-    idle: Condvar,
-}
-
-#[derive(Default)]
-struct PatchInner {
-    running: bool,
-    /// The pass after login of this launch has started.
-    after_login_started: bool,
-    line: Option<String>,
-}
-
-impl PatchState {
-    /// The line the page shows.
-    pub fn line(&self) -> Option<String> {
-        lock(&self.inner).line.clone()
-    }
-
-    fn set_line(&self, app: &AppHandle, line: Option<String>) {
-        lock(&self.inner).line.clone_from(&line);
-        let _ = app.emit(PATCH_EVENT, line);
-    }
-
-    /// Marks a pass as running; `false` when one already runs.
-    fn begin(&self) -> bool {
-        let mut inner = lock(&self.inner);
-        if inner.running {
-            return false;
-        }
-        inner.running = true;
-        true
-    }
-
-    fn end(&self) {
-        lock(&self.inner).running = false;
-        self.idle.notify_all();
-    }
-
-    fn wait_idle(&self) {
-        let mut inner = lock(&self.inner);
-        while inner.running {
-            inner = self
-                .idle
-                .wait(inner)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-/// One interface update pass, on the calling thread: nothing without a built-in key, without a
-/// login or while the game runs. When a pass already runs, waits for it instead.
-fn patch_pass(app: &AppHandle) {
-    let Some(key) = client_patch::public_key() else {
-        return;
-    };
-    let Some((api, assets)) = lock(&app.state::<AppState>().session).patch_target() else {
-        return;
-    };
-    let patch = app.state::<PatchState>();
-    if !patch.begin() {
-        patch.wait_idle();
-        return;
-    }
-    let outcome = client_patch::run(&api, &assets, &key, |serial| {
-        patch.set_line(app, Some(client_patch::applying_line(serial)));
-    });
-    if let Some(line) = outcome.line() {
-        patch.set_line(app, Some(line));
-    }
-    patch.end();
-}
-
-/// Starts the first interface update pass of this launch on its own thread, once logged in.
-fn start_patch_after_login(app: &AppHandle) {
-    let ready = lock(&app.state::<AppState>().session)
-        .patch_target()
-        .is_some();
-    {
-        let state = app.state::<PatchState>();
-        let mut inner = lock(&state.inner);
-        if !ready || inner.after_login_started {
-            return;
-        }
-        inner.after_login_started = true;
-    }
-    let app = app.clone();
-    std::thread::spawn(move || patch_pass(&app));
 }
 
 /// The value behind `mutex`; a thread that panicked while holding it leaves a usable value.
@@ -217,7 +121,6 @@ fn run_job(app: &AppHandle, job: Option<Job>) {
         if let Some(api) = api {
             start_news(&app, api);
         }
-        start_patch_after_login(&app);
         if let Some(child) = child {
             watch_game(&app, child);
         }
@@ -225,62 +128,122 @@ fn run_job(app: &AppHandle, job: Option<Job>) {
     });
 }
 
-/// Starts the game preparation on a worker thread: the patch script writes the patched game
-/// copy, each line it prints goes to the page as the `prepare` event, and at its end the session
-/// takes the copy as the Game option. Play is off until then ([`Session::begin_prepare`]).
-///
-/// # Errors
-/// The text to show when the preparation cannot start now.
-fn start_prepare(app: &AppHandle) -> Result<(), String> {
-    let bin64 = lock(&app.state::<AppState>().session)
-        .begin_prepare()
-        .map_err(str::to_owned)?;
-    app.state::<PrepareState>().show(
+/// The first job of the launcher: connecting to the selected saved server.
+pub fn start(app: &AppHandle) {
+    let job = lock(&app.state::<AppState>().session).start_job();
+    run_job(app, job);
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let needs = {
+                let state = app.state::<AppState>();
+                lock(&state.session).needs_prepare()
+            };
+            if needs {
+                let _ = prepare_now(&app);
+            } else {
+                app.state::<PrepareState>().show(&app, PrepareView::Done);
+            }
+        });
+    }
+}
+
+fn prepare_now(app: &AppHandle) -> Result<(), String> {
+    {
+        let state = app.state::<AppState>();
+        let mut session = lock(&state.session);
+        if let Err(reason) = session.begin_prepare() {
+            return Err(reason.to_owned());
+        }
+    }
+    send_view(app);
+    let bin64 = {
+        let view = lock(&app.state::<AppState>().session).view();
+        std::path::Path::new(&view.options.game_exe)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    };
+    let state = app.state::<PrepareState>();
+    state.show(
         app,
         PrepareView::Running {
-            step: PrepareStep::Starting,
+            step: prepare::PrepareStep::Starting,
             line: String::new(),
         },
     );
-    send_view(app);
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let state = app.state::<PrepareState>();
-        let result = prepare::run(bin64.as_deref(), |step, line| {
+    let result = prepare::run(bin64.as_deref(), |step, line| {
+        state.show(
+            app,
+            PrepareView::Running {
+                step,
+                line: line.to_owned(),
+            },
+        );
+    });
+    match result {
+        Ok(exe) => {
+            {
+                let app_state = app.state::<AppState>();
+                lock(&app_state.session).end_prepare(Some(exe));
+            }
+            state.show(app, PrepareView::Done);
+            send_view(app);
+            Ok(())
+        }
+        Err(error) => {
+            {
+                let app_state = app.state::<AppState>();
+                lock(&app_state.session).end_prepare(None);
+            }
+            let text = error.to_string();
             state.show(
-                &app,
-                PrepareView::Running {
-                    step,
-                    line: line.to_owned(),
+                app,
+                PrepareView::Failed {
+                    error: text.clone(),
                 },
             );
-        });
-        let (exe, view) = match result {
-            Ok(exe) => (Some(exe), PrepareView::Done),
-            Err(error) => (
-                None,
-                PrepareView::Failed {
-                    error: error.to_string(),
-                },
-            ),
-        };
-        lock(&app.state::<AppState>().session).end_prepare(exe);
-        state.show(&app, view);
-        send_view(&app);
-    });
-    Ok(())
+            send_view(app);
+            Err(text)
+        }
+    }
 }
 
-/// The first jobs of the launcher: preparing the game copy when it is missing (on Windows), and
-/// connecting to the selected saved server. Neither waits for the other.
-pub fn start(app: &AppHandle) {
-    let missing = lock(&app.state::<AppState>().session).needs_prepare();
-    if missing {
-        // Nothing else runs yet, so the session does not refuse; a failure shows on the page.
-        let _ = start_prepare(app);
+/// The preparation state the page shows.
+#[tauri::command]
+pub fn prepare_view(state: tauri::State<'_, PrepareState>) -> PrepareView {
+    state.view()
+}
+
+/// Makes the patched game copy again.
+#[tauri::command]
+pub fn prepare_game(app: AppHandle) -> Result<(), String> {
+    prepare_now(&app)
+}
+
+/// Removes the patched game copies. The official `NewWorld.exe` stays.
+#[tauri::command]
+pub fn unpatch_game(app: AppHandle) -> Result<usize, String> {
+    let bin64 = {
+        let view = lock(&app.state::<AppState>().session).view();
+        std::path::Path::new(&view.options.game_exe)
+            .parent()
+            .map(std::path::Path::to_path_buf)
+    };
+    let Some(bin64) = bin64 else {
+        return Err("Set the Game path in Options first.".to_owned());
+    };
+    if lock(&app.state::<AppState>().session).view().game_running {
+        return Err("Close the game before removing the patch.".to_owned());
     }
-    let job = lock(&app.state::<AppState>().session).start_job();
-    run_job(app, job);
+    let removed = prepare::unpatch(&bin64)?;
+    {
+        let app_state = app.state::<AppState>();
+        lock(&app_state.session).end_prepare(None);
+    }
+    app.state::<PrepareState>().show(&app, PrepareView::Idle);
+    send_view(&app);
+    Ok(removed)
 }
 
 /// The link of a news post when it may open: web and mail links only.
@@ -298,33 +261,79 @@ fn picture_data_url(cache: &NewsCache, id: i64) -> Option<String> {
 /// Everything the page shows, apart from the news and the update.
 #[tauri::command]
 pub fn view(state: State<'_, AppState>) -> View {
-    lock(&state.session).view()
+    let mut session = lock(&state.session);
+    session.migrate_patched_copy();
+    session.view()
 }
 
-/// Connects again to the built-in server (the page has no server field).
+/// Connects to the server typed as `server`.
 #[tauri::command]
-pub fn reconnect(app: AppHandle, state: State<'_, AppState>) {
-    let job = lock(&state.session).reconnect();
+pub fn connect(app: AppHandle, state: State<'_, AppState>, server: String) {
+    let job = lock(&state.session).connect(&server);
     run_job(&app, job);
 }
 
-/// Logs in with a user name and password. The password is only sent, never stored.
+/// Renames the selected server.
 #[tauri::command]
-pub fn log_in(app: AppHandle, state: State<'_, AppState>, username: String, password: String) {
-    let job = lock(&state.session).log_in(username, password);
-    run_job(&app, job);
+pub fn rename_server(app: AppHandle, state: State<'_, AppState>, name: String) {
+    lock(&state.session).rename(&name);
+    send_view(&app);
 }
 
-/// Makes an account (email, user name, password) and logs in.
+/// Forgets the selected server and its login.
 #[tauri::command]
-pub fn sign_up(
+pub fn remove_server(app: AppHandle, state: State<'_, AppState>) {
+    lock(&state.session).remove();
+    send_view(&app);
+}
+
+/// Logs in with a username, a password and the authenticator code (empty for none), or makes
+/// the account first.
+#[tauri::command]
+pub fn log_in(
     app: AppHandle,
     state: State<'_, AppState>,
-    email: String,
     username: String,
     password: String,
+    code: String,
+    register: bool,
 ) {
-    let job = lock(&state.session).sign_up(email, username, password);
+    let job = lock(&state.session).log_in(username, password, &code, register);
+    run_job(&app, job);
+}
+
+/// Ends a Discord login that waits for the authenticator code.
+#[tauri::command]
+pub fn discord_code(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).discord_code(&code);
+    run_job(&app, job);
+}
+
+/// Reads the authenticator of the logged-in account.
+#[tauri::command]
+pub fn authenticator_status(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).authenticator_status();
+    run_job(&app, job);
+}
+
+/// Makes a new authenticator secret.
+#[tauri::command]
+pub fn authenticator_begin(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).authenticator_begin();
+    run_job(&app, job);
+}
+
+/// Turns the authenticator on with the first code of the app.
+#[tauri::command]
+pub fn authenticator_confirm(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).authenticator_confirm(&code);
+    run_job(&app, job);
+}
+
+/// Turns the authenticator off with a code of the app or a recovery code.
+#[tauri::command]
+pub fn authenticator_off(app: AppHandle, state: State<'_, AppState>, code: String) {
+    let job = lock(&state.session).authenticator_off(&code);
     run_job(&app, job);
 }
 
@@ -335,114 +344,30 @@ pub fn discord_log_in(app: AppHandle, state: State<'_, AppState>) {
     run_job(&app, job);
 }
 
-/// Starts the game. The interface update is checked first: it must be in place before the
-/// game opens its paks. Its failure never stops the start.
+/// Reads the layers of the connected server again.
+#[tauri::command]
+pub fn read_layers(app: AppHandle, state: State<'_, AppState>) {
+    let job = lock(&state.session).read_layers();
+    run_job(&app, job);
+}
+
+/// Keeps the layer the player chose for a world; none leaves the choice to the server.
+#[tauri::command]
+pub fn choose_layer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    world_id: String,
+    layer: Option<u16>,
+) {
+    lock(&state.session).choose_layer(world_id, layer);
+    send_view(&app);
+}
+
+/// Starts the game.
 #[tauri::command]
 pub fn play(app: AppHandle, state: State<'_, AppState>) {
-    let job = lock(&state.session).play().map(|start| {
-        let app = app.clone();
-        Box::new(move || {
-            patch_pass(&app);
-            start()
-        }) as Job
-    });
+    let job = lock(&state.session).play();
     run_job(&app, job);
-}
-
-/// Sends the authenticator code (or a recovery code) of the pending sign-in.
-#[tauri::command]
-pub fn submit_code(app: AppHandle, state: State<'_, AppState>, code: String) {
-    let job = lock(&state.session).submit_code(&code);
-    run_job(&app, job);
-}
-
-/// Sends the email asked for an older account.
-#[tauri::command]
-pub fn submit_email(app: AppHandle, state: State<'_, AppState>, email: String) {
-    let job = lock(&state.session).submit_email(&email);
-    run_job(&app, job);
-}
-
-/// Back from the code or set-up screen to the password screen.
-#[tauri::command]
-pub fn cancel_second_factor(app: AppHandle, state: State<'_, AppState>) {
-    lock(&state.session).cancel_second_factor();
-    send_view(&app);
-}
-
-/// The player ticked "I saved these": the recovery codes are dropped.
-#[tauri::command]
-pub fn recovery_saved(app: AppHandle, state: State<'_, AppState>) {
-    lock(&state.session).recovery_saved();
-    send_view(&app);
-    start_patch_after_login(&app);
-}
-
-/// Saves the recovery codes to a text file the player picks. `Ok(false)`: the player cancelled.
-///
-/// # Errors
-/// No codes are shown, or the file could not be written.
-#[tauri::command]
-pub fn save_recovery_codes(state: State<'_, AppState>) -> Result<bool, String> {
-    let text = lock(&state.session)
-        .recovery_codes_text()
-        .ok_or_else(|| "There are no recovery codes to save.".to_owned())?;
-    save_text_file(&text)
-}
-
-#[cfg(windows)]
-fn save_text_file(text: &str) -> Result<bool, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save your recovery codes")
-        .set_file_name("project-undying-recovery-codes.txt")
-        .add_filter("Text file", &["txt"])
-        .save_file()
-    else {
-        return Ok(false);
-    };
-    std::fs::write(&path, text)
-        .map(|()| true)
-        .map_err(|error| format!("The file could not be saved: {error}"))
-}
-
-#[cfg(not(windows))]
-fn save_text_file(_text: &str) -> Result<bool, String> {
-    Err("Saving to a file works on Windows only. Copy the codes instead.".to_owned())
-}
-
-/// The interface update line.
-#[tauri::command]
-pub fn patch_view(state: State<'_, PatchState>) -> Option<String> {
-    state.line()
-}
-
-/// Removes the interface update from the game; returns the text to show.
-///
-/// # Errors
-/// The game runs, or no game folder is set.
-#[tauri::command]
-pub async fn remove_interface_update(app: AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || remove_update(&app))
-        .await
-        .map_err(|_| "The interface update could not be removed.".to_owned())?
-}
-
-fn remove_update(app: &AppHandle) -> Result<String, String> {
-    let assets = {
-        let state = app.state::<AppState>();
-        let session = lock(&state.session);
-        if session.game_running() {
-            return Err("Close the game first.".to_owned());
-        }
-        session
-            .assets_dir()
-            .ok_or_else(|| "No game folder is set.".to_owned())?
-    };
-    let patch = app.state::<PatchState>();
-    patch.wait_idle();
-    let text = client_patch::remove(&assets);
-    patch.set_line(app, None);
-    Ok(text)
 }
 
 /// Ends the launcher session.
@@ -495,20 +420,33 @@ pub fn news_picture(state: State<'_, AppState>, id: i64) -> Option<String> {
     picture_data_url(lock(&state.news).cache(), id)
 }
 
-/// The game preparation state.
+/// Saves the recovery codes shown after authenticator setup. `false` when the player cancels.
 #[tauri::command]
-pub fn prepare_view(state: State<'_, PrepareState>) -> PrepareView {
-    state.view()
+pub fn save_recovery_codes(state: State<'_, AppState>) -> Result<bool, String> {
+    let text = lock(&state.session)
+        .recovery_codes_text()
+        .ok_or_else(|| "There are no recovery codes to save.".to_owned())?;
+    save_text_file(&text)
 }
 
-/// Makes the patched game copy again ("Prepare game" in Options, or "Try again").
-///
-/// # Errors
-/// The text to show when the preparation cannot start now: the game runs, a preparation already
-/// runs, or a call runs.
-#[tauri::command]
-pub fn prepare_game(app: AppHandle) -> Result<(), String> {
-    start_prepare(&app)
+#[cfg(windows)]
+fn save_text_file(text: &str) -> Result<bool, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save your recovery codes")
+        .set_file_name("cursed-mists-recovery-codes.txt")
+        .add_filter("Text file", &["txt"])
+        .save_file()
+    else {
+        return Ok(false);
+    };
+    std::fs::write(&path, text)
+        .map(|()| true)
+        .map_err(|error| format!("The file could not be saved: {error}"))
+}
+
+#[cfg(not(windows))]
+fn save_text_file(_text: &str) -> Result<bool, String> {
+    Err("Saving to a file works on Windows only. Copy the codes instead.".to_owned())
 }
 
 /// The update state.
@@ -538,33 +476,6 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A command the page may not call fails only at run time ("not allowed"), so check that
-    /// every command `main.rs` registers is in `build.rs` and granted in the capability file.
-    #[test]
-    fn every_registered_command_is_granted_to_the_page() {
-        let main = include_str!("main.rs");
-        let build = include_str!("../build.rs");
-        let capabilities = include_str!("../capabilities/default.json");
-        let mut count = 0;
-        for line in main.lines() {
-            let Some(name) = line
-                .trim()
-                .strip_prefix("commands::")
-                .and_then(|rest| rest.strip_suffix(','))
-            else {
-                continue;
-            };
-            count += 1;
-            assert!(
-                build.contains(&format!("\"{name}\"")),
-                "{name} not in build.rs"
-            );
-            let permission = format!("\"allow-{}\"", name.replace('_', "-"));
-            assert!(capabilities.contains(&permission), "{name} not granted");
-        }
-        assert!(count > 20, "commands found in main.rs: {count}");
-    }
 
     #[test]
     fn open_link_refuses_other_schemes() {

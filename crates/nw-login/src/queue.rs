@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::WorldConfig;
-use crate::gateways::{GatewayEntry, choose_gateway};
-use crate::layer_counts::LayerCount;
+use crate::layers::LayerStore;
 use crate::secrets::SigningKey;
 use crate::signature::{EntryClaims, sign_entry};
 use crate::store::StoreError;
@@ -120,8 +119,9 @@ pub enum QueueTime {
     At(u64),
 }
 
-/// The login queues (Valkey; an in-memory version for tests).
-pub trait QueueStore: Clone + Send + Sync + 'static {
+/// The login queues (Valkey; an in-memory version for tests), with the layers a player enters
+/// from there ([`LayerStore`]).
+pub trait QueueStore: LayerStore {
     /// Applies `action` for `account_id` at `time` and admits what fits. `None` means the ticket
     /// is unknown or belongs to another account.
     fn update(
@@ -151,127 +151,20 @@ pub trait QueueStore: Clone + Send + Sync + 'static {
         &self,
         ticket_id: &str,
     ) -> impl Future<Output = Result<Option<EntryRecord>, StoreError>> + Send;
-
-    /// Undying (T383): the entry record of `ticket_id`, left in place: `rep-gateway` checks the
-    /// signature on it before [`QueueStore::take_entry`], so a ticket id alone cannot use a
-    /// ticket up. `None` when the record is absent or already taken.
-    fn peek_entry(
-        &self,
-        ticket_id: &str,
-    ) -> impl Future<Output = Result<Option<EntryRecord>, StoreError>> + Send;
-
-    /// Undying (gateway per box): `world-director` lists the live gateways of `world_id` for
-    /// `ttl_ms`; after that the list is empty. A store without the list ignores it.
-    fn set_gateways(
-        &self,
-        _world_id: Uuid,
-        _gateways: &[GatewayEntry],
-        _ttl_ms: u64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async { Ok(()) }
-    }
-
-    /// Undying (gateway per box): the listed gateways of `world_id` and the layer of `character`
-    /// for the address of a login ticket: its picked layer row (`crate::layer_counts`), else its
-    /// kept last layer (`crate::layer_memory`). Empty and `None` in a store without them.
-    fn entry_gateways(
-        &self,
-        _world_id: Uuid,
-        _character: Uuid,
-    ) -> impl Future<Output = Result<(Vec<GatewayEntry>, Option<u16>), StoreError>> + Send {
-        async { Ok((Vec::new(), None)) }
-    }
-
-    /// Undying (world list layers): what the world list shows of `world_id`: the free player
-    /// slots, the waiting entries refreshed since `now_ms - stale_after_ms`, and the layer
-    /// counts. A store without queue counts or layer counts gives 0 and none.
-    fn world_list_status(
-        &self,
-        world_id: Uuid,
-        _stale_after_ms: u64,
-        _now_ms: u64,
-    ) -> impl Future<Output = Result<WorldListStatus, StoreError>> + Send {
-        async move {
-            Ok(WorldListStatus {
-                free_slots: self.free_slots(world_id).await?,
-                ..WorldListStatus::default()
-            })
-        }
-    }
-
-    /// Undying (world list layers): `world-director` writes the layer counts of `world_id` for
-    /// `ttl_ms`. A store without them ignores it.
-    fn set_layer_counts(
-        &self,
-        _world_id: Uuid,
-        _counts: &[LayerCount],
-        _ttl_ms: u64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async { Ok(()) }
-    }
-
-    /// Undying (world list layers): `character` of `world_id` queued through the row of
-    /// `layer`; kept for `ttl_ms`. A store without picks ignores it.
-    fn note_layer_pick(
-        &self,
-        _world_id: Uuid,
-        _character: Uuid,
-        _layer: u16,
-        _ttl_ms: u64,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        async { Ok(()) }
-    }
-
-    /// Undying (world list layers): the picked layer of `character` of `world_id`, removed as it
-    /// is read; `None` without one.
-    fn take_layer_pick(
-        &self,
-        _world_id: Uuid,
-        _character: Uuid,
-    ) -> impl Future<Output = Result<Option<u16>, StoreError>> + Send {
-        async { Ok(None) }
-    }
-}
-
-/// Undying (world list layers): one read of a world for the world list.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorldListStatus {
-    /// Free player slots `world-director` reported.
-    pub free_slots: u32,
-    /// Live waiting entries of the login queue.
-    pub waiting: u64,
-    /// The layer counts, lowest layer first; empty when the director wrote none.
-    pub layers: Vec<LayerCount>,
-}
-
-/// Undying (gateway per box): the `RepAddress` of an admitted login whose character was last on
-/// `last`: the gateway [`choose_gateway`] picks from the listed ones, else the world's
-/// `rep_address`.
-pub fn entry_address(world: &WorldConfig, gateways: &[GatewayEntry], last: Option<u16>) -> String {
-    choose_gateway(gateways, last).map_or_else(
-        || world.rep_address.clone(),
-        |gateway| gateway.address.clone(),
-    )
 }
 
 /// The reply body for a queue status. A waiting reply has no `Token`, so the client waits and
 /// refreshes after `RefreshInterval` (protocol note 1.3). An admitted reply carries the signed
-/// `Token` with the `RepAddress` of the world's own `rep-gateway`.
+/// `Token` with the `RepAddress` of the player's `rep-gateway`, `rep_address`
+/// ([`crate::layers::gateway_address`]), and the account's Steam id `steam_id` as `SteamUserId`
+/// decimal text (retail: 6 of 6 unmasked tokens carried the player's own Steam id; none sends no
+/// `SteamUserId`).
 pub fn queue_reply(
     status: &QueueStatus,
     world: &WorldConfig,
+    rep_address: String,
     key: &SigningKey,
-    now: i64,
-) -> LoginQueueReply {
-    queue_reply_to(status, world, &world.rep_address, key, now)
-}
-
-/// [`queue_reply`] with the `RepAddress` `rep_address` (Undying, gateway per box).
-pub fn queue_reply_to(
-    status: &QueueStatus,
-    world: &WorldConfig,
-    rep_address: &str,
-    key: &SigningKey,
+    steam_id: Option<u64>,
     now: i64,
 ) -> LoginQueueReply {
     let refresh_interval = i64::try_from(world.refresh_interval_seconds).unwrap_or(i64::MAX);
@@ -302,11 +195,12 @@ pub fn queue_reply_to(
                 ticket_id: Some(record.ticket_id.clone()),
                 token: Some(LoginQueueToken {
                     signature: Some(sign_entry(key, &record.claims())),
-                    rep_address: Some(rep_address.to_owned()),
+                    rep_address: Some(rep_address),
                     ticket_id: Some(record.ticket_id.clone()),
                     world_id: Some(record.world_id.to_string()),
                     character_id: Some(record.character_id.to_string()),
                     persona_id: Some(record.account_id.to_string()),
+                    steam_user_id: steam_id.map(|steam_id| steam_id.to_string()),
                     generate_time: Some(now),
                     issue_time: Some(now),
                     ..LoginQueueToken::default()
@@ -329,6 +223,8 @@ mod tests {
     const KEY_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const NOW: i64 = 1_760_400_000;
     const POSITION: u64 = 3;
+    /// A made-up Steam id (universe 0, which no real account has).
+    const STEAM_ID: u64 = 0x0010_0001_0000_0001;
 
     fn record() -> EntryRecord {
         EntryRecord {
@@ -358,6 +254,13 @@ mod tests {
         assert_eq!(QueueSettings::for_world(&world).stale_after_ms, u64::MAX);
     }
 
+    /// The gateway of the player's layer.
+    const GATEWAY: &str = "127.0.0.2:33435";
+
+    fn gateway() -> String {
+        GATEWAY.to_owned()
+    }
+
     #[test]
     fn waiting_reply_has_no_token() {
         let config = valid();
@@ -366,9 +269,10 @@ mod tests {
             ticket_id: "ticket-1".to_owned(),
             position: POSITION,
         };
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
+        let world = &config.worlds[0];
+        let reply = queue_reply(&status, world, gateway(), &key, None, NOW);
         let response = reply.login_queue_response;
-        let refresh = i64::try_from(config.worlds[0].refresh_interval_seconds).expect("small");
+        let refresh = i64::try_from(world.refresh_interval_seconds).expect("small");
         assert_eq!(
             response.position,
             Some(i64::try_from(POSITION).expect("small"))
@@ -383,43 +287,16 @@ mod tests {
         let config = valid();
         let key = SigningKey::from_hex(KEY_HEX).expect("key");
         let status = QueueStatus::Admitted(record());
-        let reply = queue_reply(&status, &config.worlds[0], &key, NOW);
-        let token = reply.login_queue_response.token.expect("token");
-        assert_eq!(token.rep_address.as_deref(), Some("127.0.0.1:33435"));
-        assert_eq!(token.persona_id, Some(Uuid::from_u128(1).to_string()));
-        assert_eq!(token.generate_time, Some(NOW as f64));
-        let signature = token.signature.expect("signature");
-        assert!(verify_entry(&key, &record().claims(), &signature));
-    }
-
-    /// Undying (gateway per box): with no listed gateway the world's address, as before; else
-    /// the gateway of the last layer's machine; the signature does not cover the address.
-    #[test]
-    fn an_admitted_login_gets_the_gateway_of_its_layer_or_the_world_address() {
-        let config = valid();
         let world = &config.worlds[0];
-        assert_eq!(entry_address(world, &[], Some(2)), world.rep_address);
-        let gateway = |id: &str, address: &str, layer: u16| GatewayEntry {
-            id: id.to_owned(),
-            address: address.to_owned(),
-            players: 0,
-            max_players: 2000,
-            layers: vec![layer],
-            room: 50,
-        };
-        let listed = [
-            gateway("gw-w1", "203.0.113.1:33435", 1),
-            gateway("gw-w2", "203.0.113.2:33435", 2),
-        ];
-        let address = entry_address(world, &listed, Some(2));
-        assert_eq!(address, "203.0.113.2:33435");
-        let key = SigningKey::from_hex(KEY_HEX).expect("key");
-        let status = QueueStatus::Admitted(record());
-        let token = queue_reply_to(&status, world, &address, &key, NOW)
-            .login_queue_response
-            .token
-            .expect("token");
-        assert_eq!(token.rep_address.as_deref(), Some("203.0.113.2:33435"));
+        let reply = queue_reply(&status, world, gateway(), &key, Some(STEAM_ID), NOW);
+        let token = reply.login_queue_response.token.expect("token");
+        assert_eq!(token.rep_address.as_deref(), Some(GATEWAY));
+        assert_eq!(token.persona_id, Some(Uuid::from_u128(1).to_string()));
+        assert_eq!(token.steam_user_id.as_deref(), Some("4503603922337793"));
+        let no_steam = queue_reply(&status, world, gateway(), &key, None, NOW);
+        let token_of_none = no_steam.login_queue_response.token.expect("token");
+        assert_eq!(token_of_none.steam_user_id, None);
+        assert_eq!(token.generate_time, Some(NOW as f64));
         let signature = token.signature.expect("signature");
         assert!(verify_entry(&key, &record().claims(), &signature));
     }

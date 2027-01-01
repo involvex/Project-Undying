@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The mount rules of the game data (mounts study, run 15:
-//! `local-data/scratch-work/run15/mounts/REPORT.md`).
+//! `blighted-emu-research/notes/scratch-work/run15/mounts/REPORT.md`).
 //!
 //! - `MountData` (`javelindata_mounts`): each mount (a skin of a mount type), its unlock
 //!   achievement or its entitlement and the dye channels it turns off. On the wire a mount is the
@@ -10,8 +10,8 @@
 //!   the `SummonTimeMs`), its dismount cooldowns (retail: the summon cooldown ended 1,000 ms after
 //!   each dismount, voluntary or forced), the achievement that unlocks riding it and the
 //!   tradeskill whose rank picks its movement.
-//! - `MountMovementData` (`javelindata_mount_movement`): the speeds of each surface, the dash
-//!   scalers and the mount stamina (retail own state: regen 10 and drain 20 at the mount-up, the
+//! - `MountMovementData` (`javelindata_mount_movement`): the speeds and turn rates of each
+//!   surface, the dash scalers and the mount stamina (retail own state: regen 10 and drain 20 at the mount-up, the
 //!   `ConfigMountRiding_*` rows' `StaminaRegenRate` and `StaminaDrainRate`).
 //! - The tradeskill's rank table (`javelindata_tradeskillriding`, unique id `Riding`): the
 //!   `MountMovementId` of each rank.
@@ -28,7 +28,7 @@ use crate::generated::{MountData, MountMovementData, MountTypeData};
 pub const DYE_CHANNELS: usize = 4;
 
 /// What a mount moves on (client enum `MountMovementSurfaces`, `FUN_143922ba0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MountSurface {
     /// A road.
     OnRoad = 0,
@@ -50,6 +50,8 @@ const SURFACES: usize = 5;
 pub struct SurfaceSpeeds {
     /// `<Surface>MaxSpeed`: the run.
     pub max_speed: f64,
+    /// `<Surface>MinSpeed`.
+    pub min_speed: f64,
     /// `<Surface>WalkSpeed`: with the walk key.
     pub walk_speed: f64,
     /// `<Surface>SlowWalkSpeed`: with the walk key and the slow walk setting.
@@ -62,6 +64,23 @@ pub struct SurfaceSpeeds {
     pub walk_acceleration: f64,
     /// `<Surface>WalkDecel`.
     pub walk_deceleration: f64,
+    /// The turn rates with keys and mouse (`<Surface>TurnRate*`).
+    pub turn: TurnRates,
+    /// The turn rates with a game pad (`<Surface>TurnRate*Gamepad`).
+    pub turn_gamepad: TurnRates,
+    /// `<Surface>WalkTurnRate`: the turn rate of the walk.
+    pub walk_turn_rate: f64,
+}
+
+/// A mount's turn rates on one surface for one input device: the share of the angle left to its
+/// facing target that each 1/30 s turns (the mount facing entries are exponential,
+/// `playeractions_mount.actionlist` `MountNav`), by the mount's speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TurnRates {
+    /// `TurnRateMinSpeed`, `TurnRateMidSpeed` and `TurnRateMaxSpeed`, m/s.
+    pub speeds: [f64; 3],
+    /// `TurnRateAtMinSpeed`, `TurnRateAtMidSpeed` and `TurnRateAtMaxSpeed`.
+    pub rates: [f64; 3],
 }
 
 /// The mount stamina of one movement row.
@@ -99,6 +118,16 @@ impl MountStaminaRules {
     }
 }
 
+/// How a slope changes a mount's speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MountSlope {
+    /// `UphillAngleThreshold` or `DownhillAngleThreshold`, degrees: a slope from it on counts.
+    pub angle_deg: f32,
+    /// `UphillSpeedAccelScaler` or `DownhillSpeedAccelScaler`: the slope's share of the speed and
+    /// the acceleration.
+    pub scale: f32,
+}
+
 /// One `MountMovementData` row.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MountMovement {
@@ -108,6 +137,12 @@ pub struct MountMovement {
     pub dash_speed_scale: f64,
     /// `DashAccelScaler`: the dash's share of the acceleration.
     pub dash_acceleration_scale: f64,
+    /// `GravityMod`.
+    pub gravity: f64,
+    /// Up a slope.
+    pub uphill: MountSlope,
+    /// Down a slope.
+    pub downhill: MountSlope,
     /// The stamina.
     pub stamina: MountStaminaRules,
 }
@@ -128,71 +163,236 @@ impl MountMovement {
     }
 
     fn of_row(row: &MountMovementData) -> Self {
-        let speeds = |max: f64,
-                      walk: f64,
-                      slow_walk: f64,
-                      accel: f64,
-                      decel: f64,
-                      walk_accel: f64,
-                      walk_decel: f64| SurfaceSpeeds {
-            max_speed: max,
-            walk_speed: walk,
-            slow_walk_speed: slow_walk,
-            acceleration: accel,
-            deceleration: decel,
-            walk_acceleration: walk_accel,
-            walk_deceleration: walk_decel,
+        let speeds =
+            |[max, min]: [f64; 2],
+             walk: f64,
+             slow_walk: f64,
+             accel: f64,
+             decel: f64,
+             walk_accel: f64,
+             walk_decel: f64,
+             (turn, turn_gamepad, walk_turn_rate): (TurnRates, TurnRates, f64)| {
+                SurfaceSpeeds {
+                    max_speed: max,
+                    min_speed: min,
+                    walk_speed: walk,
+                    slow_walk_speed: slow_walk,
+                    acceleration: accel,
+                    deceleration: decel,
+                    walk_acceleration: walk_accel,
+                    walk_deceleration: walk_decel,
+                    turn,
+                    turn_gamepad,
+                    walk_turn_rate,
+                }
+            };
+        // Whole degrees and shares near 1.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let slope = |angle: i64, scale: f64| MountSlope {
+            angle_deg: angle as f32,
+            scale: scale as f32,
+        };
+        let turning = |speeds: [i64; 3], rates: [f64; 3]| TurnRates {
+            speeds: speeds.map(|speed| speed as f64),
+            rates,
         };
         Self {
             surfaces: [
                 speeds(
-                    row.on_road_max_speed,
+                    [row.on_road_max_speed, row.on_road_min_speed],
                     row.on_road_walk_speed,
                     row.on_road_slow_walk_speed,
                     row.on_road_accel as f64,
                     row.on_road_decel as f64,
                     row.on_road_walk_accel as f64,
                     row.on_road_walk_decel as f64,
+                    (
+                        turning(
+                            [
+                                row.on_road_turn_rate_min_speed,
+                                row.on_road_turn_rate_mid_speed,
+                                row.on_road_turn_rate_max_speed,
+                            ],
+                            [
+                                row.on_road_turn_rate_at_min_speed,
+                                row.on_road_turn_rate_at_mid_speed,
+                                row.on_road_turn_rate_at_max_speed,
+                            ],
+                        ),
+                        turning(
+                            [
+                                row.on_road_turn_rate_min_speed_gamepad,
+                                row.on_road_turn_rate_mid_speed_gamepad,
+                                row.on_road_turn_rate_max_speed_gamepad,
+                            ],
+                            [
+                                row.on_road_turn_rate_at_min_speed_gamepad,
+                                row.on_road_turn_rate_at_mid_speed_gamepad,
+                                row.on_road_turn_rate_at_max_speed_gamepad,
+                            ],
+                        ),
+                        row.on_road_walk_turn_rate,
+                    ),
                 ),
                 speeds(
-                    row.off_road_max_speed,
+                    [row.off_road_max_speed, row.off_road_min_speed],
                     row.off_road_walk_speed,
                     row.off_road_slow_walk_speed as f64,
                     row.off_road_accel,
                     row.off_road_decel as f64,
                     row.off_road_walk_accel,
                     row.off_road_walk_decel as f64,
+                    (
+                        turning(
+                            [
+                                row.off_road_turn_rate_min_speed,
+                                row.off_road_turn_rate_mid_speed,
+                                row.off_road_turn_rate_max_speed,
+                            ],
+                            [
+                                row.off_road_turn_rate_at_min_speed,
+                                row.off_road_turn_rate_at_mid_speed,
+                                row.off_road_turn_rate_at_max_speed,
+                            ],
+                        ),
+                        turning(
+                            [
+                                row.off_road_turn_rate_min_speed_gamepad,
+                                row.off_road_turn_rate_mid_speed_gamepad,
+                                row.off_road_turn_rate_max_speed_gamepad,
+                            ],
+                            [
+                                row.off_road_turn_rate_at_min_speed_gamepad,
+                                row.off_road_turn_rate_at_mid_speed_gamepad,
+                                row.off_road_turn_rate_at_max_speed_gamepad,
+                            ],
+                        ),
+                        row.off_road_walk_turn_rate,
+                    ),
                 ),
                 speeds(
-                    row.in_very_shallow_water_max_speed,
+                    [
+                        row.in_very_shallow_water_max_speed,
+                        row.in_very_shallow_water_min_speed,
+                    ],
                     row.in_very_shallow_water_walk_speed,
                     row.in_very_shallow_water_slow_walk_speed,
                     row.in_very_shallow_water_accel,
                     row.in_very_shallow_water_decel,
                     row.in_very_shallow_water_walk_accel,
                     row.in_very_shallow_water_walk_decel,
+                    (
+                        turning(
+                            [
+                                row.in_very_shallow_water_turn_rate_min_speed,
+                                row.in_very_shallow_water_turn_rate_mid_speed,
+                                row.in_very_shallow_water_turn_rate_max_speed,
+                            ],
+                            [
+                                row.in_very_shallow_water_turn_rate_at_min_speed,
+                                row.in_very_shallow_water_turn_rate_at_mid_speed,
+                                row.in_very_shallow_water_turn_rate_at_max_speed,
+                            ],
+                        ),
+                        turning(
+                            [
+                                row.in_very_shallow_water_turn_rate_min_speed_gamepad,
+                                row.in_very_shallow_water_turn_rate_mid_speed_gamepad,
+                                row.in_very_shallow_water_turn_rate_max_speed_gamepad,
+                            ],
+                            [
+                                row.in_very_shallow_water_turn_rate_at_min_speed_gamepad,
+                                row.in_very_shallow_water_turn_rate_at_mid_speed_gamepad,
+                                row.in_very_shallow_water_turn_rate_at_max_speed_gamepad,
+                            ],
+                        ),
+                        row.in_very_shallow_water_walk_turn_rate,
+                    ),
                 ),
                 speeds(
-                    row.in_shallow_water_max_speed,
+                    [
+                        row.in_shallow_water_max_speed,
+                        row.in_shallow_water_min_speed,
+                    ],
                     row.in_shallow_water_walk_speed as f64,
                     row.in_shallow_water_slow_walk_speed,
                     row.in_shallow_water_accel,
                     row.in_shallow_water_decel as f64,
                     row.in_shallow_water_walk_accel,
                     row.in_shallow_water_walk_decel as f64,
+                    (
+                        turning(
+                            [
+                                row.in_shallow_water_turn_rate_min_speed,
+                                row.in_shallow_water_turn_rate_mid_speed,
+                                row.in_shallow_water_turn_rate_max_speed,
+                            ],
+                            [
+                                row.in_shallow_water_turn_rate_at_min_speed,
+                                row.in_shallow_water_turn_rate_at_mid_speed,
+                                row.in_shallow_water_turn_rate_at_max_speed,
+                            ],
+                        ),
+                        turning(
+                            [
+                                row.in_shallow_water_turn_rate_min_speed_gamepad,
+                                row.in_shallow_water_turn_rate_mid_speed_gamepad,
+                                row.in_shallow_water_turn_rate_max_speed_gamepad,
+                            ],
+                            [
+                                row.in_shallow_water_turn_rate_at_min_speed_gamepad,
+                                row.in_shallow_water_turn_rate_at_mid_speed_gamepad,
+                                row.in_shallow_water_turn_rate_at_max_speed_gamepad,
+                            ],
+                        ),
+                        row.in_shallow_water_walk_turn_rate,
+                    ),
                 ),
                 speeds(
-                    row.in_deep_water_max_speed,
+                    [row.in_deep_water_max_speed, row.in_deep_water_min_speed],
                     row.in_deep_water_walk_speed,
                     row.in_deep_water_slow_walk_speed,
                     row.in_deep_water_accel as f64,
                     row.in_deep_water_decel as f64,
                     row.in_deep_water_walk_accel as f64,
                     row.in_deep_water_walk_decel as f64,
+                    (
+                        turning(
+                            [
+                                row.in_deep_water_turn_rate_min_speed,
+                                row.in_deep_water_turn_rate_mid_speed,
+                                row.in_deep_water_turn_rate_max_speed,
+                            ],
+                            [
+                                row.in_deep_water_turn_rate_at_min_speed,
+                                row.in_deep_water_turn_rate_at_mid_speed,
+                                row.in_deep_water_turn_rate_at_max_speed,
+                            ],
+                        ),
+                        turning(
+                            [
+                                row.in_deep_water_turn_rate_min_speed_gamepad,
+                                row.in_deep_water_turn_rate_mid_speed_gamepad,
+                                row.in_deep_water_turn_rate_max_speed_gamepad,
+                            ],
+                            [
+                                row.in_deep_water_turn_rate_at_min_speed_gamepad,
+                                row.in_deep_water_turn_rate_at_mid_speed_gamepad,
+                                row.in_deep_water_turn_rate_at_max_speed_gamepad,
+                            ],
+                        ),
+                        row.in_deep_water_walk_turn_rate,
+                    ),
                 ),
             ],
             dash_speed_scale: row.dash_speed_scaler,
             dash_acceleration_scale: row.dash_accel_scaler,
+            gravity: row.gravity_mod as f64,
+            uphill: slope(row.uphill_angle_threshold, row.uphill_speed_accel_scaler),
+            downhill: slope(
+                row.downhill_angle_threshold,
+                row.downhill_speed_accel_scaler,
+            ),
             stamina: MountStaminaRules {
                 max: row.stamina_max as f64,
                 regen_rate: row.stamina_regen_rate as f64,

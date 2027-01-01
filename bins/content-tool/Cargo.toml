@@ -11,6 +11,8 @@ publish.workspace = true
 clap.workspace = true
 crc32fast.workspace = true
 hex.workspace = true
+# Register and memory operand sizes (`player-script`).
+iced-x86 = { workspace = true, features = ["instr_info"] }
 nw-ai.workspace = true
 nw-capture.workspace = true
 nw-carrier.workspace = true
@@ -25,6 +27,7 @@ nw-reflect.workspace = true
 nw-sim-core.workspace = true
 nw-world.workspace = true
 png.workspace = true
+postcard.workspace = true
 prettyplease.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true
@@ -37,6 +40,7 @@ thiserror.workspace = true
 zip = { workspace = true, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+nw-ai = { workspace = true, features = ["test-util"] }
 nw-capture = { workspace = true, features = ["test-util"] }
 nw-content = { workspace = true, features = ["test-util"] }
 # The in-sim replay of the retail mob fights (`ai_replay`).
@@ -45,15 +49,11 @@ tempfile.workspace = true
 
 [features]
 # Tests that read the user's own New World install (set NW_GAME_DIR).
-local-data = ["nw-formats/local-data", "nw-oodle/local-data", "ai-replay", "own-replay"]
+local-data = ["nw-formats/local-data", "nw-oodle/local-data", "ai-replay"]
 # Replays of the retail capture through the AI runtime: they read
 # local-data/captures/own/newchar-retail-2026-09-18/ledger.bin and the built
 # local-data/content/<build>/mobs/ai-data.bin (run `content-tool ai-data` first).
 ai-replay = []
-# Replays of the retail tutorial captures' client input through the sim's own movement,
-# against retail's own places: they read local-data/captures/own/newchar-*/ledger.bin and the
-# built ftue_v2 world and collision files (run `just world` and `just collision` first).
-own-replay = []
 
 [lints]
 workspace = true

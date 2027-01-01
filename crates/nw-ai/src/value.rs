@@ -109,6 +109,19 @@ impl CompareOp {
         }
     }
 
+    /// The operator an action list writes (`Operator="GreaterThanOrEqual"`).
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "Equal" => Self::Equal,
+            "NotEqual" => Self::NotEqual,
+            "LessThan" => Self::LessThan,
+            "GreaterThan" => Self::GreaterThan,
+            "LessThanOrEqual" => Self::LessThanOrEqual,
+            "GreaterThanOrEqual" => Self::GreaterThanOrEqual,
+            _ => return None,
+        })
+    }
+
     /// Whether `left op right` holds. Numbers (and bools as 0/1) compare by value; a bool
     /// compares with anything that has a bool; text and positions compare only for (in)equality
     /// with their own kind. Any other pair cannot be compared and the condition fails (the client
@@ -200,6 +213,16 @@ pub trait Blackboard {
     fn value(&self, key: KeyId) -> Option<Value>;
     /// The scale of a dynamically scaled entity (engine key `Dynamic_Entity_Scalar`), when set.
     fn dynamic_scale(&self) -> Option<f64>;
+    /// The one name that stands for every spelling of text `name` in another letter case: two
+    /// texts are equal when theirs are. Observed (AI data of build 25810808 against the open
+    /// world's waypoint tasks): the trees compare `WAYPOINT_TASK` with `POI_Interact_LOW`,
+    /// `POI_Lay_Down_On_Side_Loop` and `POI_Lay_Onside`, the level's spawners name
+    /// `POI_Interact_Low`, `POI_Lay_Down_On_Side_LOOP` and `POI_Lay_OnSide`, and retail played
+    /// `Alert_Interact_Low` after `POI_Interact_Low` (7 times, the pick of that comparison).
+    /// A blackboard without a name table keeps each name as it is.
+    fn text_of(&self, name: NameId) -> NameId {
+        name
+    }
 }
 
 /// A reference reads the blackboard it refers to (the sim reads node fields through the
@@ -212,6 +235,10 @@ impl<B: Blackboard + ?Sized> Blackboard for &B {
     fn dynamic_scale(&self) -> Option<f64> {
         (**self).dynamic_scale()
     }
+
+    fn text_of(&self, name: NameId) -> NameId {
+        (**self).text_of(name)
+    }
 }
 
 /// `Condition`: `LeftOperand Operator RightOperand`.
@@ -223,12 +250,21 @@ pub struct Condition {
     pub op: CompareOp,
     /// The right operand.
     pub right: Param,
-    /// `AutoPlan`.
+    /// `AutoPlan`: a change of a fact it reads starts a new plan (Observed, client:
+    /// `FUN_14264fd20` marks the plan of each tree as out of date).
     pub auto_plan: bool,
     /// `AllowDynamicScaling`: a number on the right is multiplied by the entity's
     /// `Dynamic_Entity_Scalar` when the engine sets one (Inferred from the names; the client logs
     /// "Attempting to scale a value beyond the max. valueScalar= %.4f").
     pub allow_dynamic_scaling: bool,
+}
+
+/// `value` with a text as the name of all its spellings ([`Blackboard::text_of`]).
+fn in_one_case(value: Value, board: &impl Blackboard) -> Value {
+    match value {
+        Value::Text(name) => Value::Text(board.text_of(name)),
+        other => other,
+    }
 }
 
 impl Condition {
@@ -239,15 +275,21 @@ impl Condition {
         else {
             return false;
         };
-        self.op.compare(left, self.scaled(right, board))
+        self.op.compare(
+            in_one_case(left, board),
+            in_one_case(self.scaled(right, board), board),
+        )
     }
 
     /// Whether the condition holds with `left` in the place of its left operand (a node that
     /// compares a result of its own: `EntityQueryCondition`); a missing right operand fails it.
     pub fn holds_for(&self, left: Value, board: &impl Blackboard) -> bool {
-        self.right
-            .resolve(board)
-            .is_some_and(|right| self.op.compare(left, self.scaled(right, board)))
+        self.right.resolve(board).is_some_and(|right| {
+            self.op.compare(
+                in_one_case(left, board),
+                in_one_case(self.scaled(right, board), board),
+            )
+        })
     }
 
     /// `right` scaled by the dynamic entity scale when the condition allows it.

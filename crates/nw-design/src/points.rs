@@ -217,7 +217,6 @@ fn path_of(file: &DesignFile) -> PatrolPath {
     let mode = match text_field(file, "mode").as_deref() {
         Some("back_and_forth") => PathMode::BackAndForth,
         Some("once") => PathMode::Once,
-        Some("random") => PathMode::Random,
         _ => PathMode::Loop,
     };
     PatrolPath {

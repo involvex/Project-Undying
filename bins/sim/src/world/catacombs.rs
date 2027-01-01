@@ -75,7 +75,7 @@ use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
 use nw_content::catacombs::{CatacombLayout, EAST, NORTH, SIDES, SOUTH, WEST, cell_of, turned};
-use nw_content::dungeon_gates::{GateLevel, LevelRules};
+use nw_content::dungeon_gates::GateLevel;
 use nw_content::instances::{CATACOMBS_GAME_MODE, InstanceKind, InstanceMode};
 use nw_messages::facet::NO_GAME_MODE;
 use nw_messages::game_mode_participant::{GameModeParticipantState, PARTICIPANT_FLAGS_LEN};
@@ -85,8 +85,6 @@ use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::{BundleMember, MemberState};
 use nw_messages::{GameModeServerMsg, LeftGameModeQueueMsg, LevelSpec, ServerMessage};
 use nw_sim_core::Position;
-use nw_sim_core::level_ground::LevelGround;
-use nw_sim_core::movement::Ground;
 use nw_world::catacomb_tiles::{
     CatacombSolids, CatacombTile, CatacombTiles, NO_PICTURE, RunSolids, TileEncounter, TilePiece,
     placed_encounter, turned_point,
@@ -546,31 +544,13 @@ pub(super) struct CatacombRun {
     /// The solids of the run's art tiles: the floors and walls its players and mobs stand on
     /// and run into (the tile collision); `None` without the catacombs collision file.
     solids: Option<RunSolids>,
-    /// The mobs' ground of the sim before the run laid its solids over it, while the run's
-    /// tiles stand.
-    base_mob_ground: Option<BaseGround>,
     /// The run's secret doors and levers as its gates, with their rules ([`secrets`]).
-    gates: (GateLevel, LevelRules),
+    gates: (GateLevel, Vec<(usize, usize)>),
     /// The run's erosion chests and shrines, start objects to take away at its end
     /// ([`super::afflictions`]).
     erosion_props: Vec<u64>,
-}
-
-/// A ground the run keeps to give back ([`CatacombRun::base_mob_ground`]).
-#[derive(Clone)]
-pub(super) struct BaseGround(Arc<dyn Ground + Send + Sync>);
-
-impl std::fmt::Debug for BaseGround {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("BaseGround")
-    }
-}
-
-/// Two are equal when they are the same ground.
-impl PartialEq for BaseGround {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
+    /// the open areas of its gameplay tiles, by handle ([`SimWorld::open_slice_areas`])
+    pits: Vec<u64>,
 }
 
 /// The solids of the tiles of `layout` ([`CatacombSolids::placed`]): each room's art tile at
@@ -708,9 +688,9 @@ impl CatacombRun {
         self.level
     }
 
-    /// The run's secret doors and levers as the instance's gates, with their rules
+    /// The run's secret doors and levers as the instance's gates, with the door each lever opens
     /// ([`secrets`]).
-    pub(super) fn gates(&self) -> (GateLevel, LevelRules) {
+    pub(super) fn gates(&self) -> (GateLevel, Vec<(usize, usize)>) {
         self.gates.clone()
     }
 
@@ -965,9 +945,9 @@ pub(super) fn open_run(
         pool: RunPool::default(),
         board: RunBoard::default(),
         solids: run_solids(&layout, &content.catacomb_tiles, &content.catacomb_solids),
-        base_mob_ground: None,
         gates: secret_gates(&spawns.secrets),
         erosion_props: Vec::new(),
+        pits: Vec::new(),
         layout,
     })
 }
@@ -1053,8 +1033,7 @@ impl SimWorld {
         // The run's start objects (its extractions' cores, its chests) are slices of the start
         // objects table; an instance sim runs no open world encounters that hold their own.
         if self.world_events.is_none() {
-            self.encounter_objects =
-                super::encounter_roots::EncounterObjects::build(&self.content.encounter_objects);
+            self.encounter_objects = self.open_world_objects();
         }
         let namespace = TILE_NAMESPACE ^ self.me.generation;
         // A cursed silver chest is a start object a player gathers ([`pool`]); the other
@@ -1102,6 +1081,17 @@ impl SimWorld {
                 }))
             })
             .collect();
+        // the pits of the tiles (`tile1` to `tile5_d_gameplay`); an encounter opens its own areas
+        let gameplay = self
+            .catacomb_run()
+            .map_or_else(Vec::new, |run| run.gameplay.clone());
+        let pits = gameplay
+            .into_iter()
+            .filter_map(|piece| {
+                let tile = pieces.get(piece)?;
+                self.open_slice_areas(&tile.slice, tile.position, tile.yaw_deg)
+            })
+            .collect();
         let mode_entity = self.place_game_mode_entity(RUN_NAMESPACE, None, start, mode_state);
         tracing::info!(entities = placed.len(), "catacombs tiles placed");
         if let Some(run) = self.catacomb_run_mut() {
@@ -1112,6 +1102,7 @@ impl SimWorld {
                 run.pool.add_chest(object, base);
             }
             run.erosion_props = erosion_props;
+            run.pits = pits;
             run.placed = placed.into_iter().flatten().collect();
             run.placed.push(mode_entity.0);
             run.progress.entity = Some(mode_entity);
@@ -1119,30 +1110,37 @@ impl SimWorld {
         self.lay_catacomb_solids();
     }
 
-    /// Lays the solids of this sim's run over the mobs' ground while its tiles stand (the
+    /// Lays the solids of this sim's run in the mobs' ground while its tiles stand (the
     /// players get them as they arrive, [`Self::join_catacombs`]).
     fn lay_catacomb_solids(&mut self) {
-        let base = Arc::clone(&self.mob_ground);
-        let Some(run) = self.catacomb_run_mut() else {
+        let Some(run) = self.catacomb_run() else {
             return;
         };
         let Some(index) = run.solids.as_ref().map(|solids| Arc::clone(solids.index())) else {
             tracing::warn!("no catacombs tile solids: the run's floors and walls are not known");
             return;
         };
-        run.base_mob_ground = Some(BaseGround(Arc::clone(&base)));
-        let bodies = index.body_count();
-        self.mob_ground = Arc::new(LevelGround::new(base, index));
+        let (bodies, area) = (index.body_count(), index.area());
+        self.mob_solids.stand(index);
+        if let Some(area) = area {
+            self.mob_solids_turned(&area);
+        }
         tracing::info!(bodies, "catacombs tile solids laid");
     }
 
-    /// Takes the tile entities of the ended run `run` away.
+    /// Takes the tile entities of the ended run `run` away, and closes its pits.
     pub(super) fn remove_catacomb_tiles(&mut self, run: &mut CatacombRun) {
+        for pit in std::mem::take(&mut run.pits) {
+            self.close_slice_areas(pit);
+        }
         for number in run.take_placed() {
             self.stations.remove_camp(number);
         }
-        if let Some(BaseGround(base)) = run.base_mob_ground.take() {
-            self.mob_ground = base;
+        if let Some(index) = run.solids.as_ref().map(RunSolids::index) {
+            self.mob_solids.take_away(index);
+            if let Some(area) = index.area() {
+                self.mob_solids_turned(&area);
+            }
         }
         for object in run
             .pool
@@ -1618,7 +1616,6 @@ pub(in crate::world) mod tests {
             generated: true,
             rotation: Vec::new(),
             rotation_span_seconds: None,
-            difficulty_progression: None,
         }
     }
 
@@ -1951,15 +1948,14 @@ pub(in crate::world) mod tests {
         messages_to(&world.take_messages(), PLAYER)
     }
 
-    /// A sim whose `closed_modes` holds the catacombs answers a catacombs join with 1234 and a
-    /// failed 4970 of the catacombs.
+    /// A sim whose `closed_queues` holds the catacombs answers a catacombs join as a mode that
+    /// does not run here (1234).
     #[test]
     fn a_closed_catacombs_queue_refuses_the_join() {
         let mut world = world_with_spawns(Vec::new());
         world.content = std::sync::Arc::new(content());
-        world.settings.closed_modes =
-            crate::config::ClosedModes::of(&[crate::config::ClosedMode::Catacombs]);
-        world.settings.closed_mode_message = "";
+        world.settings.closed_queues =
+            crate::config::ClosedQueues::of(&[crate::config::ClosableMode::Catacombs]);
         join(&mut world, PLAYER, 100.0);
         let header = participant_header(PLAYER);
         assert_eq!(
@@ -1974,13 +1970,9 @@ pub(in crate::world) mod tests {
                     }],
                 },
             ),
-            [
-                ServerMessage::GameMode(GameModeServerMsg::QueueGroupRemoved { header }),
-                ServerMessage::LeftGameModeQueue(nw_messages::LeftGameModeQueueMsg::failed(
-                    header,
-                    catacombs().crc
-                )),
-            ]
+            [ServerMessage::GameMode(
+                GameModeServerMsg::QueueGroupRemoved { header }
+            )]
         );
     }
 
@@ -2170,7 +2162,6 @@ pub(in crate::world) mod tests {
             game_mode: catacombs().id,
             phase: PHASE,
             return_level: "newworld_vitaeeterna".to_owned(),
-            return_layer: 1,
             return_position: StoredPoint::default(),
             activated_ns: 1,
             mutation_difficulty: None,
@@ -2414,6 +2405,7 @@ pub(in crate::world) mod tests {
                     }],
                     healthy: Vec::new(),
                     depleted: Vec::new(),
+                    passed_by_mobs: Vec::new(),
                 })
                 .collect(),
             ..LevelCollision::default()
@@ -2428,18 +2420,21 @@ pub(in crate::world) mod tests {
         let (mut world, _) = arrived_run_with(content);
         let spot = run_start_spot(&world.content, Uuid::from_u128(INSTANCE)).expect("spot");
         let entity = world.player_by_number(PLAYER).expect("player");
-        let solids = world
-            .world
-            .get::<Player>(entity)
-            .and_then(|player| player.solids.clone())
-            .expect("the arriving player stands on the run's solids");
         // The slab's top stands at the start room's art tile origin.
         let layout = run_layout(&world.content, Uuid::from_u128(INSTANCE)).expect("layout");
         let top = layout.rooms[0].position[2] + ART_OFFSET[2];
-        let floor = solids
-            .floor_at(spot.x, spot.y, top + 1.0)
-            .expect("a floor in the start room");
-        assert!((floor - top).abs() < 1e-3, "floor {floor} against {top}");
+        let floor = |world: &SimWorld| {
+            world
+                .over_player_ground(entity, |ground, _, _| {
+                    ground.floor_at(spot.x, spot.y, top + 1.0)
+                })
+                .flatten()
+                .expect("a floor in the start room")
+        };
+        let arrived = floor(&world);
+        assert!((arrived - top).abs() < 1e-3, "{arrived} against {top}");
+        world.tick_town_stations();
+        assert_eq!(floor(&world), arrived, "the towns leave the tiles");
         assert!(
             world
                 .mob_ground
@@ -2456,6 +2451,63 @@ pub(in crate::world) mod tests {
                 .is_none(),
             "the end gives the sim's own ground back"
         );
+    }
+
+    /// The pits of the tiles stand once each while their run does, and the next run on the same
+    /// sim has only its own.
+    #[test]
+    fn the_pits_of_a_run_go_with_it() {
+        use nw_world::collision::{Geometry, IDENTITY_AFFINE};
+        use nw_world::dungeon_scripts::Detector;
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
+        const NEXT_INSTANCE: u128 = INSTANCE + 1;
+        const PIT_RADIUS_M: f32 = 1.0;
+        fn rooms(content: &PlayerContent, instance: u128) -> Vec<[f32; 3]> {
+            let layout = run_layout(content, Uuid::from_u128(instance)).expect("layout");
+            layout.rooms.iter().map(|room| room.position).collect()
+        }
+        let pit = EffectArea {
+            effects: vec!["Dungeon_FallToDeath".to_owned()],
+            removes: Vec::new(),
+            volume: Detector {
+                shape: Geometry::Sphere {
+                    radius: PIT_RADIUS_M,
+                },
+                place: IDENTITY_AFFINE,
+            },
+            rules: AreaRules {
+                remove_on_exit: true,
+                initial_delay_ms: 0,
+                reapply_ms: 0,
+            },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
+        };
+        let mut content = content();
+        content.effect_areas.slices = content
+            .catacomb_tiles
+            .by_variation
+            .values()
+            .map(|tile| (tile.gameplay.slice.clone(), vec![pit.clone()]))
+            .collect();
+        let (mut world, _) = arrived_run_with(content);
+        let first = rooms(&world.content, INSTANCE);
+        assert_eq!(world.open_slice_centres(), first);
+        world.leave(&connection(PLAYER)).expect("left");
+        world.close_instance(Uuid::from_u128(INSTANCE));
+        assert_eq!(world.open_slice_centres(), Vec::<[f32; 3]>::new());
+        let opened = world.open_instance(
+            Uuid::from_u128(NEXT_INSTANCE),
+            &catacombs().id,
+            PHASE,
+            Vec::new(),
+            None,
+            NOW,
+        );
+        assert_eq!(opened, InstanceOpened::Opened);
+        let next = rooms(&world.content, NEXT_INSTANCE);
+        assert_eq!(world.open_slice_centres(), next);
     }
 
     /// Each room kind spawns the slot of its `AliasCategory1`, its checkpoint and a gate on
@@ -2556,7 +2608,7 @@ pub(in crate::world) mod tests {
     /// without gate parts stays a plain piece.
     #[test]
     fn a_rooms_secret_door_and_lever_are_the_runs_gates() {
-        use nw_content::dungeon_gates::{GateTimeline, Trigger};
+        use nw_content::dungeon_gates::GateTimeline;
         use nw_world::catacomb_tiles::{PropGate, TileProp};
         let layout = reward_and_boss();
         let mut tiles = tiles(&rules());
@@ -2566,6 +2618,7 @@ pub(in crate::world) mod tests {
                 name: timeline.to_owned(),
                 component: 3,
                 length_s: 3.325,
+                loops: false,
             }],
             interact_component: None,
         };
@@ -2603,15 +2656,11 @@ pub(in crate::world) mod tests {
                 .count()
         };
         assert_eq!((plain(0xd0), plain(0xd1), plain(0xd2)), (0, 0, rooms));
-        let (level, rules) = secret_gates(&spawns.secrets);
+        let (level, levers) = secret_gates(&spawns.secrets);
         assert_eq!(level.gates.len(), 2 * rooms);
-        let door = rules.of_gate("SecretDoorA@0").expect("door rules");
-        assert_eq!(
-            door.rules[0].when,
-            Trigger::SwitchStarted {
-                switch: "SecretLeverA@0".to_owned()
-            }
-        );
+        let (lever, door) = levers[0];
+        assert_eq!(level.gates[lever].name, "SecretLeverA@0");
+        assert_eq!(level.gates[door].name, "SecretDoorA@0");
     }
 
     /// The reward room's power-up spawner places a different power-up at each of its points;
@@ -3353,7 +3402,7 @@ mod retail_room_tests {
         assert_eq!(lowercase_crc32(LEVER_GATHERABLE), RETAIL_CRC);
         let gatherables = Gatherables::from_tables(&bundle.tables);
         let lever = gatherables.get(RETAIL_CRC).expect("the lever's gatherable");
-        assert_eq!((lever.gather_ms, lever.by_hand), (PULL_MS, true));
+        assert_eq!((lever.gather_ms, lever.by_hand()), (PULL_MS, true));
         let tiles = tiles();
         let prop = |slot: &str| {
             tiles
@@ -3382,7 +3431,7 @@ mod retail_room_tests {
     /// (`CATACOMBS5` 1593.9 to 1617.7 s); its falling debris (`Catacombs_Hazard_Debris`, 6.4 s
     /// each without a place, 173 sightings) is a hazard object, no mob: three at a time, each
     /// lives 6.5 s and stuns (`Stunned_Afflict`) in a 1.2 m sphere from 4.0 to 4.6 s, and the
-    /// encounter objects table spawns it with the retail states and no position state.
+    /// encounter objects table spawns it with its slice's states, its place among them.
     #[test]
     fn the_survive_wave_keeps_its_mobs_alive_and_spawns_no_debris_mob() {
         use nw_content::town_props::TownProps;
@@ -3436,8 +3485,8 @@ mod retail_room_tests {
             group
                 .members
                 .iter()
-                .all(|member| member.state.type_index() != POSITION_CLASS),
-            "no position state, as retail"
+                .any(|member| member.state.type_index() == POSITION_CLASS),
+            "its place"
         );
         assert!(
             group

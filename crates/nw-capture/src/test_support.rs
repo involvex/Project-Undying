@@ -7,7 +7,10 @@ use nw_messages::{
     ALC_TYPE_INDEX, BundleGroup, BundleMember, BundlePayload, MemberState,
     PositionInTheWorldReplicatedState, ReplicatedStateBundle, WorldPosition, Writer,
 };
-use nw_reflect::{Envelope, TypeId, encode_client_message, encode_server_messages, encode_type_id};
+use nw_reflect::{
+    CLIENT_SESSION_LEN, Envelope, TypeId, encode_client_message, encode_server_messages,
+    encode_type_id,
+};
 
 use crate::LedgerWriter;
 
@@ -20,7 +23,7 @@ pub const DATAGRAM_SEQUENCE: u16 = 2;
 /// First reliable sequence of a test stream that starts mid-stream.
 pub const RELIABLE_START: u16 = 10;
 /// The session bytes of a client message.
-pub const ZERO_SESSION: [u8; 16] = [0; 16];
+pub const ZERO_SESSION: [u8; CLIENT_SESSION_LEN] = [0; CLIENT_SESSION_LEN];
 /// Entity key of [`position_bundle`].
 pub const TEST_ENTITY: u64 = 2;
 /// Type 11 slot byte with slot 0.
@@ -142,13 +145,22 @@ pub fn server_datagram_at(reliable_sequence: u16, envelopes: &[Vec<u8>]) -> Vec<
 /// One client datagram with one reliable frame per envelope, from `first_sequence` on; the
 /// datagram sequence is `first_sequence`.
 pub fn client_datagram(first_sequence: u16, envelopes: &[Vec<u8>]) -> Vec<u8> {
+    client_datagram_in(&ZERO_SESSION, first_sequence, envelopes)
+}
+
+/// [`client_datagram`] with `session` as the session bytes of every message.
+pub fn client_datagram_in(
+    session: &[u8; CLIENT_SESSION_LEN],
+    first_sequence: u16,
+    envelopes: &[Vec<u8>],
+) -> Vec<u8> {
     let frames: Vec<Frame> = envelopes
         .iter()
         .zip(first_sequence..)
         .map(|(envelope, sequence)| {
             reliable_frame(
                 sequence,
-                encode_client_message(&ZERO_SESSION, envelope).expect("client"),
+                encode_client_message(session, envelope).expect("client"),
             )
         })
         .collect();

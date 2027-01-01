@@ -6,16 +6,19 @@
 //! The file is a content container (magic `NWAI`) with a postcard body, as the content bundle.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nw_content::container::{
     ContainerError, ContainerSpec, decode_value, encode_value, read_file, write_file,
 };
 use nw_content::layout::{AI_DATA, ContentLayout};
-use nw_content::player_attacks::{AttackMotion, Flight};
+use nw_content::player_attacks::{AttackMotion, Flight, ShapePath};
+use nw_formats::mannequin::{DeathActivity, ReviveActivity, StackTest, ValueCompare, holds_stacks};
 use serde::{Deserialize, Serialize};
 
 use crate::node::{Node, NodeId, SelectPositionParams};
-use crate::value::{KeyId, NameId, Value};
+use crate::targeting::TargetingProfile;
+use crate::value::{Blackboard, Condition, KeyId, NameId, Value};
 
 /// The container header of the file.
 pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
@@ -23,8 +26,8 @@ pub const AI_DATA_SPEC: ContainerSpec = ContainerSpec {
     format_version: 1,
     schema_hash: SCHEMA_VERSION,
 };
-/// Raised when the body layout changes.
-const SCHEMA_VERSION: u32 = 11;
+/// Raised when the body layout changes (30: [`Beam::component`]).
+const SCHEMA_VERSION: u32 = 30;
 
 /// One `.behaviortree` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +58,46 @@ pub struct Vision {
     pub angle_deg: f32,
     /// `m_visionDistance` (metres; -1: none).
     pub distance_m: f32,
+}
+
+/// The `m_verifyLOS` default of `PerceptionComponentServerFacet` (Observed: client class table).
+pub const RETAIL_VERIFIES_SIGHT: bool = true;
+/// The `m_additionalVisionOffset` default of `PerceptionComponent`, metres (Observed: client class
+/// table).
+pub const RETAIL_EYE_OFFSET: [f32; 3] = [0.0, 0.0, 1.5];
+
+/// How the vision of a creature meets the level. Observed (Server.pak character slices that hold
+/// the facet): 1,061 of 1,128 verify the line of sight; those that do not are mostly bosses
+/// (Thorpe, Isabella, the gorilla elementals), spell things, and the catacombs ghoul variant
+/// `catacombsnolos/catacombs_lost_feral_ghoul_nolos`. 1,072 of them have the default eye offset.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SightLine {
+    /// `PerceptionComponentServerFacet.m_verifyLOS`: its vision notices a player only along a
+    /// line that no level solid blocks (Inferred from the name: the server's code is not in the
+    /// client).
+    pub verified: bool,
+    /// `PerceptionComponent.m_additionalVisionOffset`: where its eye is from its feet, metres, in
+    /// its own space (x to its right, y ahead, z up).
+    pub eye: [f32; 3],
+}
+
+impl Default for SightLine {
+    fn default() -> Self {
+        Self {
+            verified: RETAIL_VERIFIES_SIGHT,
+            eye: RETAIL_EYE_OFFSET,
+        }
+    }
+}
+
+/// How far a creature hears a player that moves: the radii (`audioRadius`) of the noise list
+/// that its perception component names (`m_AIAudioTriggerConfiguration`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Hearing {
+    /// Of `Movement_Stand` (metres): a player who walks or runs upright.
+    pub moving_m: f32,
+    /// Of `Sprint_Stand` (metres).
+    pub sprinting_m: f32,
 }
 
 /// One `m_navConfigs` entry of the slice navigation profile.
@@ -92,6 +135,19 @@ pub struct NavConfig {
     pub action_params: Vec<(u32, Value)>,
 }
 
+/// what the tree of a creature does when it can not reach its target for some time
+/// (`Time_Since_Target_Reachable`)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutOfReach {
+    /// it starts no wipe
+    #[default]
+    NoWipe,
+    /// it starts a move that ends the fight for all
+    Wipe,
+    /// the same, but it walks home first: the wipe comes only at its spawn
+    WipeAtHome,
+}
+
 /// The AI of one creature slice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Archetype {
@@ -101,7 +157,8 @@ pub struct Archetype {
     pub trees: Vec<TreeRef>,
     /// `m_configParams`: per-mob blackboard defaults.
     pub config: Vec<(KeyId, Value)>,
-    /// `m_autoEvaluateBlackboardVariables`.
+    /// The facts whose change starts a new plan: `m_autoEvaluateBlackboardVariables` and those of
+    /// the conditions of its trees with `AutoPlan`.
     pub auto_evaluate: Vec<KeyId>,
     /// `m_autoEvaluationFrequency` (seconds).
     pub auto_evaluation_s: Option<f32>,
@@ -109,18 +166,31 @@ pub struct Archetype {
     pub ambient_vision: Option<Vision>,
     /// `m_combatVisionProfile`.
     pub combat_vision: Option<Vision>,
+    /// How its vision meets the level.
+    pub sight: SightLine,
+    /// Its noise list; `None` when the slice names none.
+    pub hearing: Option<Hearing>,
     /// `m_groupAggroDistance` (metres).
     pub group_aggro_distance: Option<f32>,
     /// `m_groupAggroShareCap`.
     pub group_aggro_cap: Option<u32>,
-    /// `m_targetingProfile` (`.curveconfiglist`).
-    pub targeting_profile: Option<NameId>,
+    /// The collision categories that its call for help reaches: those that the filter
+    /// `m_targetSelectionSharingFilter` collides with.
+    pub call_classes: Vec<NameId>,
+    /// The collision categories of its bodies: those of the filters of its `CharacterComponent`
+    /// and its `DetectableObjectComponent`.
+    pub classes: Vec<NameId>,
+    /// `m_targetingProfile`: the asset GUID of its [`TargetingProfile`]. The sim does not pick a
+    /// mob's own target by it (findings `2026-12-24-mob-target-choice.md`).
+    pub targeting_profile: Option<[u8; 16]>,
     /// `m_aggroDelayOverrideSec` when `m_overrideAggroDelay` is set.
     pub aggro_delay_override_s: Option<f32>,
     /// `m_navConfigs`.
     pub nav_configs: Vec<NavConfig>,
     /// `m_maxSlope` (degrees).
     pub max_slope_deg: Option<f32>,
+    /// Its `m_navAbilities` hold `SWIM`: deep water is no wall for it.
+    pub swims: bool,
     /// The CAGE grid, by index in [`AiData::grids`].
     pub grid: Option<u32>,
     /// `m_animationDatabase` (`.adb`).
@@ -137,12 +207,18 @@ pub struct Archetype {
     /// The Mannequin tags the creature always has (slice default tags and main-hand weapon
     /// tags, as the creature animation table).
     pub default_tags: Vec<NameId>,
+    /// The networked tags of the slice's `NWTagComponent` (`Tags`): the target filters of other
+    /// mobs' trees name them.
+    pub nw_tags: Vec<NameId>,
     /// The slice's `TriggerEntityComponent`s, in stream order.
     pub triggers: Vec<SliceTriggerRef>,
     /// `m_initialStatusEffects`: the status effects the creature holds from its spawn
     /// (Observed: 141 character slices hold `AI_Enable_Stagger` there, the effect the
     /// `ActivateGrit` and `Reaction_Staggered` actions of `baseai_stagger.actionlist` test).
     pub initial_effects: Vec<NameId>,
+    /// `m_initialAbilities`: the abilities (`AbilityData`) the creature holds from its spawn (the
+    /// grave digger: `AI_Gravedigger_SiphonLifeSteal`).
+    pub abilities: Vec<NameId>,
     /// The slice's `GritComponent` has `m_useStaminaAsValue`: its grit value is its stamina, so
     /// a hit while its grit is on lowers the stamina (Observed: client reflection
     /// `FUN_1468e90f0`; set in the bear, brute, heavy, dragon and Seraphim slices).
@@ -153,29 +229,50 @@ pub struct Archetype {
     /// `fxscriptlist_npc_statuseffects` or a kind's own list): one half of the large body rule of
     /// its grit (`nw_content::combat::GritBody::of`).
     pub large_status_effects_fx: bool,
-    /// Undying (T147): the projectile slice of each ammo slot of the slice paperdoll, which a
-    /// `CAGE-RangedAttack` clip that uses ammo and names no `SliceOverride` fires
-    /// ([`ArchetypeAmmo`]).
-    pub ammo: Vec<ArchetypeAmmo>,
-    /// Undying (T147): the projectile slice of the weapon item when that item is an ammo row (a
-    /// thrower's own ball), which a clip that uses no ammo and names no `SliceOverride` fires.
-    pub weapon_projectile: Option<NameId>,
+    /// what its tree does when its target is out of reach for some time
+    pub out_of_reach: OutOfReach,
+    /// The beams of the slice's `BeamAttackComponent`, in its order: `SetBeamAttackActive`
+    /// switches them by name.
+    pub beams: Vec<Beam>,
+    /// What `SpawnProjectile` fires, for a slice with a `ProjectileSpawnerComponent`.
+    pub launcher: Option<Launcher>,
+    /// The launchers, and the things with a networked tag, that the slice sets up as the creature
+    /// comes.
+    pub own_launchers: Vec<OwnLauncher>,
 }
 
-/// Undying (T147): the projectile of one ammo slot of a creature slice's paperdoll: the
-/// `AmmoPrefabPath` slice of the `AmmoItemDefinitions` row of the item in that slot. A ranged clip
-/// with `UseAmmo` true and an empty `SliceOverride` names its slot (`AmmoSlot`); its projectile is
-/// that slot's ammo. Observed (slices of build 25810808): the dryad archer holds `Arrow_AI_Dryad`
-/// in slot 12 and `Poison_AI_Arrow` in slot 14, and its `Basic` clips name
-/// `PaperdollSlotTypes::ARROW_AMMO_SLOT`, its `Basic_Poison` clip `QUICK_SLOT_1`; the dryad
-/// shaman holds `Thorn_Shot` in slot 13; 26 bowmen hold `Arrow_AI` in slot 12. Retail sent no
-/// projectile of these mobs to compare (none captured).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArchetypeAmmo {
-    /// The clip's `AmmoSlot` text (`PaperdollSlotTypes::ARROW_AMMO_SLOT`).
-    pub slot: NameId,
-    /// The projectile slice (lower-case pak path).
-    pub projectile: NameId,
+/// A launcher that a creature's own area spawner sets up at one of its places, or a thing with a
+/// networked tag that a spawner or a link of the creature's slice makes: the fire naga's vents, the
+/// eyes on the leviathan's arms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OwnLauncher {
+    /// Its slice (lower-case pak path).
+    pub slice: NameId,
+    /// Its place in the slice of the creature, metres.
+    pub at: [f32; 3],
+    /// Its facing there, radians.
+    pub yaw_rad: f32,
+    /// its size in that of the creature (`m_spawnsInheritParentScale`); `None` for one with a size
+    /// of its own
+    pub scale: Option<f32>,
+    /// how it hangs on the creature; `None` for one that stands
+    pub link: Option<OwnLink>,
+    /// the slice asset of one that is a creature: the focus of the mammoth of First Light, the
+    /// flower and the ooze of the hercyne broodmother
+    pub creature: Option<[u8; 16]>,
+}
+
+/// How a thing hangs on a joint of the creature that brought it (`TransformLinkComponent`). its own
+/// place is that of the creature.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OwnLink {
+    /// its place among the links of the creature
+    pub index: u32,
+    /// where its body is in the space of the creature, metres
+    pub body: [f32; 3],
+    /// it stays on the dead body of the creature and goes with that (`m_destroySelfWithParentDeath`
+    /// is off): the flower of the broodmother, not her ooze
+    pub stays_on_body: bool,
 }
 
 /// Where one `TriggerEntityComponent` of an archetype's slice sits: what a 3135 to it needs
@@ -205,12 +302,14 @@ impl Archetype {
 }
 
 impl Archetype {
-    /// Undying (T147): the projectile slice of the ammo slot of `AmmoSlot` text `slot`.
-    pub fn ammo_projectile(&self, slot: NameId) -> Option<NameId> {
-        self.ammo
+    /// Whether a call for help of this creature reaches `other`. Observed (retail captures,
+    /// 10,000 first wakes): of the mobs in the group distance that could not see the player, 670
+    /// of 977 that the caller's filter hits joined, and 4 of 46 that it does not hit; a boar
+    /// (filter `Empty`) brought none of the 16 near it.
+    pub fn calls(&self, other: &Self) -> bool {
+        self.call_classes
             .iter()
-            .find(|ammo| ammo.slot == slot)
-            .map(|ammo| ammo.projectile)
+            .any(|class| other.classes.contains(class))
     }
 
     /// The index of navigation config `kind` in [`Archetype::nav_configs`].
@@ -229,8 +328,46 @@ impl Archetype {
     }
 }
 
+/// the facts that a creature has from its slice alone
+impl Blackboard for Archetype {
+    fn value(&self, key: KeyId) -> Option<Value> {
+        self.config_value(key)
+    }
+
+    fn dynamic_scale(&self) -> Option<f64> {
+        None
+    }
+}
+
+/// The procedural clip of a fragment marker (`npc_damned_anims.adb`:
+/// `<Procedural type="CAGE-Named"><ProceduralParams><Name value="DisableBlock"/>`).
+pub const NAMED_CLIP: &str = "CAGE-Named";
+/// The param of [`NAMED_CLIP`] with the marker's name.
+pub const NAMED_CLIP_NAME: &str = "Name";
+
+/// the clip that spawns a slice
+pub const SPAWN_SLICE_CLIP: &str = "SpawnSlice";
+/// its param with the slice
+pub const SPAWN_SLICE_PARAM: &str = "SliceToSpawn";
+/// its param with the number of the place in the area spawner of the creature
+pub const SPAWN_SLICE_PLACE: &str = "SpawnLocationOverrideIndex";
+/// its param that only the clients spawn it
+pub const SPAWN_SLICE_ON_CLIENTS: &str = "SpawnOnClientsOnly";
+/// its param that the area spawner brings it
+pub const SPAWN_SLICE_AREA: &str = "UseAreaSpawner";
+/// its param of how many come
+pub const SPAWN_SLICE_COUNT: &str = "SpawnCount";
+/// its param that the slice goes with the end of the clip
+pub const SPAWN_SLICE_ENDS: &str = "DespawnOnExit";
+/// its param with the key of the place to spawn at
+pub const SPAWN_SLICE_TARGET: &str = "TargetPosBlackboardKey";
+/// the move of the creature as its thing is broken
+pub const SPAWN_SLICE_BREAKS: &str = "SliceDestructionCageAction";
+/// Its parameter with the named condition it needs ([`AiData::clip_conditions`]).
+pub const SPAWN_SLICE_CONDITION: &str = "Condition";
+
 /// A CAGE action list condition (the action list's `<Conditions>` and `Conditional` names).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CageCondition {
     /// `<And>`.
     All(Vec<CageCondition>),
@@ -244,11 +381,15 @@ pub enum CageCondition {
     Tag(NameId),
     /// `<IfMannequinMarker>`.
     Marker(NameId),
-    /// `<IfHasStatusEffect StatusEffect>`.
-    StatusEffect(NameId),
+    /// `<IfHasStatusEffect StatusEffect>`, with its stack test ([`holds_stacks`]).
+    StatusEffect(NameId, Option<StackTest>),
+    /// `<IfHasStatusEffect StatusEffectCategory>`: an effect of that category.
+    StatusCategory(NameId),
     /// `<IfFragmentPlaying FragmentName>`: the mob plays that fragment (the stagger lists test
     /// `r_Stagger` with it).
     FragmentPlaying(NameId),
+    /// `<IfDamaged>` that asks nothing of the hit.
+    Damaged,
     /// `<IfDamagedByAngle Min Max>`: the last hit came from between these whole degrees of the
     /// mob's facing (0 ahead, positive to its right).
     DamagedByAngle {
@@ -257,22 +398,80 @@ pub enum CageCondition {
         /// `Max`, degrees.
         max_deg: i32,
     },
-    /// Any other test, by element name: false for the runtime (it holds no input or ability
-    /// state).
+    /// `<IsStunned/>`: a status effect stuns the mob.
+    Stunned,
+    /// `<IfDamagedByPowerLevel Comparison Value>`: the power level of the hit it reacts to
+    /// compares with `level` so.
+    DamagedByPower {
+        /// `Comparison`.
+        compare: ValueCompare,
+        /// `Value`.
+        level: i32,
+    },
+    /// `<IfHealthPercentage Comparison Percentage>`: the mob's share of its health (0 to 1)
+    /// compares with `share` so.
+    HealthShare {
+        /// `Comparison`.
+        compare: ValueCompare,
+        /// `Percentage`, a share (0 to 1).
+        share: f32,
+    },
+    /// `<BlackboardCondition LeftOperand Operator RightOperand>`: a test of the mob's blackboard.
+    Fact(Condition),
+    /// Any other test, by element name: the mob says whether it holds
+    /// ([`MobCage::holds_test`]; the runtime holds no input or ability state).
     Other(NameId),
 }
 
 impl CageCondition {
-    /// Whether it holds for a mob that has the tags `has_tag` says it has, with no marker and
-    /// no status effect.
+    /// Whether it holds for a mob that has the tags `has_tag` says it has, with no marker, no
+    /// status effect and no other test that holds.
     pub fn holds(&self, has_tag: &impl Fn(NameId) -> bool) -> bool {
+        self.holds_marked(has_tag, &|_| false)
+    }
+
+    /// [`Self::holds`] while the mob's fragment sets the markers `has_marker` says it sets.
+    pub fn holds_marked(
+        &self,
+        has_tag: &impl Fn(NameId) -> bool,
+        has_marker: &impl Fn(NameId) -> bool,
+    ) -> bool {
+        self.holds_in(has_tag, has_marker, HitFacts::default())
+    }
+
+    /// [`Self::holds`] in the reaction to a hit with the facts `hit`.
+    pub fn holds_hit(&self, has_tag: &impl Fn(NameId) -> bool, hit: HitFacts) -> bool {
+        self.holds_in(has_tag, &|_| false, hit)
+    }
+
+    fn holds_in(
+        &self,
+        has_tag: &impl Fn(NameId) -> bool,
+        has_marker: &impl Fn(NameId) -> bool,
+        hit: HitFacts,
+    ) -> bool {
         self.holds_with(&MobCage {
             has_tag,
-            has_marker: &|_| false,
-            has_effect: &|_| false,
+            has_marker,
+            effect_stacks: &|_| 0,
+            has_category: &|_| false,
             plays_fragment: &|_| false,
+            holds_test: &|_| false,
+            hit,
+            health_share: None,
+            holds_fact: &|_| false,
             hit_angle_deg: None,
         })
+    }
+
+    /// Whether a part of it asks if the mob is stunned.
+    pub fn reads_stun(&self) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(Self::reads_stun),
+            Self::Not(part) => part.reads_stun(),
+            Self::Stunned => true,
+            _ => false,
+        }
     }
 
     /// Whether it holds for the mob `mob` tells of.
@@ -284,30 +483,106 @@ impl CageCondition {
             Self::True => true,
             Self::Tag(tag) => (mob.has_tag)(*tag),
             Self::Marker(marker) => (mob.has_marker)(*marker),
-            Self::StatusEffect(effect) => (mob.has_effect)(*effect),
+            Self::StatusEffect(effect, test) => holds_stacks(*test, (mob.effect_stacks)(*effect)),
+            Self::StatusCategory(category) => (mob.has_category)(*category),
             Self::FragmentPlaying(fragment) => (mob.plays_fragment)(*fragment),
+            Self::Damaged => mob.hit_angle_deg.is_some(),
             Self::DamagedByAngle { min_deg, max_deg } => mob.hit_angle_deg.is_some_and(|angle| {
                 // The whole degrees are a few hundred at most.
                 #[allow(clippy::cast_precision_loss, reason = "whole degrees")]
                 let (min, max) = (*min_deg as f32, *max_deg as f32);
                 (min - ANGLE_TOLERANCE_DEG..=max + ANGLE_TOLERANCE_DEG).contains(&angle)
             }),
-            Self::Other(_) => false,
+            Self::Stunned => mob.hit.stunned,
+            Self::DamagedByPower { compare, level } => mob
+                .hit
+                .power_level
+                .is_some_and(|own| compare.holds(own, *level)),
+            Self::HealthShare { compare, share } => mob
+                .health_share
+                .is_some_and(|own| compare.holds_value(own, *share)),
+            Self::Fact(condition) => (mob.holds_fact)(condition),
+            Self::Other(test) => (mob.holds_test)(*test),
         }
     }
 }
 
+/// What the conditions of a mob's reaction read of its hit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitFacts {
+    /// A status effect stuns the mob.
+    pub stunned: bool,
+    /// The power level of the hit; `None` when no hit is tested.
+    pub power_level: Option<i32>,
+}
+
+/// A marker that a fragment sets, in seconds after the fragment's start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerWindow {
+    /// The marker's name.
+    pub marker: NameId,
+    /// Its start.
+    pub start_s: f32,
+    /// Its end; `None`: to the fragment's end.
+    pub end_s: Option<f32>,
+}
+
+/// The markers that the fragment entry of `action` for a mob with the tags `has_tag` sets: its
+/// procedural clips of kind `named.0` ([`NAMED_CLIP`]), named by their param `named.1`
+/// ([`NAMED_CLIP_NAME`]).
+pub fn markers_of(
+    action: &CageAction,
+    has_tag: &impl Fn(NameId) -> bool,
+    named: (NameId, NameId),
+) -> impl Iterator<Item = MarkerWindow> {
+    action
+        .variant(has_tag)
+        .into_iter()
+        .flat_map(move |variant| variant.markers(named))
+}
+
+impl FragmentVariant {
+    /// The markers that this entry sets ([`markers_of`]).
+    pub fn markers(&self, named: (NameId, NameId)) -> impl Iterator<Item = MarkerWindow> {
+        self.windows
+            .iter()
+            .filter(move |window| window.kind == named.0)
+            .flat_map(move |window| {
+                window
+                    .params
+                    .iter()
+                    .filter(move |(param, _)| *param == named.1)
+                    .map(|(_, marker)| MarkerWindow {
+                        marker: *marker,
+                        start_s: window.start_s,
+                        end_s: window.end_s,
+                    })
+            })
+    }
+}
+
 /// What a mob's CAGE conditions read: its Mannequin tags, the markers its playing fragment sets
-/// now and its status effects (by `StatusID`).
+/// now and its status effects (by `StatusID` and category).
 pub struct MobCage<'a> {
     /// Whether it has the tag.
     pub has_tag: &'a dyn Fn(NameId) -> bool,
     /// Whether its fragment sets the marker now.
     pub has_marker: &'a dyn Fn(NameId) -> bool,
-    /// Whether it holds the status effect.
-    pub has_effect: &'a dyn Fn(NameId) -> bool,
+    /// How many stacks of the status effect it holds; 0 without the effect.
+    pub effect_stacks: &'a dyn Fn(NameId) -> u32,
+    /// Whether it holds a status effect of the category.
+    pub has_category: &'a dyn Fn(NameId) -> bool,
     /// Whether it plays the fragment now.
     pub plays_fragment: &'a dyn Fn(NameId) -> bool,
+    /// Whether the test of that element name holds for it (a test with no variant of its own,
+    /// such as `IfHasAttackTarget`); false for a test it does not know.
+    pub holds_test: &'a dyn Fn(NameId) -> bool,
+    /// Its stun and the hit it reacts to.
+    pub hit: HitFacts,
+    /// Its share of its health, 0 to 1; `None`: Unknown here, and no health test holds.
+    pub health_share: Option<f32>,
+    /// Whether the test of its blackboard holds.
+    pub holds_fact: &'a dyn Fn(&Condition) -> bool,
     /// The side the hit that is tested came from, degrees from its facing (-180 to 180, positive
     /// to its right); `None` when no hit is tested.
     pub hit_angle_deg: Option<f32>,
@@ -329,7 +604,7 @@ pub struct Completion {
 
 /// A `TriggerEntity` activity of a CAGE action: it runs when the action starts and its branch
 /// conditions hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityTrigger {
     /// `TriggerName`.
     pub trigger: NameId,
@@ -337,12 +612,29 @@ pub struct EntityTrigger {
     pub condition: CageCondition,
 }
 
-/// The `Default` of a `SetMannequinTag` activity.
+/// A `SetMannequinTag` activity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagActivity {
     /// The conditions of the branches (`IfThenElse`) it is in; `True` for none: while they
     /// hold, the activity is on.
     pub condition: CageCondition,
+    /// Its `Conditional` cases in file order, then its `Default` (which always holds).
+    pub cases: Vec<(CageCondition, TagCase)>,
+}
+
+impl TagActivity {
+    /// The first case whose condition `holds`.
+    pub fn case(&self, holds: impl Fn(&CageCondition) -> bool) -> Option<&TagCase> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| holds(condition))
+            .map(|(_, case)| case)
+    }
+}
+
+/// One case of a `SetMannequinTag` activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagCase {
     /// `TagName`.
     pub tag: NameId,
     /// `OnEnter`.
@@ -364,6 +656,17 @@ pub enum TagEffect {
     NoEffect,
 }
 
+impl TagEffect {
+    /// Whether it sets the tag (`true`) or clears it; `None`: it leaves the tag.
+    pub const fn sets(self) -> Option<bool> {
+        match self {
+            Self::Set => Some(true),
+            Self::Clear => Some(false),
+            Self::NoEffect => None,
+        }
+    }
+}
+
 /// What an `ActivateBlock` activity does to a mob's block when it starts or ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockEffect {
@@ -378,7 +681,7 @@ pub enum BlockEffect {
 /// An `ActivateBlock` activity of a mob action (Observed: `damned_block.actionlist`
 /// `Block_On` and `Block`, `baseai_block.actionlist`): its block is up while the activity is on
 /// and its start raises it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockActivity {
     /// The conditions of the branches it is in; `True` for none.
     pub condition: CageCondition,
@@ -470,6 +773,181 @@ impl FragmentLength {
     }
 }
 
+/// The kind of the [`ProcWindow`] that holds the path of a beam's bone over an entry of a
+/// creature whose beam hangs on one, and the parameter with the beam's name. Our own: the
+/// animation databases have no such clip.
+pub const BEAM_BONE_CLIP: &str = "BeamBone";
+/// See [`BEAM_BONE_CLIP`].
+pub const BEAM_NAME: &str = "BeamName";
+
+/// The `ProjectileSpawnerComponent` of a slice: how it shoots at a place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Launcher {
+    /// The XOR of the slice's main entity `Id` and that of the entity of the component.
+    pub child: u64,
+    /// The component `Id`.
+    pub component: u64,
+    /// Where its shots leave, in the slice, metres.
+    pub muzzle: [f32; 3],
+    /// How far a shot is raised as it leaves (`m_defaultFireAngleDeg`).
+    pub angle_deg: f32,
+    /// The gravity its speed is worked out with (`m_projectileGravity`).
+    pub gravity_mps2: f32,
+    /// How far from its aim point a shot may go (`m_accuracyRadius`), metres.
+    pub accuracy_m: f32,
+    /// Where it aims from the place of its target (`m_targetOffset`), metres.
+    pub target_offset: [f32; 3],
+    /// Its shot.
+    pub shot: LauncherShot,
+}
+
+/// The shot of a [`Launcher`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherShot {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its projectile state.
+    pub component: u64,
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// How it falls (`m_accel`), m/s².
+    pub fall_mps2: f32,
+    /// How long it flies at most (`m_flyingLifetime`), seconds.
+    pub flying_s: f32,
+    /// How long it stays where it hit (`m_stuckLifetime`), seconds.
+    pub stuck_s: f32,
+    /// The ranged attack that its state names, by its index in the database.
+    pub ranged_attack: u64,
+    /// How thick it is (`m_projectileRadius`), metres.
+    pub radius_m: f32,
+    /// The damage table that its state names, by its unique id.
+    pub table: NameId,
+    /// The row of it that its hit has.
+    pub row: NameId,
+    /// The row's place in the table.
+    pub row_index: u16,
+    /// `m_doNotKillOnDeathsDoor`: its hit does not end a downed player
+    pub spares_downed: bool,
+    /// What it spawns where it hits.
+    pub impact: Option<LauncherImpact>,
+}
+
+/// What the shot of a [`Launcher`] spawns where it lands (`m_spawnOnHitAsset`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherImpact {
+    /// The asset GUID of its slice (sub id 2).
+    pub asset: [u8; 16],
+    /// The component of its ownership state, when it has one.
+    pub ownership_component: Option<u64>,
+    /// The component of its position state, when it has one.
+    pub position_component: Option<u64>,
+    /// Its delayed events, in component order; one that waits for a trigger has no delay.
+    pub delayed_events: Vec<DelayedEvent>,
+    /// How long it stands, seconds.
+    pub lasts_s: f32,
+    /// What hurts there.
+    pub hits: Vec<LauncherHit>,
+    /// What gives status effects there.
+    pub fields: Vec<LauncherField>,
+}
+
+/// A status effect area of a [`LauncherImpact`] (`AreaStatusEffectComponent`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherField {
+    /// `m_addStatusEffects`.
+    pub effects: Vec<NameId>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_removeOnExit`: who leaves loses the effects.
+    pub remove_on_exit: bool,
+    /// `m_initialDelaySeconds`, in ms: from the entry to the first effects.
+    pub initial_delay_ms: u64,
+    /// `m_reapplicationDelaySeconds`, in ms: from one to the next; 0: once per entry.
+    pub reapply_ms: u64,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+}
+
+/// A damage volume of a [`LauncherImpact`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LauncherHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_baseDamage`; `None`: the launcher's own (`m_inheritVitalsBaseDamage`).
+    pub base_damage: Option<u32>,
+    /// The radius of its sphere, metres.
+    pub radius_m: f32,
+    /// `m_damageRate`: the seconds between two hits; `None`: it hits once.
+    pub every_s: Option<f32>,
+    /// When it comes on, seconds from the landing.
+    pub from_s: f32,
+    /// When it goes off.
+    pub until_s: f32,
+    /// Its collision filter meets the structures of a fort too.
+    pub structures: bool,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
+}
+
+/// A beam of a creature (`BeamAttackData`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Beam {
+    /// `m_name`.
+    pub name: NameId,
+    /// Its place in the component's list, by which its replicated state names it.
+    pub index: u32,
+    /// The component number (`m_replicationIndex`) of the `BeamAttackComponent` that lists it. A
+    /// tree's `SetBeamAttackActive` switches the beam of its name on every one of them: Observed
+    /// (capture `99a_msq_09_gethaft`, 168.481 s), the 11 components of the Canis laser capital
+    /// `ecf16132dc15ea33` switched `Damage` on in one server tick.
+    pub component: u64,
+    /// Where it starts while no action of the creature moves its bone.
+    pub source: BeamSource,
+    /// `m_maxLength`.
+    pub length_m: f32,
+    /// `m_radius`.
+    pub radius_m: f32,
+    /// `m_beamSpeed`: how fast its end walks after its target or along its line.
+    pub speed_mps: f32,
+    /// `m_lineStartPointOffset` and `m_lineDestinationPointOffset`: where its end walks from and
+    /// to, metres to the side and along the way from the caster to the beam.
+    pub line_m: [[f32; 2]; 2],
+    /// `m_startDelayMs`.
+    pub delay_ms: u32,
+    /// Its collision filter meets the walls and the ground.
+    pub stopped_by_walls: bool,
+    /// What it does to a player it touches; `None`: it does not hurt.
+    pub hit: Option<BeamHit>,
+}
+
+/// Where a beam starts, in the creature's root space at model scale 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct BeamSource {
+    /// The place, metres.
+    pub at: [f32; 3],
+    /// The way straight ahead of the thing it starts from; its length is that thing's scale.
+    pub ahead: [f32; 3],
+}
+
+/// The hit of a beam (`OffenseDamageData`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BeamHit {
+    /// `m_damageDataTable`.
+    pub table: NameId,
+    /// `m_damageDataEntry`.
+    pub row: NameId,
+    /// `m_damageRate`: the seconds between two hits on one that stays in it.
+    pub every_s: f32,
+    /// `m_blockStaminaDamage`.
+    pub block_stamina: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
+}
+
 /// A procedural clip of a fragment entry (`CAGE-Damage`, `Homing`): when it runs (seconds after
 /// the fragment starts) and its parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -482,6 +960,76 @@ pub struct ProcWindow {
     pub end_s: Option<f32>,
     /// `<ProceduralParams>` element names and values.
     pub params: Vec<(NameId, NameId)>,
+    /// The path of a `CAGE-Damage` clip's hit shape in the creature's root space, model scale 1.
+    /// A clip of the creature's own database has one path. A clip of its weapon's database hangs
+    /// on the hand that the body's entry moves: one path per entry of
+    /// [`CageAction::variants`], in its order (one, in the bind pose, when the body has none).
+    /// `None`: a clip without a shape, or one whose attachment the creature does not have. Empty
+    /// for any other clip.
+    #[serde(with = "shape_paths_form")]
+    pub shapes: Vec<Option<Arc<ShapePath>>>,
+}
+
+/// How the file holds the shape paths: postcard has no field names, so the shape's kind, which
+/// [`nw_content::player_attacks::ShapeKind`] writes as a tag, is an enum here.
+mod shape_paths_form {
+    use std::sync::Arc;
+
+    use nw_content::player_attacks::{ShapeKind, ShapePath};
+    use nw_formats::rigid::Rigid;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(remote = "ShapeKind")]
+    enum Kind {
+        Sphere { radius_m: f32 },
+        Capsule { radius_m: f32, half_height_m: f32 },
+        Box { half_extents_m: [f32; 3] },
+        Cylinder { radius_m: f32, half_height_m: f32 },
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Path {
+        #[serde(with = "Kind")]
+        shape: ShapeKind,
+        step_ms: f32,
+        poses: Vec<Rigid>,
+    }
+
+    pub fn serialize<S: Serializer>(
+        paths: &[Option<Arc<ShapePath>>],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        paths
+            .iter()
+            .map(|path| {
+                path.as_ref().map(|path| Path {
+                    shape: path.shape,
+                    step_ms: path.step_ms,
+                    poses: path.poses.clone(),
+                })
+            })
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Option<Arc<ShapePath>>>, D::Error> {
+        let paths: Vec<Option<Path>> = Deserialize::deserialize(deserializer)?;
+        Ok(paths
+            .into_iter()
+            .map(|path| {
+                path.map(|path| {
+                    Arc::new(ShapePath {
+                        shape: path.shape,
+                        step_ms: path.step_ms,
+                        poses: path.poses,
+                    })
+                })
+            })
+            .collect())
+    }
 }
 
 /// One entry of a fragment in the creature's animation database.
@@ -495,7 +1043,7 @@ pub struct FragmentVariant {
     pub length: FragmentLength,
     /// Its procedural clips (`CAGE-Damage`, `CAGE-RangedAttack`, `Homing`, ...).
     pub windows: Vec<ProcWindow>,
-    /// The root motion of its main animation over its length (the skeleton root's ground-plane
+    /// The root motion of its animations over its length (the skeleton root's ground-plane
     /// offset from its place at the start, in the mob's frame then: right, forward; no
     /// multiplier), for an entry of an action with a [`CageAction::motion_multiplier`] whose
     /// root moves; `None` else.
@@ -572,6 +1120,40 @@ pub struct CageAction {
     /// its activation stops holding (Inferred: `BlockBroken` has none, and its `ResetStamina`
     /// runs on its end).
     pub deactivation: Option<CageCondition>,
+    /// It ends by itself this many seconds before its fragment does (the `ExitOffsetSeconds` of
+    /// the `IfFragmentDone` in its `<DeactivationCondition>`); `None`: it names no such end.
+    pub end_offset_s: Option<f32>,
+    /// It is a move of the mob's own: the engine starts it by [`CageAction::activation`], with no
+    /// task of the tree, and it takes the whole body until its end. Observed (the action lists of
+    /// build 25810808): its `SetReactionFragment` names an empty reaction table with
+    /// `IsFullBody="true"`, which the lists' own comment gives as the way "to prevent behavior
+    /// evaluations while in this action"; retail mobs started these moves at the health share
+    /// their conditions name (`Kneeling_Start` 11 times at 0.498 to 0.507 for 0.5, the jesters'
+    /// `PhaseChange` at 0.9, 0.7, 0.3 and 0.1).
+    ///
+    /// An action whose own effects shut its tests as it starts is one too, whatever part of the
+    /// body it keeps: the two moves of a called meatbag (`Meatbag_Consume_Intro`,
+    /// `Consume_Death`).
+    pub own_move: bool,
+    /// A move of its own that leaves the body free: it cuts the tree's action, and the next one of
+    /// the tree takes its place at once. Observed (retail, 35 `Meatbag_Consume_Intro`): the next
+    /// action came 0.01 to 0.23 s later in 33 of them.
+    pub gives_way: bool,
+    /// It starts on a hit and kills the mob: no other move that a hit starts has a `Death`
+    /// activity (the reactions, which the sim picks by the hit). Observed (retail, 96 plays of
+    /// `ExplosiveReaction`): a bomber with its fuse lit blows up on a hit from behind.
+    pub hit_move: bool,
+    /// Its `Death` activity: it kills the mob. Observed: 64 of 65 retail plays of `Despawn` and
+    /// 186 of 199 of `Minion_Despawn` end with a dead mob, most of the others out of sight.
+    pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity: it stands the mob up from death's door.
+    pub revive: Option<ReviveActivity>,
+    /// The orders of its `AIAssignOrder` activities to those the mob called, as CRC32, each while
+    /// its branch holds. Observed: `Despawn` as a caller resets, leashes or dies; its called mobs
+    /// then play `Minion_Despawn`.
+    pub orders: Vec<(CageCondition, u32)>,
+    /// Its `ModifyStatusEffects` activities, in file order.
+    pub effects: Vec<EffectActivity>,
     /// Its `ActivateBlock` activities.
     pub blocks: Vec<BlockActivity>,
     /// `DisableStaminaRegen`: no stamina regen while this branch condition holds.
@@ -584,6 +1166,37 @@ pub struct CageAction {
     /// Its `ChangeActionFragment` cases, in file order: the first whose condition holds as it
     /// starts plays in place of its fragment.
     pub fragment_cases: Vec<FragmentCase>,
+}
+
+/// A `ModifyStatusEffects` activity: the effects the mob takes on and loses as it starts and
+/// ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectActivity {
+    /// The condition of the branches it is in; `True` for none.
+    pub condition: CageCondition,
+    /// The changes on its start, the removals first: the effect and whether it goes on.
+    pub on_enter: Vec<(NameId, bool)>,
+    /// The changes on its end, in the same form.
+    pub on_exit: Vec<(NameId, bool)>,
+    /// How its removals take an effect off.
+    pub removal: EffectRemoval,
+}
+
+/// How a removal takes an effect off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectRemoval {
+    /// `OnlyRemoveOneStack`: one stack comes off.
+    pub one_stack: bool,
+    /// `OnlyRemoveOwnedStatusEffects`: only an effect that the mob put on itself.
+    pub owned_only: bool,
+}
+
+impl EffectRemoval {
+    /// The whole effect comes off, whoever put it on.
+    pub const WHOLE: Self = Self {
+        one_stack: false,
+        owned_only: false,
+    };
 }
 
 /// A `ChangeActionFragment` case of a CAGE action: while its condition holds as the action
@@ -635,12 +1248,40 @@ impl CageAction {
         best_variant(&self.variants, has_tag)
     }
 
+    /// The options of that entry: the entries with its tags. Mannequin plays one of them.
+    pub fn options(&self, has_tag: &impl Fn(NameId) -> bool) -> Vec<&FragmentVariant> {
+        let Some(best) = self.variant(has_tag) else {
+            return Vec::new();
+        };
+        self.variants
+            .iter()
+            .filter(|variant| variant.frag_tags.is_empty() && variant.tags == best.tags)
+            .collect()
+    }
+
     /// Whether it raises a block for the mob `mob` tells of while it plays: an `ActivateBlock`
     /// that raises on its start and whose branch holds.
     pub fn raises_block(&self, mob: &MobCage<'_>) -> bool {
         self.blocks
             .iter()
             .any(|block| block.on_enter == BlockEffect::Raise && block.condition.holds_with(mob))
+    }
+
+    /// Whether it acts on the mob itself or on those it called while it plays: its status effects,
+    /// its death or its orders.
+    pub fn acts_on_own(&self) -> bool {
+        !self.effects.is_empty()
+            || self.death.is_some()
+            || self.revive.is_some()
+            || !self.orders.is_empty()
+    }
+
+    /// It is the stun of its creature: its `ChangeActionFragment` waits for the stun's end
+    /// (`Stun` of `baseai_stun.actionlist`: `r_Stun_Loop`, then `r_Stun_End`).
+    pub fn is_stun(&self) -> bool {
+        self.fragment_cases
+            .iter()
+            .any(|case| case.condition.reads_stun())
     }
 
     /// The fragment it plays as it starts for the mob `mob` tells of, with that fragment's
@@ -677,7 +1318,9 @@ impl CageAction {
     /// its fragment; the undead berserker's `Berserker_Sword_Swing_Straight_Close` has none, and
     /// without an end the Quartermaster of "A Most Mysterious Tablet" stabbed once and then stood
     /// in its stab, sim test 2026-11-12, while the retail one hit a player beside it eight times
-    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). `None` when the fragment
+    /// in 21 s, `12a_msq_08_destroyrune` ledger 108,777 to 130,076 ms). It is over at the earlier
+    /// of that time and its own end (`end_offset_s`; Observed: of 83 retail moves whose own end
+    /// comes first 73 have that length, 9 the other; a lynx hop 0.57 s, not 0.8 s). `None` when the fragment
     /// loops or its length is Unknown. `facing_rad` is the turn the action plays its
     /// `DesiredFacing` blend space with ([`FragmentLength::seconds_at`]).
     pub fn done_after_s(&self, has_tag: &impl Fn(NameId) -> bool, facing_rad: f32) -> Option<f32> {
@@ -689,6 +1332,7 @@ impl CageAction {
                 .find(|(condition, _)| condition.holds(has_tag))
                 .map_or(completion.default_offset_s, |(_, offset)| *offset)
         });
+        let offset = self.end_offset_s.map_or(offset, |end| end.max(offset));
         Some((length - offset).max(0.0))
     }
 }
@@ -754,6 +1398,8 @@ pub struct RangedAttack {
     pub radius_m: f32,
     /// `m_isHitScan`.
     pub hit_scan: bool,
+    /// `m_projectileAccelDelayDist`: its projectile starts to fall once it flew so far, m.
+    pub drop_after_m: f32,
 }
 
 /// How the projectile of a slice a mob's `CAGE-RangedAttack` clip names (`SliceOverride`) flies.
@@ -837,6 +1483,8 @@ pub struct ProjectileImpact {
     pub row: NameId,
     /// The `m_radius` of its damage shape, m.
     pub radius_m: f32,
+    /// `m_doNotKillOnDeathsDoor`: it does not end a downed player
+    pub spares_downed: bool,
     /// The component of its ownership state, when it has one.
     pub ownership_component: Option<u64>,
     /// The component of its position state, when it has one.
@@ -861,6 +1509,63 @@ pub struct ProjectileEntity {
     pub ownership_component: Option<u64>,
     /// What it spawns and hits with where it hits, when it names a slice with a damage area.
     pub impact: Option<ProjectileImpact>,
+    /// what stands where it lands
+    pub lands: Option<Landing>,
+}
+
+/// what a shot leaves where it lands: a thing of [`nw_content::tree_things::BROUGHT_THINGS`] or a
+/// creature
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Landing {
+    /// its slice asset
+    pub asset: [u8; 16],
+    /// it goes with the entity of the shot
+    pub goes_with_shot: bool,
+}
+
+/// what the [`SPAWN_SLICE_CLIP`] clips of a creature bring: the things of
+/// [`nw_content::tree_things::BROUGHT_THINGS`] and the creatures of its area spawner
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BroughtThings {
+    /// its place in [`AiData::archetypes`]
+    pub archetype: u32,
+    /// the slice asset of each [`SPAWN_SLICE_PARAM`]
+    pub slices: Vec<(NameId, [u8; 16])>,
+    /// the places of its area spawner, by the number of [`SPAWN_SLICE_PLACE`]
+    pub places: Vec<BroughtPlace>,
+}
+
+/// a place in the slice of a creature
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BroughtPlace {
+    /// from the creature at size 1, m
+    pub at: [f32; 3],
+    /// its turn, radians
+    pub yaw_rad: f32,
+}
+
+/// where a creature has the ammo of a shot
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum AmmoPlace {
+    /// in its hand: the weapon that it throws (javelins, axes, the ball of a blight fiend)
+    Hand,
+    /// in the paperdoll slot of this `AmmoSlot`
+    Slot(NameId),
+}
+
+/// the ammo of a creature: a ranged clip shoots the slice of its ammo, `SliceOverride` replaces it
+/// (the client's own words: "Override AmmoSlot slice"). Observed (retail): the skeleton archer of
+/// recording 970 sent `basic_ai_arrow` and `arcane_ai_arrow`, no clip of it names one
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatureAmmo {
+    /// the slice of the creature
+    pub creature: NameId,
+    /// where it has the ammo
+    pub place: AmmoPlace,
+    /// the item
+    pub item: NameId,
+    /// `AmmoPrefabPath`: the projectile slice of the item (lower-case pak path)
+    pub slice: NameId,
 }
 
 /// The row ids of a damage table in sheet order: a row's index is its projectile state's
@@ -906,14 +1611,23 @@ pub struct AiData {
     pub creatures: Vec<Creature>,
     /// Every attack of the ranged attack database.
     pub ranged_attacks: Vec<RangedAttack>,
-    /// The projectiles of the slices the creatures' ranged clips name.
+    /// The projectiles of the slices the creatures' ranged clips and their ammo name.
     pub projectile_slices: Vec<ProjectileSlice>,
     /// The stream place and arc of every attack of the ranged attack database.
     pub ranged_attack_streams: Vec<RangedAttackStream>,
-    /// The replicated entities of the projectile slices the creatures' ranged clips name.
+    /// The replicated entities of the projectile slices the creatures' ranged clips and their ammo
+    /// name.
     pub projectile_entities: Vec<ProjectileEntity>,
+    /// the ammo of the creatures, sorted by creature and place
+    pub ammo: Vec<CreatureAmmo>,
     /// The rows of the archetypes' damage tables.
     pub damage_table_rows: Vec<DamageTableRows>,
+    /// The targeting profiles that the trees and the archetypes name.
+    pub targeting_profiles: Vec<TargetingProfile>,
+    /// what the moves of the creatures bring
+    pub brought_things: Vec<BroughtThings>,
+    /// the named conditions of [`SPAWN_SLICE_CONDITION`]
+    pub clip_conditions: Vec<(NameId, CageCondition)>,
 }
 
 impl AiData {
@@ -922,7 +1636,6 @@ impl AiData {
         self.names.get(id as usize).map_or("", String::as_str)
     }
 
-    /// The id of string `text`, when the data has it.
     /// The id of name `text`; the data takes the name when it does not hold it.
     ///
     /// # Panics
@@ -944,9 +1657,8 @@ impl AiData {
     }
 
     /// Whether the fragment entry of `action` that a mob with the tags `has_tag` plays sets
-    /// marker `marker` `elapsed_s` after its start: a procedural clip of kind `named.0`
-    /// (`CAGE-Named`) whose param `named.1` (`Name`) is the marker (any case), from its start to
-    /// its end (to the fragment's end without one).
+    /// marker `marker` `elapsed_s` after its start (any case: the lists write `Block`, the
+    /// fragments `block`, `npc_damned_anims.adb`).
     pub fn sets_marker(
         &self,
         action: &CageAction,
@@ -954,26 +1666,34 @@ impl AiData {
         (elapsed_s, marker): (f32, NameId),
         named: (NameId, NameId),
     ) -> bool {
-        action.variant(has_tag).is_some_and(|variant| {
-            variant.windows.iter().any(|window| {
-                window.kind == named.0
-                    && window.start_s <= elapsed_s
-                    && window.end_s.is_none_or(|end| elapsed_s < end)
-                    && window.params.iter().any(|(param, value)| {
-                        // The lists write `Block`, the fragments `block` (`npc_damned_anims.adb`).
-                        *param == named.1
-                            && self.name(*value).eq_ignore_ascii_case(self.name(marker))
-                    })
-            })
+        self.sets_marker_between(action, has_tag, ([elapsed_s; 2], marker), named)
+    }
+
+    /// [`Self::sets_marker`] at any time from `from_s` to `to_s` after its start
+    pub fn sets_marker_between(
+        &self,
+        action: &CageAction,
+        has_tag: &impl Fn(NameId) -> bool,
+        ([from_s, to_s], marker): ([f32; 2], NameId),
+        named: (NameId, NameId),
+    ) -> bool {
+        markers_of(action, has_tag, named).any(|window| {
+            window.start_s <= to_s
+                && window.end_s.is_none_or(|end| from_s < end)
+                && self.same_text(window.marker, marker)
         })
+    }
+
+    /// Whether names `a` and `b` are the same text in any letter case.
+    pub fn same_text(&self, a: NameId, b: NameId) -> bool {
+        self.name(a).eq_ignore_ascii_case(self.name(b))
     }
 
     /// The key named `text`, when the data has it.
     pub fn key(&self, text: &str) -> Option<KeyId> {
-        let name = self.name_id(text)?;
         self.keys
             .iter()
-            .position(|known| *known == name)
+            .position(|known| self.name(*known) == text)
             .and_then(|index| KeyId::try_from(index).ok())
     }
 
@@ -1027,6 +1747,13 @@ impl AiData {
         self.cage_actions.get(grid.action(task)? as usize)
     }
 
+    /// The targeting profile of asset GUID `asset`.
+    pub fn targeting_profile(&self, asset: &[u8; 16]) -> Option<&TargetingProfile> {
+        self.targeting_profiles
+            .iter()
+            .find(|profile| profile.asset == *asset)
+    }
+
     /// The attack `attack` of the ranged profile `profile`.
     pub fn ranged_attack(&self, profile: &str, attack: &str) -> Option<&RangedAttack> {
         self.ranged_attacks
@@ -1054,6 +1781,13 @@ impl AiData {
         self.projectile_entities
             .iter()
             .find(|known| self.name(known.slice) == slice)
+    }
+
+    /// the ammo that the creature of slice `creature` has at `place`
+    pub fn ammo_of(&self, creature: NameId, place: AmmoPlace) -> Option<&CreatureAmmo> {
+        let known = |ammo: &CreatureAmmo| (ammo.creature, ammo.place);
+        let at = self.ammo.binary_search_by_key(&(creature, place), known);
+        self.ammo.get(at.ok()?)
     }
 
     /// The index of row `row` in the damage table of unique id `table` (any case).
@@ -1097,6 +1831,7 @@ impl AiData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::{CompareOp, Param};
 
     const GORE_FRAMES_S: f32 = 46.0 / 30.0;
     const GORE_SPEED: f32 = 0.85;
@@ -1111,20 +1846,73 @@ mod tests {
         const DISABLE: NameId = 4;
         const RESET_AI: NameId = 5;
         const STAGGER_FRAGMENT: NameId = 6;
+        const HAS_TARGET_TEST: NameId = 7;
+        const UNKNOWN_TEST: NameId = 8;
+        const HEAVY_LEVEL: i32 = 3;
+        const SET_KEY: KeyId = 9;
+        const HALF: f32 = 0.5;
+        const STACKS: u32 = 3;
+        const ROOT: NameId = 10;
         let mob = MobCage {
             has_tag: &|tag| tag == BLOCK_TAG,
             has_marker: &|marker| marker == DISABLE,
-            has_effect: &|effect| effect == RESET_AI,
+            effect_stacks: &|effect| if effect == RESET_AI { STACKS } else { 0 },
+            has_category: &|category| category == ROOT,
             plays_fragment: &|fragment| fragment == STAGGER_FRAGMENT,
+            holds_test: &|test| test == HAS_TARGET_TEST,
+            hit: HitFacts {
+                stunned: true,
+                power_level: Some(HEAVY_LEVEL),
+            },
+            health_share: Some(HALF),
+            holds_fact: &|condition| condition.left.key == Some(SET_KEY),
             hit_angle_deg: None,
         };
         assert!(!CageCondition::Not(Box::new(CageCondition::Marker(DISABLE))).holds_with(&mob));
+        // A test by its element name holds when the mob says so (`IfHasAttackTarget`).
+        assert!(CageCondition::Other(HAS_TARGET_TEST).holds_with(&mob));
+        assert!(!CageCondition::Other(UNKNOWN_TEST).holds_with(&mob));
+        // `StunBreakout` of `baseai_reaction.actionlist`: stunned by a hit over level 2.
+        let over_level = |level| CageCondition::DamagedByPower {
+            compare: ValueCompare::Above,
+            level,
+        };
+        assert!(CageCondition::Stunned.holds_with(&mob));
+        assert!(over_level(HEAVY_LEVEL - 1).holds_with(&mob));
+        assert!(!over_level(HEAVY_LEVEL).holds_with(&mob));
+        assert!(!CageCondition::Stunned.holds(&|_| true));
+        assert!(!over_level(0).holds(&|_| true), "no hit is tested");
+        // The mob's health and its blackboard (`Kneeling_Start`: at half its health, before
+        // `Phase2`).
+        let share = |compare, share| CageCondition::HealthShare { compare, share };
+        assert!(share(ValueCompare::AtMost, HALF).holds_with(&mob));
+        assert!(!share(ValueCompare::Below, HALF).holds_with(&mob));
+        assert!(
+            !share(ValueCompare::AtMost, HALF).holds(&|_| true),
+            "no health test holds where the health is not known"
+        );
+        let fact = |key| {
+            CageCondition::Fact(Condition {
+                left: Param::of_key(key),
+                op: CompareOp::Equal,
+                right: Param::literal(Value::Bool(true)),
+                auto_plan: false,
+                allow_dynamic_scaling: false,
+            })
+        };
+        assert!(fact(SET_KEY).holds_with(&mob));
+        assert!(!fact(SET_KEY + 1).holds_with(&mob));
         assert!(CageCondition::FragmentPlaying(STAGGER_FRAGMENT).holds_with(&mob));
         assert!(
             !CageCondition::FragmentPlaying(BLOCK_TAG).holds_with(&mob),
             "another fragment plays not"
         );
-        assert!(CageCondition::StatusEffect(RESET_AI).holds_with(&mob));
+        let held = |effect, test| CageCondition::StatusEffect(effect, test).holds_with(&mob);
+        assert!(held(RESET_AI, None));
+        assert!(held(RESET_AI, Some((ValueCompare::Equal, 3))));
+        assert!(!held(RESET_AI, Some((ValueCompare::Equal, 2))));
+        assert!(!held(ROOT, None) && CageCondition::StatusCategory(ROOT).holds_with(&mob));
+        assert!(!CageCondition::StatusCategory(RESET_AI).holds_with(&mob));
         assert!(
             !CageCondition::Marker(DISABLE).holds(&|_| true),
             "no marker without a fragment"
@@ -1145,6 +1933,7 @@ mod tests {
                     start_s: 0.2,
                     end_s: Some(0.6),
                     params: vec![(1, 2)],
+                    shapes: Vec::new(),
                 }],
                 root_motion: None,
             }],
@@ -1159,6 +1948,11 @@ mod tests {
             !data.sets_marker(&cage, &none, (0.7, 3), (0, 1)),
             "after its end"
         );
+        // the looks of a tick can stand on both sides of a short marker
+        let between = |span_s| data.sets_marker_between(&cage, &none, (span_s, 3), (0, 1));
+        assert!(between([0.1, 0.7]));
+        assert!(between([0.0, 0.2]) && between([0.5, 0.9]));
+        assert!(!between([0.0, 0.1]) && !between([0.6, 0.9]));
     }
 
     #[test]
@@ -1191,8 +1985,13 @@ mod tests {
             let (fragment, variants) = stagger.starting_fragment(&MobCage {
                 has_tag: &|_| false,
                 has_marker: &|_| false,
-                has_effect: &|_| false,
+                effect_stacks: &|_| 0,
+                has_category: &|_| false,
                 plays_fragment: &|_| false,
+                holds_test: &|_| false,
+                hit: HitFacts::default(),
+                health_share: None,
+                holds_fact: &|_| false,
                 hit_angle_deg: angle,
             });
             let length = CageAction::variant_of(variants, &|_| false).map(|v| v.length.clone());
@@ -1246,6 +2045,14 @@ mod tests {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
+            own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            revive: None,
+            orders: Vec::new(),
+            effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -1269,6 +2076,24 @@ mod tests {
             None,
             "loops"
         );
+    }
+
+    /// `Hop_Left` of `lion_attack.actionlist`: its own end comes 0.25 s before the time at which
+    /// it tells the tree, and retail lions hop that long.
+    #[test]
+    fn a_move_is_over_at_its_own_end_when_that_comes_first() {
+        const LATE_S: f32 = 0.8;
+        let hop = |end_offset_s| CageAction {
+            end_offset_s,
+            ..gore()
+        };
+        let done = |end_offset_s| {
+            hop(end_offset_s)
+                .done_after_s(&|_| false, NO_FACING_RAD)
+                .expect("done")
+        };
+        assert!((done(None) - done(Some(0.0))).abs() < f32::EPSILON);
+        assert!(done(Some(LATE_S)) < done(None));
     }
 
     /// An action without a completion is done at its fragment's end (the undead berserker's
@@ -1392,24 +2217,33 @@ mod tests {
                 auto_evaluation_s: None,
                 ambient_vision: None,
                 combat_vision: None,
+                sight: SightLine::default(),
+                hearing: None,
                 group_aggro_distance: None,
                 group_aggro_cap: None,
+                call_classes: Vec::new(),
+                classes: Vec::new(),
                 targeting_profile: None,
                 aggro_delay_override_s: None,
                 nav_configs: Vec::new(),
                 max_slope_deg: None,
+                swims: true,
                 grid: Some(0),
                 animation_database: None,
                 damage_table: None,
                 damage_table_id: None,
                 weapon_item: None,
                 default_tags: Vec::new(),
+                nw_tags: Vec::new(),
                 triggers: Vec::new(),
                 initial_effects: Vec::new(),
+                abilities: Vec::new(),
                 grit_uses_stamina: false,
                 large_status_effects_fx: false,
-                ammo: Vec::new(),
-                weapon_projectile: None,
+                out_of_reach: OutOfReach::NoWipe,
+                beams: Vec::new(),
+                launcher: None,
+                own_launchers: Vec::new(),
             }],
             grids: vec![Grid {
                 path: 0,
@@ -1520,6 +2354,7 @@ mod tests {
                 stuck_lifetime_s: 0.7,
                 ownership_component: Some(1),
                 impact: None,
+                lands: None,
             }],
             ranged_attack_streams: vec![RangedAttackStream {
                 profile: 0,

@@ -59,7 +59,7 @@ pub struct PointPool {
 }
 
 /// One spent point.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PointEntry {
     /// The pool id.
     pub pool: u32,
@@ -136,31 +136,6 @@ impl ProgressionPointState {
         Self {
             point_entries: full_child(version, points, |point| *point),
             ..self
-        }
-    }
-
-    /// The pools `added` (list index, pool) at the end of the list, whole, and the new unspent
-    /// `counts` (list index, count) of others, with the shared `version`; the counts go in list
-    /// order. Retail at a rank up: the changed pool's count alone (`Playthrough_Part_03` rec
-    /// 21859), a new pool's three entries (`Playthrough_Part_03` rec 447740).
-    pub fn pool_changes(version: u64, added: &[(u32, PointPool)], counts: &[(u32, u16)]) -> Self {
-        let mut all: Vec<(u32, u16)> = counts
-            .iter()
-            .copied()
-            .chain(added.iter().map(|(index, pool)| (*index, pool.count)))
-            .collect();
-        all.sort_by_key(|(index, _)| *index);
-        Self {
-            pool_ids: child_changes(
-                version,
-                added.iter().map(|(index, pool)| (*index, pool.pool)),
-            ),
-            pool_counts: child_changes(version, all),
-            pool_categories: child_changes(
-                version,
-                added.iter().map(|(index, pool)| (*index, pool.category)),
-            ),
-            point_entries: None,
         }
     }
 
@@ -325,15 +300,6 @@ mod tests {
         );
         assert_eq!(encode(&second), RETAIL_ADDED_POOL);
         assert_eq!(decode(&RETAIL_ADDED_POOL), second);
-    }
-
-    #[test]
-    fn a_rank_up_change_writes_the_retail_added_pool_and_count_deltas() {
-        let added = (1, weapon_pool("BlunderbussAbilityTable"));
-        let state = ProgressionPointState::pool_changes(RETAIL_ADDED_POOL_VERSION, &[added], &[]);
-        assert_eq!(encode(&state), RETAIL_ADDED_POOL);
-        let counts = ProgressionPointState::pool_changes(RETAIL_COUNT_VERSION, &[], &[(0, 1)]);
-        assert_eq!(encode(&counts), RETAIL_COUNT);
     }
 
     #[test]

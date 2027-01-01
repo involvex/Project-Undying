@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use nw_bus::{BusId, CellTable};
+use nw_bus::{BusId, CellTable, LayerPing};
 use nw_login::queue::EntryRecord;
 use uuid::Uuid;
 
@@ -57,12 +57,24 @@ struct Route {
     sequence: u64,
     account: Uuid,
     character: Uuid,
+    /// The measured times to the layers: a player of a lost layer goes to the next closest one.
+    pings: Vec<LayerPing>,
     entity: u64,
     bundles_sent: u64,
     resuming: bool,
     /// The reliable inputs that came during a resume, in order, and their bytes.
-    held: Vec<Vec<u8>>,
+    held: Vec<HeldInput>,
     held_bytes: usize,
+}
+
+/// A reliable input that came during a resume: its envelope and when its datagram came (ms since
+/// the Unix epoch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldInput {
+    /// The envelope bytes.
+    pub envelope: Vec<u8>,
+    /// When the gateway got its datagram.
+    pub received_unix_ms: u64,
 }
 
 /// A connection to resume through the director.
@@ -74,6 +86,8 @@ pub struct Resume {
     pub account: Uuid,
     /// The character.
     pub character: Uuid,
+    /// The measured times to the layers.
+    pub pings: Vec<LayerPing>,
     /// The entity number it keeps.
     pub entity: u64,
     /// The handoff sequence it continues from.
@@ -90,11 +104,13 @@ pub struct Routes {
 }
 
 impl Routes {
-    /// The director put the character of `record` on `sim` with `entity`.
+    /// The director put the character of `record`, with the measured times `pings` to the layers,
+    /// on `sim` with `entity`.
     pub fn joined(
         &mut self,
         connection: u64,
         record: &EntryRecord,
+        pings: Vec<LayerPing>,
         sim: BusId,
         generation: u64,
         entity: u64,
@@ -107,6 +123,7 @@ impl Routes {
                 sequence: 0,
                 account: record.account_id,
                 character: record.character_id,
+                pings,
                 entity,
                 bundles_sent: 0,
                 resuming: false,
@@ -114,16 +131,6 @@ impl Routes {
                 held_bytes: 0,
             },
         );
-    }
-
-    /// Undying (gateway per box): the connections with a route (resuming ones too).
-    pub fn len(&self) -> usize {
-        self.routes.len()
-    }
-
-    /// Whether no connection has a route.
-    pub fn is_empty(&self) -> bool {
-        self.routes.is_empty()
     }
 
     /// The sim that gets the inputs of `connection`; `None` for an unknown or resuming one.
@@ -134,17 +141,17 @@ impl Routes {
             .map(|route| &route.sim)
     }
 
-    /// Keeps the reliable input `envelope` of a resuming `connection` for its new sim.
-    pub fn hold(&mut self, connection: u64, envelope: Vec<u8>) -> Hold {
+    /// Keeps the reliable input `input` of a resuming `connection` for its new sim.
+    pub fn hold(&mut self, connection: u64, input: HeldInput) -> Hold {
         let Some(route) = self.routes.get_mut(&connection) else {
             return Hold::Unknown;
         };
-        let bytes = route.held_bytes.saturating_add(envelope.len());
+        let bytes = route.held_bytes.saturating_add(input.envelope.len());
         if bytes > MAX_HELD_INPUT_BYTES {
             return Hold::Full;
         }
         route.held_bytes = bytes;
-        route.held.push(envelope);
+        route.held.push(input);
         Hold::Held
     }
 
@@ -189,6 +196,7 @@ impl Routes {
                     connection: *connection,
                     account: route.account,
                     character: route.character,
+                    pings: route.pings.clone(),
                     entity: route.entity,
                     handoffs: route.sequence.saturating_add(RESUME_SEQUENCE_STEP),
                     bundles_sent: route.bundles_sent,
@@ -201,7 +209,7 @@ impl Routes {
 
     /// The director put the player of `job` on `sim`. Returns the reliable inputs held during
     /// the resume, in order; `None` when the connection left during the resume.
-    pub fn resumed(&mut self, job: &Resume, sim: BusId, generation: u64) -> Option<Vec<Vec<u8>>> {
+    pub fn resumed(&mut self, job: &Resume, sim: BusId, generation: u64) -> Option<Vec<HeldInput>> {
         let route = self.routes.get_mut(&job.connection)?;
         self.strays.remove(&(job.connection, sim.clone()));
         route.sim = sim;
@@ -245,13 +253,21 @@ impl Routes {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use nw_bus::{CellTable, SimSlot};
+    use nw_bus::{LayerId, SimSlot};
 
     use super::*;
 
     const GENERATION: u64 = 5;
     const ENTITY: u64 = 40;
     const PAUSE: Duration = Duration::from_millis(1);
+    const RECEIVED_UNIX_MS: u64 = 1_800_000_000_000;
+
+    fn held(envelope: Vec<u8>) -> HeldInput {
+        HeldInput {
+            envelope,
+            received_unix_ms: RECEIVED_UNIX_MS,
+        }
+    }
 
     fn sim(name: &str) -> BusId {
         BusId::try_from(name.to_owned()).expect("id")
@@ -267,12 +283,14 @@ mod tests {
         }
     }
 
+    /// A table of the sims `slots`; the routes look at nothing else in it.
     fn table(slots: &[(&str, u64)]) -> CellTable {
         CellTable {
             version: 1,
             cell_size_m: 2048.0,
             columns: 0,
             rows: 0,
+            blocks: Vec::new(),
             sims: slots
                 .iter()
                 .map(|(name, generation)| SimSlot {
@@ -280,15 +298,16 @@ mod tests {
                     generation: *generation,
                 })
                 .collect(),
-            owners: Vec::new(),
-            layer: 1,
+            layers: Vec::new(),
+            switch_wait_ms: 0,
+            maintenance_left_ms: None,
         }
     }
 
     #[test]
     fn an_older_route_is_ignored() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         assert_eq!(routes.target(1), Some(&sim("sim-a")));
         assert!(routes.apply_route(1, sim("sim-b"), GENERATION, 2));
         assert!(!routes.apply_route(1, sim("sim-a"), GENERATION, 1));
@@ -301,8 +320,19 @@ mod tests {
     fn connections_of_a_missing_sim_are_resumed_once() {
         let mut routes = Routes::default();
         let first = record();
-        routes.joined(1, &first, sim("sim-a"), GENERATION, ENTITY);
-        routes.joined(2, &record(), sim("sim-b"), GENERATION, ENTITY + 1);
+        let pings = vec![LayerPing {
+            layer: LayerId::FIRST,
+            ping_ms: 20,
+        }];
+        routes.joined(1, &first, pings.clone(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(
+            2,
+            &record(),
+            Vec::new(),
+            sim("sim-b"),
+            GENERATION,
+            ENTITY + 1,
+        );
         let jobs = routes.lost(&table(&[("sim-a", GENERATION + 1), ("sim-b", GENERATION)]));
         assert_eq!(
             jobs,
@@ -310,6 +340,7 @@ mod tests {
                 connection: 1,
                 account: first.account_id,
                 character: first.character_id,
+                pings,
                 entity: ENTITY,
                 handoffs: RESUME_SEQUENCE_STEP,
                 bundles_sent: 0,
@@ -319,44 +350,21 @@ mod tests {
         assert_eq!(routes.target(2), Some(&sim("sim-b")));
     }
 
-    /// Undying (T060): every layer's table names the sims of every layer, so the tables of two
-    /// layers, in any order, resume nobody; a sim gone from them still resumes its players.
-    #[test]
-    fn the_tables_of_other_layers_resume_nobody() {
-        let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
-        routes.joined(2, &record(), sim("l2-sim-a"), GENERATION, ENTITY + 1);
-        let every = [("sim-a", GENERATION), ("l2-sim-a", GENERATION)];
-        let second = CellTable {
-            layer: 2,
-            ..table(&every)
-        };
-        assert!(routes.lost(&table(&every)).is_empty());
-        assert!(routes.lost(&second).is_empty());
-        let gone = CellTable {
-            layer: 2,
-            ..table(&[("sim-a", GENERATION)])
-        };
-        let jobs = routes.lost(&gone);
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].connection, 2);
-    }
-
     #[test]
     fn reliable_inputs_during_a_resume_wait_and_a_late_route_of_the_lost_sim_loses() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         routes.apply_route(1, sim("sim-a"), GENERATION, 3);
         let jobs = routes.lost(&table(&[]));
         assert_eq!(jobs[0].handoffs, 3 + RESUME_SEQUENCE_STEP);
         assert_eq!(routes.target(1), None);
         assert!(!routes.apply_route(1, sim("sim-b"), GENERATION, 4));
-        assert_eq!(routes.hold(1, vec![1]), Hold::Held);
-        assert_eq!(routes.hold(1, vec![2]), Hold::Held);
-        assert_eq!(routes.hold(9, vec![3]), Hold::Unknown);
+        assert_eq!(routes.hold(1, held(vec![1])), Hold::Held);
+        assert_eq!(routes.hold(1, held(vec![2])), Hold::Held);
+        assert_eq!(routes.hold(9, held(vec![3])), Hold::Unknown);
         assert_eq!(
             routes.resumed(&jobs[0], sim("sim-c"), GENERATION),
-            Some(vec![vec![1], vec![2]])
+            Some(vec![held(vec![1]), held(vec![2])])
         );
         assert_eq!(routes.target(1), Some(&sim("sim-c")));
         assert!(
@@ -372,17 +380,20 @@ mod tests {
     #[test]
     fn a_resuming_connection_holds_a_bounded_number_of_bytes() {
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         routes.lost(&table(&[]));
-        assert_eq!(routes.hold(1, vec![0; MAX_HELD_INPUT_BYTES]), Hold::Held);
-        assert_eq!(routes.hold(1, vec![0]), Hold::Full);
+        assert_eq!(
+            routes.hold(1, held(vec![0; MAX_HELD_INPUT_BYTES])),
+            Hold::Held
+        );
+        assert_eq!(routes.hold(1, held(vec![0])), Hold::Full);
     }
 
     #[test]
     fn a_resume_carries_the_bundle_count() {
         const BUNDLES: u64 = 5;
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         for _ in 0..BUNDLES {
             routes.bundle_sent(1);
         }
@@ -395,7 +406,7 @@ mod tests {
     fn a_stray_sim_is_told_to_drop_the_player_after_the_grace() {
         let start = Instant::now();
         let mut routes = Routes::default();
-        routes.joined(1, &record(), sim("sim-a"), GENERATION, ENTITY);
+        routes.joined(1, &record(), Vec::new(), sim("sim-a"), GENERATION, ENTITY);
         assert_eq!(routes.stray(1, &sim("sim-a"), start), Stray::No);
         assert_eq!(routes.stray(9, &sim("sim-a"), start), Stray::No, "unknown");
         assert_eq!(routes.stray(1, &sim("sim-b"), start), Stray::Waiting);

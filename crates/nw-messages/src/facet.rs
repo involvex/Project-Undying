@@ -15,6 +15,9 @@ use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer, raw_id_of
 
 /// The target-id constant of each component of the player entity (Soul Survivor session).
 pub mod component {
+    /// `PlayerDataBroadcastComponent` (Observed: the target minus the entity of all 200 retail
+    /// war board calls 3206 and 5953 read).
+    pub const PLAYER_DATA_BROADCAST: u64 = 0x0828_cab3_a9f9_36a9;
     /// `TimeComponent`.
     pub const TIME: u64 = 0xd41e_b32c_0f15_4004;
     /// `PlayerComponent`.
@@ -33,6 +36,9 @@ pub mod component {
     pub const VITALS: u64 = 0xeeef_fb82_abaf_e4b1;
     /// The XOR of the player prefab's main entity `RootPlayer` and its child `Stats`.
     pub const STATS_CHILD: u64 = 0x3caa_c368_06e0_2db3;
+    /// The XOR of the player prefab's main entity `RootPlayer` and its child `Inventory`
+    /// (`slices/player.dynamicslice`, build 25810808), which holds the `PaperdollComponent`.
+    pub const INVENTORY_CHILD: u64 = 0x3390_f4d0_0323_708d;
     /// `InteractorComponent` (live-tutorial note, section 7).
     pub const INTERACTOR: u64 = 0x6c57_18db_fe6d_f612;
     /// `GatherableControllerComponent` of the tutorial's ruin chest (live-tutorial note,
@@ -50,8 +56,16 @@ pub mod component {
     pub const TUTORIAL_AI_CHILD: u64 = 0x37 << 32;
     /// `CraftingComponent` (beach-quests note: the 2993 and 2997 target less the Soul entity).
     pub const CRAFTING: u64 = 0xf7e4_6d7c_2327_3ef2;
-    /// `WhisperPlayerComponent` (retail 2026-09-18: the 5070 target less the player entity).
-    pub const WHISPER_PLAYER: u64 = 0x5442_5e1a_b303_2637;
+    /// `WhisperPlayerComponent`, on a child entity of the player ([`WHISPER_CHILD`]). Observed:
+    /// the 5070 targets of 12 retail characters (the own captures and 129 shared retail
+    /// ledgers) all fit `(player entity ^ child) + component` with these two values; the plain
+    /// difference of target and entity is another number for each character
+    /// (`0x5442_5e1a_b303_2637` for the character of 2026-09-18 alone, which this server sent
+    /// to every player until 2026-11-30: the client of another character answered no 5235 and
+    /// played no whisper).
+    pub const WHISPER_PLAYER: u64 = 0xfd5c_a09d_7b3c_c6fb;
+    /// The XOR of the player prefab's main entity and its child that holds the whisper player.
+    pub const WHISPER_CHILD: u64 = 0x5aee_4e85_78d9_e0c4;
     /// `ActionListComponent` (retail newchar 2026-09-18: the 998 target less the player entity).
     pub const ACTION_LIST: u64 = 0x3c59_1a4e_a3c2_ad75;
     /// `HomingComponent` (retail newchar 2026-09-18: the 1790 target less the player entity).
@@ -67,11 +81,71 @@ pub mod component {
     pub const GLOBAL_STORAGE: u64 = 0xfcf8_f502_9cc7_d818;
     /// The XOR of the player prefab's main entity and the child that holds its global storage.
     pub const GLOBAL_STORAGE_CHILD: u64 = 0x5aee_2731_f432_3d04;
+    /// The container component on [`GLOBAL_STORAGE_CHILD`]: the third id of the container that a
+    /// 2801, 2942, 2945 or 2946 names is (entity XOR child) + this (Observed: 498 of 505 retail
+    /// bodies; the others name an object in the world).
+    pub const GLOBAL_STORAGE_CONTAINER: u64 = 0xc768_65e5_0327_a1c8;
     /// `EntitlementComponent` (store tokens note, 2026-11-11: the 5936 target less the player
     /// entity in 10 retail ledgers, `buy_barbertoken_and_change_style`,
     /// `mount-menu-buying-all-store-horses`, `unlock_store_content`, Playthrough part 2 and
     /// others).
     pub const ENTITLEMENT: u64 = 0xc2c5_5427_83bd_9689;
+    /// `ObjectiveInteractorComponent`: the 2461, 3741, 3816, 3818 and 3819 targets less the player
+    /// entity, for 14 retail characters in 43 ledgers.
+    pub const OBJECTIVE_INTERACTOR: u64 = 0xb8d6_73af_8594_a7cc;
+    /// `PlayerTradeComponent`: the 1461, 2801, 2939, 2942, 2945, 2946 and 2950 targets less the
+    /// player entity, for 26 retail characters in 61 ledgers.
+    pub const PLAYER_TRADE: u64 = 0x5e6e_a4ce_9484_f842;
+    /// `TerritoryDetectorComponent`: the 2297 and 6416 targets less the player entity, for 61
+    /// retail characters in 393 ledgers.
+    pub const TERRITORY_DETECTOR: u64 = 0xb616_b9a0_a8d0_e0e2;
+    /// `PlayerSettingsComponent`: the 2515 targets less the player entity, for 63 retail characters
+    /// in 340 ledgers.
+    pub const PLAYER_SETTINGS: u64 = 0x1224_1b80_cabb_cb96;
+    /// `SpectatedPlayerComponent`: the 4122 targets less the player entity, for 63 retail
+    /// characters in 340 ledgers.
+    pub const SPECTATED_PLAYER: u64 = 0xd620_76be_e8f7_f3b7;
+    /// `TraversalComponent`: the 4272 targets less the player entity, for 63 retail characters in
+    /// 340 ledgers.
+    pub const TRAVERSAL: u64 = 0x6906_f665_ea73_dcb2;
+    /// `PlayerTurretComponent`: the 4145, 4273 and 4274 targets less the player entity, for 7
+    /// retail characters in 10 ledgers.
+    pub const PLAYER_TURRET: u64 = 0xc038_05ea_c3b3_af7a;
+    /// `RewardTrackComponent`: the 4910 and 4932 targets less the player entity, for 3 retail
+    /// characters in 5 ledgers.
+    pub const REWARD_TRACK: u64 = 0x3f4d_0755_b266_2f9c;
+    /// The component of 6845 (stop spectating): the 6845 targets less the player entity, for 6
+    /// retail characters in 13 ledgers.
+    pub const SPECTATOR_CAMERA: u64 = 0xcf4c_251a_0ce8_9189;
+    /// `ItemDropComponent`: the 826, 1838 and 3938 targets less the player entity, for 10 retail
+    /// characters.
+    pub const ITEM_DROP: u64 = 0xe39a_2483_dc52_5915;
+    /// `PlayerAppearanceComponent`: the 6420 targets less the player entity, for 2 retail
+    /// characters.
+    pub const PLAYER_APPEARANCE: u64 = 0x7949_7685_a7d3_49fa;
+    /// `CraftingComponent` on the child entity [`CRAFTING_CHILD`]: the 1733, 2224, 2997, 2999,
+    /// 6024, 6026 and 6188 targets of 31 retail characters in 117 ledgers are (entity XOR
+    /// child) + component. [`CRAFTING`] gives the same target for one more character only.
+    pub const CRAFTING_ON_CHILD: u64 = 0x8654_58ab_2604_2e65;
+    /// `ItemRepairComponent`, on the child entity [`CRAFTING_CHILD`]: the 2549, 3008, 6983
+    /// and 7038 targets of 8 retail characters in 19 ledgers are (entity XOR child) + component.
+    pub const ITEM_REPAIR: u64 = 0x5780_fbd6_34ec_e348;
+    /// The XOR of the player prefab's main entity and the child that holds its crafting and item
+    /// repair components (31 characters give this one value; the paperdoll's child differs from
+    /// it in one byte).
+    pub const CRAFTING_CHILD: u64 = 0xb390_f4d3_0323_708d;
+    /// `P2PTradeComponent` on the child entity `social::SOCIAL_CHILD`: the 122, 495, 1437, 4202
+    /// and 4252 targets of 5 retail characters in 7 ledgers are (entity XOR child) + component.
+    /// `p2p_trade::P2P_TRADE_COMPONENT` gives the same target for one more character only.
+    pub const P2P_TRADE_ON_CHILD: u64 = 0x4afc_9594_09d4_a512;
+    /// `FactionComponent`, on the child entity `social::SOCIAL_CHILD`: the 2525 and 3161 targets of
+    /// 12 retail characters in 23 ledgers are (entity XOR child) + component.
+    pub const FACTION: u64 = 0xe9ff_ad8e_007c_4913;
+    /// `SeasonsRewardsComponent`, on the child entity [`SEASONS_CHILD`]: the 5611, 5645, 5647 and
+    /// 5648 targets of 9 retail characters in 24 ledgers are (entity XOR child) + component.
+    pub const SEASONS_REWARDS: u64 = 0x2c5e_002c_8461_5c15;
+    /// The XOR of the player prefab's main entity and the child that holds its season rewards.
+    pub const SEASONS_CHILD: u64 = 0x5aee_4f28_131e_e162;
 }
 
 /// Type index of `PlayerComponentServerFacet_OnAckLevelInfoChanged`.
@@ -104,16 +178,10 @@ pub const LEFT_GAME_MODE_QUEUE_TYPE_INDEX: u64 = 4970;
 pub const EQUIP_ITEM_FAIL_TYPE_INDEX: u64 = 3626;
 /// Type index of `ActionListComponentClientFacet_AFKWarning`.
 pub const AFK_WARNING_TYPE_INDEX: u64 = 2139;
-/// The 1790 word retail sends when no homing target is set.
+/// The 1790 word retail sends when a mob picks the player and no homing target is set.
 pub const NO_HOMING_OVERRIDE: u32 = u32::MAX;
-/// The last 4970 word: the client's `eMatchmakingRemovedReason`. 1 (`Canceled`) in 2,345 of
-/// 2,365 retail bodies, 5 (`IsInFFA`) in the other 20 (all at an FFA zone entry; Undying scan of
-/// the 1,217 ledgers, 2026-12-06).
+/// The last 4970 word: 1 in all 2,207 retail bodies (meaning Unknown).
 pub const LEFT_QUEUE_ONCE: u32 = 1;
-/// The 4970 reason `MatchmakingFailed` (Inferred: fifth of the client's reason names, after
-/// `NoEntry`, `Canceled`, `MatchFound`, `NotEnoughAccepted`; `IsInFFA` sixth). The client's social
-/// screen shows `@ui_outpost_rush_signup_failtryagain` for it.
-pub const MATCHMAKING_FAILED: u32 = 4;
 /// The 4970 game mode of a level arrival that left no named queue (retail newchar 2026-09-18 and
 /// every open world arrival: 0).
 pub const NO_GAME_MODE: u32 = 0;
@@ -131,6 +199,9 @@ pub const QTE_COMPLETED_TYPE_INDEX: u64 = 6638;
 pub const TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX: u64 = 560;
 /// Type index of `ObjectivesComponentServerFacet_NotifyOpenUiScreen`.
 pub const UI_SCREEN_OPENED_TYPE_INDEX: u64 = 2617;
+/// Type index of `PlayerComponentServerFacet_RequestUnlockMilestoneModal`
+/// (`47CF6970-735C-412B-8132-FAF7BEBE3C9C`).
+pub const REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX: u64 = 5929;
 /// Type index of `GlobalStorageComponentServerFacet_SetReplicateStorage` (packet catalog 387).
 pub const SET_REPLICATE_STORAGE_TYPE_INDEX: u64 = 387;
 /// Type index of `PlayerTradeComponentServerFacet_TakeAllItems`.
@@ -199,6 +270,8 @@ pub const GAME_MODE_SCHEDULER_REFRESHED_TYPE_INDEX: u64 = 6426;
 pub const RECEIVE_STORAGE_SEARCH_ITEMS_TYPE_INDEX: u64 = 7048;
 /// Type index of `PlayerComponentServerFacet_RequestSetIsLookingThroughLoadout`.
 pub const LOOKING_THROUGH_LOADOUT_TYPE_INDEX: u64 = 3970;
+/// Type index of `VitalsComponentServerFacet_RequestSuicide`.
+pub const REQUEST_SUICIDE_TYPE_INDEX: u64 = 3897;
 /// The ingredient kind of an item named by its id (beach-quests note: every captured ingredient).
 pub const INGREDIENT_ITEM: u8 = 1;
 
@@ -391,6 +464,15 @@ pub enum ClientFacetMsg {
         /// The screen.
         screen: u32,
     },
+    /// 5929: the client asks to unlock a milestone modal (`PlayerMilestoneModalStaticData`);
+    /// `modal_id` is the CRC-32 of the lowercase `PlayerMilestoneModalId` (live 2026-12-04,
+    /// `CutlassKeysRetraction` = `0x8d922292`; client `FUN_14696a640`, server `FUN_146915860`).
+    RequestUnlockMilestoneModal {
+        /// The header: the player's `PlayerComponent`.
+        header: FacetHeader,
+        /// The CRC-32 of the lowercase `PlayerMilestoneModalId`.
+        modal_id: u32,
+    },
     /// 2939: the Take All button of a loot window: the client asks for every item of the
     /// container (live-tutorial note, section 5.2).
     TakeAllItems {
@@ -477,11 +559,24 @@ pub enum ClientFacetMsg {
         /// Whether the inventory is open.
         looking: bool,
     },
+    /// 3897: the client asks for its player's death. One flag after the header (Inferred from the
+    /// client: its debug command `nw_requestSuicide`, `FUN_141018f30`, sends one bool, 1 for an
+    /// argument above 0; its death action `FUN_14290a630` sends its `SkipDeathsDoor` value). No
+    /// retail capture has it: a downed player gives up by the input `give_up` of its records
+    /// (Observed: 176 of 176 give ups).
+    RequestSuicide {
+        /// The header (the player's `VitalsComponent`).
+        header: FacetHeader,
+        /// Whether the player skips death's door (dies at once instead of going down first).
+        skip_deaths_door: bool,
+    },
     /// 502: the client asks to leave the tutorial for the open world.
     ReturnToMainWorld {
         /// The header.
         header: FacetHeader,
-        /// A byte of unknown meaning (0 in the capture).
+        /// The argument of the client's `ProceedToNewWorld` (`FUN_146918aa0`): 0 after the last
+        /// video (6 of 6 in the captures), 1 for the skip of the menu (Inferred: `escapemenu.lua`
+        /// passes true, no capture holds it).
         flag: u8,
     },
     /// 3772: the player accepts the quest an NPC offers (beach-quests note, section 2).
@@ -576,11 +671,15 @@ pub enum ClientFacetMsg {
         area: [u8; RAW_ID_LEN],
         /// Its facet entity.
         area_entity: u64,
-        /// An id of unknown meaning.
+        /// The facet target of the area's `TerritoryComponent`: `(area_entity ^ child) + component`
+        /// with the ids in the slice of the area's plot (Observed: 1,098 retail areas have one
+        /// value each).
         extra: u64,
         /// The `TerritoryID` of the area (retail: 40148, the start beach's watchtower).
         territory: u16,
-        /// A number of unknown meaning (0 at the first entry, other values later).
+        /// The CRC-32 of the lowercase id of the achievement the entry unlocks: the area's
+        /// `DiscoveredAchievement` at its circle, its `ChartedAchievement` at its shape; 0 for
+        /// none (Observed: 5,348 of 5,348 retail calls).
         unknown: u32,
     },
     /// 6733: the player walked into a territory (the fallback of the territory detector;
@@ -621,7 +720,9 @@ pub enum ClientFacetMsg {
         area: [u8; RAW_ID_LEN],
         /// Its facet entity.
         area_entity: u64,
-        /// An id of unknown meaning.
+        /// The facet target of the area's `TerritoryComponent`: `(area_entity ^ child) + component`
+        /// with the ids in the slice of the area's plot (Observed: 1,098 retail areas have one
+        /// value each).
         extra: u64,
         /// The `TerritoryID` of the area.
         territory: u16,
@@ -662,6 +763,12 @@ impl ClientFacetMsg {
                 Ok(Self::UiScreenOpened {
                     header,
                     screen: reader.u32()?,
+                })
+            }),
+            REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX => read(|header, reader| {
+                Ok(Self::RequestUnlockMilestoneModal {
+                    header,
+                    modal_id: reader.u32()?,
                 })
             }),
             TAKE_ALL_ITEMS_TYPE_INDEX => read(|header, reader| {
@@ -775,6 +882,12 @@ impl ClientFacetMsg {
                 Ok(Self::LookingThroughLoadout {
                     header,
                     looking: reader.u8()? != 0,
+                })
+            }),
+            REQUEST_SUICIDE_TYPE_INDEX => read(|header, reader| {
+                Ok(Self::RequestSuicide {
+                    header,
+                    skip_deaths_door: reader.u8()? != 0,
                 })
             }),
             RETURN_TO_MAIN_WORLD_TYPE_INDEX => read(|header, reader| {
@@ -914,6 +1027,7 @@ impl ClientFacetMsg {
             Self::QteCompleted { .. } => QTE_COMPLETED_TYPE_INDEX,
             Self::TriggerAreaPassthrough { .. } => TRIGGER_AREA_PASSTHROUGH_TYPE_INDEX,
             Self::UiScreenOpened { .. } => UI_SCREEN_OPENED_TYPE_INDEX,
+            Self::RequestUnlockMilestoneModal { .. } => REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX,
             Self::TakeAllItems { .. } => TAKE_ALL_ITEMS_TYPE_INDEX,
             Self::EquipItem { .. } => EQUIP_ITEM_TYPE_INDEX,
             Self::SwapItems { .. } => SWAP_ITEMS_TYPE_INDEX,
@@ -921,6 +1035,7 @@ impl ClientFacetMsg {
             Self::SetReplicateStorage { .. } => SET_REPLICATE_STORAGE_TYPE_INDEX,
             Self::CancelInteraction { .. } => CANCEL_INTERACTION_TYPE_INDEX,
             Self::LookingThroughLoadout { .. } => LOOKING_THROUGH_LOADOUT_TYPE_INDEX,
+            Self::RequestSuicide { .. } => REQUEST_SUICIDE_TYPE_INDEX,
             Self::ReturnToMainWorld { .. } => RETURN_TO_MAIN_WORLD_TYPE_INDEX,
             Self::AcceptObjective { .. } => ACCEPT_OBJECTIVE_TYPE_INDEX,
             Self::CompleteObjective { .. } => COMPLETE_OBJECTIVE_TYPE_INDEX,
@@ -971,6 +1086,10 @@ impl ClientFacetMsg {
             | Self::LookingThroughLoadout {
                 header,
                 looking: flag,
+            }
+            | Self::RequestSuicide {
+                header,
+                skip_deaths_door: flag,
             } => {
                 header.write(&mut writer);
                 writer.boolean(*flag);
@@ -1000,6 +1119,10 @@ impl ClientFacetMsg {
                 sequence: id,
             }
             | Self::UiScreenOpened { header, screen: id }
+            | Self::RequestUnlockMilestoneModal {
+                header,
+                modal_id: id,
+            }
             | Self::AcceptObjective {
                 header,
                 objective: id,
@@ -1434,7 +1557,10 @@ pub struct InteractionValidatedMsg {
     pub status: u8,
     /// The display name string id of the object.
     pub name: Vec<u8>,
-    /// A number of unknown meaning (0 in the capture).
+    /// The CRC-32 of the used object's lowercase interact tag, 0 for an object without one
+    /// (Observed: retail `06a_msq_05_fixwindmills`, `IO_06A_MSQ_05_cart` 0x08ae53a5). Retail
+    /// fills it with other CRCs for other kinds: a crafting station's or storage's settlement
+    /// name (`SettlementStorage` 0x3fa1daea), an NPC's faction (`Covenant` 0xf4eb80f7).
     pub extra: u32,
     /// An id of unknown meaning.
     pub id: [u8; RAW_ID_LEN],
@@ -1745,7 +1871,11 @@ impl StartWhisperMsg {
     /// Player `player` hears the whisper of CRC `whisper`.
     pub fn to(player: u64, whisper: u32) -> Self {
         Self {
-            header: FacetHeader::of(component::WHISPER_PLAYER, player),
+            header: FacetHeader::of_child(
+                component::WHISPER_PLAYER,
+                component::WHISPER_CHILD,
+                player,
+            ),
             whisper,
         }
     }
@@ -1771,9 +1901,8 @@ impl BodyCodec for StartWhisperMsg {
     }
 }
 
-/// 1790: set or clear the homing override (clear: a zero target and [`NO_HOMING_OVERRIDE`],
-/// 2,933 of 2,961 retail bodies to the player). Retail newchar 2026-09-18 had one with a 2415,
-/// but 786 of 841 ledgers with a 2415 hold no 1790; its trigger is Unknown.
+/// 1790: clear the homing override when a mob picks the player (retail newchar 2026-09-18:
+/// sent with the 2415, a zero target and [`NO_HOMING_OVERRIDE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HomingOverrideMsg {
     /// The header (the player's `HomingComponent`).
@@ -1789,7 +1918,7 @@ pub struct HomingOverrideMsg {
 }
 
 impl HomingOverrideMsg {
-    /// The clear form for player `player`.
+    /// The clear retail sends to player `player` when a mob picks it.
     pub fn clear(player: u64) -> Self {
         Self {
             header: FacetHeader::of(component::HOMING, player),
@@ -1850,15 +1979,6 @@ impl LeftGameModeQueueMsg {
             FacetHeader::of(component::GAME_MODE_PARTICIPANT, player),
             NO_GAME_MODE,
         )
-    }
-
-    /// Undying: the queue of game mode `game_mode` refused the player ([`MATCHMAKING_FAILED`]).
-    pub const fn failed(header: FacetHeader, game_mode: u32) -> Self {
-        Self {
-            header,
-            game_mode,
-            left: MATCHMAKING_FAILED,
-        }
     }
 
     /// The answer with `header` to a leave of the queue of game mode `game_mode`.
@@ -2083,6 +2203,33 @@ mod tests {
     }
 
     #[test]
+    fn the_give_up_call_reads_its_header_and_its_flag() {
+        // Made up: the header of the loadout test with the flag set and clear.
+        const SKIP: &str = "8e03e9c98d27619daef701000000000001";
+        const DOOR: &str = "8e03e9c98d27619daef701000000000000";
+        let header = FacetHeader {
+            target: 0x8e03_e9c9_8d27_619d,
+            entity: 0xaef7_0100_0000_0000,
+        };
+        assert_eq!(
+            ClientFacetMsg::decode(REQUEST_SUICIDE_TYPE_INDEX, &hex(SKIP)),
+            Some(Ok(ClientFacetMsg::RequestSuicide {
+                header,
+                skip_deaths_door: true
+            }))
+        );
+        assert_eq!(
+            ClientFacetMsg::decode(REQUEST_SUICIDE_TYPE_INDEX, &hex(DOOR)),
+            Some(Ok(ClientFacetMsg::RequestSuicide {
+                header,
+                skip_deaths_door: false
+            }))
+        );
+        assert_writes_back(REQUEST_SUICIDE_TYPE_INDEX, &hex(SKIP));
+        assert_writes_back(REQUEST_SUICIDE_TYPE_INDEX, &hex(DOOR));
+    }
+
+    #[test]
     fn the_loadout_call_reads_the_live_bodies() {
         // Live 2026-09-18: the inventory opened at the tutorial bag, then closed.
         const OPENED: &str = "8e03e9c98d27619daef701000000000001";
@@ -2192,6 +2339,15 @@ mod tests {
         let whisper = StartWhisperMsg::to(player, 0x52f3_6e05);
         assert_eq!(whisper.encode().expect("encode"), hex(WHISPER));
         assert_eq!(StartWhisperMsg::decode(&hex(WHISPER)), Ok(whisper));
+        // Another retail character (a shared retail capture of `12_demonstorm2`): its whisper
+        // player is the same child and component of its own entity.
+        const OTHER_ENTITY: u64 = 0x650f_7a09_cf50_b550;
+        const OTHER_WHISPER: &str = "3d3dd52a32c61c8f650f7a09cf50b55069128a14";
+        let other = StartWhisperMsg::to(
+            crate::entity_ids::number_of_facet(OTHER_ENTITY),
+            0x6912_8a14,
+        );
+        assert_eq!(other.encode().expect("encode"), hex(OTHER_WHISPER));
         assert_eq!(
             GameModeSchedulerRefreshedMsg::to(player)
                 .encode()
@@ -2821,6 +2977,10 @@ mod tests {
                 header,
                 screen: 0x9999_aaaa,
             },
+            ClientFacetMsg::RequestUnlockMilestoneModal {
+                header,
+                modal_id: 0x8d92_2292,
+            },
             ClientFacetMsg::TakeAllItems {
                 header,
                 container: id,
@@ -2989,5 +3149,26 @@ mod tests {
             AfkWarningMsg::cleared(7).encode().expect("encode")[16..],
             [0; 5]
         );
+    }
+
+    #[test]
+    fn a_milestone_modal_unlock_request_round_trips_the_client_bytes() {
+        // Live build 25810808 client bytes for FileSlot(5929): CutlassKeysRetraction (0x8d922292).
+        const BODY: &str = "5abc550bf007627b7baf6c4262e000de8d922292";
+        let bytes = hex(BODY);
+        let decoded = ClientFacetMsg::decode(REQUEST_UNLOCK_MILESTONE_MODAL_TYPE_INDEX, &bytes)
+            .expect("known")
+            .expect("decode");
+        assert_eq!(
+            decoded,
+            ClientFacetMsg::RequestUnlockMilestoneModal {
+                header: FacetHeader {
+                    target: 0x5abc_550b_f007_627b,
+                    entity: 0x7baf_6c42_62e0_00de,
+                },
+                modal_id: 0x8d92_2292,
+            }
+        );
+        assert_eq!(decoded.encode().expect("encode"), bytes);
     }
 }

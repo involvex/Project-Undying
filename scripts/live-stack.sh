@@ -33,8 +33,8 @@ readonly SHIFT=$(((INSTANCE - 1) * PORTS_PER_INSTANCE))
 readonly FIRST_WORLD_ID="8d0f4c2e-0000-4000-8000-000000000001"
 WORLD_ID="$(printf '8d0f4c2e-0000-4000-8000-%012d' "$INSTANCE")"
 readonly WORLD_ID
-# The director splits the map into strips of equal width, west to east. With 5 or more sims the
-# westmost strip (x below 2,048 m) is sea with no start point, so that sim stays empty.
+# The director shares the blocks of the map cut between the sims. Without services/map-cut.json in
+# the content folder the whole map is one block, and only one sim gets it.
 readonly DEFAULT_SIMS=4
 readonly ROOT="${LIVE_STACK_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 readonly BIN="target/release"
@@ -63,7 +63,7 @@ readonly EDGE_PING_LISTEN="127.0.0.1:$EDGE_PING_PORT"
 readonly GATEWAY_PORT=$((33435 + SHIFT))
 readonly ADMIN_LISTEN="127.0.0.1:$((9180 + SHIFT))"
 readonly PANEL_URL="http://$ADMIN_LISTEN/live"
-# The sim metrics ports that local-data/nw-testclient.toml reads (port 9103 is the director's).
+# The sim metrics ports that local-data/client-bot.toml reads (port 9103 is the director's).
 readonly SIM_METRICS_PORTS=(
   $((9102 + SHIFT)) $((9104 + SHIFT)) $((9105 + SHIFT)) $((9106 + SHIFT))
   $((9107 + SHIFT)) $((9108 + SHIFT)) $((9109 + SHIFT)) $((9110 + SHIFT))
@@ -81,15 +81,18 @@ readonly DEFAULT_SIM_TICK_THREADS=4
 readonly SIM_MAX_PLAYERS=4000
 # Bots log in fast and all from this PC: room for 10,000 of them (the M5 load test settings).
 readonly LOGIN_FAIL_LIMIT=50000
-readonly GATEWAY_WORKERS=12
+# More than one gateway worker needs SO_REUSEPORT, which is Unix-only; on Windows the gateway
+# can only run a single worker.
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) readonly GATEWAY_WORKERS=1 ;;
+  *) readonly GATEWAY_WORKERS=12 ;;
+esac
 readonly GATEWAY_MAX_CONNECTIONS=12000
 readonly HANDSHAKES_PER_IP_PER_SECOND=1000
-# Undying (T383): every bot comes from this one address; the committed limit is 8.
-readonly CONNECTIONS_PER_IP=12000
 # The sim joins after the director runs; the gateway starts after the sim has its cells.
 readonly DIRECTOR_START_S=2
 readonly SIM_START_S=8
-readonly PROGRAMS=(edge-http world-director social sim rep-gateway blighted-admin nw-testclient)
+readonly PROGRAMS=(edge-http world-director social sim rep-gateway blighted-admin client-bot)
 
 sims="${1:-$DEFAULT_SIMS}"
 if [[ ! "$sims" =~ ^[1-9][0-9]*$ ]] || ((sims > ${#SIM_METRICS_PORTS[@]})); then
@@ -183,7 +186,8 @@ start_world() {
   local index
   for ((index = 0; index < sims; index++)); do
     local sim_id="sim-$((index + 1))"
-    start_server "$sim_id" env NW_SIM_SIM_ID="$sim_id" NW_SIM_WORLD_ID="$WORLD_ID" \
+    start_server "$sim_id" env NW_SIM_SIM_ID="$sim_id" NW_SIM_MOB_ID_BLOCK="$((index + 1))" \
+      NW_SIM_WORLD_ID="$WORLD_ID" \
       NW_SIM_EDGE_CONFIG="$edge_config" \
       NW_SIM_METRICS_LISTEN="127.0.0.1:${SIM_METRICS_PORTS[index]}" \
       NW_SIM_TICK_THREADS="$sim_tick_threads" NW_SIM_MAX_PLAYERS="$SIM_MAX_PLAYERS" \
@@ -251,14 +255,13 @@ start_server gateway env NW_GATEWAY_WORKERS="$GATEWAY_WORKERS" \
   NW_GATEWAY_METRICS_LISTEN="$GATEWAY_METRICS_LISTEN" \
   NW_GATEWAY_LIMITS__MAX_CONNECTIONS="$GATEWAY_MAX_CONNECTIONS" \
   NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND="$HANDSHAKES_PER_IP_PER_SECOND" \
-  NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP="$CONNECTIONS_PER_IP" \
   "$BIN/rep-gateway" serve
 
 echo "$sims sims run; logs in $LOG_DIR. Open $PANEL_URL. Ctrl-C stops everything."
 # blighted-admin runs in the background and the script waits for it, so a stop signal reaches
 # the traps at once.
 admin_env=(
-  NW_TESTCLIENT_LOGIN_URL="$LOGIN_URL" NW_TESTCLIENT_GAME_URL="$GAME_URL"
+  NW_BOT_LOGIN_URL="$LOGIN_URL" NW_BOT_GAME_URL="$GAME_URL"
   BLIGHTED_ADMIN_LISTEN="$ADMIN_LISTEN" BLIGHTED_ADMIN_LIVE__WORLD_ID="$WORLD_ID"
   BLIGHTED_ADMIN_LIVE__METRICS_URLS="[$metrics_urls]"
   BLIGHTED_ADMIN_STUDIO__CONTROL_FIFO="$CONTROL_FIFO"

@@ -7,6 +7,19 @@
 /// Ticks per second.
 pub const TICKS_PER_SECOND: u64 = 30;
 const MICROS_PER_SECOND: u64 = 1_000_000;
+/// Milliseconds per second.
+const MS_PER_S: f64 = 1_000.0;
+
+/// `seconds` (a clip time or a frame time) in whole milliseconds: the nearest.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a time of a few seconds"
+)]
+#[must_use]
+pub fn nearest_ms(seconds: f64) -> u64 {
+    (seconds * MS_PER_S).round().max(0.0) as u64
+}
 
 /// Ticks to run now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +35,8 @@ pub struct DueTicks {
 pub struct TickClock {
     start_us: u64,
     next_tick: u64,
+    /// The half tick ([`TickClock::half_deadline_us`]) that ran last.
+    half_ran_us: Option<u64>,
 }
 
 impl TickClock {
@@ -30,6 +45,7 @@ impl TickClock {
         Self {
             start_us,
             next_tick: 0,
+            half_ran_us: None,
         }
     }
 
@@ -52,6 +68,23 @@ impl TickClock {
         let last = self.next_tick.checked_sub(1)?;
         let (from, to) = (self.deadline_us(last), self.deadline_us(self.next_tick));
         Some(from + (to - from) / 2)
+    }
+
+    /// Whether the half tick is due at `now_us`: it is past and has not run yet. It counts as
+    /// run. A caller asks only when no tick is due.
+    pub fn half_due(&mut self, now_us: u64) -> bool {
+        let half = self
+            .half_deadline_us()
+            .filter(|half| now_us >= *half && self.half_ran_us != Some(*half));
+        self.half_ran_us = half.or(self.half_ran_us);
+        half.is_some()
+    }
+
+    /// When the next work is due: the half tick when it still waits, else the next tick.
+    pub fn next_due_us(&self) -> u64 {
+        self.half_deadline_us()
+            .filter(|half| self.half_ran_us != Some(*half))
+            .unwrap_or_else(|| self.next_deadline_us())
     }
 
     /// The ticks due at `now_us`; they count as run.
@@ -101,6 +134,29 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_that_wakes_when_work_is_due_runs_each_tick_and_half_tick_on_time() {
+        let mut clock = TickClock::new(START);
+        let mut ran = Vec::new();
+        for _ in 0..5 {
+            let now = clock.next_due_us();
+            let due = clock.due(now);
+            assert_eq!(due.late_us, 0);
+            let half = due.count == 0 && clock.half_due(now);
+            ran.push((now - START, due.count, half));
+        }
+        assert_eq!(
+            ran,
+            [
+                (0, 1, false),
+                (16_666, 0, true),
+                (33_333, 1, false),
+                (49_999, 0, true),
+                (66_666, 1, false),
+            ]
+        );
+    }
+
+    #[test]
     fn a_tick_on_time_is_not_late_and_a_day_has_no_drift() {
         let mut clock = TickClock::new(START);
         assert_eq!(
@@ -134,6 +190,22 @@ mod tests {
         clock.due(START + LATE);
         let next = clock.next_deadline_us();
         assert_eq!(clock.half_deadline_us(), Some(next - HALF_TICK_US - 1));
+    }
+
+    #[test]
+    fn the_half_tick_runs_once_between_two_ticks() {
+        const HALF_TICK_US: u64 = 16_666;
+        let mut clock = TickClock::new(START);
+        assert!(!clock.half_due(START), "before the first tick");
+        clock.due(START);
+        assert!(!clock.half_due(START + HALF_TICK_US - 1), "not yet");
+        assert!(clock.half_due(START + HALF_TICK_US));
+        assert!(!clock.half_due(START + HALF_TICK_US + 1), "it ran");
+        clock.due(clock.next_deadline_us());
+        assert!(
+            clock.half_due(clock.next_deadline_us() - 1),
+            "the next half tick"
+        );
     }
 
     #[test]

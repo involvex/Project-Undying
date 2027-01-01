@@ -6,16 +6,14 @@
 //! and when the node grows back (60 to 90 s later for flint) its state Healthy and its interaction
 //! on again. The Fire Cannon of a breaking walls vignette ([`NodeLayout::BreakingWallsCannon`])
 //! holds its states in other slots and has a server timeline: at the gather's end its card shows
-//! it Depleted with the timeline playing, which fires the cannon and breaks the wall (seen live on
+//! it Depleted, and then the timeline plays, which fires the cannon and breaks the wall (seen live on
 //! 2026-11-12 with both cannons), the timeline stops at its end 30 s later, and the cannon grows
-//! back after its respawn time.
+//! back after its respawn time ([`wall_cannon`]: the timeline and the ball).
 //!
 //! A gather with a tool runs for the gatherable's `BaseGatherTime` over the gather efficiency:
 //! the tool's (`MinGatherEFF` to `MaxGatherEFF` over its gear score range) plus the gathering
 //! efficiency of the tradeskill's rank (Inferred: added; retail skinned with the T1 knife, range
-//! 2 to 2, at Skinning rank 0 with efficiency 2.0 in 7.58 s for 15 s of work), in whole steps of
-//! 0.1 s; a gatherable that waits for the impact (`WaitForImpact` 1: ore, trees, some plants)
-//! ends on the first swing impact after its steps ([`tool_gather_ms`]). A gather by hand
+//! 2 to 2, at Skinning rank 0 with efficiency 2.0 in 7.58 s for 15 s of work). A gather by hand
 //! runs at efficiency 1. A gatherable may ask for a tradeskill rank or an item in the bag
 //! ([`nw_content::gathering::GatherRule`]); without them the request is refused. The gather's
 //! game event gives its tradeskill experience ([`SimWorld::grant_event`]).
@@ -23,10 +21,16 @@
 //! A gather with a tool may be done in a single swing: with the chance of the gatherer's held
 //! effects and attribute threshold effects for the tradeskill (`INS*`: Strength 300 "25% chance
 //! to mine an ore with a single swing", Constitution 300 "... to chop down a tree in a single
-//! swing", [`nw_content::status_effects::RewardMods::instant_gather`]) it ends on the first swing
-//! impact instead of after its work (Observed: retail chops of 0.50 s and a large orichalcum vein
-//! of 0.883 s, [`tool_gather_ms`]); one of a gatherable without impacts at the next tick
-//! ([`GATHER_TICK_MS`], Inferred).
+//! swing", [`nw_content::status_effects::RewardMods::instant_gather`]) it ends at the server's
+//! next gather step ([`GATHER_TICK_MS`]) instead of after its work.
+//!
+//! A tool gather of a gatherable whose `WaitForImpact` is true (163 mining and 107 logging
+//! gatherables of build 25810808) ends at the first impact of the gatherer's swing at or after
+//! its end ([`OpenGather::due`]): the start of the `GatherMomentOfImpact` marker of the gather
+//! fragment the player's script plays ([`GatherImpacts`]). Observed
+//! ([`nw_content::gathering::Gatherables::ends_at_impact`]): retail ended such gathers up to one
+//! swing after their work, each at an impact of the swing; a single swing ended at the first
+//! impact (the orichalcum vein's 135 at 0.883 s, the pick's first impact at 0.867 s).
 //!
 //! The gatherer's held status effects (status effect bonuses study 2026-11-11, [`LootBonuses`]):
 //! the gather's loot roll adds their luck for the tradeskill (`ROL_*`; a gather without a
@@ -41,13 +45,13 @@
 //! work, and its end locks the object for its gatherer alone until its loot tracker entry's reset
 //! ([`SimWorld::lock_of`]); the object stays for every other player. A gather of any other
 //! object counts its node's gatherers, and its end sets the count back to 0
-//! ([`super::statics::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
+//! ([`super::bag_gather::gather_ended`]). Observed (finding 2026-11-13 "gatherer counts and group
 //! gathers"): 2,584 of 2,584 retail gathers of instanced objects sent 0, 795 of 795 of shared ones
 //! sent 1.
 //!
 //! The node of a group gatherable (`NumRequiredToGather` above one) takes several gatherers, and
 //! its work goes on only while enough of them gather it ([`GroupWork`]); each gatherer's own
-//! state gets the node's new count when one comes or goes ([`super::statics::gatherers_changed`]).
+//! state gets the node's new count when one comes or goes ([`super::bag_gather::gatherers_changed`]).
 //!
 //! A stopped gather keeps its work done when its gatherable keeps it
 //! ([`nw_content::gathering::Gatherables::keeps_progress`]: `ResetGatherTimeOnEndInteraction` 0
@@ -62,21 +66,23 @@
 //! Observed (client `FUN_1435c3ed0`): the client offers such an interact only then; the object
 //! itself is shown to every player alike. Inferred: the server refuses as the client does.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bevy_ecs::entity::Entity;
+use nw_bus::BusId;
 use nw_content::chest_lockouts::CONTAINER_LOCKOUT_MS;
-use nw_content::corpse_times::{
-    DEFAULT_CORPSE_MS, SKINNED_CORPSE_MS, UNSKINNED_CORPSE_MS, corpse_ms,
-};
 use nw_content::gathering::{Gatherable, InstancedObject, ONE_GATHERER};
 use nw_content::loot::{LootContext, LootRoll, TABLE_PREFIX, loot_level};
+use nw_content::passive_abilities::Trigger;
 use nw_content::resets::ResetCycle;
 use nw_content::tradeskill_xp::NEUTRAL_MODIFIER;
 use nw_formats::objectstream::lowercase_crc32;
-use nw_messages::items::SYNC_MOVED;
+use nw_messages::entity_ids::facet_of_raw_id;
+use nw_messages::items::{SYNC_GATHERED, SYNC_MOVED};
+use nw_messages::player_components::{NAME_TAG_GATHERING, NAME_TAG_IDLE, name_tag_member};
 use nw_messages::timeline_state::TimelineState;
+use nw_messages::water_level_member;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     BundleGroup, BundleMember, GatherableControllerState, GdeMetadataReplicatedState,
@@ -84,31 +90,46 @@ use nw_messages::{
     entity_of_raw_id,
 };
 use nw_sim_core::Position;
+use nw_sim_core::slayer_script::components::{GatheringWork, InteractionPlace};
 
 use super::abilities::held_abilities;
-use super::crafting::unowned;
-use super::gates::timeline_member;
-use super::gear::ItemReason;
-use super::loot_bag::{EntryRange, LimitsSent};
-use super::slots::Slot;
-use super::statics::{
+use super::bag_gather::{
     GatherCounters, GatherRun, gather_ended, gather_started, gatherers_changed, interactor_target,
     water_gather_ended,
 };
+use super::crafting::unowned;
+use super::gates::{seconds_ms, timeline_member};
+use super::gear::ItemReason;
+use super::loot_bag::{EntryRange, LimitsSent};
+use super::passives::EventCause;
+use super::quest_objects::gain_experience;
+use super::slots::Slot;
+use super::stated_solids::NodeTurn;
 use super::tradeskill::EventScale;
-use super::{Body, Player, SimWorld, gather_answer, gather_interrupted, send_now};
+use super::{Body, Player, SimWorld, gather_interrupted, send_now, tagged_answer};
 use crate::mobs::spawn_index;
 use crate::objectives::{Event, ObjectiveRun};
 use crate::server::SERVER_EPOCH_UNIX_MS;
 
-/// First slot key of a gather node: its index is added. Keys are never sent; they stay above
-/// every player and mob number and below the tutorial's static entities.
+mod node_share;
+pub(super) mod wall_cannon;
+
+pub(super) use node_share::CorpseShare;
+
+use wall_cannon::{CannonPlay, CannonStep, cannon_timeline_end_s};
+
+/// First slot key of a gather node: the number of its level point is added, so every sim gives a
+/// node the same key and a player keeps its slot over a sim line. Keys are never sent; they stay
+/// above every player and mob number and below the tutorial's static entities.
 pub(super) const GATHERABLE_ENTITY_BASE: u64 = 1 << 39;
 /// The components of a node's group: its card, its gatherable controller (class 12) and its
 /// interact state (class 2930).
 const CARD_COMPONENT: u64 = 0;
 const CONTROLLER_COMPONENT: u64 = 3;
 const INTERACT_COMPONENT: u64 = 4;
+/// the slots of a beast glyph lock ([`Gatherable::glyph_lock`])
+const GLYPH_LOCK_CONTROLLER_COMPONENT: u64 = 2;
+const GLYPH_LOCK_INTERACT_COMPONENT: u64 = 3;
 /// `gatherableState` values (client enum): Healthy 4, Depleted 8.
 const HEALTHY: u8 = 4;
 const DEPLETED: u8 = 8;
@@ -122,6 +143,8 @@ pub(super) enum NodeLayout {
     Plant,
     /// The Fire Cannon of a breaking walls vignette ([`Gatherable::breaking_walls_cannon`]).
     BreakingWallsCannon,
+    /// the lock of a beast glyph page ([`Gatherable::glyph_lock`])
+    GlyphLock,
 }
 
 impl NodeLayout {
@@ -131,6 +154,8 @@ impl NodeLayout {
             Some(Self::Plant)
         } else if gatherable.breaking_walls_cannon() {
             Some(Self::BreakingWallsCannon)
+        } else if gatherable.glyph_lock() {
+            Some(Self::GlyphLock)
         } else {
             None
         }
@@ -154,21 +179,6 @@ const CANNON_SPAWNER_BODY: [u8; 5] = [0x01, 0x03, 0xff, 0xff, 0x00];
 /// The ownership of every retail card: nobody owns it, permission rule 1, no structure name.
 const CANNON_PERMISSION_RULE: u8 = 1;
 const CANNON_STRUCTURE_NAME: &str = "";
-/// How long the cannon's timeline plays from the gather's end: it ends 30 s later stopped at
-/// its end (retail `12a_msq_08_destroyrune` 93.925 s to 123.890 s, play head 30.0; every use of
-/// the gimmick scan stopped 32.05 to 32.18 s after its request). The timeline fires the cannon
-/// and breaks the wall (its slice's timeline entities `Cannon_VFX_Fuse`, `Cannon_VFX_MuzzleFlash`,
-/// `Wall Destroyed VFX` and `Debris_Collision`; seen live on 2026-11-12). The node grows back
-/// with its `MinRespawnRate` of 31 s (retail 124.840 s; the scan 33.03 to 33.17 s after the
-/// request).
-const CANNON_TIMELINE_MS: u64 = 30_000;
-
-/// The cannon timeline's play head at its end, seconds ([`CANNON_TIMELINE_MS`]).
-#[allow(clippy::cast_precision_loss, reason = "a timeline of seconds")]
-fn cannon_timeline_end_s() -> f32 {
-    CANNON_TIMELINE_MS as f32 / MS_PER_SECOND
-}
-
 /// The status of a refused gather request (gather note: retail 2 for a node another player
 /// gathers; Inferred the same for a depleted node).
 pub(super) const GATHER_BUSY: u8 = 2;
@@ -176,21 +186,14 @@ pub(super) const GATHER_BUSY: u8 = 2;
 pub(super) const GATHER_ACCEPTED: u8 = 1;
 /// The name an open-world gather's accept carries (retail: empty).
 const NO_NAME: &[u8] = &[];
-
-/// The refusal (3743, [`GATHER_BUSY`]) of player `number`'s open-world gather `request`: its
-/// id is all zero. Observed (gathering report 2026-12-04): 37 of 37 retail gather refusals in 9
-/// ledgers held a 3743 with a zero id (`gathering_attempt_while_node_is_busy` record 1642), 15
-/// of them a second one with an id; 1,462 of 1,462 accepts carried an id.
-fn gather_refusal(number: u64, request: InteractionRequest) -> ServerMessage {
-    let mut refusal = gather_answer(number, request, GATHER_BUSY, NO_NAME);
-    if let ServerMessage::InteractionValidated(answer) = &mut refusal {
-        answer.id = [0; RAW_ID_LEN];
-    }
-    refusal
-}
 /// The server tick a hand gather ends on (retail flint 0.25 s ended 300 to 307 ms after the
 /// accept: the gather time rounded up to the tick, plus one).
 const GATHER_TICK_MS: u64 = 33;
+/// How long a gather that ends at an impact waits past its end for one at most: the longest
+/// gather fragment with an impact marker (`Dressing`, 4,700 ms, build 25810808), as the first
+/// impact after the end comes within one swing. Inferred: a gather whose player's script plays
+/// no impact (no input records) still ends.
+const IMPACT_WAIT_LIMIT_MS: u64 = 4_700;
 /// The efficiency of a gather by hand (retail flint, bushes and chests: 1.0), and of a tool
 /// gather whose tool has no efficiency row, before the tradeskill's.
 const HAND_EFFICIENCY: f32 = 1.0;
@@ -200,67 +203,6 @@ const HAND_EFFICIENCY: f32 = 1.0;
 /// left 10.852 of 20 (74 steps), 6.34 s more left 3.064 (63 steps); 10 gathers stopped within
 /// 0.1 s of their start kept nothing.
 const PROGRESS_STEP_MS: u64 = 100;
-/// The swing impacts of a tool gather that waits for the impact
-/// ([`nw_content::gathering::Gatherables::waits_for_impact`]), by the gatherable's animation:
-/// the first impact and the time between two, ms after the accept. Observed (gathering report
-/// 2026-12-04, 3746 minus 3743 of retail tool gathers, a fit over every sample): `Mining`
-/// 864 + 1,700 k (238 of 244 gathers in 14 ledgers; `S8_ledger` record 12119: 15 at 3.234
-/// ended 5.975 s), `Chopping` 499 + 1,500 k (245 of 247 in 13; `20261008-121226-868` 7951: 45
-/// at 5.027, 9.500 s), `ChoppingVertical` 498 + 1,731 k (18 of 18 in 5) and `Cutting`
-/// 262 + 566 k (25 of 25 within 50 ms, in 7; `S8_ledger` 95037: 20 at 3.03, 7.059 s). The
-/// period does not change with the efficiency.
-const SWING_IMPACTS: [(&str, u64, u64); 4] = [
-    ("Mining", 864, 1_700),
-    ("Chopping", 499, 1_500),
-    ("ChoppingVertical", 498, 1_731),
-    ("Cutting", 262, 566),
-];
-
-/// The swing impacts ([`SWING_IMPACTS`]) of a gatherable whose gatherer plays `animation`.
-fn swing_impacts(animation: Option<&str>) -> Option<(u64, u64)> {
-    let animation = animation?;
-    SWING_IMPACTS
-        .iter()
-        .find(|(name, _, _)| name.eq_ignore_ascii_case(animation))
-        .map(|&(_, first_ms, period_ms)| (first_ms, period_ms))
-}
-
-/// How long after its accept a tool gather of `work_ms` at `efficiency` ends. Its work counts
-/// in whole [`PROGRESS_STEP_MS`] steps; with swing impacts `impacts` it ends on the first
-/// impact once the steps are done, a single swing on the first impact. Observed (gathering
-/// report): retail `Cutting` gathers that wait for no impact ended on the whole step (218 of
-/// 219 within 80 ms; `S8_ledger` 14250: 10 at 2.2, 4.601 s), `Dressing` too (150 of 185, the
-/// others 0.2 to 0.6 s later), and a node of 5 at 12.2 ended on
-/// the second chop (`Playthrough_Part_20`, 23 of 23: 0.409 s of work, 0.4 s of whole steps by
-/// the first impact) where 5 at 12.66 ended on the first (`gather_node_20260912_233949`).
-/// Retail single swings ended on the first impact (`Chopping` 0.50 s, 13 gathers;
-/// `gathering_S-M-L_orichalcum_nodes` record 4670: the large vein after 0.883 s). Inferred: a
-/// single swing without impacts ends at the next tick.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a gather of minutes at a positive efficiency"
-)]
-fn tool_gather_ms(
-    work_ms: u64,
-    efficiency: f32,
-    impacts: Option<(u64, u64)>,
-    single_swing: bool,
-) -> u64 {
-    let step_work = f64::from(efficiency) * PROGRESS_STEP_MS as f64;
-    let steps = (work_ms as f64 / step_work.max(f64::MIN_POSITIVE)).ceil() as u64;
-    let work_end_ms = steps.saturating_mul(PROGRESS_STEP_MS);
-    match impacts {
-        Some((first_ms, _)) if single_swing || work_end_ms <= first_ms => first_ms,
-        Some((first_ms, period_ms)) => {
-            let swings = (work_end_ms - first_ms).div_ceil(period_ms.max(1));
-            first_ms.saturating_add(swings.saturating_mul(period_ms))
-        }
-        None if single_swing => GATHER_TICK_MS,
-        None => work_end_ms.max(GATHER_TICK_MS),
-    }
-}
 /// The gatherer count a gather of a shared corpse or start object sends at its start, which one
 /// player gathers at a time (Observed: retail 1 for 795 of 795 gathers of a shared open-world
 /// object, [`nw_content::gathering::InstancedGathers`]); a node sends its own gatherers.
@@ -280,8 +222,8 @@ const MS_PER_SECOND: f32 = 1_000.0;
 /// The respawn time (`MinRespawnRate`, `MaxRespawnRate`) of a gatherable without one, whose
 /// instanced lock is [`CONTAINER_LOCKOUT_MS`] ([`SimWorld::lock_of`]).
 const NO_RESPAWN_RATE: (u64, u64) = (0, 0);
-/// The interact tag of a tracker entry of an object without one (Observed: retail 0).
-const NO_TRACKED_TAG: u32 = 0;
+/// The interact tag of a tracker entry or a 3743 of an object without one (Observed: retail 0).
+pub(super) const NO_TRACKED_TAG: u32 = 0;
 /// The paperdoll slot of each tradeskill's tool (beach-quests note: retail equips of the
 /// skinning knife, the pick and the hatchet; the client's `PaperdollSlotTypes` order puts
 /// `CHOPPING_SLOT` at 33, `CUTTING_SLOT`, the sickle's, at 34, `DRESSING_SLOT` at 35 and
@@ -293,13 +235,27 @@ const TOOL_SLOTS: [(&str, u32); 4] = [
     ("Logging", 33),
     ("Harvesting", 34),
 ];
+/// The `GatheringType` of the gatherables that the Azoth staff opens (client enum
+/// `GatheringToolType` 4): the glyph locks `16BS_AncientGlyphLock*`, `17DW_ArcanaLock*`.
+const AZOTH_STAFF_GATHERING: &str = "AzothStaff";
+/// The paperdoll slot of the Azoth staff (client enum `PaperdollSlotAlias`: `AZOTHSTAFF_SLOT`
+/// 38, after `FISHING_SLOT` 37).
+const AZOTH_STAFF_SLOT: u32 = 38;
 /// The tradeskill of a corpse's gatherable (`GatherableData` `Tradeskill`: `Boar` is skinned,
 /// loot table `BoarSkinning`).
 pub(super) const SKINNING_TRADESKILL: &str = "Skinning";
 
-/// The paperdoll slot of the tool of `gatherable`'s tradeskill; `None` for a tradeskill
-/// without a tool slot.
+/// The paperdoll slot of the tool of `gatherable`: [`AZOTH_STAFF_SLOT`] for an Azoth staff
+/// gather ([`AZOTH_STAFF_GATHERING`], whose `Tradeskill` AzothStaff or None has no tool slot),
+/// else the slot of its tradeskill's tool; `None` for a tradeskill without a tool slot.
+/// Observed: retail `1624_0401_thedemonscauldron` 1790614699131 (186 ms after the interaction
+/// request of the `1624_0401_DiskAtumStart` staff gather) set visible paperdoll element 7 to
+/// slot 9 with item index 140 (`Darkness_AzothStaff_T5`), the staff in the gather hand as the
+/// skinning knife and the fishing pole ([`super::gear::Gear::hold_tool`]).
 pub(super) fn tool_slot(gatherable: &Gatherable) -> Option<u32> {
+    if gatherable.gathering_type.as_deref() == Some(AZOTH_STAFF_GATHERING) {
+        return Some(AZOTH_STAFF_SLOT);
+    }
     tradeskill_tool_slot(gatherable.tradeskill.as_deref()?)
 }
 
@@ -310,6 +266,24 @@ pub(super) fn tradeskill_tool_slot(tradeskill: &str) -> Option<u32> {
         .iter()
         .find(|(known, _)| *known == tradeskill)
         .map(|(_, slot)| *slot)
+}
+
+/// The `GatheringAction`s whose accepted gathers set the gatherer's name tag to
+/// [`NAME_TAG_GATHERING`] ([`hides_name_tag`]). Retail, 9 sessions: `None` 69 of 70 gathers
+/// (`gathering_respawning_flint` 1781489176554 ms the first), `Cutting` 1 of 1
+/// (`gather_node_20260912_233136` 1789248579588 ms), `Dressing` 3 of 3
+/// (`newchar-retail-2026-09-18` 1792696324216 ms the first); `Chopping` (12), `Mining` (5),
+/// `Handcrafting` (1) and
+/// `LootContainer` (1) never, nor a refused gather (20 of 20) or another committed interaction
+/// such as a station (22 of 22). An empty action and the actions no capture gathered: Unknown.
+const NAME_TAG_ACTIONS: [&str; 3] = ["None", "Cutting", "Dressing"];
+
+/// Whether an accepted gather of `gatherable` sets the gatherer's name tag ([`NAME_TAG_ACTIONS`]).
+fn hides_name_tag(gatherable: &Gatherable) -> bool {
+    gatherable
+        .action
+        .as_deref()
+        .is_some_and(|action| NAME_TAG_ACTIONS.contains(&action))
 }
 
 /// The roll of a quest drop's chance, in percent.
@@ -386,6 +360,15 @@ enum GatherRefusal {
     Opened,
     /// The object is only on quest and no active task of the player's quests names its tag.
     NotOnQuest,
+    /// The gatherable asks for the free-for-all flag (`IsFFARestricted`) and the player has
+    /// none.
+    NoFfaFlag,
+    /// The player does not hold the gatherable's `RequiredStatusEffect`.
+    NoEffect,
+    /// The player has not read the lore pages that the chest's lock asks for.
+    NoLorePage,
+    /// The chest's lock is closed.
+    Locked,
 }
 
 /// A gather that runs.
@@ -402,7 +385,8 @@ pub(super) struct OpenGather {
     water: bool,
     /// The encounter start object gathered ([`super::encounter_roots::EncounterObjects`]): the
     /// gather's end takes it away, and its stage counts it; or the switch of the instance's gates
-    /// ([`super::gates`]) whose rules the gather's end fires.
+    /// ([`super::gates`]) whose rules the gather's end fires. or a creature that is gathered while it
+    /// stands ([`SimWorld::open_creature_at`]).
     object: Option<u64>,
     /// When it started, ms.
     started_ms: u64,
@@ -411,19 +395,51 @@ pub(super) struct OpenGather {
     /// The work done per ms of gather.
     efficiency: f32,
     end_ms: u64,
+    /// It ends at the first impact of its swing at or after `end_ms`
+    /// ([`nw_content::gathering::Gatherables::ends_at_impact`]).
+    waits_for_impact: bool,
     /// The gatherer count its start sent ([`NO_GATHERERS`] for a start that sent none).
     gatherers: u8,
     /// Its object is instanced ([`nw_content::gathering::InstancedGathers`]): the gather is the
     /// gatherer's own.
     instanced: bool,
+    /// Where its gatherer goes ([`gather_place`]), for a gatherable that aligns its gatherer.
+    place: Option<InteractionPlace>,
     /// It gathers a group node ([`GroupWork`]), which holds its work and its end.
     group: bool,
 }
 
 impl OpenGather {
-    /// Undying: the player that gathers, for a sim border that waits for its end.
-    pub(super) const fn number(&self) -> u64 {
-        self.number
+    /// Whether it ends at `now_ms`, its gatherer's latest swing impact having started at
+    /// `last_impact_ms`: at its end, or for one that waits for an impact, at the first impact
+    /// at or after its end ([`IMPACT_WAIT_LIMIT_MS`] after its end at the latest).
+    fn due(&self, now_ms: u64, last_impact_ms: Option<u64>) -> bool {
+        now_ms >= self.end_ms
+            && (!self.waits_for_impact
+                || last_impact_ms.is_some_and(|impact_ms| impact_ms >= self.end_ms)
+                || now_ms >= self.end_ms.saturating_add(IMPACT_WAIT_LIMIT_MS))
+    }
+
+    /// When its work is done, ms. Only the tests on the real content read it.
+    #[cfg(all(test, feature = "local-data"))]
+    pub(super) const fn end_ms(&self) -> u64 {
+        self.end_ms
+    }
+
+    /// Whether it is player `number`'s and comes to an end by itself (a group's work that waits
+    /// for more gatherers does not).
+    pub(super) const fn ends_for(&self, number: u64) -> bool {
+        self.number == number && self.end_ms != u64::MAX
+    }
+
+    /// Whether it gathers the level's node `target`.
+    fn of_node(&self, target: &[u8; RAW_ID_LEN]) -> bool {
+        self.mob.is_none() && self.object.is_none() && !self.water && self.request.target == *target
+    }
+
+    /// The mob it skins; `None` for another gather.
+    pub(super) const fn mob(&self) -> Option<u64> {
+        self.mob
     }
 
     /// The encounter start object (or gate switch) it gathers; `None` for another gather.
@@ -440,18 +456,170 @@ impl OpenGather {
         ))
     }
 
-    /// The own done state of the gather that ends (or stops) with the player's counters
-    /// `counters`, after `ended_before` other gatherers of its group node ended in the same tick.
-    fn done_state(&self, counters: &mut GatherCounters, ended_before: u32) -> BundleMember {
-        if self.water {
-            water_gather_ended(counters)
+    /// The sync reason of the bag stacks its end gives. Retail: a resource node's gather gives
+    /// [`SYNC_GATHERED`] (113 entries in 9 of 9 sessions, `gathering_attempt_while_node_is_busy`
+    /// 1781818123037 ms the first), a loot container's [`SYNC_MOVED`] (5 of 5,
+    /// `newchar-retail-2026-09-18` 1792695905840 ms the first). A water gather keeps
+    /// [`SYNC_MOVED`]: no retail capture holds the reason of its water (Unknown).
+    const fn sync_reason(&self) -> u8 {
+        if self.gatherable.loot_container || self.water {
+            SYNC_MOVED
         } else {
-            gather_ended(
+            SYNC_GATHERED
+        }
+    }
+
+    /// The own states of the gather that ends (or stops) with the player's counters
+    /// `counters`, after `ended_before` other gatherers of its group node ended in the same tick:
+    /// the done state, and for water the end of `m_isBeingGatheredFrom` (retail: 72 of 80 water
+    /// gathers 3,000 to 3,249 ms on, the 8 others cancelled earlier).
+    fn end_states(&self, counters: &mut GatherCounters, ended_before: u32) -> Vec<BundleMember> {
+        if self.water {
+            vec![water_gather_ended(counters), water_level_member(false)]
+        } else {
+            vec![gather_ended(
                 self.request.target_entity,
                 counters,
                 self.gatherers,
                 ended_before,
-            )
+            )]
+        }
+    }
+}
+
+/// The impacts of a player's gather swings: when the latest one started. A swing's impact is
+/// the [`GATHER_IMPACT_MARKER`] of the fragment its script plays ([`super::script_step::run_record`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct GatherImpacts {
+    /// The marker holds after the latest record.
+    on: bool,
+    /// When the latest impact started, ms.
+    last_start_ms: Option<u64>,
+}
+
+impl GatherImpacts {
+    /// The marker holds (`on`) after the record of `now_ms`: an impact starts when it did not
+    /// hold before.
+    pub(super) fn note(&mut self, on: bool, now_ms: u64) {
+        if on && !self.on {
+            self.last_start_ms = Some(now_ms);
+        }
+        self.on = on;
+    }
+
+    /// When the latest impact started, ms; `None` before the first.
+    pub(super) const fn last_start_ms(self) -> Option<u64> {
+        self.last_start_ms
+    }
+}
+
+/// What the player's script reads of its open gather ([`super::script_step`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct ScriptGather {
+    /// The paperdoll slot of its tool ([`tool_slot`]): the tool the gather hand holds
+    /// ([`super::gear::Gear::hold_tool`]).
+    pub(super) tool_slot: Option<u32>,
+    /// The gatherable's action and type.
+    pub(super) work: GatheringWork,
+    /// The tag of the animation the gather plays ([`Gatherables::gathering_tag`]).
+    pub(super) tag: Option<u32>,
+    /// Where its gatherer goes.
+    pub(super) place: Option<InteractionPlace>,
+}
+
+/// How far a gatherer stands from the object's gather radius with a tool, m (`One Handed
+/// Gathering Distance` of `playerbaseattributes.pbadb`, which `FUN_144900530` reads and
+/// `FUN_144900050` gives). The two-handed one, 1.45 m, is for an item that goes in the slot
+/// `two-hand`; no tool does.
+const TOOL_REACH_M: f32 = 0.95;
+/// The same with no tool, for the `Restriction`s of [`NO_TOOL_RESTRICTIONS`]; 0 for any other
+/// (`FUN_144901500`).
+const HAND_REACH_M: f32 = 1.0;
+/// `NoToolNecessary`, `ToolOptional` and `ItemRequired`.
+const NO_TOOL_RESTRICTIONS: [u8; 3] = [1, 3, 4];
+
+/// Where a gatherer at `from` goes to gather the object at `thing` of gather radius `radius_m`
+/// and way up `up`, with `reach_m` more between them (`FUN_144901500`): on the line from the
+/// object to it, at its own height, turned to a point `radius_m` beside the object; `None` on
+/// the object itself, where the line has no way.
+fn gather_place(
+    from: Position,
+    thing: Position,
+    (radius_m, up): (f32, [f32; 3]),
+    reach_m: f32,
+) -> Option<InteractionPlace> {
+    let away = [from.x - thing.x, from.y - thing.y];
+    let distance_m = away[0].hypot(away[1]);
+    if distance_m == 0.0 {
+        return None;
+    }
+    let away = away.map(|part| part / distance_m);
+    let stand_m = radius_m + reach_m;
+    let stand = [
+        away[0].mul_add(stand_m, thing.x),
+        away[1].mul_add(stand_m, thing.y),
+        from.z,
+    ];
+    let beside = [
+        -up[2] * away[1],
+        up[2] * away[0],
+        up[0] * away[1] - up[1] * away[0],
+    ];
+    let way = [
+        beside[0].mul_add(radius_m, thing.x - stand[0]),
+        beside[1].mul_add(radius_m, thing.y - stand[1]),
+        beside[2] * radius_m,
+    ];
+    let length = way.iter().map(|part| part * part).sum::<f32>().sqrt();
+    (length > 0.0).then(|| InteractionPlace {
+        way: way.map(|part| part / length),
+        stand,
+        thing: [thing.x, thing.y, from.z],
+        keeps_off: radius_m > 0.0,
+    })
+}
+
+/// The open gather of player `number` among `open` ([`SimWorld::open_gathers`]), as the player's
+/// script reads it, with the rows of `gatherables`; `None` when the player gathers nothing.
+pub(super) fn script_gather(
+    open: &[OpenGather],
+    gatherables: &nw_content::gathering::Gatherables,
+    number: u64,
+) -> Option<ScriptGather> {
+    let gather = open.iter().find(|gather| gather.number == number)?;
+    let together = open
+        .iter()
+        .filter(|other| other.group && other.request.target == gather.request.target)
+        .count();
+    Some(ScriptGather::of(
+        &gather.gatherable,
+        gatherables,
+        u32::try_from(together).unwrap_or(u32::MAX),
+        gather.place,
+    ))
+}
+
+impl ScriptGather {
+    /// What the script reads of a gather of `gatherable` (a row of `gatherables`) by
+    /// `together` gatherers, its gatherer going to `place`.
+    fn of(
+        gatherable: &Gatherable,
+        gatherables: &nw_content::gathering::Gatherables,
+        together: u32,
+        place: Option<InteractionPlace>,
+    ) -> Self {
+        Self {
+            tool_slot: tool_slot(gatherable),
+            work: GatheringWork {
+                action_tag: gatherable.action_tag(),
+                kind: gatherable
+                    .gathering_type
+                    .as_deref()
+                    .map_or(0, lowercase_crc32),
+                restriction: gatherables.restriction(gatherable),
+            },
+            tag: gatherables.gathering_tag(lowercase_crc32(&gatherable.id), together),
+            place,
         }
     }
 }
@@ -516,17 +684,23 @@ impl SimWorld {
     /// The nodes depleted since the last call, for the world database. An instance sim's nodes
     /// are its instance's own ([`Self::fresh_instance_nodes`]): none is kept for the level.
     pub(crate) fn take_depleted_nodes(&mut self) -> Vec<DepletedNode> {
-        let (now_ms, server_ms) = (self.last_now_ms, self.server_ms);
-        let unsaved = self.nodes.take_unsaved(|at_ms| {
-            at_ms
-                .saturating_sub(now_ms)
-                .saturating_add(server_ms)
-                .saturating_add(SERVER_EPOCH_UNIX_MS)
-        });
+        let unix_of = self.unix_clock();
+        let unsaved = self.nodes.take_unsaved(unix_of);
         if self.instance_sim {
             return Vec::new();
         }
         unsaved
+    }
+
+    /// Turns a sim ms into Unix ms, by the newest server clock.
+    pub(super) fn unix_clock(&self) -> impl Fn(u64) -> u64 + use<> {
+        let (now_ms, server_ms) = (self.server_ms_at, self.server_ms);
+        move |at_ms| {
+            server_ms
+                .saturating_add(SERVER_EPOCH_UNIX_MS)
+                .saturating_add(at_ms)
+                .saturating_sub(now_ms)
+        }
     }
 
     /// A new instance (`instance`) starts with every node of its level grown: an instance is a private copy
@@ -573,15 +747,21 @@ impl SimWorld {
             .collect();
         for node in shared {
             let left_ms = node.respawn_at_unix_ms.saturating_sub(now_unix_ms);
-            let layout = self
-                .content
-                .gather_points
-                .kind_of(node.point)
-                .and_then(|crc| self.content.gatherables.get(crc))
-                .and_then(NodeLayout::of);
-            self.nodes
-                .restore(node, now_ms.saturating_add(left_ms), layout);
+            let layout = self.node_layout(node.point);
+            let respawn_at_ms = now_ms.saturating_add(left_ms);
+            self.nodes.restore(node, respawn_at_ms, layout);
+            self.encounter_objects
+                .bring_gathered(&node.gde_ref, respawn_at_ms);
         }
+    }
+
+    /// Where the entity of the level's gatherable point `point` holds its states.
+    fn node_layout(&self, point: usize) -> Option<NodeLayout> {
+        self.content
+            .gather_points
+            .kind_of(point)
+            .and_then(|crc| self.content.gatherables.get(crc))
+            .and_then(NodeLayout::of)
     }
 
     /// Player `number` (`entity`) asks at `now_ms` to gather `request` in the open world: a node
@@ -590,6 +770,32 @@ impl SimWorld {
     /// else gathers is accepted (3743, the running gather in the own states) and ends after its
     /// gather time ([`SimWorld::gathers_due`]); a busy one is refused (3743 status 2).
     /// [`SimWorld::interact`] passes each interaction once.
+    /// Refuses the gather `request` of `gatherable` that player `entity` asked for in its input
+    /// now. Its client plays the gather's entry of the gatherable's tag from the record that asks
+    /// until the refusal comes, as for a gather that starts, so the script reads that gather for
+    /// the records of this input ([`super::script_step::PlayerScript::asked_gather`]). Observed
+    /// (patched client trace 2026-12-29 01:15:16, a locked elite chest): the client started its
+    /// `Handcrafting` entry in the record that asked (18558) and its plain idle in the record that
+    /// got the refusal (18559); ours played the crouching default `Gather` entry and then the
+    /// stand-up from the crouch, and the client took both over (83 take-overs at the chest and
+    /// at a glyph lock).
+    ///
+    /// The refusal names the object's interact tag (`tag`, [`tagged_answer`]).
+    fn refuse_gather(
+        &mut self,
+        entity: Entity,
+        request: InteractionRequest,
+        gatherable: &Gatherable,
+        tag: u32,
+    ) {
+        let asked = ScriptGather::of(gatherable, &self.content.gatherables, ONE_GATHERER, None);
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            player.script.asked_gather = Some(asked);
+            let refusal = tagged_answer(player.number, request, GATHER_BUSY, NO_NAME, tag);
+            send_now(&mut self.combat_messages, &player.connection, &[refusal]);
+        }
+    }
+
     pub(super) fn gather_open_world(
         &mut self,
         entity: Entity,
@@ -613,21 +819,44 @@ impl SimWorld {
         else {
             return;
         };
-        let mob = entity_of_raw_id(&request.target).filter(|mob| spawn_index(*mob).is_some());
+        let tag = self.answer_tag(&request);
+        // a creature that stands is used as an object, only a dead one is skinned
+        let creature = self.open_creature_at(&request.target, position, GATHER_REACH_M);
+        let mob = entity_of_raw_id(&request.target)
+            .filter(|mob| spawn_index(*mob).is_some() && creature.is_none());
         let object = self
             .encounter_objects
             .at(&request.target, position, GATHER_REACH_M)
-            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M));
+            .or_else(|| self.gate_switch_at(&request.target, position, GATHER_REACH_M))
+            .or_else(|| {
+                self.loot_locks.at(
+                    &request.target,
+                    request.gatherable,
+                    position,
+                    GATHER_REACH_M,
+                )
+            })
+            .or(creature);
         // The node must be one of the level's gatherables of that kind (or a dead mob to skin,
         // or an encounter's start object) within reach of the player: a client cannot gather
         // from anywhere, nor a node out of its time of day ([`super::day_night`]).
         let phase = self.day_phase();
+        let stone = self.content.stones.owns(&request.target);
+        let valid_face = self.world.get::<Player>(entity).is_some_and(|player| {
+            self.content.stones.accepts(
+                &request,
+                player,
+                self.quests_of_player(number),
+                position,
+                now_ms,
+            )
+        });
         let point = match mob {
+            _ if !valid_face => None,
             None if object.is_some() => Some(None),
             Some(mob) => self
-                .mobs
-                .places(mob)
-                .filter(|(at, _)| at.horizontal_distance(position) <= GATHER_REACH_M)
+                .corpse_place(mob)
+                .filter(|at| at.horizontal_distance(position) <= GATHER_REACH_M)
                 .map(|_| None),
             None => request
                 .gatherable
@@ -641,22 +870,27 @@ impl SimWorld {
                             self.content.time_of_day.gather_point_shows(*point, phase)
                         })
                         .collect();
-                    self.nodes.point_for(&request.target, &near)
+                    if stone {
+                        near.first().copied()
+                    } else {
+                        self.nodes.point_for(&request.target, &near)
+                    }
                 })
                 .map(Some),
         };
         let Some(point) = point else {
             tracing::debug!(player = number, gatherable = %gatherable.id, "gather out of reach of any such node");
-            if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_refusal(number, request);
-                send_now(&mut self.combat_messages, &player.connection, &[refusal]);
-            }
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         };
         let table = self.gather_table(&gatherable, request, name);
         let node_at = point.map(|(_, at)| at);
+        // one player pulls a creature empty for all, though its row is a loot container's: retail
+        // (5 of 5 fights) counted one gatherer
         let instanced = mob.is_none()
-            && (self.instanced_object(&request, node_at).is_some()
+            && creature.is_none()
+            && (stone
+                || self.instanced_object(&request, node_at).is_some()
                 || self.run_container(&gatherable));
         // An instanced object stays locked for its gatherer until its tracker entry's reset.
         let opened = instanced
@@ -666,8 +900,12 @@ impl SimWorld {
                 .is_some_and(|player| player.loot.opened(&request.target));
         let allowed = if opened {
             Err(GatherRefusal::Opened)
-        } else if !self.quest_opens(number, &request) {
+        } else if creature.is_none() && !self.quest_opens(number, &request) {
             Err(GatherRefusal::NotOnQuest)
+        } else if object.is_some_and(|object| !self.lock_opens_for(entity, object)) {
+            Err(GatherRefusal::NoLorePage)
+        } else if node_at.is_some_and(|at| self.loot_locks.covers(at)) {
+            Err(GatherRefusal::Locked)
         } else if self.holds_tool(entity, &gatherable) {
             self.meets_gather_rule(entity, &gatherable, request.gatherable)
         } else {
@@ -675,14 +913,16 @@ impl SimWorld {
         };
         if let Err(refusal) = allowed {
             tracing::debug!(player = number, gatherable = %gatherable.id, ?refusal, "gather refused");
-            if let Some(player) = self.world.get::<Player>(entity) {
-                let refusal = gather_refusal(number, request);
-                send_now(&mut self.combat_messages, &player.connection, &[refusal]);
-            }
+            let tag = if refusal == GatherRefusal::Opened {
+                NO_TRACKED_TAG
+            } else {
+                tag
+            };
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         }
         let tool_efficiency =
-            (!gatherable.by_hand).then(|| self.gather_efficiency(entity, &gatherable));
+            (!gatherable.by_hand()).then(|| self.gather_efficiency(entity, &gatherable));
         let needed = request.gatherable.map_or(ONE_GATHERER, |crc| {
             self.content.gatherables.gatherers_needed(crc)
         });
@@ -694,13 +934,21 @@ impl SimWorld {
             let chance = self.instant_gather_chance(entity, &gatherable);
             self.dice.chance(chance)
         };
+        let place = self
+            .content
+            .gatherables
+            .aligns(&gatherable)
+            .then(|| self.gathered_thing((mob, object), point, request.gatherable))
+            .flatten();
         let started: Result<u8, ()> = match (mob, point) {
             (None, _) if let Some(object) = object => {
-                // One player gathers a start object at a time.
-                if self
-                    .open_gathers
-                    .iter()
-                    .any(|open| open.object == Some(object))
+                // One player gathers a start object at a time, but one with loot of its own for
+                // every player.
+                if self.encounter_objects.instanced_place(object).is_none()
+                    && self
+                        .open_gathers
+                        .iter()
+                        .any(|open| open.object == Some(object))
                 {
                     tracing::debug!(player = number, object, "start object gathered by another");
                     Err(())
@@ -709,6 +957,9 @@ impl SimWorld {
                 }
             }
             (Some(mob), _) => self.start_skinning(mob, number).map(|()| SOLE_GATHERER),
+            // The face changes id on each turn, independently for each player.
+            // Shared gather nodes permanently bind a point to its first id.
+            (None, Some(_)) if stone => Ok(SOLE_GATHERER),
             (None, Some((point, at))) => self
                 .nodes
                 .join(
@@ -723,12 +974,11 @@ impl SimWorld {
                 .map_err(|busy| tracing::debug!(player = number, ?busy, "gather refused")),
             (None, None) => Err(()),
         };
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
+        let Ok(gatherers) = started else {
+            self.refuse_gather(entity, request, &gatherable, tag);
             return;
         };
-        let Ok(gatherers) = started else {
-            let refusal = gather_refusal(number, request);
-            send_now(&mut self.combat_messages, &player.connection, &[refusal]);
+        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
         let gatherers = if instanced { NO_GATHERERS } else { gatherers };
@@ -743,18 +993,19 @@ impl SimWorld {
         let amount = work_ms as f32 / MS_PER_SECOND;
         let (duration_ms, efficiency) = match tool_efficiency {
             Some(efficiency) => {
-                // A group node's work ends its gathers ([`GroupWork`]).
-                let waits = group.is_none()
-                    && request
-                        .gatherable
-                        .is_some_and(|crc| self.content.gatherables.waits_for_impact(crc));
-                let impacts = if waits {
-                    swing_impacts(gatherable.animation.as_deref())
-                } else {
-                    None
-                };
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a gather time of seconds over a positive efficiency"
+                )]
+                let tool_ms = (work_ms as f32 / efficiency) as u64;
                 (
-                    tool_gather_ms(work_ms, efficiency, impacts, single_swing),
+                    if single_swing {
+                        GATHER_TICK_MS
+                    } else {
+                        tool_ms
+                    },
                     efficiency,
                 )
             }
@@ -768,8 +1019,16 @@ impl SimWorld {
             efficiency,
             gatherers,
         };
-        let accept = gather_answer(number, request, GATHER_ACCEPTED, NO_NAME);
+        let accept = tagged_answer(number, request, GATHER_ACCEPTED, NO_NAME, tag);
         send_now(&mut self.combat_messages, &player.connection, &[accept]);
+        // The name tag goes with the next bundle (retail: 20 to 74 ms after the accept).
+        if hides_name_tag(&gatherable) {
+            player.name_tag_gather = Some(request.interaction);
+            player.name_tag_set = true;
+            player
+                .extra_members
+                .push(name_tag_member(NAME_TAG_GATHERING));
+        }
         // A tool gather holds its tool in the gather hand until it ends ([`Gear::hold_tool`]).
         //
         // [`Gear::hold_tool`]: super::gear::Gear::hold_tool
@@ -778,25 +1037,24 @@ impl SimWorld {
         {
             gear.hold_tool(tool_slot(&gatherable));
         }
-        // The gather plays its animation's sequence for the others
-        // ([`PlayerSequences::gather`]).
-        //
-        // [`PlayerSequences::gather`]: nw_content::player_sequences::PlayerSequences::gather
-        if let Some(play) = self
-            .combat
-            .data
-            .player_sequences()
-            .gather(gatherable.animation.as_deref())
-        {
-            player.slayer.interacted(super::slayer::InteractPlay {
-                state: super::slayer::GATHER_STATE,
-                sequence: play.sequence,
-                crouch: play.crouch,
-            });
-        }
         let started = gather_started(request.target_entity, &mut player.gathers, run);
         player.extra_members.extend(started);
-        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, single_swing, "gather");
+        let place = place.and_then(|(thing, spot)| {
+            let restriction = self.content.gatherables.restriction(&gatherable);
+            let reach_m = if tool_efficiency.is_some() {
+                TOOL_REACH_M
+            } else if NO_TOOL_RESTRICTIONS.contains(&restriction) {
+                HAND_REACH_M
+            } else {
+                0.0
+            };
+            gather_place(position, thing, spot, reach_m)
+        });
+        let waits_for_impact = tool_efficiency.is_some()
+            && request
+                .gatherable
+                .is_some_and(|crc| self.content.gatherables.ends_at_impact(crc));
+        tracing::debug!(player = number, gatherable = %gatherable.id, duration_ms, single_swing, waits_for_impact, "gather");
         self.open_gathers.push(OpenGather {
             number,
             request,
@@ -809,10 +1067,15 @@ impl SimWorld {
             work_ms,
             efficiency,
             end_ms: now_ms.saturating_add(duration_ms),
+            waits_for_impact,
+            place,
             gatherers,
             instanced,
             group: group.is_some(),
         });
+        if let Some(mob) = mob {
+            self.corpse_share.changed(mob);
+        }
         if group.is_some() {
             let keeps = self.keeps_progress(&request);
             self.regroup(&request.target, keeps, now_ms, Some(number));
@@ -821,9 +1084,36 @@ impl SimWorld {
         // ([`super::gates`]); a start object counts its interactor
         // ([`super::encounter_roots::EncounterObjects::gather_started`]).
         if let Some(object) = object {
-            self.gate_switch_started(object);
+            self.gate_switch_used(object, number, false);
             self.encounter_objects.gather_started(object);
+            self.signal_thing_in_use(object, now_ms);
+            self.loot_lock_used(object, true);
         }
+    }
+
+    /// Where the thing of a gather of gatherable `kind` (the CRC-32 of its lowercase id) stands:
+    /// the mob, the start object or switch, or the level's `point`; with its gather radius, m, and
+    /// its way up. A corpse has no radius (906 of 910 creature slices of build 25810808 hold 0).
+    fn gathered_thing(
+        &self,
+        (mob, object): (Option<u64>, Option<u64>),
+        point: Option<(usize, Position)>,
+        kind: Option<u32>,
+    ) -> Option<(Position, (f32, [f32; 3]))> {
+        if let Some(mob) = mob {
+            return Some((self.corpse_place(mob)?, (0.0, crate::player_content::UP)));
+        }
+        if let Some((point, at)) = point {
+            return Some((at, self.content.gather_spots.at(point)));
+        }
+        let object = object?;
+        let at = self
+            .encounter_objects
+            .place_of(object)
+            .or_else(|| self.gate_switch_place(object))
+            .or_else(|| self.loot_locks.place_of(object))
+            .or_else(|| self.signal_place(object).map(|(at, _)| at))?;
+        Some((at, self.content.gather_spots.of_kind(kind?)))
     }
 
     /// Player `number` gathers water at `now_ms` (interaction kind 15; craft2 report, retail
@@ -849,9 +1139,12 @@ impl SimWorld {
         if let Some(entity) = self.player_by_number(number)
             && let Some(mut player) = self.world.get_mut::<Player>(entity)
         {
-            player
-                .extra_members
-                .push(interactor_target(request.target_entity));
+            // Retail: `m_isBeingGatheredFrom` goes on with the own target (`Hive_Dye` own
+            // 70.92 s); the players near get it too.
+            player.extra_members.extend([
+                interactor_target(request.target_entity),
+                water_level_member(true),
+            ]);
         }
         self.open_gathers.push(OpenGather {
             number,
@@ -865,6 +1158,8 @@ impl SimWorld {
             work_ms,
             efficiency: HAND_EFFICIENCY,
             end_ms: now_ms.saturating_add(duration_ms),
+            waits_for_impact: false,
+            place: None,
             gatherers: NO_GATHERERS,
             instanced: false,
             group: false,
@@ -889,12 +1184,21 @@ impl SimWorld {
             })
             .flatten();
         // A crate of an Unknown variant rolls its gatherable's usual variant table (Inferred,
-        // [`nw_content::gathering::CrateLoot::usual_table`]).
+        // [`nw_content::gathering::CrateLoot::usual_table`]). A lock lid that no crate variant
+        // names (`16BS_LegionStoneTomb`, `16BS_AncientGlyphLock`: `FinalLootTable` Empty, their
+        // capitals without a variant name) rolls its own table: its chest holds the loot.
         let usual = (gatherable.loot_container && variant.is_none())
             .then(|| {
                 let crc = request.gatherable?;
                 let usual = self.content.crates.usual_table(crc);
-                tracing::info!(gatherable = %gatherable.id, ?usual, "crate of an unknown variant");
+                match usual {
+                    Some(table) => tracing::info!(
+                        gatherable = %gatherable.id, table, "crate of an unknown variant"
+                    ),
+                    None => tracing::debug!(
+                        gatherable = %gatherable.id, "crate that no variant names"
+                    ),
+                }
                 usual
             })
             .flatten();
@@ -917,32 +1221,24 @@ impl SimWorld {
         mob: Option<(u64, &'a [String])>,
         reached_limits: &'a [String],
     ) -> LootContext<'a> {
-        let mob = mob.map(|(mob, tags)| (self.mobs.level(mob), tags));
-        self.loot_context_at(number, mob, reached_limits)
-    }
-
-    /// Undying (T354): [`SimWorld::loot_context`] of a mob of the level given (a mob of another
-    /// sim, too).
-    pub(super) fn loot_context_at<'a>(
-        &mut self,
-        number: u64,
-        mob: Option<(Option<u32>, &'a [String])>,
-        reached_limits: &'a [String],
-    ) -> LootContext<'a> {
-        let player = self
+        let held = self
             .player_by_number(number)
-            .and_then(|entity| self.world.get::<Player>(entity))
-            .and_then(|player| {
-                self.content
-                    .player_loot_levels
-                    .of(u64::from(player.experience))
-            });
-        let enemy = mob.and_then(|(level, _)| level).map(loot_level);
+            .and_then(|entity| self.world.get::<Player>(entity));
+        let pvp_rank = held.map(|player| u32::from(player.masteries.pvp_rank()));
+        let player = held.and_then(|player| {
+            self.content
+                .player_loot_levels
+                .of(u64::from(player.experience))
+        });
+        let enemy = mob
+            .and_then(|(mob, _)| self.mobs.level(mob))
+            .map(loot_level);
         LootContext {
             enemy,
             content: enemy,
             player,
             poi: None,
+            pvp_rank,
             tags: mob.map_or(&[], |(_, tags)| tags),
             reached_limits,
         }
@@ -995,9 +1291,7 @@ impl SimWorld {
             .saturating_add(attribute_luck);
         bonuses.tags.extend(effects.loot_tags(rules));
         if let Some(tradeskill) = tradeskill {
-            // Undying (T079): times the server's gathering yield rate.
-            bonuses.yield_scale = (effects.yield_scale(rules, tradeskill) + attribute_yield)
-                * self.combat.rates.gather_yield;
+            bonuses.yield_scale = effects.yield_scale(rules, tradeskill) + attribute_yield;
         }
         bonuses
     }
@@ -1017,6 +1311,7 @@ impl SimWorld {
             ),
             &self.content,
         );
+        let held = held.into_iter().map(|(ability, _)| ability);
         self.content.attribute_bonuses.equip_effects(held).collect()
     }
 
@@ -1047,6 +1342,20 @@ impl SimWorld {
         self.gate_opens(number, gate, request.gatherable)
     }
 
+    /// Whether player `entity` has the achievements that lock `object` asks for; true for an
+    /// object that is no lock.
+    fn lock_opens_for(&self, entity: Entity, object: u64) -> bool {
+        self.loot_locks.required(object).is_none_or(|required| {
+            self.world.get::<Player>(entity).is_some_and(|player| {
+                crate::player_content::requirement_met(required, |achievement| {
+                    player
+                        .flow
+                        .has_achievement(&self.achievement_rules, achievement)
+                })
+            })
+        })
+    }
+
     /// Whether the quest gate `gate` of an object that gathers `gatherable` is open to player
     /// `number`: no gate, an active task of its quests that names a tag of the gate, or its
     /// puzzle's turn.
@@ -1062,17 +1371,20 @@ impl SimWorld {
     /// Whether player `entity` may gather `gatherable`: one that needs its tradeskill's tool
     /// (`Restriction` ToolRequired) only with an item in the tool's slot (Inferred: retail
     /// answered the skinning knife's absence with the client's "No equipped Knife" prompt, live
-    /// 2026-09-18). A tradeskill without a known slot needs no tool.
+    /// 2026-09-18). A tradeskill without a known slot needs no tool. One of the Azoth staff
+    /// ([`AZOTH_STAFF_GATHERING`], also with `Tradeskill` None: `16BS_AncientGlyph_Backup`)
+    /// needs an item in [`AZOTH_STAFF_SLOT`] (Inferred as for the knife): [`tool_slot`].
     fn holds_tool(&self, entity: Entity, gatherable: &Gatherable) -> bool {
-        let has_slot = TOOL_SLOTS
-            .iter()
-            .any(|(tradeskill, _)| gatherable.tradeskill.as_deref() == Some(*tradeskill));
-        !(gatherable.tool_required && has_slot) || self.worn_tool(entity, gatherable).is_some()
+        !gatherable.tool_required
+            || tool_slot(gatherable).is_none()
+            || self.worn_tool(entity, gatherable).is_some()
     }
 
     /// Whether player `entity` meets the gather rule of `gatherable` (named by `crc` in the
-    /// request): its tradeskill's rank at the rule's rank, and the rule's item in the bag
-    /// (Unknown whether the gather takes the item; it stays in the bag here).
+    /// request): its tradeskill's rank at the rule's rank, the free-for-all flag when the rule
+    /// asks for it (Inferred: the server refuses as the client's interact card warns), the rule's
+    /// status effect on the player, and the rule's item in the bag (Unknown whether the gather takes the item; it stays in the bag
+    /// here).
     fn meets_gather_rule(
         &self,
         entity: Entity,
@@ -1089,6 +1401,21 @@ impl SimWorld {
         if u32::from(rank) < rule.required_rank {
             return Err(GatherRefusal::Rank);
         }
+        let ffa_flagged = self
+            .world
+            .get::<Player>(entity)
+            .is_some_and(|player| player.ffa.flagged());
+        if rule.ffa_flag_required && !ffa_flagged {
+            return Err(GatherRefusal::NoFfaFlag);
+        }
+        let holds_effect = rule.effects.required.is_none_or(|effect| {
+            self.world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.status_effects.holds(effect))
+        });
+        if !holds_effect {
+            return Err(GatherRefusal::NoEffect);
+        }
         let holds_item = rule.required_item.as_ref().is_none_or(|(item, quantity)| {
             self.world
                 .get::<Player>(entity)
@@ -1099,6 +1426,22 @@ impl SimWorld {
             Ok(())
         } else {
             Err(GatherRefusal::Item)
+        }
+    }
+
+    /// The status effects of a gather of `gatherable` by player `number` at its end: the one it
+    /// takes goes, then the one it gives comes; that of an erosion shrine goes to the player's
+    /// meters ([`super::afflictions`]).
+    fn gathered_effects(&mut self, number: u64, gatherable: &str) {
+        let crc = lowercase_crc32(gatherable);
+        let effects = self.content.gather_rules.of(crc).effects;
+        if let Some(consumed) = effects.consumed {
+            self.script_effect(number, consumed, false, None);
+        }
+        if self.content.afflictions.gathered_effect(crc).is_some() {
+            self.erosion_gathered(number, gatherable);
+        } else if let Some(added) = effects.added {
+            self.script_effect(number, added, true, None);
         }
     }
 
@@ -1168,7 +1511,7 @@ impl SimWorld {
         }
     }
 
-    /// The item player `entity` wears in the tool slot of `gatherable`'s tradeskill.
+    /// The item player `entity` wears in the tool slot of `gatherable` ([`tool_slot`]).
     fn worn_tool(&self, entity: Entity, gatherable: &Gatherable) -> Option<&str> {
         let slot = tool_slot(gatherable)?;
         self.world
@@ -1212,10 +1555,26 @@ impl SimWorld {
         );
     }
 
-    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins.
+    /// The server ms of the skinning of the corpse of `mob` that died at `died_ms`; `None` when
+    /// that corpse was not skinned. A spawn keeps its mob number over its respawns, so a
+    /// skinning of an earlier corpse does not count (lead: skinning refused after a respawn).
+    fn skinned_ms(&self, mob: u64, died_ms: u64) -> Option<u64> {
+        self.skinned
+            .get(&mob)
+            .copied()
+            .filter(|skinned_ms| *skinned_ms >= died_ms)
+    }
+
+    /// Player `number` starts to skin `mob`: only a dead mob that nobody skinned or skins, of this
+    /// sim or of the one beside it ([`node_share`]).
     fn start_skinning(&self, mob: u64, number: u64) -> Result<(), ()> {
-        let dead = self.mobs.health(mob) == Some(0);
-        let taken = self.skinned.contains_key(&mob)
+        let dead = self.corpse_place(mob).is_some();
+        let skinned = match self.mobs.died_ms(mob) {
+            Some(died_ms) => self.skinned_ms(mob, died_ms).is_some(),
+            None => self.skinned.contains_key(&mob),
+        };
+        let taken = skinned
+            || self.corpse_share.in_work(mob)
             || self
                 .open_gathers
                 .iter()
@@ -1234,21 +1593,38 @@ impl SimWorld {
     /// open-world quest, its game event goes to the quest (a quest object), and the node is
     /// depleted until its respawn (a corpse is skinned). The depleted nodes whose time came grow
     /// back, and the gathered start objects whose delayed event ended go
-    /// ([`super::encounter_roots::EncounterObjects::tick`]).
+    /// ([`super::encounter_roots::EncounterObjects::tick`]). Each node's turn goes to the level
+    /// collision last ([`SimWorld::entity_turned`]), then the steps its harvest timelines owe
+    /// ([`SimWorld::timeline_steps_due`]): a node restored or grown back by a start or an
+    /// instance change goes there in the next tick.
     pub(super) fn gathers_due(&mut self, now_ms: u64) {
         self.nodes.tick(now_ms);
+        self.cannon_shots_due(now_ms);
         self.encounter_objects.tick(now_ms, self.server_ms);
+        self.end_reads_of_gone_notes();
         self.use_owed_objects(now_ms);
-        let (mobs, objects) = (&self.mobs, &self.encounter_objects);
+        let gone: Vec<u64> = self
+            .kept_gathers
+            .mobs()
+            .filter(|mob| self.corpse_place(*mob).is_none())
+            .collect();
+        let objects = &self.encounter_objects;
         self.kept_gathers.retain(|kept| {
-            kept.mob.is_none_or(|mob| mobs.health(mob) == Some(0))
+            kept.mob.is_none_or(|mob| !gone.contains(&mob))
                 && kept
                     .start_object
                     .is_none_or(|object| objects.stands(object))
         });
+        let impacts: HashMap<u64, u64> = {
+            let mut query = self.world.query::<&Player>();
+            query
+                .iter(&self.world)
+                .filter_map(|player| Some((player.number, player.gather_impacts.last_start_ms()?)))
+                .collect()
+        };
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open_gathers)
             .into_iter()
-            .partition(|gather| now_ms >= gather.end_ms);
+            .partition(|gather| gather.due(now_ms, impacts.get(&gather.number).copied()));
         self.open_gathers = later;
         // The gathers of each group node that ended before in this tick (`GatherCounters`).
         let mut group_ends: HashMap<[u8; RAW_ID_LEN], u32> = HashMap::new();
@@ -1261,171 +1637,17 @@ impl SimWorld {
             } else {
                 0
             };
-            // Undying (T354): a node in another sim's cell is that sim's to deplete.
-            if let Some(sim) = self.node_owner_elsewhere(&gather)
-                && let Some(point) = self.nodes.point_of(&gather.request.target)
-            {
-                let respawn_in_ms = self.respawn_roll_ms(&gather.gatherable);
-                let claims = &mut self.gather_claims;
-                claims.next_id += 1;
-                let claim = nw_bus::GatherClaim {
-                    from: self.me.id.clone(),
-                    node: gather.request.target,
-                    point: u64::try_from(point).unwrap_or(u64::MAX),
-                    respawn_in_ms,
-                };
-                claims.out.push((sim, claims.next_id, claim));
-                claims.pending.push(PendingClaim {
-                    id: claims.next_id,
-                    gather,
-                    ended_before,
-                });
-                continue;
-            }
             self.end_gather(&gather, ended_before, now_ms);
         }
+        self.nodes_turned(now_ms);
+        self.timeline_steps_due(now_ms);
     }
 
-    /// Undying (T354): the sim that owns the cell of the node `gather` harvests, when that is
-    /// another sim and the gather depletes a shared level node.
-    fn node_owner_elsewhere(&self, gather: &OpenGather) -> Option<nw_bus::BusId> {
-        if gather.mob.is_some()
-            || gather.water
-            || gather.object.is_some()
-            || gather.instanced
-            || gather.group
-            || self.instance_sim
-            || self.is_tutorial()
-            || gather
-                .request
-                .gatherable
-                .is_some_and(|crc| !self.content.cyclic_gatherables.of(crc).is_empty())
-        {
-            return None;
-        }
-        let at = self.nodes.position_of(&gather.request.target)?;
-        let cells = self.cells.as_ref()?;
-        let owner = cells.owners.owner_at(at)?;
-        if owner == cells.me {
-            return None;
-        }
-        cells
-            .sims
-            .get(usize::from(owner))
-            .map(|slot| slot.id.clone())
-    }
-
-    /// Undying (T060): whether player `number` is in a gather.
-    pub(super) fn is_gathering(&self, number: u64) -> bool {
-        self.open_gathers
-            .iter()
-            .any(|gather| gather.number == number)
-    }
-
-    /// Undying (T354): the claims of harvests to send to the nodes' sims, with their ids.
-    pub fn take_gather_claims(&mut self) -> Vec<(nw_bus::BusId, u64, nw_bus::GatherClaim)> {
-        std::mem::take(&mut self.gather_claims.out)
-    }
-
-    /// Undying (T354): the node's sim answered claim `id` (`None`: no answer in time). A granted
-    /// harvest ends as any other; else the gather stops with nothing, and a node depleted there
-    /// is depleted here until it grows back.
-    pub fn gather_claim_answered(
-        &mut self,
-        id: u64,
-        reply: Option<nw_bus::GatherClaimReply>,
-        now_ms: u64,
-    ) {
-        let Some(at) = self
-            .gather_claims
-            .pending
-            .iter()
-            .position(|pending| pending.id == id)
-        else {
-            return;
-        };
-        let PendingClaim {
-            gather,
-            ended_before,
-            ..
-        } = self.gather_claims.pending.swap_remove(at);
-        if reply.is_some_and(|reply| reply.granted) {
-            self.end_gather(&gather, ended_before, now_ms);
-            return;
-        }
-        tracing::debug!(
-            player = gather.number,
-            ?reply,
-            "harvest refused by the node's sim"
-        );
-        self.tool_back_from_hand(gather.number);
-        self.nodes.release(&gather.request.target, gather.number);
-        if let Some(left_ms) = reply.and_then(|reply| reply.respawn_in_ms) {
-            self.nodes.deplete(
-                &gather.request.target,
-                now_ms,
-                now_ms.saturating_add(left_ms),
-            );
-        }
-        let Some(entity) = self.player_by_number(gather.number) else {
-            return;
-        };
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let end = ServerMessage::InteractionEnded(InteractionEndedMsg {
-            header: nw_messages::FacetHeader::of(
-                nw_messages::facet::component::INTERACTOR,
-                gather.number,
-            ),
-        });
-        send_now(&mut self.combat_messages, &player.connection, &[end]);
-        let stopped = gather.done_state(&mut player.gathers, 0);
-        player.extra_members.push(stopped);
-    }
-
-    /// Undying (T354): a player of another sim harvested a node in this sim's cells: granted
-    /// when the node is free here, and then depleted here.
-    pub fn gather_claim_in(
-        &mut self,
-        claim: &nw_bus::GatherClaim,
-        now_ms: u64,
-    ) -> nw_bus::GatherClaimReply {
-        let refused = nw_bus::GatherClaimReply {
-            granted: false,
-            respawn_in_ms: None,
-        };
-        if claim.from == self.me.id || self.instance_sim {
-            return refused;
-        }
-        let Ok(point) = usize::try_from(claim.point) else {
-            return refused;
-        };
-        let Some(at) = self.content.gather_points.position_of(point) else {
-            return refused;
-        };
-        if !self.owns_position(at) {
-            return refused;
-        }
-        let layout = self
-            .content
-            .gather_points
-            .kind_of(point)
-            .and_then(|crc| self.content.gatherables.get(crc))
-            .and_then(NodeLayout::of);
-        let respawn_at_ms = now_ms.saturating_add(claim.respawn_in_ms);
-        match self
-            .nodes
-            .claim((claim.node, point, at), layout, now_ms, respawn_at_ms)
-        {
-            Ok(()) => nw_bus::GatherClaimReply {
-                granted: true,
-                respawn_in_ms: None,
-            },
-            Err(grows_at) => nw_bus::GatherClaimReply {
-                granted: false,
-                respawn_in_ms: grows_at.map(|at_ms| at_ms.saturating_sub(now_ms)),
-            },
+    /// The level collision takes how the nodes turned since the last call
+    /// ([`SimWorld::entity_turned`]).
+    fn nodes_turned(&mut self, now_ms: u64) {
+        for (gde_ref, turn) in self.nodes.take_turned() {
+            self.entity_turned(facet_of_raw_id(&gde_ref), turn, now_ms);
         }
     }
 
@@ -1512,28 +1734,46 @@ impl SimWorld {
         self.content.interact_tags.quest_gate(facet, gatherable)
     }
 
-    /// The corpses whose time came at `now_ms` go ([`corpse_gone_at_ms`]).
+    /// The corpses whose time came at `now_ms` go, by the delays of their creature's own slice: a
+    /// skinned one its time after its skinning ([`MobLook::skinned_body_s`]), any other its time
+    /// after its death ([`MobLook::body_s`]). One without a time stays until its respawn, or
+    /// until its script or wave takes it away. A held mob ([`crate::mobs::Mobs::hold_gm`]) does
+    /// not respawn, so it goes with its body, once no open skinning needs its loot any more.
     pub(super) fn bury_corpses(&mut self, now_ms: u64) {
         let content = std::sync::Arc::clone(&self.content);
         let due: Vec<u64> = self
             .mobs
             .corpses()
             .filter(|&(mob, died_ms)| {
-                let skinned_ms = self.skinned.get(&mob).copied();
-                let creature = skinned_ms
-                    .is_none()
-                    .then(|| self.mobs.vitals_of(mob))
-                    .flatten()
+                let Some(look) = self
+                    .mobs
+                    .vitals_of(mob)
                     .and_then(|vitals| content.mob_looks.look(vitals, self.mobs.asset(mob)))
-                    .and_then(|look| content.creature_animations.get(&look.asset.id))
-                    .map(|creature| (creature.skinnable(), creature.slice.as_str()));
-                now_ms >= corpse_gone_at_ms(died_ms, skinned_ms, creature)
+                else {
+                    return false;
+                };
+                let skinned = self
+                    .skinned_ms(mob, died_ms)
+                    .and_then(|skinned_ms| Some(skinned_ms + seconds_ms(look.skinned_body_s?)));
+                skinned
+                    .or_else(|| Some(died_ms + seconds_ms(look.body_s?)))
+                    .is_some_and(|gone_at_ms| now_ms >= gone_at_ms)
             })
             .map(|(mob, _)| mob)
             .collect();
         for mob in due {
             self.mobs.bury(mob);
+            self.skinned.remove(&mob);
         }
+        let gone: Vec<u64> = self
+            .mobs
+            .held_buried()
+            .filter(|mob| {
+                let mut gathers = self.open_gathers.iter();
+                !gathers.any(|gather| gather.mob == Some(*mob))
+            })
+            .collect();
+        self.remove_gm(&gone);
     }
 
     /// `gather` ends at `now_ms`, after `ended_before` other gatherers of its group node ended
@@ -1546,9 +1786,15 @@ impl SimWorld {
             .and_then(|mob| self.mobs.vitals_of(mob))
             .and_then(|vitals| content.mob_loot.of(vitals))
             .map_or(&[][..], |drop| drop.tags.as_slice());
+        // The gatherer's territories add their loot tags, as at a kill (Inferred: the tables of
+        // the cursed doubloon chests, `DoubloonChestPvPSmall`, `_Medium` and `_Large`, are AND
+        // tables of condition `CutlassKeys`, which only the `LootTags` of territory 10 names
+        // (game data of build 25810808): without the tag no gather of them rolls an item).
+        let mut tags = mob_tags.to_vec();
+        tags.extend(self.territory_loot_tags(gather.number));
         let bonuses = self.loot_bonuses(
             gather.number,
-            mob_tags,
+            &tags,
             gather.gatherable.tradeskill.as_deref(),
         );
         let reached = self.reached_loot_limits(gather.number);
@@ -1590,23 +1836,30 @@ impl SimWorld {
         match gather.mob {
             Some(mob) => {
                 self.skinned.insert(mob, now_ms);
+                self.corpse_share.changed(mob);
             }
             None if gather.water => {}
             // A catacombs chest stays, emptied, and feeds the run's pool ([`super::catacombs`]).
             // Another start object goes (the holdout glyph at its delayed event's end): its
             // encounter's stage counts it. A switch of the
-            // instance's gates ([`super::gates`]) stays: its rules change it. An erosion shrine
-            // adds its effect ([`super::afflictions`]).
+            // instance's gates ([`super::gates`]) stays: its rules change it.
             None if let Some(object) = gather.object => {
-                self.expedition_object_used(object);
-                if !self.catacomb_chest_opened(object) {
-                    self.encounter_objects.gathered(object, now_ms);
-                    // Undying: a teleporter of The Depths moves its user instead.
-                    if !self.depths_teleport(gather.number, object, now_ms) {
-                        self.gate_switch_used(object);
-                    }
+                let node = self
+                    .dungeon_gates
+                    .as_ref()
+                    .is_some_and(|gates| gates.is_node(object));
+                if node && gather.gatherable.tradeskill.is_some() {
+                    self.expedition_node_gathered();
                 }
-                self.erosion_gathered(gather.number, &gather.gatherable.id);
+                if self.loot_locks.place_of(object).is_some() {
+                    let closed_ms = self.respawn_roll_ms(&gather.gatherable);
+                    self.loot_lock_opened(object, now_ms, closed_ms);
+                } else if !self.catacomb_chest_opened(object) {
+                    if !self.signal_thing_gathered(object, now_ms) {
+                        self.encounter_objects.gathered(object, now_ms);
+                    }
+                    self.gate_switch_used(object, gather.number, true);
+                }
             }
             // An instanced object stays for everyone else: only its gatherer's tracker locks it.
             None if gather.instanced => self.nodes.release(&gather.request.target, gather.number),
@@ -1622,8 +1875,14 @@ impl SimWorld {
             }
             None => {
                 let respawn_at_ms = now_ms.saturating_add(self.respawn_roll_ms(&gather.gatherable));
+                let harvest = HarvestTime {
+                    at_ms: now_ms,
+                    unix_ms: self.unix_clock()(now_ms),
+                };
                 self.nodes
-                    .deplete(&gather.request.target, now_ms, respawn_at_ms);
+                    .deplete(&gather.request.target, harvest, respawn_at_ms);
+                self.encounter_objects
+                    .bring_gathered(&gather.request.target, respawn_at_ms);
                 if gather.gatherable.tradeskill.is_some() {
                     self.expedition_node_gathered();
                 }
@@ -1649,8 +1908,8 @@ impl SimWorld {
             ),
         });
         send_now(&mut self.combat_messages, &player.connection, &[end]);
-        let ended = gather.done_state(&mut player.gathers, ended_before);
-        player.extra_members.push(ended);
+        let ended = gather.end_states(&mut player.gathers, ended_before);
+        player.extra_members.extend(ended);
         if !gather.water {
             player.ended_gather = Some(gather.request);
         }
@@ -1662,7 +1921,7 @@ impl SimWorld {
         self.give_drops(
             gather.number,
             items.into_iter().zip(rolls).collect(),
-            (SYNC_MOVED, ItemReason::Gather),
+            (gather.sync_reason(), ItemReason::Gather),
             now_ms,
         );
         for (item, quantity) in &gathered {
@@ -1677,6 +1936,11 @@ impl SimWorld {
             );
         }
         if let Some(crc) = gather.request.gatherable {
+            if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+                self.content
+                    .stones
+                    .turned(&gather.request.target, &mut player, now_ms);
+            }
             for (cyclic, state) in self.cyclic_gathers(entity, crc) {
                 self.quest_event(
                     gather.number,
@@ -1689,11 +1953,26 @@ impl SimWorld {
             }
         }
         self.wear_tool(entity, &gather.gatherable);
+        // Inferred: every gather that ends with its harvest is a complete gathering (the
+        // `OnGatheringComplete` row has no condition that names a kind of gather).
+        self.run_own_passives(
+            entity,
+            (
+                Trigger::GatheringComplete,
+                EventCause {
+                    gathered: gather.gatherable.tradeskill.as_deref().map(lowercase_crc32),
+                    ..EventCause::default()
+                },
+            ),
+            now_ms,
+        );
         if let Some(event) = &gather.gatherable.game_event {
             let scale = self.gather_scale(gather);
             self.grant_scaled_event(gather.number, event, ONE_GATHER, scale, now_ms);
+            self.gather_experience(entity, event);
             self.quest_event(gather.number, Event::GameEvent(event), now_ms);
         }
+        self.gathered_effects(gather.number, &gather.gatherable.id);
         self.puzzle_gathered(gather.number, &gather.gatherable.id, now_ms);
         if let Some(tradeskill) = &gather.gatherable.tradeskill {
             self.meta_event(
@@ -1749,13 +2028,27 @@ impl SimWorld {
 
     /// The lock that `gather` leaves on its instanced object for its gatherer
     /// ([`Self::instanced_lock`], at the node's point: Inferred, retail's entry lies within 2 m
-    /// of the well's capital); `None` for a gather of a shared object, a corpse, water or an
-    /// encounter's object.
+    /// of the well's capital); `None` for a gather of a shared object, a corpse, water or a start
+    /// object that is not instanced.
     fn lock_of(&mut self, gather: &OpenGather) -> Option<GatherLock> {
-        if !gather.instanced || gather.mob.is_some() || gather.water || gather.object.is_some() {
+        if !gather.instanced || gather.mob.is_some() || gather.water {
             return None;
         }
-        let at = self.nodes.position_of(&gather.request.target)?;
+        // A rotating stone uses the same gatherable on successive faces. A quest loot
+        // lock on that id would suppress the next turn even though the node stays up.
+        if gather.request.gatherable.is_some_and(|crc| {
+            self.content
+                .cyclic_gatherables
+                .of(crc)
+                .iter()
+                .any(|shown| shown.state.is_none())
+        }) {
+            return None;
+        }
+        let at = match gather.object {
+            Some(object) => self.encounter_objects.instanced_place(object),
+            None => self.nodes.position_of(&gather.request.target),
+        }?;
         let object = self
             .instanced_object(&gather.request, Some(at))
             .or_else(|| {
@@ -1783,14 +2076,17 @@ impl SimWorld {
         node_at: Option<Position>,
     ) -> Option<nw_content::gathering::InstancedObject> {
         let gathers = &self.content.instanced_gathers;
-        gathers.of(request.target_entity).or_else(|| {
-            node_at.and_then(|at| {
-                gathers.at(
-                    [at.x, at.y, at.z],
-                    crate::player_content::CAPITAL_ON_POINT_M,
-                )
+        gathers
+            .of(request.target_entity)
+            .or_else(|| self.encounter_objects.instanced_loot(&request.target))
+            .or_else(|| {
+                node_at.and_then(|at| {
+                    gathers.at(
+                        [at.x, at.y, at.z],
+                        crate::player_content::CAPITAL_ON_POINT_M,
+                    )
+                })
             })
-        })
     }
 
     /// The lock that a gather of instanced object `object` (its slice's values) of gatherable
@@ -1865,6 +2161,37 @@ impl SimWorld {
             .map_or(NO_TRACKED_TAG, |tag| lowercase_crc32(tag))
     }
 
+    /// The interact tag the 3743 answer to interaction `request` names: the tag of its object
+    /// ([`Self::tracked_tag`]), none for the chest under a loot lock. Observed (the 3743 of the
+    /// 1,476 retail ledgers): every gather, door pass and video of an object with a variant tag
+    /// names that tag, but the 16 gathers of chests under a lock (the tarot chests
+    /// `17DW_ArcanaLock_Chest_*`, the buried treasures `10WS_BuriedTreasure_*`) name none, though
+    /// their variants set a tag; the gather of the buried treasure's dig spot just before named
+    /// the tag of its gatherable (`IO_10WS_BuriedTreasure_Mining` 0xe62324d2).
+    pub(super) fn answer_tag(&self, request: &InteractionRequest) -> u32 {
+        if self.content.loot_locks.holds_chest(request.target_entity) {
+            NO_TRACKED_TAG
+        } else {
+            self.tracked_tag(request.target_entity, request.gatherable)
+        }
+    }
+
+    /// Player `entity` gets the character experience of one firing of gather event `event`: its
+    /// `UniversalExpAmount` through [`gain_experience`] (the character multiplier, the territory
+    /// share and the rested pool). Observed (retail `Playthrough_Part_02`, a level 25 character):
+    /// a gather with no rank up raises the experience by itself (`Gather_HarvestingT4` +29 and
+    /// `Gather_SkinningT1` +6, each half from the rested pool), as kills and `Chart_Location` do.
+    fn gather_experience(&mut self, entity: Entity, event: &str) {
+        let content = Arc::clone(&self.content);
+        let points = content.rewards.experience(event);
+        if points == 0 {
+            return;
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            gain_experience(&mut player, points, &content.gameplay.xp);
+        }
+    }
+
     /// How the game event of `gather` scales: a skinned corpse by the `GatherableLevelModifier`
     /// of the mob's level in the tradeskill's rank table, a node not at all (craft2 report:
     /// retail boars of level 2 and 3 gave 198 and 208 for `Gather_SkinningT2` 95).
@@ -1931,29 +2258,21 @@ impl SimWorld {
         mob: u64,
         drops: impl Fn(&ObjectiveRun, &str, &[String], &[u32]) -> Vec<(String, u32)>,
     ) -> Vec<(String, u32)> {
-        let (vitals, category) = (self.mobs.vitals_of(mob), self.mobs.category_of(mob));
-        self.quest_drops_of(number, vitals, category, drops)
-    }
-
-    /// Undying (T354): [`SimWorld::mob_quest_drops`] of a mob of vitals type `vitals` and spawn
-    /// category `category` (a mob of another sim, too).
-    pub(super) fn quest_drops_of(
-        &mut self,
-        number: u64,
-        vitals: Option<u32>,
-        category: Option<u32>,
-        drops: impl Fn(&ObjectiveRun, &str, &[String], &[u32]) -> Vec<(String, u32)>,
-    ) -> Vec<(String, u32)> {
         let quests = self.quests_of_player(number);
         if quests.is_empty() {
             return Vec::new();
         }
-        let Some((vitals_id, categories)) =
-            vitals.and_then(|vitals| self.content.kill_types.of(vitals))
+        let Some((vitals_id, categories)) = self
+            .mobs
+            .vitals_of(mob)
+            .and_then(|vitals| self.content.kill_types.of(vitals))
         else {
             return Vec::new();
         };
-        let spawn_categories = self.content.kill_types.spawn_categories(category);
+        let spawn_categories = self
+            .content
+            .kill_types
+            .spawn_categories(self.mobs.category_of(mob));
         let drops = quests
             .iter()
             .flat_map(|quest| drops(&quest.run, vitals_id, categories, &spawn_categories))
@@ -2085,17 +2404,19 @@ impl SimWorld {
         } else {
             efficiencies / gathers.len() as f32
         };
+        let elsewhere = self.nodes.gatherers_elsewhere(target);
         let Some(work) = self.nodes.group_work(target) else {
             return;
         };
-        let counted = work.change(now_ms, gathers.len(), rate);
-        if gathers.is_empty() && !keeps {
+        let everyone = gathers.len() + elsewhere;
+        let counted = work.change(now_ms, everyone, rate);
+        if everyone == 0 && !keeps {
             work.reset();
         }
         #[allow(clippy::cast_precision_loss, reason = "a gather time of seconds")]
         let amount = counted.then(|| work.left_ms as f32 / MS_PER_SECOND);
         let end_ms = work.end_ms().unwrap_or(u64::MAX);
-        let gatherers = u8::try_from(gathers.len()).unwrap_or(u8::MAX);
+        let gatherers = u8::try_from(everyone).unwrap_or(u8::MAX);
         let mut told = Vec::new();
         for index in gathers {
             let gather = &mut self.open_gathers[index];
@@ -2114,20 +2435,41 @@ impl SimWorld {
         }
     }
 
+    /// Whether a gather of player `entity` for interaction `interaction` runs.
+    pub(super) fn gather_runs(&self, entity: Entity, interaction: u64) -> bool {
+        self.world
+            .get::<Player>(entity)
+            .is_some_and(|player| self.running_gather(player.number, interaction).is_some())
+    }
+
+    /// The place in `open_gathers` of the gather of player `number` for `interaction`.
+    fn running_gather(&self, number: u64, interaction: u64) -> Option<usize> {
+        self.open_gathers
+            .iter()
+            .position(|gather| gather.number == number && gather.request.interaction == interaction)
+    }
+
     /// The client of player `entity` ends interaction `interaction` at `now_ms`: a gather that
     /// still runs stops without a harvest, unless its end time has come (then it ends with its
     /// harvest) (the own gather state done, as retail sends it after a cancel);
     /// after a gather's own end the client's cancel is its acknowledgement and changes nothing.
     /// Both get the gatherable's 2724, as retail sends it (loot note: after 98 of 126 retail
     /// cancels of a running gather and 1,561 of 3,042 after the end; why not after the others
-    /// is Unknown).
+    /// is Unknown). The end of the interaction of a gather that set the name tag sets it back to
+    /// [`NAME_TAG_IDLE`], for a stop and for an end alike (retail: 72 of 72 own changes to 0
+    /// came 50 to 150 ms after the client's 2473; `gathering_attempt_while_node_is_busy`
+    /// 1781818126373 ms, 88 ms after a cancel).
     pub(super) fn cancel_gather(&mut self, entity: Entity, interaction: u64, now_ms: u64) {
         let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
-        let mut running = self.open_gathers.iter().position(|gather| {
-            gather.number == number && gather.request.interaction == interaction
-        });
+        if let Some(mut player) = self.world.get_mut::<Player>(entity)
+            && player.name_tag_gather == Some(interaction)
+        {
+            player.name_tag_gather = None;
+            player.extra_members.push(name_tag_member(NAME_TAG_IDLE));
+        }
+        let mut running = self.running_gather(number, interaction);
         // A cancel at or after the gather's end time comes as the client's own end, before the
         // tick that ends it here: the gather ends, it is not stopped, and the cancel is its
         // acknowledgement (live 2026-10-29: the watchtower crate's 2,541 ms gather got its
@@ -2139,47 +2481,88 @@ impl SimWorld {
             self.end_gather(&gather, 0, now_ms);
             running = None;
         }
-        let request = match running {
-            Some(at) => {
-                let gather = self.open_gathers.remove(at);
-                self.tool_back_from_hand(number);
-                self.keep_work_left(&gather, now_ms);
-                if gather.mob.is_none() {
-                    self.nodes.release(&gather.request.target, number);
-                }
-                if gather.group {
-                    let keeps = self.keeps_progress(&gather.request);
-                    self.regroup(&gather.request.target, keeps, now_ms, None);
-                }
-                if let Some(object) = gather.object {
-                    self.encounter_objects.gather_stopped(object);
-                }
-                if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-                    let stopped = gather.done_state(&mut player.gathers, 0);
-                    player.extra_members.push(stopped);
-                }
-                gather.request
-            }
-            None => {
-                let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-                    return;
-                };
-                match player.ended_gather {
-                    Some(ended) if ended.interaction == interaction => {
-                        player.ended_gather = None;
-                        ended
-                    }
-                    _ => return,
-                }
-            }
+        if running.is_some() {
+            self.stop_gather(entity, number, interaction, now_ms);
+            return;
+        }
+        let ended = self.world.get_mut::<Player>(entity).and_then(|mut player| {
+            player
+                .ended_gather
+                .take_if(|ended| ended.interaction == interaction)
+        });
+        if let Some(request) = ended {
+            self.tell_interrupted(entity, request);
+        }
+    }
+
+    /// The running gather of player `entity` (number `number`) for `interaction` stops at `now_ms`
+    /// without a harvest, and its client hears of it: its own cancel, or another sim's player had
+    /// the node first ([`node_share`]).
+    fn stop_gather(&mut self, entity: Entity, number: u64, interaction: u64, now_ms: u64) {
+        let Some(at) = self.running_gather(number, interaction) else {
+            return;
         };
+        let gather = self.open_gathers.remove(at);
+        self.tool_back_from_hand(number);
+        self.keep_work_left(&gather, now_ms);
+        match gather.mob {
+            Some(mob) => self.corpse_share.changed(mob),
+            None => self.nodes.release(&gather.request.target, number),
+        }
+        if gather.group {
+            let keeps = self.keeps_progress(&gather.request);
+            self.regroup(&gather.request.target, keeps, now_ms, None);
+        }
+        if let Some(object) = gather.object {
+            self.encounter_objects.gather_stopped(object);
+            self.signal_thing_let_go(object);
+            self.loot_lock_used(object, false);
+        }
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
+            let stopped = gather.end_states(&mut player.gathers, 0);
+            player.extra_members.extend(stopped);
+        }
+        self.tell_interrupted(entity, gather.request);
+    }
+
+    /// Player `entity`'s client gets the 2724 of gather `request`.
+    fn tell_interrupted(&mut self, entity: Entity, request: InteractionRequest) {
         if let Some(player) = self.world.get::<Player>(entity) {
-            let interrupted = gather_interrupted(request);
+            let controller = if self.content.stones.owns(&request.target)
+                || self
+                    .content
+                    .quest_gather_controllers
+                    .contains(&nw_messages::facet_of_raw_id(&request.target))
+            {
+                nw_messages::facet::component::NODULE_GATHERABLE_CONTROLLER
+            } else {
+                nw_messages::facet::component::CHEST_GATHERABLE_CONTROLLER
+            };
+            let interrupted = gather_interrupted(request, controller);
             send_now(
                 &mut self.combat_messages,
                 &player.connection,
                 &[interrupted],
             );
+        }
+    }
+}
+
+impl Player {
+    /// Its name tag's `replicatedHideLevel` for its cards, own and others'
+    /// ([`super::replica::ReplicaSource::name_tag`]): [`NAME_TAG_GATHERING`] from the accept of
+    /// a gather that sets it ([`hides_name_tag`]) to its client's end of that interaction, else
+    /// [`NAME_TAG_IDLE`]; `None` before the first such gather since its login, when its cards
+    /// hold no name tag (Inferred, [`NAME_TAG_IDLE`]).
+    pub(super) const fn name_tag(&self) -> Option<u32> {
+        if !self.name_tag_set {
+            None
+        } else if self.name_tag_gather.is_some() {
+            Some(NAME_TAG_GATHERING)
+        } else if self.prone_sent {
+            Some(nw_messages::player_components::NAME_TAG_PRONE)
+        } else {
+            Some(NAME_TAG_IDLE)
         }
     }
 }
@@ -2219,6 +2602,34 @@ impl KeptGathers {
         self.by_target.remove(target).map(|kept| kept.work_ms)
     }
 
+    /// The work left on object `target`.
+    fn left(&self, target: &[u8; RAW_ID_LEN]) -> Option<u64> {
+        self.by_target.get(target).map(|kept| kept.work_ms)
+    }
+
+    /// Node `target` has `work_ms` left, as another sim has it ([`node_share`]); `None`: all of
+    /// its work.
+    fn hold(&mut self, target: [u8; RAW_ID_LEN], work_ms: Option<u64>) {
+        match work_ms {
+            Some(work_ms) => self.keep(
+                target,
+                KeptGather {
+                    work_ms,
+                    mob: None,
+                    start_object: None,
+                },
+            ),
+            None => {
+                self.take(&target);
+            }
+        }
+    }
+
+    /// The mobs whose corpses have work left.
+    fn mobs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.by_target.values().filter_map(|kept| kept.mob)
+    }
+
     /// Keeps only the work for which `stays` holds.
     fn retain(&mut self, stays: impl Fn(&KeptGather) -> bool) {
         self.by_target.retain(|_, kept| stays(kept));
@@ -2233,10 +2644,12 @@ impl KeptGathers {
 /// `Enabled` off with `HasInteractors` 0 (`01030000000000`, 1,483 slots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeChange {
-    /// Its gatherable or interact state or its timeline (a growth, a timeline's end).
+    /// Its gatherable or interact state (a growth).
     States,
     /// Its interactor count alone (a gather's start or stop).
     Interactors,
+    /// Its timeline alone: it plays or stopped at its end ([`wall_cannon`]).
+    Timeline,
     /// The harvest that depleted it and ended its gather.
     Harvest,
 }
@@ -2246,6 +2659,7 @@ const fn interact_component(layout: NodeLayout) -> u64 {
     match layout {
         NodeLayout::Plant => INTERACT_COMPONENT,
         NodeLayout::BreakingWallsCannon => CANNON_INTERACT_COMPONENT,
+        NodeLayout::GlyphLock => GLYPH_LOCK_INTERACT_COMPONENT,
     }
 }
 
@@ -2265,8 +2679,10 @@ struct Node {
     respawn_at_ms: Option<u64>,
     /// Where its entity holds the states sent to the players near it; `None`: none is sent.
     layout: Option<NodeLayout>,
-    /// When the timeline of a [`NodeLayout::BreakingWallsCannon`] stops, while it plays.
-    timeline_ends_at_ms: Option<u64>,
+    /// The timeline of a [`NodeLayout::BreakingWallsCannon`], from its harvest to its end.
+    timeline: Option<CannonPlay>,
+    /// Its timeline played to its end before.
+    timeline_played: bool,
     /// The node version at which its timeline last started or stopped.
     timeline_version: u32,
     /// Counts its state changes, so each player gets each one once.
@@ -2275,6 +2691,12 @@ struct Node {
     last_change: NodeChange,
     /// Its depletion is not saved yet.
     unsaved: bool,
+    /// When it was harvested, Unix ms, while it is depleted and this is known.
+    harvested_at_unix_ms: Option<u64>,
+    /// How many players of each other sim gather it ([`node_share`]).
+    elsewhere: Vec<(BusId, u32)>,
+    /// A player of this sim changed it and the neighbours do not know yet ([`node_share`]).
+    untold: bool,
 }
 
 /// A depleted gather node as the world database keeps it, so a sim restart does not grow it
@@ -2296,6 +2718,84 @@ impl Node {
         self.respawn_at_ms.is_some()
     }
 
+    /// Its depletion, while it is depleted; `unix_of` turns a sim ms into Unix ms.
+    fn depletion(&self, unix_of: impl Fn(u64) -> u64) -> Option<DepletedNode> {
+        Some(DepletedNode {
+            gde_ref: self.gde_ref,
+            point: self.point,
+            position: self.position,
+            respawn_at_unix_ms: unix_of(self.respawn_at_ms?),
+        })
+    }
+
+    /// It is harvested: empty until `respawn_at_ms`, no player gathers it, and a group node's work
+    /// starts over.
+    fn empty(&mut self, respawn_at_ms: u64, harvested_at_unix_ms: Option<u64>) {
+        self.gatherers.clear();
+        self.elsewhere.clear();
+        if let Some(work) = self.group.as_mut() {
+            work.reset();
+        }
+        self.respawn_at_ms = Some(respawn_at_ms);
+        self.harvested_at_unix_ms = harvested_at_unix_ms;
+        self.version += 1;
+        self.last_change = NodeChange::Harvest;
+    }
+
+    /// It is full again.
+    fn grow(&mut self) {
+        self.respawn_at_ms = None;
+        self.harvested_at_unix_ms = None;
+        self.version += 1;
+        self.last_change = NodeChange::States;
+    }
+
+    /// A Fire Cannon's timeline plays from its harvest, `ago_ms` before `now_ms`.
+    fn play_timeline(&mut self, now_ms: u64, ago_ms: u64) {
+        if self.layout == Some(NodeLayout::BreakingWallsCannon) {
+            self.timeline = CannonPlay::of_harvest(now_ms, ago_ms);
+            self.timeline_played |= self.timeline.is_none();
+            self.timeline_shown_stopped();
+        }
+    }
+
+    /// Its timeline played before, in a harvest whose time is not known.
+    fn timeline_was_played(&mut self) {
+        self.timeline_played = true;
+        self.timeline_shown_stopped();
+    }
+
+    /// Its stopped timeline has a version from its first harvest on.
+    fn timeline_shown_stopped(&mut self) {
+        if self.timeline_version == 0 {
+            self.timeline_version = self.version;
+        }
+    }
+
+    /// Its timeline started or stopped: a new version that sets the timeline alone.
+    fn timeline_changed(&mut self) {
+        self.version += 1;
+        self.timeline_version = self.version;
+        self.last_change = NodeChange::Timeline;
+    }
+
+    /// Its timeline does what is due at `now_ms`; whether it fires the cannon.
+    fn step_timeline(&mut self, now_ms: u64) -> bool {
+        let mut fires = false;
+        while let Some(step) = self.timeline.as_mut().and_then(|play| play.step(now_ms)) {
+            match step {
+                CannonStep::Show => self.timeline_changed(),
+                CannonStep::Fire => fires = true,
+                CannonStep::End => {
+                    self.timeline = None;
+                    self.timeline_played = true;
+                    self.timeline_changed();
+                }
+            }
+        }
+        fires
+    }
+
     /// Its interactor count changed: a new version that sets the count alone.
     fn interactors_changed(&mut self) {
         self.version += 1;
@@ -2303,9 +2803,16 @@ impl Node {
     }
 
     /// Its interact state's `HasInteractors`: its gatherers (Observed: 1 while a player gathers
-    /// a node; Inferred: each gatherer of a group node counts).
+    /// a node; Inferred: each gatherer of a group node counts), on whichever sim they are.
     fn interactors(&self) -> u32 {
-        u32::try_from(self.gatherers.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.gatherers.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(self.gatherers_elsewhere())
+    }
+
+    /// Its gatherers on the other sims.
+    fn gatherers_elsewhere(&self) -> u32 {
+        self.elsewhere.iter().map(|(_, gatherers)| gatherers).sum()
     }
 
     /// The `HasInteractors` of its whole interact state: in a card only while a player gathers
@@ -2318,7 +2825,7 @@ impl Node {
             return (self.interactors() > 0).then(|| self.interactors());
         }
         match self.last_change {
-            NodeChange::States => None,
+            NodeChange::States | NodeChange::Timeline => None,
             NodeChange::Harvest => Some(0),
             NodeChange::Interactors => Some(self.interactors()),
         }
@@ -2347,6 +2854,7 @@ impl Node {
             NodeLayout::BreakingWallsCannon => {
                 (CANNON_CONTROLLER_COMPONENT, interact_component(layout))
             }
+            NodeLayout::GlyphLock => (GLYPH_LOCK_CONTROLLER_COMPONENT, interact_component(layout)),
         };
         let card = with_card.then_some(BundleMember {
             component: CARD_COMPONENT,
@@ -2371,7 +2879,7 @@ impl Node {
             },
         ];
         let cannon = match layout {
-            NodeLayout::Plant => Vec::new(),
+            NodeLayout::Plant | NodeLayout::GlyphLock => Vec::new(),
             NodeLayout::BreakingWallsCannon => self.cannon_members(with_card),
         };
         card.into_iter().chain(states).chain(cannon).collect()
@@ -2380,12 +2888,6 @@ impl Node {
     /// The Fire Cannon's own states: its timeline, and with its card the projectile spawner and
     /// the ownership, as every retail card sent them (gimmick scan of 2026-11-12).
     fn cannon_members(&self, with_card: bool) -> Vec<BundleMember> {
-        let version = u64::from(self.timeline_version);
-        let timeline = if self.timeline_ends_at_ms.is_some() {
-            TimelineState::start(version)
-        } else {
-            TimelineState::end(version, cannon_timeline_end_s())
-        };
         let card_states = with_card.then(|| {
             [
                 BundleMember {
@@ -2404,10 +2906,33 @@ impl Node {
                 },
             ]
         });
-        timeline_member(CANNON_TIMELINE_COMPONENT, &timeline)
+        self.cannon_timeline_member()
             .into_iter()
             .chain(card_states.into_iter().flatten())
             .collect()
+    }
+
+    /// The state of the Fire Cannon's timeline: playing, stopped at its end, or never played
+    /// (Observed: `S8_ledger` 3422.471 s, the first use of each cannon since the server's start).
+    fn cannon_timeline_member(&self) -> Option<BundleMember> {
+        let version = u64::from(self.timeline_version);
+        let state = if self.timeline.is_some_and(|play| play.shown) {
+            TimelineState::start(version)
+        } else if self.timeline_played {
+            TimelineState::end(version, cannon_timeline_end_s())
+        } else {
+            TimelineState::unplayed(version)
+        };
+        timeline_member(CANNON_TIMELINE_COMPONENT, &state)
+    }
+
+    /// The one member that its last change set; `None` when it set more.
+    fn changed_member(&self, layout: NodeLayout) -> Option<BundleMember> {
+        match self.last_change {
+            NodeChange::Interactors => Some(self.interactors_member(layout)),
+            NodeChange::Timeline => self.cannon_timeline_member(),
+            NodeChange::States | NodeChange::Harvest => None,
+        }
     }
 }
 
@@ -2499,6 +3024,15 @@ impl GroupWork {
     }
 }
 
+/// When a node was harvested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HarvestTime {
+    /// By the clock of the sim, ms.
+    pub(super) at_ms: u64,
+    /// The same moment, Unix ms.
+    pub(super) unix_ms: u64,
+}
+
 /// Why a gather request is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NodeBusy {
@@ -2511,23 +3045,6 @@ pub(super) enum NodeBusy {
     OtherNode,
 }
 
-/// Undying (T354): a harvest that waits for the sim of its node's cell.
-#[derive(Debug)]
-struct PendingClaim {
-    id: u64,
-    gather: OpenGather,
-    ended_before: u32,
-}
-
-/// Undying (T354): the harvests of nodes in other sims' cells: those that wait for an answer,
-/// and the claims to send.
-#[derive(Debug, Default)]
-pub(super) struct GatherClaims {
-    next_id: u64,
-    pending: Vec<PendingClaim>,
-    out: Vec<(nw_bus::BusId, u64, nw_bus::GatherClaim)>,
-}
-
 /// The gather nodes of one sim.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Nodes {
@@ -2538,6 +3055,12 @@ pub(super) struct Nodes {
     by_point: HashMap<usize, usize>,
     /// The instance whose nodes these are, on an instance sim ([`SimWorld::fresh_instance_nodes`]).
     instance: Option<uuid::Uuid>,
+    /// How each node turned since the level collision last took them ([`Self::take_turned`]):
+    /// its entity's solids follow ([`SimWorld::entity_turned`]).
+    turned: Vec<([u8; RAW_ID_LEN], NodeTurn)>,
+    /// The Fire Cannons whose timeline fired them since [`Self::take_fired`]: the node's id and
+    /// its level gatherable point.
+    fired: Vec<([u8; RAW_ID_LEN], usize)>,
 }
 
 impl Nodes {
@@ -2558,90 +3081,66 @@ impl Nodes {
         layout: Option<NodeLayout>,
         group: Option<GroupWork>,
     ) -> Result<usize, NodeBusy> {
-        let index = match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
-            (Some(by_ref), Some(by_point)) if by_ref == by_point => *by_ref,
-            (None, None) => self.add(gde_ref, point, position, layout),
-            _ => return Err(NodeBusy::OtherNode),
-        };
-        let node = &mut self.nodes[index];
+        let node = self
+            .node_at(gde_ref, point, position, layout)
+            .ok_or(NodeBusy::OtherNode)?;
         if node.depleted() {
             return Err(NodeBusy::Depleted);
         }
         if node.group.is_none() {
             node.group = group;
         }
-        if node.group.is_none() && node.gatherers.iter().any(|gatherer| *gatherer != player) {
+        let others = node.gatherers.iter().any(|gatherer| *gatherer != player)
+            || node.gatherers_elsewhere() > 0;
+        if node.group.is_none() && others {
             return Err(NodeBusy::Gathered);
         }
         if !node.gatherers.contains(&player) {
             node.gatherers.push(player);
             node.interactors_changed();
+            node.untold = true;
         }
-        Ok(node.gatherers.len())
+        Ok(usize::try_from(node.interactors()).unwrap_or(usize::MAX))
     }
 
-    /// A node nobody gathered yet; its index.
-    fn add(
+    /// Node `gde_ref` at the level's gatherable point `point`, new when nobody knew it; `None`
+    /// when the point or the id is another node's.
+    fn node_at(
         &mut self,
         gde_ref: [u8; RAW_ID_LEN],
         point: usize,
         position: Position,
         layout: Option<NodeLayout>,
-    ) -> usize {
-        self.nodes.push(Node {
-            gde_ref,
-            point,
-            position,
-            gatherers: Vec::new(),
-            group: None,
-            respawn_at_ms: None,
-            layout,
-            timeline_ends_at_ms: None,
-            timeline_version: 0,
-            version: 0,
-            last_change: NodeChange::States,
-            unsaved: false,
-        });
-        let index = self.nodes.len() - 1;
-        self.by_ref.insert(gde_ref, index);
-        self.by_point.insert(point, index);
-        index
-    }
-
-    /// Undying (T354): a player of another sim harvested node `gde_ref` (level point `point`
-    /// at `position`) at `now_ms`: it is depleted until `respawn_at_ms` unless it is depleted
-    /// already (`Err` with its growth time) or a player here gathers it (`Err(None)`).
-    pub(super) fn claim(
-        &mut self,
-        (gde_ref, point, position): ([u8; RAW_ID_LEN], usize, Position),
-        layout: Option<NodeLayout>,
-        now_ms: u64,
-        respawn_at_ms: u64,
-    ) -> Result<(), Option<u64>> {
-        match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
-            (Some(by_ref), Some(by_point)) if by_ref == by_point => {
-                let node = &self.nodes[*by_ref];
-                if node.depleted() {
-                    return Err(node.respawn_at_ms);
-                }
-                if !node.gatherers.is_empty() {
-                    return Err(None);
-                }
-            }
+    ) -> Option<&mut Node> {
+        let index = match (self.by_ref.get(&gde_ref), self.by_point.get(&point)) {
+            (Some(by_ref), Some(by_point)) if by_ref == by_point => *by_ref,
             (None, None) => {
-                self.add(gde_ref, point, position, layout);
+                self.nodes.push(Node {
+                    gde_ref,
+                    point,
+                    position,
+                    gatherers: Vec::new(),
+                    group: None,
+                    respawn_at_ms: None,
+                    layout,
+                    timeline: None,
+                    timeline_played: false,
+                    timeline_version: 0,
+                    version: 0,
+                    last_change: NodeChange::States,
+                    unsaved: false,
+                    harvested_at_unix_ms: None,
+                    elsewhere: Vec::new(),
+                    untold: false,
+                });
+                let index = self.nodes.len() - 1;
+                self.by_ref.insert(gde_ref, index);
+                self.by_point.insert(point, index);
+                index
             }
-            _ => return Err(None),
-        }
-        self.deplete(&gde_ref, now_ms, respawn_at_ms);
-        Ok(())
-    }
-
-    /// Undying (T354): the level point of node `gde_ref`; `None` for a node nobody gathered.
-    pub(super) fn point_of(&self, gde_ref: &[u8; RAW_ID_LEN]) -> Option<usize> {
-        self.by_ref
-            .get(gde_ref)
-            .map(|index| self.nodes[*index].point)
+            _ => return None,
+        };
+        self.nodes.get_mut(index)
     }
 
     /// The gather of node `gde_ref` by player `player` ends without a harvest (a cancel).
@@ -2657,6 +3156,7 @@ impl Nodes {
         {
             node.gatherers.remove(at);
             node.interactors_changed();
+            node.untold = true;
         }
     }
 
@@ -2664,6 +3164,13 @@ impl Nodes {
     pub(super) fn group_work_left(&self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64) -> Option<u64> {
         let index = self.by_ref.get(gde_ref)?;
         self.nodes[*index].group.map(|work| work.left_at(now_ms))
+    }
+
+    /// The gatherers of node `gde_ref` on the other sims.
+    fn gatherers_elsewhere(&self, gde_ref: &[u8; RAW_ID_LEN]) -> usize {
+        self.by_ref.get(gde_ref).map_or(0, |index| {
+            usize::try_from(self.nodes[*index].gatherers_elsewhere()).unwrap_or(usize::MAX)
+        })
     }
 
     /// The work of group node `gde_ref`; `None` for another node.
@@ -2699,29 +3206,27 @@ impl Nodes {
             .map(|index| self.nodes[*index].position)
     }
 
-    /// Node `gde_ref` was harvested at `now_ms`: depleted until `respawn_at_ms`, and a group
-    /// node's work starts over. A Fire Cannon's timeline plays from now for
-    /// [`CANNON_TIMELINE_MS`]. The other gathers of a group node that end with the same harvest
+    /// Node `gde_ref` was harvested at `harvest`: depleted until `respawn_at_ms`, and a group
+    /// node's work starts over. A Fire Cannon's timeline plays from now. The other gathers of a group node that end with the same harvest
     /// change nothing more.
-    pub(super) fn deplete(&mut self, gde_ref: &[u8; RAW_ID_LEN], now_ms: u64, respawn_at_ms: u64) {
+    pub(super) fn deplete(
+        &mut self,
+        gde_ref: &[u8; RAW_ID_LEN],
+        harvest: HarvestTime,
+        respawn_at_ms: u64,
+    ) {
         if let Some(node) = self
             .by_ref
             .get(gde_ref)
             .map(|index| &mut self.nodes[*index])
             && !node.depleted()
         {
-            node.gatherers.clear();
-            if let Some(work) = node.group.as_mut() {
-                work.reset();
-            }
-            node.respawn_at_ms = Some(respawn_at_ms);
-            node.version += 1;
-            node.last_change = NodeChange::Harvest;
+            node.empty(respawn_at_ms, Some(harvest.unix_ms));
+            node.play_timeline(harvest.at_ms, 0);
             node.unsaved = true;
-            if node.layout == Some(NodeLayout::BreakingWallsCannon) {
-                node.timeline_ends_at_ms = Some(now_ms.saturating_add(CANNON_TIMELINE_MS));
-                node.timeline_version = node.version;
-            }
+            node.untold = true;
+            self.turned
+                .push((node.gde_ref, NodeTurn::Harvested { ago_ms: 0 }));
         }
     }
 
@@ -2731,48 +3236,34 @@ impl Nodes {
         self.nodes
             .iter_mut()
             .filter_map(|node| {
-                if !std::mem::take(&mut node.unsaved) {
-                    return None;
-                }
-                Some(DepletedNode {
-                    gde_ref: node.gde_ref,
-                    point: node.point,
-                    position: node.position,
-                    respawn_at_unix_ms: unix_of(node.respawn_at_ms?),
-                })
+                std::mem::take(&mut node.unsaved)
+                    .then(|| node.depletion(&unix_of))
+                    .flatten()
             })
             .collect()
     }
 
-    /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`;
-    /// a node or point this sim already holds is left as it is. Its depleted state goes to the
-    /// players near it in the slots of `layout`, its gatherable's.
+    /// Holds again the saved depleted node `saved`, which grows back at sim ms `respawn_at_ms`.
+    /// A grown node of that id which nobody gathers is depleted; a point that another node holds
+    /// is left as it is. Its depleted state goes to the players near it in the slots of
+    /// `layout`, its gatherable's.
     pub(super) fn restore(
         &mut self,
         saved: &DepletedNode,
         respawn_at_ms: u64,
         layout: Option<NodeLayout>,
     ) {
-        if self.by_ref.contains_key(&saved.gde_ref) || self.by_point.contains_key(&saved.point) {
+        let Some(node) = self.node_at(saved.gde_ref, saved.point, saved.position, layout) else {
+            return;
+        };
+        if node.depleted() || node.interactors() > 0 {
             return;
         }
-        self.nodes.push(Node {
-            gde_ref: saved.gde_ref,
-            point: saved.point,
-            position: saved.position,
-            gatherers: Vec::new(),
-            group: None,
-            respawn_at_ms: Some(respawn_at_ms),
-            layout,
-            timeline_ends_at_ms: None,
-            timeline_version: 1,
-            version: 1,
-            last_change: NodeChange::States,
-            unsaved: false,
-        });
-        let index = self.nodes.len() - 1;
-        self.by_ref.insert(saved.gde_ref, index);
-        self.by_point.insert(saved.point, index);
+        node.respawn_at_ms = Some(respawn_at_ms);
+        node.version += 1;
+        node.last_change = NodeChange::States;
+        node.timeline_was_played();
+        self.turned.push((saved.gde_ref, NodeTurn::Restored));
     }
 
     /// Every depleted node grows back now, its work and gatherers cleared; its grown state goes
@@ -2784,27 +3275,33 @@ impl Nodes {
                 work.reset();
             }
             node.unsaved = false;
-            if node.respawn_at_ms.take().is_some() {
-                node.version += 1;
-                node.last_change = NodeChange::States;
+            if node.depleted() {
+                node.grow();
+                self.turned.push((node.gde_ref, NodeTurn::GrewBack));
             }
         }
     }
 
+    /// How the nodes turned since the last call, oldest first.
+    pub(super) fn take_turned(&mut self) -> Vec<([u8; RAW_ID_LEN], NodeTurn)> {
+        std::mem::take(&mut self.turned)
+    }
+
+    /// The Fire Cannons that their timelines fired since the last call.
+    fn take_fired(&mut self) -> Vec<([u8; RAW_ID_LEN], usize)> {
+        std::mem::take(&mut self.fired)
+    }
+
     /// The depleted nodes whose time came at `now_ms` grow back, and the Fire Cannon timelines
-    /// whose time came stop at their end.
+    /// do what is due.
     pub(super) fn tick(&mut self, now_ms: u64) {
         for node in &mut self.nodes {
-            if node.timeline_ends_at_ms.is_some_and(|at| now_ms >= at) {
-                node.timeline_ends_at_ms = None;
-                node.version += 1;
-                node.timeline_version = node.version;
-                node.last_change = NodeChange::States;
+            if node.step_timeline(now_ms) {
+                self.fired.push((node.gde_ref, node.point));
             }
             if node.respawn_at_ms.is_some_and(|at| now_ms >= at) {
-                node.respawn_at_ms = None;
-                node.version += 1;
-                node.last_change = NodeChange::States;
+                node.grow();
+                self.turned.push((node.gde_ref, NodeTurn::GrewBack));
             }
         }
     }
@@ -2816,14 +3313,14 @@ impl Nodes {
         position: Position,
         radius_m: f32,
     ) -> impl Iterator<Item = u64> + '_ {
-        (0_u64..)
-            .zip(&self.nodes)
-            .filter(move |(_, node)| {
+        self.nodes
+            .iter()
+            .filter(move |node| {
                 node.layout.is_some()
                     && node.version > 0
                     && node.position.horizontal_distance(position) <= radius_m
             })
-            .map(|(index, _)| GATHERABLE_ENTITY_BASE + index)
+            .map(|node| GATHERABLE_ENTITY_BASE + node.point as u64)
     }
 
     /// The group of the node of slot key `number` in `slot` for a player who got its version
@@ -2835,42 +3332,22 @@ impl Nodes {
         slot: Slot,
         sent: &mut HashMap<u64, u32>,
     ) -> Option<BundleGroup> {
-        let index = usize::try_from(number.checked_sub(GATHERABLE_ENTITY_BASE)?).ok()?;
-        let node = self.nodes.get(index)?;
+        let point = usize::try_from(number.checked_sub(GATHERABLE_ENTITY_BASE)?).ok()?;
+        let node = self.nodes.get(*self.by_point.get(&point)?)?;
         let layout = node.layout?;
         let known = sent.insert(number, node.version);
         if !slot.new && known == Some(node.version) {
             return None;
         }
-        let members = if !slot.new
-            && node.last_change == NodeChange::Interactors
-            && known == node.version.checked_sub(1)
-        {
-            vec![node.interactors_member(layout)]
-        } else {
-            node.members(layout, slot.new)
+        let next = !slot.new && known == node.version.checked_sub(1);
+        let members = match next.then(|| node.changed_member(layout)).flatten() {
+            Some(member) => vec![member],
+            None => node.members(layout, slot.new),
         };
         Some(BundleGroup {
             interest: u64::from(slot.interest),
             members,
         })
-    }
-}
-
-/// When a corpse that died at `died_ms` goes (`nw_content::corpse_times`): a skinned one
-/// [`SKINNED_CORPSE_MS`] after its skinning at `skinned_ms`; one of a skinnable creature
-/// `(skinnable, slice)` that nobody skins as a skinned one at [`UNSKINNED_CORPSE_MS`]; any other
-/// after its creature's corpse time.
-fn corpse_gone_at_ms(
-    died_ms: u64,
-    skinned_ms: Option<u64>,
-    creature: Option<(bool, &str)>,
-) -> u64 {
-    match (skinned_ms, creature) {
-        (Some(skinned_ms), _) => skinned_ms + SKINNED_CORPSE_MS,
-        (None, Some((true, _))) => died_ms + UNSKINNED_CORPSE_MS + SKINNED_CORPSE_MS,
-        (None, Some((false, slice))) => died_ms + corpse_ms(slice),
-        (None, None) => died_ms + DEFAULT_CORPSE_MS,
     }
 }
 
@@ -2886,36 +3363,41 @@ pub(crate) mod tests {
     use nw_content::rewards::{EventGrant, EventGrants};
     use nw_formats::objectstream::lowercase_crc32;
     use nw_messages::GatheringState;
+    use nw_world::collision::SliceState;
 
+    use super::wall_cannon::{CANNON_TIMELINE_MS, TIMELINE_CLOCK_MS, TIMELINE_SHOWN_MS};
     use super::*;
     use crate::placed_points::PlacedPoints;
     use crate::player_content::PlayerContent;
     use crate::world::gear;
     use crate::world::tests::{NOW, SERVER_TIME, admit_at, connection, world_with_spawns};
 
-    /// Retail: an unskinned skinnable corpse went within 306.2 s of its death (528 of 528).
-    #[test]
-    fn an_unskinned_skinnable_corpse_goes_after_five_minutes() {
-        const DIED: u64 = 1_000;
-        const BOAR: &str = "slices/characters/boar.dynamicslice";
-        assert_eq!(
-            corpse_gone_at_ms(DIED, None, Some((true, BOAR))),
-            DIED + 305_530,
-            "not at the respawn"
-        );
-        assert_eq!(
-            corpse_gone_at_ms(DIED, Some(DIED + 2_000), Some((true, BOAR))),
-            DIED + 2_000 + SKINNED_CORPSE_MS
-        );
-        assert_eq!(
-            corpse_gone_at_ms(DIED, None, Some((false, BOAR))),
-            DIED + corpse_ms(BOAR)
-        );
-        assert_eq!(corpse_gone_at_ms(DIED, None, None), DIED + DEFAULT_CORPSE_MS);
-    }
-
     /// The retail threshold effects of Strength 25 and 250 and Constitution 50 (build 25810808)
     /// add mining efficiency, yield and luck to a player that holds their abilities.
+    /// A gatherer 3 m east of a beech (`BeechTree_a`, `GatheringRadius` 0.85) goes to 1.8 m from
+    /// it and turns to 0.85 m beside it; one on the tree has no way to go (`FUN_144901500`).
+    #[test]
+    fn a_gatherer_goes_to_the_gather_radius_and_turns_beside_the_tree() {
+        const BEECH_RADIUS_M: f32 = 0.85;
+        const NEAR: f32 = 1e-5;
+        let at = |x: f32, z: f32| Position { x, y: 0.0, z };
+        let spot = (BEECH_RADIUS_M, crate::player_content::UP);
+        let place = super::gather_place(at(3.0, 1.0), at(0.0, 0.0), spot, super::TOOL_REACH_M)
+            .expect("a place");
+        let length = 1.8_f32.hypot(BEECH_RADIUS_M);
+        for (got, wanted) in [
+            (place.stand, [1.8, 0.0, 1.0]),
+            (place.way, [-1.8 / length, BEECH_RADIUS_M / length, 0.0]),
+            (place.thing, [0.0, 0.0, 1.0]),
+        ] {
+            for (got, wanted) in got.into_iter().zip(wanted) {
+                assert!((got - wanted).abs() < NEAR, "{place:?}");
+            }
+        }
+        assert!(place.keeps_off);
+        assert!(super::gather_place(at(0.0, 1.0), at(0.0, 0.0), spot, 0.0).is_none());
+    }
+
     #[test]
     fn the_attribute_threshold_effects_add_gathering_efficiency_yield_and_luck() {
         use nw_content::attribute_bonuses::AttributeBonuses;
@@ -2998,24 +3480,6 @@ pub(crate) mod tests {
         assert_eq!(kill.luck, 0, "no global luck");
     }
 
-    /// Undying (T079): the gathering yield rate scales a gather's yield, not a kill's loot.
-    #[test]
-    fn the_gathering_yield_rate_scales_a_gathers_yield() {
-        const PLAYER: u64 = 7;
-        let mut world = world_with_spawns(Vec::new());
-        world
-            .admit(&admit_at(PLAYER, 0.0, true), NOW, SERVER_TIME)
-            .expect("admit");
-        let plain = world.loot_bonuses(PLAYER, &[], Some("Mining")).yield_scale;
-        world.combat.rates.gather_yield = 2.0;
-        let doubled = world.loot_bonuses(PLAYER, &[], Some("Mining")).yield_scale;
-        assert!((doubled - 2.0 * plain).abs() < 1e-9, "{plain} -> {doubled}");
-        let kill = world.loot_bonuses(PLAYER, &[], None).yield_scale;
-        assert!((kill - NEUTRAL_MODIFIER).abs() < 1e-9, "a kill has no yield");
-        let mut low = |_: u32| 0;
-        assert_eq!(with_yield(3, doubled, &mut low), 6, "three ore make six");
-    }
-
     #[test]
     fn a_yield_share_grows_each_stack_and_rolls_its_fraction() {
         // `Token_Proficiency_1` `MULT_*` 0.1.
@@ -3048,6 +3512,10 @@ pub(crate) mod tests {
     const SENT: Option<NodeLayout> = Some(NodeLayout::Plant);
     /// When the test nodes are harvested.
     const HARVESTED_AT_MS: u64 = 1_500;
+    const HARVEST: HarvestTime = HarvestTime {
+        at_ms: HARVESTED_AT_MS,
+        unix_ms: HARVESTED_AT_MS,
+    };
     /// The interest radius of the test views.
     const RADIUS_M: f32 = 100.0;
     const AT: Position = Position {
@@ -3066,6 +3534,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_harvested_glyph_lock_is_off_in_slots_2_and_3() {
+        let mut nodes = Nodes::default();
+        let saved = DepletedNode {
+            gde_ref: [3; RAW_ID_LEN],
+            point: FLINT_POINT,
+            position: AT,
+            respawn_at_unix_ms: 0,
+        };
+        nodes.restore(&saved, 1, Some(NodeLayout::GlyphLock));
+        let slots: Vec<u64> = nodes.nodes[0]
+            .members(NodeLayout::GlyphLock, true)
+            .iter()
+            .map(|member| member.component)
+            .collect();
+        assert_eq!(slots, [0, 2, 3]);
+    }
+
+    #[test]
     fn a_level_point_keeps_the_node_id_it_first_had() {
         const OTHER: [u8; RAW_ID_LEN] = [0x6c; RAW_ID_LEN];
         let mut nodes = Nodes::default();
@@ -3073,7 +3559,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(OTHER, FLINT_POINT, AT, PLAYER, SENT, None),
             Err(NodeBusy::OtherNode),
@@ -3097,7 +3583,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, None, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, None, None),
             Err(NodeBusy::Depleted),
@@ -3124,7 +3610,7 @@ pub(crate) mod tests {
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         let saved = nodes.take_unsaved(|at_ms| at_ms + UNIX_OF_ZERO_MS);
         assert_eq!(
             saved,
@@ -3177,7 +3663,7 @@ pub(crate) mod tests {
             sim.nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Ok(1)
         );
-        sim.nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        sim.nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert!(
             sim.take_depleted_nodes().is_empty(),
             "no save for the level"
@@ -3225,7 +3711,7 @@ pub(crate) mod tests {
                 .collect()
         };
         let mut nodes = Nodes::default();
-        let number = GATHERABLE_ENTITY_BASE;
+        let number = GATHERABLE_ENTITY_BASE + FLINT_POINT as u64;
         let mut sent = HashMap::new();
         let new = Slot {
             interest: 9,
@@ -3267,7 +3753,7 @@ pub(crate) mod tests {
             None,
             "one start, one change"
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         let harvested = nodes.group(number, kept, &mut sent).expect("harvest");
         assert_eq!(interact_bytes(&harvested), ["04b22d01030000000000"]);
         assert_eq!(state_of(&harvested), Some(DEPLETED));
@@ -3292,12 +3778,12 @@ pub(crate) mod tests {
             1,
             "a node in gather shows its gatherer"
         );
-        nodes.deplete(&FLINT, HARVESTED_AT_MS, RESPAWN_AT_MS);
+        nodes.deplete(&FLINT, HARVEST, RESPAWN_AT_MS);
         assert_eq!(
             nodes.join(FLINT, FLINT_POINT, AT, PLAYER, SENT, None),
             Err(NodeBusy::Depleted)
         );
-        let number = GATHERABLE_ENTITY_BASE;
+        let number = GATHERABLE_ENTITY_BASE + FLINT_POINT as u64;
         assert_eq!(
             nodes.numbers_near(AT, RADIUS_M).collect::<Vec<_>>(),
             [number]
@@ -3339,14 +3825,16 @@ pub(crate) mod tests {
     }
 
     /// The player's number.
-    const NUMBER: u64 = 1;
+    pub(super) const NUMBER: u64 = 1;
     /// A mining node, a node that asks for Mining rank 5 and a barrel that asks for a key.
     const VEIN: &str = "IronVeinSmall";
     const HIGH_VEIN: &str = "OreVeinOrichalcumSmall";
     const BARREL: &str = "0402_GruelBarrel";
     const KEY: &str = "0402_0401_BileSoakedMeat";
-    const PICK: &str = "2hPickT1";
+    pub(crate) const PICK: &str = "2hPickT1";
     const MINING_EVENT: &str = "Gather_MiningT1";
+    /// The vein's `GatheringAction` and `GatheringType`.
+    const MINING_ACTION: &str = "Mining";
     /// `Gather_MiningT1`'s Mining experience (build 25810808).
     const MINING_REWARD: f64 = 64.0;
     /// The vein's `BaseGatherTime` and the pick's efficiency.
@@ -3366,9 +3854,10 @@ pub(crate) mod tests {
             loot_container: false,
             tradeskill: (!by_hand).then(|| "Mining".to_owned()),
             tool_required: !by_hand,
-            by_hand,
+            gathering_type: (!by_hand).then(|| MINING_ACTION.to_owned()),
             game_event: (!by_hand).then(|| MINING_EVENT.to_owned()),
-            animation: None,
+            action: (!by_hand).then(|| MINING_ACTION.to_owned()),
+            fragment: None,
         }
     }
 
@@ -3397,14 +3886,14 @@ pub(crate) mod tests {
                     HIGH_VEIN.to_owned(),
                     GatherRule {
                         required_rank: 5,
-                        required_item: None,
+                        ..GatherRule::default()
                     },
                 ),
                 (
                     BARREL.to_owned(),
                     GatherRule {
-                        required_rank: 0,
                         required_item: Some((KEY.to_owned(), 1)),
+                        ..GatherRule::default()
                     },
                 ),
             ]),
@@ -3470,9 +3959,14 @@ pub(crate) mod tests {
     /// A world with the test content and one player wearing the pick, with the test nodes at
     /// its feet.
     fn admitted() -> (SimWorld, Entity) {
+        admitted_at(0.0)
+    }
+
+    /// [`admitted`] with the player at `x`.
+    pub(super) fn admitted_at(x: f32) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.content = Arc::new(content());
-        let mut admit = admit_at(NUMBER, 0.0, true);
+        let mut admit = admit_at(NUMBER, x, true);
         admit.backstory = Some(gear::tests::BACKSTORY.to_owned());
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let entity = world.by_connection[&connection(NUMBER)];
@@ -3490,7 +3984,7 @@ pub(crate) mod tests {
         (world, entity)
     }
 
-    fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
+    pub(crate) fn request(interaction: u64, target: u8, gatherable: &str) -> InteractionRequest {
         InteractionRequest {
             target: [target; RAW_ID_LEN],
             target_entity: interaction,
@@ -3498,6 +3992,24 @@ pub(crate) mod tests {
             kind: nw_messages::client_input::GATHER_KIND,
             gatherable: Some(lowercase_crc32(gatherable)),
         }
+    }
+
+    #[test]
+    fn a_quest_gather_ends_on_the_objects_own_controller() {
+        let (mut world, entity) = admitted();
+        let mut jewel = request(1, 0, "IO_06A_MSQ_18_siriusJewel");
+        jewel.target[..8].copy_from_slice(&[0xd3, 0x44, 0xab, 0xfb, 0x97, 0x89, 0xc7, 0x73]);
+        let id = nw_messages::facet_of_raw_id(&jewel.target);
+        Arc::make_mut(&mut world.content)
+            .quest_gather_controllers
+            .insert(id);
+        world.tell_interrupted(entity, jewel);
+        let messages = crate::world::tests::messages_to(&world.combat_messages, NUMBER);
+        assert!(messages.iter().any(|msg| matches!(msg,
+            nw_messages::ServerMessage::GatheringInterrupted(stop)
+            if stop.header.entity == id
+                && stop.header.target == id.wrapping_add(nw_messages::facet::component::NODULE_GATHERABLE_CONTROLLER)
+        )));
     }
 
     fn mining(world: &SimWorld, entity: Entity) -> u32 {
@@ -3517,12 +4029,11 @@ pub(crate) mod tests {
     /// start, the lever moves at its end, `CATACOMBS2` 431.572 and 433.574 s).
     #[test]
     fn a_gate_switch_gather_fires_its_start_then_its_use() {
-        use nw_content::dungeon_gates::{
-            Entry, Gate, GateAction, GateLevel, GateRule, GateRuleSet, LevelRules, Trigger,
-        };
-        use nw_messages::{DEPLETED_GATHERABLE, HEALTHY_GATHERABLE};
+        use nw_content::dungeon_gates::{Gate, GateLevel};
+        use nw_messages::DEPLETED_GATHERABLE;
 
-        use super::super::gates::{GateChange, LevelGates, gatherable_member};
+        use super::super::gates::tests::part;
+        use super::super::gates::{GateChange, GateRules, LevelGates, gatherable_member};
         /// The lever's gatherable (`catacombs_lever_wall_torch`).
         const SWITCH: &str = "Raid_CutlassKeys00_SplitSwitch";
         const LEVER: &str = "SecretLeverA@0";
@@ -3547,45 +4058,14 @@ pub(crate) mod tests {
             position: [at.x, at.y, at.z],
             yaw_deg: 0.0,
             position_component: Some(1),
-            gatherable_component: Some(GATHERABLE),
-            timelines: Vec::new(),
-            interact_component: None,
-        };
-        let opens = |gate: &str, when: Trigger| GateRuleSet {
-            gate: gate.to_owned(),
-            entry: Entry::Present {
-                state: Some(HEALTHY_GATHERABLE),
-            },
-            rules: vec![GateRule {
-                when,
-                then: GateAction::Set {
-                    state: DEPLETED_GATHERABLE,
-                    timeline: None,
-                },
-            }],
+            parts: vec![part(name, [at.x, at.y, at.z])],
+            ..Gate::default()
         };
         let level = GateLevel {
             gates: vec![gate(LEVER), gate(DOOR)],
             ..GateLevel::default()
         };
-        let rules = LevelRules {
-            gates: vec![
-                opens(
-                    LEVER,
-                    Trigger::SwitchUsed {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-                opens(
-                    DOOR,
-                    Trigger::SwitchStarted {
-                        switch: LEVER.to_owned(),
-                    },
-                ),
-            ],
-            ..LevelRules::default()
-        };
-        let (mut gates, _) = LevelGates::new(&level, Some(&rules), 3);
+        let (mut gates, _) = LevelGates::new(&level, GateRules::Levers(vec![(0, 1)]), &|_| None, 3);
         gates.set_number(0, Some(LEVER_NUMBER));
         gates.set_number(1, Some(DOOR_NUMBER));
         let (lever_ref, _) = gates.identity(0).expect("lever");
@@ -3599,7 +4079,7 @@ pub(crate) mod tests {
         let opened = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], NOW))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, NOW).0)
             .unwrap_or_default();
         let open = gatherable_member(GATHERABLE, DEPLETED_GATHERABLE);
         let changed = |changes: &[GateChange], wanted: usize| {
@@ -3613,9 +4093,315 @@ pub(crate) mod tests {
         let pulled = world
             .dungeon_gates
             .as_mut()
-            .map(|gates| gates.step(&[], end_ms))
+            .map(|gates| gates.happened(&[], &|_| None, &|_| false, end_ms).0)
             .unwrap_or_default();
         assert!(changed(&pulled, 0), "{pulled:?}");
+    }
+
+    /// Retail `worldevent_io_beastglyphchest_01_03`, opened 38 times in 145 cards: one
+    /// interactor while a player opens it and none when it stops; at the end `Depleted`, its
+    /// interact state off and its delayed event of 3.0 s, which ends 3.0 s later; after its
+    /// respawn time `Healthy` with its interact state on.
+    #[test]
+    fn a_player_opens_the_lid_of_a_locked_chest_and_it_closes_again() {
+        use nw_content::loot_locks::{LockDelay, LockKind, LootLock, LootLocks};
+        const LID: &str = "WorldEvent_Lock_Glyph";
+        const DELAY: u64 = 5;
+        const INTERACT: u64 = 9;
+        const DELAY_S: f32 = 3.0;
+        const DELAY_MS: u64 = 3_000;
+        const REST: [&str; 2] = ["060c010104", "0583310103000001"];
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(LID, true)]);
+        world.content = Arc::new(content);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                members: REST.map(str::to_owned).to_vec(),
+                interact: Some(INTERACT),
+                opened: vec![LockDelay {
+                    component: DELAY,
+                    after_s: 0.0,
+                    delay_s: DELAY_S,
+                }],
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: [at.x, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                gatherable: LID.to_owned(),
+                ..LootLock::default()
+            }],
+        };
+        world.loot_locks = super::super::loot_locks::LiveLocks::build(&file, &mut world.stations);
+        let [(number, target)] = world.loot_locks.refs()[..] else {
+            panic!("one lid stands");
+        };
+        // What a viewer that has the lid gets, and what one that comes now gets, as hex.
+        let sent = |world: &mut SimWorld| {
+            let hexed = |members: &[nw_messages::BundleMember]| -> Vec<String> {
+                members
+                    .iter()
+                    .map(|member| hex::encode(member.encode().expect("member")))
+                    .collect()
+            };
+            let near = super::super::slots::Slot {
+                interest: 1,
+                new: false,
+            };
+            let changes = world
+                .stations
+                .group(number, near)
+                .map(|group| hexed(&group.members))
+                .unwrap_or_default();
+            while world.stations.group(number, near).is_some() {
+                world.stations.tick_changes();
+            }
+            let card = hexed(world.stations.members(number).expect("the lid"));
+            (changes, card.into_iter().skip(2).collect::<Vec<_>>())
+        };
+        assert_eq!(sent(&mut world), (vec![], REST.map(str::to_owned).to_vec()));
+        let open = InteractionRequest {
+            target,
+            ..request(1, 0, LID)
+        };
+        world.gather_open_world(entity, NUMBER, open, &[], NOW);
+        assert_eq!(sent(&mut world).0, ["09b22d010200000001"], "one interactor");
+        world.stop_gather(entity, NUMBER, 1, NOW);
+        assert_eq!(sent(&mut world).0, ["09b22d010200000000"], "it stopped");
+        world.gather_open_world(entity, NUMBER, open, &[], NOW);
+        let _ = sent(&mut world);
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        world.tick_loot_locks(end_ms);
+        let (opened, card) = sent(&mut world);
+        assert_eq!(
+            opened,
+            ["060c010108", "09b22d01030000000000", "05833101014200"]
+        );
+        assert_eq!(card[0], "060c010108", "a later viewer sees it open");
+        world.gather_open_world(entity, NUMBER, open, &[], end_ms);
+        assert!(
+            world.open_gathers.is_empty(),
+            "an open lid is not opened again"
+        );
+        world.tick_loot_locks(end_ms + DELAY_MS - 1);
+        assert!(sent(&mut world).0.is_empty(), "the delay still counts");
+        world.tick_loot_locks(end_ms + DELAY_MS);
+        assert_eq!(sent(&mut world).0, ["05833101010000"]);
+        world.tick_loot_locks(end_ms + RESPAWN_AT_MS);
+        let (closed, card) = sent(&mut world);
+        assert_eq!(closed, ["060c010104", "09b22d010101"]);
+        assert_eq!(card[0], "060c010104");
+        world.gather_open_world(entity, NUMBER, open, &[], end_ms + RESPAWN_AT_MS);
+        assert_eq!(world.open_gathers.len(), 1, "it opens again");
+    }
+
+    /// The tarot chest of cards 1 and 16 (`17DW_ArcanaLock_Chest_01_16`): its lid opens with
+    /// both pages read, and the chest under it once the lid is open.
+    #[test]
+    fn a_locked_chest_opens_only_with_the_pages_its_lock_asks_for() {
+        use nw_content::achievements::AchievementIndexes;
+        use nw_content::loot_locks::{LockKind, LootLock, LootLocks};
+
+        use super::super::level_flow::AchievementRules;
+        const LID: &str = "17DW_ArcanaLock_Chest";
+        const CHEST: &str = "LootContainer_Elite";
+        const PAGES: [&str; 2] = [
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_01",
+            "Lore_unlock_Topic_17_Nighthaven_Title_03_16",
+        ];
+        let (mut world, entity) = admitted();
+        world.achievement_rules = AchievementRules::of(
+            &AchievementIndexes::build([(PAGES[0].to_owned(), 1), (PAGES[1].to_owned(), 2)]),
+            &[],
+        );
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(LID, true), gatherable(CHEST, true)]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[CHEST]);
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body");
+        let file = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([7; RAW_ID_LEN]),
+                place: 1,
+                ..LockKind::default()
+            }],
+            locks: vec![LootLock {
+                position: [at.x, at.y, at.z],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                gatherable: LID.to_owned(),
+                required: Some(PAGES.join(" && ")),
+                ..LootLock::default()
+            }],
+        };
+        world.loot_locks = super::super::loot_locks::LiveLocks::build(&file, &mut world.stations);
+        let [(_, target)] = world.loot_locks.refs()[..] else {
+            panic!("one lid stands");
+        };
+        let lid = InteractionRequest {
+            target,
+            ..request(1, 0, LID)
+        };
+        let chest = request(2, 0x21, CHEST);
+        for page in PAGES {
+            world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+            assert!(world.open_gathers.is_empty(), "{page} is not read yet");
+            let rules = world.achievement_rules.clone();
+            let mut player = world.world.get_mut::<Player>(entity).expect("player");
+            player.flow.set_achievement(&rules, page);
+        }
+        world.gather_open_world(entity, NUMBER, chest, &[], NOW);
+        assert!(world.open_gathers.is_empty(), "the lid is on the chest");
+        world.gather_open_world(entity, NUMBER, lid, &[], NOW);
+        let end_ms = world.open_gathers.first().expect("the lid opens").end_ms;
+        world.gathers_due(end_ms);
+        world.gather_open_world(entity, NUMBER, chest, &[], end_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the chest is free");
+    }
+
+    /// A refused gather still plays its gatherable's entry for the records of the input that asked,
+    /// as the client's does until the refusal comes (patched client trace 2026-12-29 01:15:16, a
+    /// locked elite chest: `Handcrafting` in record 18558, the idle in 18559); the input's end
+    /// drops it.
+    #[test]
+    fn a_refused_gather_plays_its_entry_in_the_records_that_asked() {
+        const CHEST: &str = "LootLargeT3ElitePOI";
+        const HANDCRAFTING: &str = "Handcrafting";
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            loot_container: true,
+            action: Some(HANDCRAFTING.to_owned()),
+            ..gatherable(CHEST, true)
+        }]);
+        world.content = Arc::new(content);
+        // no node of the chest is near: the gather is refused
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, CHEST), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "refused");
+        let facts = world.script_world(entity).expect("the player");
+        assert_eq!(
+            facts.interaction,
+            nw_sim_core::slayer_script::buses::Interaction::Entity,
+            "it waits for the answer"
+        );
+        assert_eq!(facts.gathering.action_tag, HANDCRAFTING);
+        let _ = world.client_input(
+            &connection(NUMBER),
+            &nw_messages::ClientInputMsg::default(),
+            NOW,
+        );
+        let facts = world.script_world(entity).expect("the player");
+        assert_eq!(
+            facts.interaction,
+            nw_sim_core::slayer_script::buses::Interaction::None,
+            "the input ended"
+        );
+        assert_eq!(facts.gathering, GatheringWork::default());
+    }
+
+    /// `javelindata_questgatherables` `16BS_AncientGlyph_Backup`: `GatheringType` AzothStaff,
+    /// `Tradeskill` None, ToolRequired.
+    const GLYPH_BACKUP: &str = "16BS_AncientGlyph_Backup";
+
+    /// An admitted player next to a [`GLYPH_BACKUP`] node, nothing in its Azoth staff slot.
+    fn world_with_a_glyph_backup() -> (SimWorld, Entity) {
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            tradeskill: None,
+            gathering_type: Some(AZOTH_STAFF_GATHERING.to_owned()),
+            ..gatherable(GLYPH_BACKUP, false)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(&mut world, NUMBER, &[GLYPH_BACKUP]);
+        (world, entity)
+    }
+
+    /// Player `entity` wears a stand-in item (the pick) in its Azoth staff slot; its item index.
+    fn wear_a_stand_in_staff(world: &mut SimWorld, entity: Entity) -> u32 {
+        let stand_in = world.content.kits.item(PICK).cloned().expect("an item");
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        player.gear.as_mut().expect("gear").renew(
+            &stand_in,
+            (1, AZOTH_STAFF_SLOT),
+            0,
+            ItemReason::GmGive,
+        );
+        stand_in.item_index
+    }
+
+    /// The item index that the gather hand (slot 9) of player `entity` shows, and the drawn
+    /// slot of its hands.
+    fn shown_in_gather_hand(world: &SimWorld, entity: Entity) -> (Option<u32>, Option<u32>) {
+        use nw_messages::paperdoll::slot;
+        let player = world.world.get::<Player>(entity).expect("player");
+        let gear = player.gear.as_ref().expect("gear");
+        let shown = gear
+            .visible_items()
+            .iter()
+            .find(|worn| worn.slot == slot::GATHERABLE_HAND)
+            .and_then(|worn| worn.item)
+            .map(|item| item.item_index);
+        (shown, gear.hands().drawn)
+    }
+
+    /// [`GLYPH_BACKUP`] is gathered only with an item in the Azoth staff's slot (client
+    /// `PaperdollSlotAlias` `AZOTHSTAFF_SLOT` 38).
+    #[test]
+    fn an_azoth_staff_gather_needs_an_item_in_the_staff_slot() {
+        let (mut world, entity) = world_with_a_glyph_backup();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
+        assert!(
+            world.open_gathers.is_empty(),
+            "no staff, the pick is no staff"
+        );
+        wear_a_stand_in_staff(&mut world, entity);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
+        assert_eq!(world.open_gathers.len(), 1, "an item in the staff slot");
+    }
+
+    /// An Azoth staff gather holds the staff of slot 38 in the gather hand (slot 9) until it
+    /// ends, as retail `1624_0401_thedemonscauldron` 1790614699131 (item index 140
+    /// `Darkness_AzothStaff_T5` in visible slot 9) to 1790614706615 (back at the stop).
+    #[test]
+    fn an_azoth_staff_gather_holds_the_staff_in_the_gather_hand_until_it_ends() {
+        use nw_messages::paperdoll::slot;
+        let (mut world, entity) = world_with_a_glyph_backup();
+        let staff = wear_a_stand_in_staff(&mut world, entity);
+        assert_eq!(shown_in_gather_hand(&world, entity), (None, None));
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, GLYPH_BACKUP), &[], NOW);
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        assert_eq!(
+            shown_in_gather_hand(&world, entity),
+            (Some(staff), Some(slot::GATHERABLE_HAND)),
+            "the staff in the hand"
+        );
+        world.gathers_due(end_ms);
+        assert_eq!(
+            shown_in_gather_hand(&world, entity),
+            (None, None),
+            "back in its slot"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player
+                .gear
+                .as_ref()
+                .and_then(|gear| gear.worn_item(AZOTH_STAFF_SLOT)),
+            Some(PICK)
+        );
     }
 
     #[test]
@@ -3646,237 +4432,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Retail tool gathers (gathering report 2026-12-04): work, efficiency and the 3746 time
-    /// after the 3743.
-    #[test]
-    fn a_tool_gather_ends_on_its_whole_steps_or_the_next_swing_impact() {
-        let mining = swing_impacts(Some("Mining"));
-        let chopping = swing_impacts(Some("chopping"));
-        let cutting = swing_impacts(Some("Cutting"));
-        assert_eq!(mining, Some((864, 1_700)));
-        assert_eq!(swing_impacts(Some("Dressing")), None);
-        assert_eq!(swing_impacts(None), None);
-        // (work ms, efficiency, impacts, single swing, ours ms, retail ms)
-        let cases = [
-            // `gathering_S-M-L_orichalcum_nodes` records 1233, 2030 and 4670: small, medium and
-            // the large vein in a single swing.
-            (85_000, 12.903_977, mining, false, 7_664, 7_648),
-            (110_000, 12.903_977, mining, false, 9_364, 9_369),
-            (135_000, 12.903_977, mining, true, 864, 883),
-            // `S8_ledger` 12119.
-            (15_000, 3.234, mining, false, 5_964, 5_975),
-            // `gather_node_20260912_233949` 0.495 s; `Playthrough_Part_20`: one chop more.
-            (5_000, 12.663_636, chopping, false, 499, 495),
-            (5_000, 12.225_548, chopping, false, 1_999, 1_999),
-            // `20261008-121226-868` 7951.
-            (45_000, 5.027, chopping, false, 9_499, 9_500),
-            // `S8_ledger` 95037, a plant that waits for the impact.
-            (20_000, 3.03, cutting, false, 7_054, 7_059),
-            // `S8_ledger` 14250 (cutting) and `20261004-175416-488` 23785 (skinning): no impact.
-            (10_000, 2.2, None, false, 4_600, 4_601),
-            (25_000, 5.901, None, false, 4_300, 4_324),
-        ];
-        for (work_ms, efficiency, impacts, single, ours_ms, retail_ms) in cases {
-            let ends_ms = tool_gather_ms(work_ms, efficiency, impacts, single);
-            assert_eq!(ends_ms, ours_ms, "{work_ms} at {efficiency}");
-            assert!(
-                ends_ms.abs_diff(retail_ms) <= GATHER_TICK_MS,
-                "{work_ms} at {efficiency}: retail {retail_ms}"
-            );
-        }
-        assert_eq!(tool_gather_ms(8_000, 2.0, None, true), GATHER_TICK_MS);
-    }
-
-    #[test]
-    fn a_gather_refusal_carries_a_zero_id() {
-        // Retail `gathering_attempt_while_node_is_busy` record 1642/1: kind 0x0e, status 2,
-        // name and extra empty, then 16 zero bytes.
-        let asked = request(1, 0x11, VEIN);
-        let ServerMessage::InteractionValidated(refusal) = gather_refusal(NUMBER, asked) else {
-            panic!("a 3743");
-        };
-        let ServerMessage::InteractionValidated(accept) =
-            gather_answer(NUMBER, asked, GATHER_ACCEPTED, NO_NAME)
-        else {
-            panic!("a 3743");
-        };
-        assert_eq!(refusal.status, GATHER_BUSY);
-        assert_eq!(refusal.id, [0; RAW_ID_LEN]);
-        assert_ne!(accept.id, [0; RAW_ID_LEN], "an accept carries an id");
-        assert_eq!(
-            (refusal.target, refusal.target_entity, refusal.interaction, refusal.kind),
-            (accept.target, accept.target_entity, accept.interaction, accept.kind)
-        );
-    }
-
-    #[test]
-    fn a_vein_that_waits_for_the_impact_ends_its_gather_on_a_swing() {
-        let (mut world, entity) = admitted();
-        let mut content = (*world.content).clone();
-        content.gatherables = Gatherables::build([
-            Gatherable {
-                animation: Some("Mining".to_owned()),
-                ..gatherable(VEIN, false)
-            },
-            gatherable(BARREL, true),
-        ])
-        .with_wait_for_impact([VEIN]);
-        world.content = Arc::new(content);
-        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
-        let [gather] = world.open_gathers.as_slice() else {
-            panic!("one gather runs: {:?}", world.open_gathers);
-        };
-        // 8 s of work at efficiency 2 is done at 4.0 s; the third impact is at 4.264 s.
-        assert_eq!(gather.end_ms, NOW + 4_264);
-        world.gathers_due(NOW + 4_000);
-        assert_eq!(world.open_gathers.len(), 1, "waits for the swing");
-        world.gathers_due(NOW + 4_264);
-        assert!(world.open_gathers.is_empty());
-        assert_eq!(mining(&world, entity), 64);
-    }
-
-    /// Undying (T354): a node in a cell of the other sim is that sim's: the harvest waits for its
-    /// claim; a granted claim gives the harvest, a refused one stops the gather with nothing and
-    /// the node stays depleted here until the other sim's growth time.
-    #[test]
-    fn a_node_in_the_other_sims_cell_is_harvested_only_when_its_sim_grants_it() {
-        const LEFT_MS: u64 = 1_000;
-        for granted in [true, false] {
-            let (mut world, entity) = admitted();
-            let other = crate::world::tests::slot("sim-b").id;
-            world
-                .set_table(&crate::world::tests::table(&["sim-b", "sim-a"]))
-                .expect("table");
-            world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
-            let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
-            world.gathers_due(end_ms);
-            assert_eq!(mining(&world, entity), 0, "no harvest before the claim");
-            let claims = world.take_gather_claims();
-            let [(sim, id, claim)] = claims.as_slice() else {
-                panic!("one claim: {claims:?}");
-            };
-            assert_eq!((sim, claim.node), (&other, [0x11; RAW_ID_LEN]));
-            assert_eq!(claim.respawn_in_ms, RESPAWN_AT_MS);
-            let reply = nw_bus::GatherClaimReply {
-                granted,
-                respawn_in_ms: (!granted).then_some(LEFT_MS),
-            };
-            world.gather_claim_answered(*id, Some(reply), end_ms);
-            let expected = if granted { 64 } else { 0 };
-            assert_eq!(mining(&world, entity), expected, "granted: {granted}");
-            if !granted {
-                assert!(world.gather_claims.pending.is_empty());
-                world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], end_ms);
-                assert!(world.open_gathers.is_empty(), "depleted here as there");
-                world.gathers_due(end_ms + LEFT_MS);
-                world.gather_open_world(
-                    entity,
-                    NUMBER,
-                    request(3, 0x11, VEIN),
-                    &[],
-                    end_ms + LEFT_MS,
-                );
-                assert_eq!(world.open_gathers.len(), 1, "grown back");
-            }
-        }
-    }
-
-    /// Undying (T060): a harvest across a border is claimed from the node's sim of the same
-    /// layer; the other layer's sims, named in the table without cells, are never asked.
-    #[test]
-    fn a_harvest_is_claimed_from_the_nodes_sim_of_the_same_layer() {
-        use crate::world::tests::{slot, table};
-        for layer in [1, 2] {
-            let (mut world, entity) = admitted();
-            world.settings.layer = layer;
-            let (own, other) = if layer == 1 {
-                ("sim-b", "l2-sim-b")
-            } else {
-                ("l2-sim-b", "sim-b")
-            };
-            let mut layered = table(&[own, "sim-a"]);
-            layered.layer = layer;
-            layered.sims.push(slot(other));
-            world.set_table(&layered).expect("table");
-            world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
-            let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
-            world.gathers_due(end_ms);
-            let claims = world.take_gather_claims();
-            let [(sim, _, _)] = claims.as_slice() else {
-                panic!("one claim: {claims:?}");
-            };
-            assert_eq!(sim, &slot(own).id, "layer {layer}");
-        }
-    }
-
-    /// Undying (T354): the node's sim grants a claim of another sim's player once, depletes the
-    /// node for its own players, and refuses a node out of its cells or one its player gathers.
-    #[test]
-    fn the_nodes_sim_grants_a_harvest_once_until_the_node_grows_back() {
-        let (mut world, entity) = admitted();
-        world
-            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
-            .expect("table");
-        let claim = nw_bus::GatherClaim {
-            from: crate::world::tests::slot("sim-b").id,
-            node: [0x11; RAW_ID_LEN],
-            point: 0,
-            respawn_in_ms: RESPAWN_AT_MS,
-        };
-        let granted = world.gather_claim_in(&claim, NOW);
-        assert_eq!((granted.granted, granted.respawn_in_ms), (true, None));
-        let again = world.gather_claim_in(&claim, NOW + 1);
-        assert_eq!(
-            (again.granted, again.respawn_in_ms),
-            (false, Some(RESPAWN_AT_MS - 1))
-        );
-        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW + 1);
-        assert!(
-            world.open_gathers.is_empty(),
-            "depleted for this sim's players"
-        );
-        let busy_at = world.content.gather_points.position_of(1).expect("point");
-        world
-            .nodes
-            .join([0x12; RAW_ID_LEN], 1, busy_at, NUMBER, None, None)
-            .expect("a player here gathers it");
-        let busy = nw_bus::GatherClaim {
-            node: [0x12; RAW_ID_LEN],
-            point: 1,
-            ..claim.clone()
-        };
-        assert_eq!(
-            world.gather_claim_in(&busy, NOW + 1),
-            nw_bus::GatherClaimReply {
-                granted: false,
-                respawn_in_ms: None
-            },
-            "gathered here"
-        );
-        let own = nw_bus::GatherClaim {
-            from: world.me.id.clone(),
-            node: [0x13; RAW_ID_LEN],
-            point: 2,
-            ..claim.clone()
-        };
-        assert!(
-            !world.gather_claim_in(&own, NOW + 1).granted,
-            "not from itself"
-        );
-        world
-            .set_table(&crate::world::tests::table(&["sim-b", "sim-a"]))
-            .expect("table");
-        let elsewhere = nw_bus::GatherClaim {
-            node: [0x13; RAW_ID_LEN],
-            point: 2,
-            ..claim
-        };
-        assert!(
-            !world.gather_claim_in(&elsewhere, NOW + 1).granted,
-            "not its cell"
-        );
-    }
-
     /// A tool gather holds the pick in the gather hand (slot 9) until it ends, as retail's
     /// skinning knife (`12-1_getoffbeach-Soul-Survivor`, 1790514489260 to 1790514576591; the
     /// pick is Inferred); a stopped gather puts it back too.
@@ -3885,17 +4440,7 @@ pub(crate) mod tests {
         use nw_messages::paperdoll::slot;
         let (mut world, entity) = admitted();
         let pick = world.content.kits.item(PICK).map(|item| item.item_index);
-        let in_hand = |world: &SimWorld| {
-            let player = world.world.get::<Player>(entity).expect("player");
-            let gear = player.gear.as_ref().expect("gear");
-            let shown = gear
-                .visible_items()
-                .iter()
-                .find(|worn| worn.slot == slot::GATHERABLE_HAND)
-                .and_then(|worn| worn.item)
-                .map(|item| item.item_index);
-            (shown, gear.hands().drawn)
-        };
+        let in_hand = |world: &SimWorld| shown_in_gather_hand(world, entity);
         assert_eq!(in_hand(&world), (None, None));
         world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
         let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
@@ -3917,6 +4462,481 @@ pub(crate) mod tests {
                 .as_ref()
                 .and_then(|gear| gear.worn_item(MINING_SLOT)),
             Some(PICK)
+        );
+    }
+
+    /// How long the body of the mob of [`world_with_a_body`] stands, and how long once skinned.
+    const BODY_S: f32 = 300.0;
+    const SKINNED_BODY_S: f32 = 5.5;
+
+    /// A world with player [`NUMBER`] beside a mob whose body stands [`BODY_S`]; the mob.
+    fn world_with_a_body() -> (SimWorld, u64) {
+        const MOB_X: f32 = 1024.0;
+        const PLAYER_EAST_M: f32 = 5.0;
+        let spawn = crate::world::tests::test_spawn(MOB_X);
+        let looks = crate::world::tests::looks_with_body(spawn.vitals_id, BODY_S, SKINNED_BODY_S);
+        let mut world = world_with_spawns(vec![spawn]);
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks;
+        world.content = std::sync::Arc::new(content);
+        world
+            .set_table(&crate::world::tests::table(&["sim-a", "sim-b"]))
+            .expect("table");
+        crate::world::tests::join(&mut world, NUMBER, MOB_X + PLAYER_EAST_M);
+        (world, crate::mobs::mob_entity(0))
+    }
+
+    /// the other player at Isabella
+    const OTHER: u64 = NUMBER + 1;
+
+    /// a request of a player to pull the azoth out of `mob`
+    fn azoth_pull(mob: u64) -> InteractionRequest {
+        InteractionRequest {
+            target: nw_messages::raw_id_of_entity(mob),
+            ..request(1, 0, ISABELLAS_ORB)
+        }
+    }
+
+    /// player `number` starts to pull the azoth out of `mob`
+    fn starts_to_pull(world: &mut SimWorld, number: u64, mob: u64, now_ms: u64) {
+        let player = world.player_by_number(number).expect("the player");
+        world.gather_open_world(player, number, azoth_pull(mob), &[], now_ms);
+    }
+
+    const ISABELLAS_ORB: &str = "0303_StatueAzothOrbA";
+    const ISABELLA_OPENS: &str = "ActivateInteract";
+    const ISABELLAS_MARK: &str = "slices/mark.dynamicslice";
+    const ISABELLAS_INTERACT: u64 = 29;
+
+    /// mob `mob` is `isabella_lair_phase2`: her trigger opens her interact, and its end brings the
+    /// mark that her tree waits for. her row is a loot container's and only on quest, and nobody has
+    /// the quest. [`OTHER`] stands beside her
+    fn makes_isabella(world: &mut SimWorld, mob: u64) {
+        use nw_content::interact_tags::{InteractTags, VariantTag};
+        use nw_content::town_props::TownProps;
+
+        use super::super::encounter_roots::EncounterObjects;
+        const MARK_ASSET: &str = "4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d";
+        const INTERACT: u64 = 6;
+
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        crate::world::tests::join(world, OTHER, at.x);
+        let vitals_id = world.mobs.vitals_of(mob).expect("her row");
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            loot_container: true,
+            ..gatherable(ISABELLAS_ORB, true)
+        }]);
+        let on_quest = VariantTag {
+            tag: "IO_0303_StatueAzothOrbA".to_owned(),
+            only_on_quest: true,
+        };
+        let tags = InteractTags::default();
+        content.interact_tags = tags.with_gatherables([(lowercase_crc32(ISABELLAS_ORB), on_quest)]);
+        let look = content.mob_looks.look(vitals_id, None).expect("her look");
+        let her_asset = hex::encode(look.asset.id);
+        world.content = Arc::new(content);
+        let turn = |on: bool| serde_json::json!([{ "entity": INTERACT, "on": on }]);
+        let table = serde_json::json!({
+            "props": [{ "asset": MARK_ASSET, "slice": ISABELLAS_MARK, "members": [] }],
+            "creatures": [{
+                "asset": her_asset,
+                "slice": "slices/isabella.dynamicslice",
+                "signals": {
+                    "named": [{
+                        "name": ISABELLA_OPENS, "child": 1, "component": 2, "deeds": { "turns": turn(true) },
+                    }],
+                    "opens": { "entity": INTERACT, "component": ISABELLAS_INTERACT },
+                    "gathered": {
+                        "turns": turn(false),
+                        "spawns": [{
+                            "slice": ISABELLAS_MARK, "asset": MARK_ASSET, "count": 1,
+                            "places": [{ "at": [0.0, 0.0, 0.0], "yaw_rad": 0.0 }],
+                        }],
+                    },
+                },
+            }],
+        });
+        let table = TownProps::parse(&table.to_string()).expect("table");
+        world.encounter_objects = EncounterObjects::build(&table);
+    }
+
+    /// the trigger of Isabella `mob` opens her, [`OTHER`] pulls the azoth out of her, and her mark
+    /// comes; when the pull ended. retail (5 of 5 fights): 1 interactor from the start, both states
+    /// 5.10 s later, the mark 0 to 20 ms after that
+    fn azoth_is_pulled(world: &mut SimWorld, mob: u64) -> u64 {
+        use super::super::slice_signals::Pull;
+        use crate::mobs::RemoteSignal;
+        const STOPPED_MS: u64 = 1_000;
+
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        starts_to_pull(world, NUMBER, mob, NOW);
+        assert!(world.open_gathers.is_empty(), "she is not open yet");
+
+        world.mobs.send_signal(RemoteSignal {
+            sender: mob,
+            target: mob,
+            name: ISABELLA_OPENS.to_owned(),
+            told: true,
+            dying: false,
+        });
+        world.run_slice_signals(NOW);
+        assert!(world.pulls().is_empty());
+        starts_to_pull(world, NUMBER, mob, NOW);
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Runs));
+        starts_to_pull(world, OTHER, mob, NOW);
+        assert_eq!(world.open_gathers.len(), 1, "one player at a time");
+
+        let player = world.player_by_number(NUMBER).expect("the player");
+        world.stop_gather(player, NUMBER, 1, NOW + STOPPED_MS);
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Stopped));
+
+        starts_to_pull(world, OTHER, mob, NOW + STOPPED_MS);
+        let end_ms = world.open_gathers.first().expect("it runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(world.pulls()[&mob], (ISABELLAS_INTERACT, Pull::Done));
+        assert!(world.skinned.is_empty(), "she is no corpse");
+        world.run_slice_signals(end_ms);
+        assert!(world.encounter_objects.stands_at(ISABELLAS_MARK, at));
+        end_ms
+    }
+
+    #[test]
+    fn a_creature_that_opens_is_gathered_while_it_stands() {
+        const TICK_MS: u64 = 33;
+        let (mut world, mob) = world_with_a_body();
+        makes_isabella(&mut world, mob);
+        let end_ms = azoth_is_pulled(&mut world, mob);
+        starts_to_pull(&mut world, NUMBER, mob, end_ms + TICK_MS);
+        assert!(world.open_gathers.is_empty(), "she is emptied");
+    }
+
+    /// `isabella_lair_phase2` opens at death's door only (`DeathsDoorTime` 9999): the pull, then
+    /// her `Death_Interact_End` (`Death`, `DelayTime` 18.25) ends her fight
+    #[test]
+    fn isabella_falls_is_pulled_and_her_fight_ends() {
+        use nw_formats::mannequin::DeathActivity;
+
+        use crate::mobs::tests::{door_combat, reads_its_vitals_state};
+        use crate::world::tests::{
+            MANY, MAX_PLAYERS, join, looks_with_body, settings, table, world_with_combat,
+        };
+        const LAST_MOVE_MS: u64 = 18_250;
+
+        let combat = door_combat(reads_its_vitals_state);
+        let mut world = world_with_combat(settings(MANY, MAX_PLAYERS), combat);
+        world.set_table(&table(&["sim-a"])).expect("table");
+        let mob = crate::mobs::mob_entity(0);
+        let vitals_id = world.mobs.vitals_of(mob).expect("her row");
+        let mut content = (*world.content).clone();
+        content.mob_looks = looks_with_body(vitals_id, BODY_S, SKINNED_BODY_S);
+        world.content = Arc::new(content);
+        let (at, _) = world.mobs.places(mob).expect("her place");
+        join(&mut world, NUMBER, at.x);
+        let player = world.player_by_number(NUMBER).expect("the player");
+        let beside = world
+            .world
+            .get::<Body>(player)
+            .expect("body")
+            .motion
+            .position();
+        world.mobs.get_mut(mob).expect("her").position = beside;
+        makes_isabella(&mut world, mob);
+
+        let most = world.mobs.get(mob).expect("her").health.max();
+        world.note_mob_damage(mob, NUMBER, most);
+        world.mobs.get_mut(mob).expect("her").health.take(most);
+        assert!(world.goes_to_door(mob, NOW));
+        assert!(world.mobs.lives(mob), "the fight goes on");
+        let end_ms = azoth_is_pulled(&mut world, mob);
+        let death = DeathActivity {
+            after_s: None,
+            clears_credit: false,
+        };
+        assert_eq!(world.last_credited(mob), Some(NUMBER));
+        let ended = world.mob_own_death(mob, death, end_ms + LAST_MOVE_MS);
+        assert!(ended.is_some());
+        assert!(!world.mobs.at_door(mob) && !world.mobs.lives(mob));
+    }
+
+    fn kill(world: &mut SimWorld, mob: u64, at_ms: u64) {
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        world.mobs.died(mob, at_ms);
+    }
+
+    fn shows_corpse(world: &SimWorld, mob: u64) -> bool {
+        world.mobs.corpses().any(|(dead, _)| dead == mob)
+    }
+
+    /// `AbilityData.OnGatheringComplete` (build 25810808: `Global_Tools_HasteOnGather`, the
+    /// ability of the tool perk `PerkID_Tools_HasteOnGather`): the end of a gather with its
+    /// harvest fires the gatherer's passives of that trigger; its start does not.
+    /// A spawn keeps its mob number over its respawns: its new corpse can be skinned again and
+    /// stays its full time, though an earlier corpse of the spawn was skinned; a skinned corpse
+    /// refuses a second skinning and goes after its time.
+    #[test]
+    fn a_respawned_mob_that_was_skinned_before_can_be_skinned_again() {
+        const FIRST_DEATH_MS: u64 = 1_000;
+        const SKINNED_MS: u64 = 3_000;
+        const SECOND_DEATH_MS: u64 = 900_000;
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, FIRST_DEATH_MS);
+        assert!(world.start_skinning(mob, NUMBER).is_ok(), "a fresh corpse");
+        world.skinned.insert(mob, SKINNED_MS);
+        assert!(
+            world.start_skinning(mob, NUMBER).is_err(),
+            "a skinned corpse"
+        );
+        // Its respawn and its next death, before the skinned corpse went.
+        kill(&mut world, mob, SECOND_DEATH_MS);
+        assert!(world.start_skinning(mob, NUMBER).is_ok(), "the new corpse");
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            shows_corpse(&world, mob),
+            "the new corpse is not the skinned one"
+        );
+        world.skinned.insert(mob, SECOND_DEATH_MS);
+        world.bury_corpses(SECOND_DEATH_MS + seconds_ms(SKINNED_BODY_S));
+        assert!(
+            !shows_corpse(&world, mob),
+            "a skinned corpse goes after its time"
+        );
+        assert!(
+            world.skinned.is_empty(),
+            "the buried corpse's skinning goes"
+        );
+    }
+
+    #[test]
+    fn a_corpse_nobody_skins_goes_after_its_own_time() {
+        const DEATH_MS: u64 = 1_000;
+        let (mut world, mob) = world_with_a_body();
+        kill(&mut world, mob, DEATH_MS);
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S) - 1);
+        assert!(shows_corpse(&world, mob));
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert!(!shows_corpse(&world, mob));
+    }
+
+    /// A held mob (a script's, a wave's) keeps its corpse for a skinning as a world mob does; it
+    /// goes for good with its body, but not while a skinning that began before still needs it.
+    #[test]
+    fn a_held_mob_is_skinned_as_a_world_mob_and_goes_with_its_body() {
+        const DEATH_MS: u64 = 1_000;
+        const SKIN_AT_MS: u64 = 290_000;
+        let (mut world, _) = world_with_a_body();
+        let at = nw_bus::Point {
+            x: 1_030.0,
+            y: 10.0,
+            z: 50.0,
+        };
+        let (vitals, level) = (
+            crate::combat::test_support::TEST_MOB,
+            crate::combat::test_support::TEST_LEVEL,
+        );
+        let mobs = world
+            .spawn_held(vitals, None, level, at, 2, None)
+            .expect("held mobs");
+        let (late, skinned) = (mobs[0], mobs[1]);
+        for mob in &mobs {
+            kill(&mut world, *mob, DEATH_MS);
+            assert!(world.start_skinning(*mob, NUMBER).is_ok());
+        }
+        world.skinned.insert(skinned, SKIN_AT_MS);
+        world.open_gathers.push(OpenGather {
+            number: NUMBER,
+            request: request(1, 1, VEIN),
+            gatherable: gatherable(VEIN, true),
+            table: None,
+            mob: Some(late),
+            water: false,
+            object: None,
+            started_ms: SKIN_AT_MS,
+            work_ms: VEIN_MS,
+            efficiency: 1.0,
+            end_ms: u64::MAX,
+            waits_for_impact: false,
+            gatherers: NO_GATHERERS,
+            instanced: false,
+            place: None,
+            group: false,
+        });
+        world.bury_corpses(SKIN_AT_MS + seconds_ms(SKINNED_BODY_S) - 1);
+        assert!(mobs.iter().all(|mob| shows_corpse(&world, *mob)));
+        world.bury_corpses(SKIN_AT_MS + seconds_ms(SKINNED_BODY_S));
+        assert_eq!(world.mobs.health(skinned), None, "the skinned one goes");
+        assert!(shows_corpse(&world, late));
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert!(!shows_corpse(&world, late), "its body goes at its time");
+        assert_eq!(
+            world.mobs.health(late),
+            Some(0),
+            "the open skinning needs it"
+        );
+        world.open_gathers.clear();
+        world.bury_corpses(DEATH_MS + seconds_ms(BODY_S));
+        assert_eq!(world.mobs.health(late), None);
+    }
+
+    /// A structure that is not built yet has no health, but it did not die.
+    #[test]
+    fn a_mob_with_no_health_that_did_not_die_is_no_corpse() {
+        let (mut world, mob) = world_with_a_body();
+        let body = world.mobs.get_mut(mob).expect("the mob");
+        body.health.take(body.health.max());
+        assert!(!shows_corpse(&world, mob));
+        world.bury_corpses(u64::MAX);
+        assert!(world.mobs.get_mut(mob).is_some(), "it still stands");
+        world.mobs.died(mob, 0);
+        assert!(shows_corpse(&world, mob), "and nothing buried it");
+    }
+
+    /// Retail `Playthrough_Part_02`: a gather with no rank up gives character experience (its
+    /// event's `UniversalExpAmount` through the character gain).
+    /// Retail: a node gather never sets `m_isBeingGatheredFrom` (13,287 own target changes,
+    /// 19 water level ons, all at water).
+    #[test]
+    fn a_node_gather_sends_no_water_level_state() {
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert!(!player.extra_members.is_empty());
+        assert!(
+            !player
+                .extra_members
+                .iter()
+                .any(|member| *member == water_level_member(false)
+                    || *member == water_level_member(true))
+        );
+    }
+
+    #[test]
+    fn a_gather_end_gives_the_character_experience_of_its_event() {
+        use nw_content::rewards::{Reward, Rewards};
+        /// `Gather_HarvestingT4`'s 13.4, whole.
+        const EVENT_EXPERIENCE: u32 = 13;
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.rewards = Rewards::build([(
+            MINING_EVENT.to_owned(),
+            Reward {
+                experience: EVENT_EXPERIENCE,
+                ..Reward::default()
+            },
+        )]);
+        world.content = Arc::new(content);
+        let experience = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .experience
+        };
+        let before = experience(&world);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert_eq!(experience(&world), before, "the start gives none");
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        let share = world
+            .world
+            .get::<Player>(entity)
+            .expect("player")
+            .territory_experience_share;
+        let gain = world
+            .content
+            .gameplay
+            .xp
+            .character_gain(EVENT_EXPERIENCE, share);
+        assert!(gain > 0);
+        assert_eq!(experience(&world), before + gain);
+    }
+
+    #[test]
+    fn a_gather_end_fires_the_gathering_complete_passives() {
+        use nw_content::attribute_bonuses::AttributeBonuses;
+        use nw_content::passive_abilities::PassiveAbilities;
+        const PASSIVE: &str = "Passive_Test_on_gathering_complete";
+        const STAMINA_POINTS: i64 = 10;
+        const STAMINA_SPENT: f32 = 30.0;
+        let row: nw_content::generated::AbilityData = serde_json::from_value(serde_json::json!({
+            "ability_id": PASSIVE,
+            "on_gathering_complete": true,
+            "stamina": STAMINA_POINTS
+        }))
+        .expect("row");
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.attribute_bonuses = AttributeBonuses::build([(0, 0, PASSIVE.to_owned())], []);
+        content.passive_abilities = PassiveAbilities::build(&[row], []);
+        world.content = Arc::new(content);
+        let stamina = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .expect("player")
+                .stamina
+                .current()
+        };
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .stamina
+            .blocked_hit(STAMINA_SPENT);
+        let spent = stamina(&world);
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert!(
+            (stamina(&world) - spent).abs() < 1e-3,
+            "the start fires none"
+        );
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        #[allow(clippy::cast_precision_loss, reason = "ten points")]
+        let back = STAMINA_POINTS as f32;
+        assert!(
+            (stamina(&world) - spent - back).abs() < 1e-3,
+            "{spent} then {}",
+            stamina(&world)
+        );
+    }
+
+    /// The script reads the open gather of its own player only: the vein's gathering type and
+    /// the Mining tool slot; none once the gather ends.
+    #[test]
+    fn the_script_reads_the_gathering_type_and_tool_slot_of_the_own_open_gather() {
+        let (mut world, entity) = admitted();
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None
+        );
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            Some(ScriptGather {
+                tool_slot: Some(MINING_SLOT),
+                work: GatheringWork {
+                    action_tag: MINING_ACTION,
+                    kind: lowercase_crc32(MINING_ACTION),
+                    ..GatheringWork::default()
+                },
+                tag: None,
+                place: None,
+            })
+        );
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER + 1),
+            None,
+            "another player's"
+        );
+        let end_ms = world.open_gathers.first().expect("a gather runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER),
+            None,
+            "ended"
         );
     }
 
@@ -3970,6 +4990,70 @@ pub(crate) mod tests {
         world.gathers_due(NOW + GATHER_TICK_MS);
         assert!(world.open_gathers.is_empty());
         assert_eq!(mining(&world, entity), 64, "the gather's experience");
+    }
+
+    /// A gather that waits for an impact ends at the first impact that starts at or after its
+    /// end, not at its end nor at an impact that started before it; with no impact it ends
+    /// [`IMPACT_WAIT_LIMIT_MS`] after its end. One that waits for none ends at its end.
+    #[test]
+    fn a_gather_that_waits_for_impact_ends_at_the_first_impact_after_its_work() {
+        const END_MS: u64 = NOW + 6_587;
+        const SWING_MS: u64 = 1_700;
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        let mut gather = world.open_gathers.first().cloned().expect("a gather");
+        gather.end_ms = END_MS;
+        gather.waits_for_impact = true;
+        let mut impacts = GatherImpacts::default();
+        impacts.note(true, END_MS - SWING_MS / 2);
+        assert!(
+            !gather.due(END_MS, impacts.last_start_ms()),
+            "an impact before the end"
+        );
+        impacts.note(true, END_MS + 1);
+        assert!(
+            !gather.due(END_MS + 1, impacts.last_start_ms()),
+            "the same impact still holds"
+        );
+        impacts.note(false, END_MS + SWING_MS / 2);
+        assert!(!gather.due(END_MS + SWING_MS / 2, impacts.last_start_ms()));
+        impacts.note(true, END_MS + SWING_MS);
+        assert!(gather.due(END_MS + SWING_MS, impacts.last_start_ms()));
+        assert!(!gather.due(END_MS + IMPACT_WAIT_LIMIT_MS - 1, None));
+        assert!(
+            gather.due(END_MS + IMPACT_WAIT_LIMIT_MS, None),
+            "no swing plays"
+        );
+        gather.waits_for_impact = false;
+        assert!(gather.due(END_MS, None));
+        assert!(!gather.due(END_MS - 1, None));
+    }
+
+    /// The test vein ends at an impact only when its data says so (`WaitForImpact`).
+    #[test]
+    fn a_tool_gather_waits_for_impact_only_where_its_gatherable_does() {
+        let (mut world, entity) = admitted();
+        world.gather_open_world(entity, NUMBER, request(1, 0x11, VEIN), &[], NOW);
+        assert!(
+            !world
+                .open_gathers
+                .first()
+                .expect("a gather")
+                .waits_for_impact,
+            "the test vein's data waits for none"
+        );
+        world.open_gathers.clear();
+        let mut content = (*world.content).clone();
+        content.gatherables = content.gatherables.clone().with_impact_ends([VEIN]);
+        world.content = Arc::new(content);
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW);
+        assert!(
+            world
+                .open_gathers
+                .first()
+                .expect("a gather")
+                .waits_for_impact
+        );
     }
 
     #[test]
@@ -4267,6 +5351,68 @@ pub(crate) mod tests {
         assert!(world.open_gathers.is_empty(), "the lure task is done");
     }
 
+    /// The status and the interact tag (`extra`) of each 3743 that answers interaction
+    /// `interaction` of the test player.
+    fn answers_to(world: &SimWorld, interaction: u64) -> Vec<(u8, u32)> {
+        crate::world::tests::messages_to(&world.combat_messages, NUMBER)
+            .into_iter()
+            .filter_map(|message| match message {
+                ServerMessage::InteractionValidated(answer)
+                    if answer.interaction == interaction =>
+                {
+                    Some((answer.status, answer.extra))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Retail `06a_msq_05_fixwindmills` (the 3743 of the 1,476 retail ledgers): the answer to a
+    /// gather names the CRC-32 of its object's lowercase interact tag (`IO_06A_MSQ_05_cart`
+    /// 0x08ae53a5 at 303.73 s), and the chest under a loot lock names none (16 of 16,
+    /// `17DW_ArcanaLock_Chest_06_18_12` among them), though its variant sets a tag.
+    #[test]
+    fn a_gather_answer_names_its_objects_interact_tag_and_a_locked_chest_none() {
+        use nw_content::interact_tags::{InteractTags, VariantTag};
+        use nw_content::loot_locks::{LootLock, LootLocks};
+        const CART_TAG: &str = "IO_06A_MSQ_05_cart";
+        const CART_TAG_CRC: u32 = 0x08ae_53a5;
+        const CHEST_CAPITAL: u64 = 0x13;
+        const CHEST_FACET: u64 = 0x11;
+        let (mut world, entity) = admitted();
+        let interact_tags = InteractTags::build(&HashMap::new(), [], []).with_gatherables([(
+            lowercase_crc32(VEIN),
+            VariantTag {
+                tag: CART_TAG.to_owned(),
+                only_on_quest: false,
+            },
+        )]);
+        assert_eq!(lowercase_crc32(CART_TAG), CART_TAG_CRC);
+        world.content = Arc::new(PlayerContent {
+            interact_tags,
+            loot_locks: LootLocks {
+                locks: vec![LootLock {
+                    capital: CHEST_CAPITAL,
+                    ..LootLock::default()
+                }],
+                ..LootLocks::default()
+            },
+            ..(*world.content).clone()
+        });
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, VEIN), &[], NOW);
+        assert_eq!(
+            answers_to(&world, 1),
+            [(GATHER_ACCEPTED, CART_TAG_CRC)],
+            "the accept names the tag"
+        );
+        world.gather_open_world(entity, NUMBER, request(CHEST_FACET, 0x22, VEIN), &[], NOW);
+        assert_eq!(
+            answers_to(&world, CHEST_FACET),
+            [(GATHER_ACCEPTED, NO_TRACKED_TAG)],
+            "the chest under a lock names no tag"
+        );
+    }
+
     #[test]
     fn a_gather_needs_a_level_node_of_its_kind_in_reach() {
         let (mut world, entity) = admitted();
@@ -4401,6 +5547,237 @@ pub(crate) mod tests {
             gather.end_ms,
             NOW + VEIN_MS.div_ceil(GATHER_TICK_MS) * GATHER_TICK_MS + GATHER_TICK_MS,
             "by hand: the tick after its time"
+        );
+    }
+
+    /// A gather gives its `AddedStatusEffect` at its end; the gatherable whose
+    /// `RequiredStatusEffect` and `ConsumedStatusEffect` it is takes it back, and refuses a player
+    /// without it (the orb and its vessel of the first light dungeon).
+    #[test]
+    fn a_carried_effect_goes_from_the_gather_that_gives_it_to_the_one_that_takes_it() {
+        use nw_content::gathering::GatherEffects;
+        use nw_content::generated::{StatusEffectData, Tables};
+        use nw_content::status_effects::StatusEffectRules;
+        use nw_content::table::Table;
+
+        const EFFECT: &str = "Dungeon_OrbGateKey";
+        let carried = Some(lowercase_crc32(EFFECT));
+        let effect: StatusEffectData =
+            serde_json::from_value(serde_json::json!({ "status_id": EFFECT })).expect("effect row");
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.status_effects = StatusEffectRules::from_tables(&Tables {
+                status_effect_data: vec![Table {
+                    source_path: String::new(),
+                    unique_id: String::new(),
+                    rows: vec![effect],
+                }],
+                ..Tables::default()
+            });
+            let rule = |effects| GatherRule {
+                effects,
+                ..GatherRule::default()
+            };
+            content.gather_rules = GatherRules::build([
+                (
+                    VEIN.to_owned(),
+                    rule(GatherEffects {
+                        added: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+                (
+                    BARREL.to_owned(),
+                    rule(GatherEffects {
+                        required: carried,
+                        consumed: carried,
+                        ..GatherEffects::default()
+                    }),
+                ),
+            ]);
+        }
+        let holds = |world: &SimWorld| {
+            let player = world.world.get::<Player>(entity).expect("player");
+            player.status_effects.holds(lowercase_crc32(EFFECT))
+        };
+        let end = |world: &mut SimWorld| {
+            let [gather] = world.open_gathers.as_slice() else {
+                panic!("one gather runs: {:?}", world.open_gathers);
+            };
+            let end_ms = gather.end_ms;
+            world.gathers_due(end_ms);
+            end_ms
+        };
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "nothing is carried yet");
+        world.gather_open_world(entity, NUMBER, request(2, 0x11, VEIN), &[], NOW);
+        assert!(!holds(&world), "it comes at the end of the gather");
+        let now_ms = end(&mut world);
+        assert!(holds(&world));
+        world.gather_open_world(entity, NUMBER, request(3, 0x13, BARREL), &[], now_ms);
+        end(&mut world);
+        assert!(!holds(&world), "the second gather took it");
+    }
+
+    /// A gatherable with `IsFFARestricted` (the free-for-all zone's cursed nodes) is gathered
+    /// only with the free-for-all flag (client: `@ui_gather_ffa_required` on its interact card).
+    #[test]
+    fn a_cursed_node_asks_for_the_free_for_all_flag() {
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.gather_rules = GatherRules::build([(
+                BARREL.to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            )]);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+        }
+        world.gather_open_world(entity, NUMBER, request(1, 0x13, BARREL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "no free-for-all flag");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![FFA_AREA];
+        world.tick_pvp_flags(NOW);
+        let flagged_ms = NOW + crate::world::faction::FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        world.gather_open_world(entity, NUMBER, request(2, 0x13, BARREL), &[], flagged_ms);
+        assert_eq!(world.open_gathers.len(), 1, "the flagged player gathers it");
+    }
+
+    /// A cursed doubloon chest of the free-for-all zone (`10ws_DoubloonChestPvP_Small`, a start
+    /// object of its spawn group) is gathered only with the free-for-all flag; its gather rolls
+    /// its table, an AND table of condition `CutlassKeys` (build 25810808
+    /// `DoubloonChestPvPSmall`), which the `LootTags` of the gatherer's territory 10 meet; the
+    /// chest goes in the tick after its gather.
+    #[test]
+    fn a_cursed_chest_asks_for_the_flag_and_rolls_its_territory_table() {
+        use crate::world::encounter_roots::EncounterObjects;
+        use crate::world::encounter_roots::tests::{SMALL_CURSED_CHEST, cursed_chest_table};
+        use nw_content::loot::{LootRow, LootSource, LootTables};
+        const CHEST: &str = "10ws_DoubloonChestPvP_Small";
+        const TABLE: &str = "DoubloonChestPvPSmall";
+        const CONDITION: &str = "CutlassKeys";
+        /// Cutlass Keys, whose `LootTags` are `CutlassKeys`.
+        const CUTLASS_KEYS: u16 = 10;
+        /// A free-for-all area (the retail client's 2297 named 0x23f5).
+        const FFA_AREA: u16 = 0x23f5;
+        const MAX_ROLL: i64 = 100_000;
+        let bundle = nw_content::bundle::ContentBundle::load(&nw_content::layout::repo_layout())
+            .expect("bundle");
+        let (mut world, entity) = admitted();
+        {
+            let content = Arc::make_mut(&mut world.content);
+            content.gatherables = Gatherables::build([Gatherable {
+                loot_container: true,
+                loot_table: Some(TABLE.to_owned()),
+                ..gatherable(CHEST, true)
+            }]);
+            content.gather_rules = GatherRules::build([(
+                CHEST.to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            )]);
+            content.ffa_areas = [FFA_AREA].into_iter().collect();
+            content.fishing = nw_content::fishing::FishingRules::from_tables(&bundle.tables);
+            content.loot = LootTables::build(LootSource {
+                rows: vec![
+                    LootRow {
+                        id: TABLE.to_owned(),
+                        and_or: Some("AND".to_owned()),
+                        conditions: Some(CONDITION.to_owned()),
+                        cells: [(1, KEY.to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                    LootRow {
+                        id: format!("{TABLE}_Qty"),
+                        cells: [(1, "1".to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                    LootRow {
+                        id: format!("{TABLE}_Probs"),
+                        max_roll: Some(MAX_ROLL),
+                        cells: [(1, "0".to_owned())].into(),
+                        ..LootRow::default()
+                    },
+                ],
+                bucket_items: Vec::new(),
+            });
+        }
+        let at = world
+            .world
+            .get::<Body>(entity)
+            .expect("body")
+            .motion
+            .position();
+        let (slice, table) = cursed_chest_table(SMALL_CURSED_CHEST);
+        world.encounter_objects = EncounterObjects::build(&table);
+        let gather = |world: &mut SimWorld, interaction: u64, now_ms: u64| {
+            let chest = world
+                .encounter_objects
+                .spawn(slice, [at.x, at.y, at.z], 0.0)
+                .expect("chest");
+            let (target, target_entity) = world.encounter_objects.card_id_of(chest).expect("id");
+            let ask = InteractionRequest {
+                target,
+                target_entity,
+                interaction,
+                kind: nw_messages::client_input::GATHER_KIND,
+                gatherable: Some(lowercase_crc32(CHEST)),
+            };
+            world.gather_open_world(entity, NUMBER, ask, &[], now_ms);
+            let end_ms = world.open_gathers.first().map(|open| open.end_ms);
+            if let Some(end_ms) = end_ms {
+                world.gathers_due(end_ms);
+                assert!(world.encounter_objects.stands(chest), "sent before it goes");
+                world.gathers_due(end_ms + GATHER_TICK_MS);
+                assert!(!world.encounter_objects.stands(chest), "gone the next tick");
+            }
+            end_ms
+        };
+        let keys = |world: &SimWorld| -> u32 {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref())
+                .map(gear::Gear::carried)
+                .unwrap_or_default()
+                .iter()
+                .filter(|item| item.item_id == KEY)
+                .map(|item| item.quantity)
+                .sum()
+        };
+        let before = keys(&world);
+        assert_eq!(gather(&mut world, 1, NOW), None, "no free-for-all flag");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![FFA_AREA];
+        world.tick_pvp_flags(NOW);
+        let flagged_ms = NOW + crate::world::faction::FFA_ON_DELAY_MS;
+        world.tick_pvp_flags(flagged_ms);
+        let ended_ms = gather(&mut world, 2, flagged_ms).expect("the flagged player gathers it");
+        assert_eq!(keys(&world), before, "no territory tag, no item");
+        world
+            .world
+            .get_mut::<Player>(entity)
+            .expect("player")
+            .territories = vec![CUTLASS_KEYS, FFA_AREA];
+        gather(&mut world, 3, ended_ms + GATHER_TICK_MS).expect("gathered");
+        assert_eq!(
+            keys(&world),
+            before + 1,
+            "the territory's tag meets the condition"
         );
     }
 
@@ -4611,6 +5988,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_cyclic_stone_turns_at_its_gather_and_can_be_gathered_again_at_once() {
+        for instanced in [false, true] {
+            turn_stone_twice(instanced);
+        }
+    }
+
+    fn turn_stone_twice(instanced: bool) {
         // Retail `06A_MSQ_18_ReturnSiriusJewel`: stone 1 gathered at 100.788 s and again at
         // 102.591 s, its respawn time 30 to 60 s.
         const STONE: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
@@ -4619,16 +6002,47 @@ pub(crate) mod tests {
         content.gatherables = Gatherables::build([gatherable(STONE, true)]);
         content.cyclic_gatherables =
             CyclicGatherables::build([(STONE.to_owned(), vec![Some(STONE.to_owned()); 4])]);
+        content.instanced_gathers = instanced_objects(instanced);
+        with_resets(&mut content);
         world.content = Arc::new(content);
         place_nodes(&mut world, NUMBER, &[STONE]);
-        world.gather_open_world(entity, NUMBER, request(1, 0x16, STONE), &[], NOW);
+        let turn = |interaction| InteractionRequest {
+            target_entity: TEST_REQUESTS_OBJECT,
+            ..request(interaction, 0x16, STONE)
+        };
+        world.gather_open_world(entity, NUMBER, turn(1), &[], NOW);
         let end_ms = world.open_gathers.first().expect("the first turn").end_ms;
+        assert_eq!(world.open_gathers[0].instanced, instanced);
         world.gathers_due(end_ms);
-        world.gather_open_world(entity, NUMBER, request(2, 0x16, STONE), &[], end_ms + 1);
+        world.gather_open_world(entity, NUMBER, turn(2), &[], end_ms + 1);
         assert_eq!(
             world.open_gathers.len(),
             1,
             "the stone did not deplete: the second turn opens at once"
+        );
+    }
+
+    /// Retail: 8 of 80 water gathers ended early (32 to 1,765 ms), each with
+    /// `m_isBeingGatheredFrom` off.
+    #[test]
+    fn a_cancelled_water_gather_clears_being_gathered_from() {
+        const CANCEL_MS: u64 = 1_000;
+        let (mut world, entity) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(WATER_GATHERABLE, true)]);
+        world.content = Arc::new(content);
+        let water = InteractionRequest {
+            kind: nw_messages::client_input::WATER_GATHER_KIND,
+            gatherable: None,
+            ..request(1, 0x14, WATER_GATHERABLE)
+        };
+        world.gather_water(NUMBER, water, NOW);
+        world.cancel_gather(entity, water.interaction, NOW + CANCEL_MS);
+        assert!(world.open_gathers.is_empty());
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.extra_members.last(),
+            Some(&water_level_member(false))
         );
     }
 
@@ -4646,9 +6060,13 @@ pub(crate) mod tests {
         world.gather_water(NUMBER, water, NOW);
         let player = world.world.get::<Player>(entity).expect("player");
         assert_eq!(
-            player.extra_members.last(),
-            Some(&interactor_target(water.target_entity)),
-            "the own interactor's target, no running gather (retail Hive_Dye 70.92 s)"
+            player.extra_members[player.extra_members.len() - 2..],
+            [
+                interactor_target(water.target_entity),
+                water_level_member(true)
+            ],
+            "the own interactor's target and the water level, no running gather (retail \
+             Hive_Dye 70.92 s)"
         );
         let [gather] = world.open_gathers.as_slice() else {
             panic!("one water gather runs: {:?}", world.open_gathers);
@@ -4666,9 +6084,10 @@ pub(crate) mod tests {
         let done = water_gather_ended(&mut gathers);
         assert_eq!(player.gathers, gathers, "one whole gather counted");
         assert_eq!(
-            player.extra_members.last(),
-            Some(&done),
-            "the done state (retail Hive_Dye 74.05 s: status 3, no gatherable)"
+            player.extra_members[player.extra_members.len() - 2..],
+            [done, water_level_member(false)],
+            "the done state (retail Hive_Dye 74.05 s: status 3, no gatherable) and the water \
+             level off"
         );
         assert_eq!(world.nodes.numbers_near(AT, RADIUS_M).count(), 0, "no node");
         let sent = world.combat_messages.len();
@@ -4725,6 +6144,42 @@ pub(crate) mod tests {
         );
         world.interact(&who, water, b"", at_ms + REPEAT_MS + PAUSE_MS);
         assert_eq!(world.open_gathers.len(), 1, "after a pause: a new press");
+    }
+
+    #[test]
+    fn a_press_after_the_inputs_stopped_asking_starts_the_gather_again() {
+        /// Observed (live 2026-12-07 18:05:52 UTC, the outpost crate): the client asked in 4
+        /// records 30 ms apart, stopped with no cancel, and pressed the same interaction again
+        /// 0.6 s later.
+        const ASKED_RECORDS: u64 = 4;
+        const RECORD_MS: u64 = 30;
+        const PAUSE_MS: u64 = 600;
+        let (mut world, _) = admitted();
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([gatherable(WATER_GATHERABLE, true)]);
+        world.content = Arc::new(content);
+        let water = InteractionRequest {
+            kind: nw_messages::client_input::WATER_GATHER_KIND,
+            gatherable: None,
+            ..request(1, 0x14, WATER_GATHERABLE)
+        };
+        let who = connection(NUMBER);
+        for record in 0..ASKED_RECORDS {
+            world.interact(&who, water, b"", NOW + record * RECORD_MS);
+        }
+        assert_eq!(world.open_gathers.len(), 1, "one press");
+        let stopped_ms = NOW + ASKED_RECORDS * RECORD_MS;
+        world.interaction_over(&who, stopped_ms);
+        assert!(
+            world.open_gathers.is_empty(),
+            "the gather stops with the asking"
+        );
+        world.interact(&who, water, b"", stopped_ms + PAUSE_MS);
+        assert_eq!(
+            world.open_gathers.len(),
+            1,
+            "the next press of the same interaction is answered"
+        );
     }
 
     /// An instanced chest (`master_lootcontainer`) is opened for its opener alone.
@@ -4816,6 +6271,22 @@ pub(crate) mod tests {
         world.server_ms = server_ms;
         world.gathers_due(end_ms);
         (world, entity)
+    }
+
+    /// Retail `12a_msq_13_stormbeach` (1790520212880, 1792340875377): a gather of an instanced
+    /// object that its gatherer opened is refused with no interact tag (8 of 8 anchor refusals),
+    /// while its accept named the tag.
+    #[test]
+    fn a_refusal_of_an_object_its_gatherer_opened_names_no_tag() {
+        let (mut world, entity) = with_instanced_well(NOW, None);
+        assert_eq!(
+            answers_to(&world, 1),
+            [(GATHER_ACCEPTED, lowercase_crc32(WELL_TAG))],
+            "the accept names the tag"
+        );
+        world.gather_open_world(entity, NUMBER, request(2, 0x17, WELL), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "locked for its gatherer");
+        assert_eq!(answers_to(&world, 2), [(GATHER_BUSY, NO_TRACKED_TAG)]);
     }
 
     /// Retail `Playthrough_Part_21` 1341.31 s: the instanced well `98_Syndicate_03_Well_01`
@@ -5122,14 +6593,22 @@ pub(crate) mod tests {
         const THIRD_STOP_AT_MS: u64 = 4_710;
         const THIRD_BACK_AT_MS: u64 = 5_270;
         const LEFT_MS: u64 = MONOLITH_MS - 300;
+        const WORK_TAG: &str = "Gather";
+        const WAIT_TAG: &str = "Gather_Idle";
+        let tag = |world: &SimWorld| {
+            script_gather(&world.open_gathers, &world.content.gatherables, NUMBER)
+                .and_then(|gather| gather.tag)
+        };
         let (mut world, first) = admitted();
         world.content = Arc::new(PlayerContent {
             gatherables: Gatherables::build([Gatherable {
                 gather_ms: MONOLITH_MS,
+                fragment: Some(WORK_TAG.to_owned()),
                 ..gatherable(MONOLITH, true)
             }])
             .with_kept_progress([MONOLITH])
-            .with_gatherers_needed([(MONOLITH, NEEDED)]),
+            .with_gatherers_needed([(MONOLITH, NEEDED)])
+            .with_idle_fragments([(MONOLITH, WAIT_TAG)]),
             ..(*world.content).clone()
         });
         place_nodes(&mut world, NUMBER, &[MONOLITH]);
@@ -5154,7 +6633,9 @@ pub(crate) mod tests {
                 .all(|gather| gather.end_ms == u64::MAX),
             "no work with 2 gatherers"
         );
+        assert_eq!(tag(&world), Some(lowercase_crc32(WAIT_TAG)));
         gather(&mut world, 2, 3, THIRD_AT_MS);
+        assert_eq!(tag(&world), Some(lowercase_crc32(WORK_TAG)));
         assert!(
             world
                 .open_gathers
@@ -5267,13 +6748,51 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The Fire Cannon's gatherable, its game event, and its `BaseGatherTime` 2 and
+    /// `MinRespawnRate` 31 (build 25810808).
+    const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
+    const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
+    pub(super) const CANNON_GATHER_MS: u64 = 2_000;
+    pub(super) const CANNON_RESPAWN_MS: u64 = 31_000;
+    /// The id byte of the test cannon's `GdeRef`.
+    pub(super) const CANNON_REF_BYTE: u8 = 0x3c;
+
+    /// Player `entity` of `world` (as [`admitted`] makes it) fires a Fire Cannon at its feet
+    /// at [`NOW`]; the sim ms its gather ends, which the world has played.
+    pub(super) fn fire_cannon(world: &mut SimWorld, entity: Entity) -> u64 {
+        place_cannon(world);
+        world.gather_open_world(
+            entity,
+            NUMBER,
+            request(1, CANNON_REF_BYTE, CANNON),
+            &[],
+            NOW,
+        );
+        let end_ms = world
+            .open_gathers
+            .first()
+            .expect("the cannon is used")
+            .end_ms;
+        world.gathers_due(end_ms);
+        end_ms
+    }
+
+    /// The level of `world` gets the test cannon at its player's feet.
+    pub(super) fn place_cannon(world: &mut SimWorld) {
+        let mut content = (*world.content).clone();
+        content.gatherables = Gatherables::build([Gatherable {
+            gather_ms: CANNON_GATHER_MS,
+            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
+            tradeskill: Some("None".to_owned()),
+            game_event: Some(CANNON_EVENT.to_owned()),
+            ..gatherable(CANNON, true)
+        }]);
+        world.content = Arc::new(content);
+        place_nodes(world, NUMBER, &[CANNON]);
+    }
+
     #[test]
     fn a_fire_cannon_plays_its_timeline_and_grows_back_in_its_own_slots() {
-        const CANNON: &str = "Gimmick_BreakingWallsCannon_Vignette";
-        const CANNON_EVENT: &str = "IO_Gimmick_BreakingWallsCannon_interact";
-        /// `BaseGatherTime` 2 and `MinRespawnRate` 31 (build 25810808).
-        const CANNON_GATHER_MS: u64 = 2_000;
-        const CANNON_RESPAWN_MS: u64 = 31_000;
         // Retail `12a_msq_08_destroyrune` 93.857 s, the first card of the cannon after its use:
         // controller Depleted, interact off, projectile spawner and ownership.
         const RETAIL_CARD_STATES: [&str; 4] = [
@@ -5286,23 +6805,7 @@ pub(crate) mod tests {
         // Retail 124.840 s: grown back, the interact on.
         const RETAIL_GROWN: [&str; 2] = ["020c010104", "06b22d010101"];
         let (mut world, entity) = admitted();
-        let mut content = (*world.content).clone();
-        content.gatherables = Gatherables::build([Gatherable {
-            gather_ms: CANNON_GATHER_MS,
-            respawn_ms: (CANNON_RESPAWN_MS, CANNON_RESPAWN_MS),
-            tradeskill: Some("None".to_owned()),
-            game_event: Some(CANNON_EVENT.to_owned()),
-            ..gatherable(CANNON, true)
-        }]);
-        world.content = Arc::new(content);
-        place_nodes(&mut world, NUMBER, &[CANNON]);
-        world.gather_open_world(entity, NUMBER, request(1, 0x3c, CANNON), &[], NOW);
-        let end_ms = world
-            .open_gathers
-            .first()
-            .expect("the cannon is used")
-            .end_ms;
-        world.gathers_due(end_ms);
+        let end_ms = fire_cannon(&mut world, entity);
         let at = world
             .world
             .get::<Body>(entity)
@@ -5319,17 +6822,16 @@ pub(crate) mod tests {
             new: true,
         };
         let card = world.nodes.group(number, new, &mut sent).expect("card");
-        let node = &world.nodes.nodes[0];
-        let playing = timeline_member(
-            CANNON_TIMELINE_COMPONENT,
-            &TimelineState::start(u64::from(node.timeline_version)),
-        )
-        .expect("timeline");
+        let timeline = |world: &SimWorld, state: fn(u64) -> TimelineState| {
+            let version = u64::from(world.nodes.nodes[0].timeline_version);
+            timeline_member(CANNON_TIMELINE_COMPONENT, &state(version)).expect("timeline")
+        };
         let mut expected: Vec<String> = RETAIL_CARD_STATES
             .iter()
             .map(|hex| (*hex).to_owned())
             .collect();
-        expected.push(hex::encode(playing.encode().expect("encodes")));
+        let unplayed = timeline(&world, TimelineState::unplayed);
+        expected.push(hex::encode(unplayed.encode().expect("encodes")));
         let mut bytes = member_bytes(&card);
         assert!(
             matches!(card.members[0].state, MemberState::GdeMetadata(_)),
@@ -5340,28 +6842,33 @@ pub(crate) mod tests {
         expected.sort_unstable();
         assert_eq!(
             bytes, expected,
-            "retail's slots and bodies, the timeline playing"
+            "retail's slots and bodies, the timeline not started"
         );
         let kept = Slot { new: false, ..new };
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS - 1);
+        let shown_ms = end_ms + TIMELINE_CLOCK_MS + TIMELINE_SHOWN_MS;
+        world.gathers_due(shown_ms - 1);
+        assert_eq!(world.nodes.group(number, kept, &mut sent), None);
+        world.gathers_due(shown_ms);
+        let started = world.nodes.group(number, kept, &mut sent).expect("start");
+        assert_eq!(
+            started.members,
+            [timeline(&world, TimelineState::start)],
+            "retail 93.925 s: the timeline alone"
+        );
+        let stops_ms = end_ms + TIMELINE_CLOCK_MS + CANNON_TIMELINE_MS;
+        world.gathers_due(stops_ms - 1);
         assert_eq!(
             world.nodes.group(number, kept, &mut sent),
             None,
             "still firing"
         );
-        world.gathers_due(end_ms + CANNON_TIMELINE_MS);
-        let stopped = world
-            .nodes
-            .group(number, kept, &mut sent)
-            .expect("timeline end");
-        let node = &world.nodes.nodes[0];
-        let ended = timeline_member(
-            CANNON_TIMELINE_COMPONENT,
-            &TimelineState::end(u64::from(node.timeline_version), cannon_timeline_end_s()),
-        )
-        .expect("timeline");
-        assert!(stopped.members.contains(&ended), "stopped at its end");
-        assert!(node.depleted(), "not grown back yet");
+        world.gathers_due(stops_ms);
+        let stopped = world.nodes.group(number, kept, &mut sent).expect("end");
+        let ended = timeline(&world, |version| {
+            TimelineState::end(version, cannon_timeline_end_s())
+        });
+        assert_eq!(stopped.members, [ended], "retail 123.890 s: stopped, alone");
+        assert!(world.nodes.nodes[0].depleted(), "not grown back yet");
         world.gathers_due(end_ms + CANNON_RESPAWN_MS);
         let grown = world
             .nodes
@@ -5375,6 +6882,183 @@ pub(crate) mod tests {
             );
         }
         assert!(in_cannon_slots(&grown), "nothing in the plant slots");
+    }
+
+    /// The half width and the half height of a test wall, m: a player's body fits in it, and
+    /// its top is too high to land on.
+    const WALL_HALF_M: f32 = 2.0;
+    const WALL_HALF_HEIGHT_M: f32 = 4.0;
+
+    /// A world whose level holds a wall of the test cannon's healthy state round player
+    /// `entity`'s feet, turned by `timelines`, as [`admitted`] makes them; with the feet and the
+    /// level's collision.
+    pub(super) fn cannon_wall_world(
+        x: f32,
+        timelines: impl FnOnce(u64, Position) -> Vec<nw_world::collision::StateTimeline>,
+    ) -> (
+        SimWorld,
+        Entity,
+        Position,
+        Arc<nw_world::collision_index::CollisionIndex>,
+    ) {
+        use nw_sim_core::test_support::FlatGround;
+        use nw_sim_core::{Ground, LevelGround};
+        use nw_world::collision::{
+            Body as Solid, BodySource, Geometry, IDENTITY_AFFINE, LevelCollision, Stands,
+            StatedBody,
+        };
+        use nw_world::collision_index::CollisionIndex;
+        let (mut world, entity) = admitted_at(x);
+        let at = stands_at(&world, entity);
+        let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
+        let mut place = IDENTITY_AFFINE;
+        place[0][3] = at.x;
+        place[1][3] = at.y;
+        place[2][3] = at.z + WALL_HALF_HEIGHT_M;
+        let index = Arc::new(CollisionIndex::new(LevelCollision {
+            geometries: vec![Geometry::Box {
+                half_extents: [WALL_HALF_M, WALL_HALF_M, WALL_HALF_HEIGHT_M],
+            }],
+            bodies: vec![Solid { geometry: 0, place }],
+            stated: vec![StatedBody {
+                body: BodySource::Level(0),
+                stands: Stands {
+                    entity: cannon,
+                    state: SliceState::Healthy,
+                },
+            }],
+            timelines: timelines(cannon, at),
+            ..LevelCollision::default()
+        }));
+        let ground = Arc::new(LevelGround::new(FlatGround(at.z), Arc::clone(&index)));
+        world.ground = Arc::clone(&ground) as Arc<dyn Ground + Send + Sync>;
+        world.set_entity_states(Arc::clone(index.entity_states()), Some(ground));
+        (world, entity, at, index)
+    }
+
+    /// Player `entity`'s place in `world`.
+    pub(super) fn stands_at(world: &SimWorld, entity: Entity) -> Position {
+        world
+            .world
+            .get::<Body>(entity)
+            .map(|body| body.motion.position())
+            .expect("body")
+    }
+
+    /// A wall of a Fire Cannon's healthy state that no timeline turns
+    /// ([`super::super::stated_solids`]): the fire opens it, and when the cannon grows back the
+    /// wall stands again and moves the player who stands in it to the nearest place where it
+    /// stands (no teleport volume of the slice covers that turn).
+    #[test]
+    fn a_wall_that_goes_at_the_fire_moves_a_player_out_when_it_grows_back() {
+        let (mut world, entity, at, _) = cannon_wall_world(0.0, |_, _| Vec::new());
+        let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
+        let states = Arc::clone(&world.entity_states);
+        let end_ms = fire_cannon(&mut world, entity);
+        assert_eq!(states.state_of(cannon), Some(SliceState::Depleted));
+        assert_eq!(stands_at(&world, entity), at, "the open wall moves no one");
+        world.gathers_due(end_ms + CANNON_RESPAWN_MS);
+        assert_eq!(states.state_of(cannon), Some(SliceState::Healthy));
+        let out = stands_at(&world, entity);
+        assert!(
+            out.horizontal_distance(at) > WALL_HALF_M,
+            "out of the wall: {out:?}"
+        );
+    }
+
+    /// A player who comes over a sim line into a closed wall goes to a free place, and one who
+    /// stands free stays: live 2026-12-23 22:12:05 UTC the next sim held the player in the wall.
+    #[test]
+    fn an_arrival_in_a_closed_wall_goes_to_a_free_place() {
+        let (mut world, entity, at, _) = cannon_wall_world(0.0, |_, _| Vec::new());
+        world.free_arrival(entity, NOW);
+        let out = stands_at(&world, entity);
+        assert!(out.horizontal_distance(at) > WALL_HALF_M, "{out:?}");
+        world.free_arrival(entity, NOW);
+        assert_eq!(stands_at(&world, entity), out, "free: it stays");
+    }
+
+    /// The clips of the Fire Cannon's timeline that turn its wall and its teleport volume, s from
+    /// its start ([`super::super::stated_solids`]), and their ms from the gather's end.
+    const OFF_S: f32 = 2.45;
+    const ON_S: f32 = 29.8;
+    const TELEPORT_S: [f32; 2] = [29.65, 29.85];
+    pub(super) const OFF_MS: u64 = TIMELINE_CLOCK_MS + 2_450;
+    pub(super) const TELEPORT_MS: u64 = TIMELINE_CLOCK_MS + 29_650;
+    pub(super) const ON_MS: u64 = TIMELINE_CLOCK_MS + 29_800;
+    /// The teleport point of the test cannon, east of its wall, m.
+    pub(super) const POINT_EAST_M: f32 = 10.0;
+
+    /// The timeline of test cannon `cannon` with its wall at `at` ([`cannon_wall_world`]).
+    pub(super) fn cannon_timeline(
+        cannon: u64,
+        at: Position,
+    ) -> Vec<nw_world::collision::StateTimeline> {
+        use nw_world::collision::{
+            BodySource, GapTeleport, Geometry, SolidsTurn, StateTimeline, TimedSolids,
+        };
+        use nw_world::dungeon_scripts::Detector;
+        const VOLUME_RADIUS_M: f32 = 2.0;
+        let mut volume = nw_world::collision::IDENTITY_AFFINE;
+        volume[0][3] = at.x;
+        volume[1][3] = at.y;
+        volume[2][3] = at.z;
+        vec![StateTimeline {
+            entity: cannon,
+            solids: vec![TimedSolids {
+                bodies: vec![BodySource::Level(0)],
+                turns: vec![
+                    SolidsTurn {
+                        at_s: OFF_S,
+                        stands: false,
+                    },
+                    SolidsTurn {
+                        at_s: ON_S,
+                        stands: true,
+                    },
+                ],
+            }],
+            teleports: vec![GapTeleport {
+                on_s: TELEPORT_S,
+                volume: Detector {
+                    shape: Geometry::Sphere {
+                        radius: VOLUME_RADIUS_M,
+                    },
+                    place: volume,
+                },
+                to: [at.x + POINT_EAST_M, at.y, at.z],
+            }],
+        }]
+    }
+
+    /// The Fire Cannon's timeline turns its wall at its own times, from its start: off
+    /// at 2.45 s, on at 29.8 s; its teleport volume, on from 29.65 to 29.85 s, sends the player
+    /// in the gap to the slice's teleport point, so the wall comes back round no one
+    /// ([`super::super::stated_solids`]).
+    #[test]
+    fn a_fire_cannon_s_timeline_opens_the_wall_and_sends_the_player_in_the_gap_to_its_point() {
+        let (mut world, entity, at, index) = cannon_wall_world(0.0, cannon_timeline);
+        let cannon = facet_of_raw_id(&[CANNON_REF_BYTE; RAW_ID_LEN]);
+        let states = Arc::clone(&world.entity_states);
+        let wall_stands = || index.contains([at.x, at.y, at.z + 1.0]);
+        let end_ms = fire_cannon(&mut world, entity);
+        assert_eq!(states.state_of(cannon), Some(SliceState::Healthy));
+        assert!(wall_stands(), "the wall stands until its clip");
+        world.gathers_due(end_ms + OFF_MS - 1);
+        assert!(wall_stands());
+        world.gathers_due(end_ms + OFF_MS);
+        assert!(!wall_stands(), "open");
+        assert_eq!(stands_at(&world, entity), at, "in the gap");
+        world.gathers_due(end_ms + TELEPORT_MS);
+        let point = stands_at(&world, entity);
+        assert!(
+            point.horizontal_distance(at) > POINT_EAST_M - 0.01 && (point.z - at.z).abs() < 0.01,
+            "at the teleport point: {point:?}"
+        );
+        world.gathers_due(end_ms + ON_MS);
+        assert!(wall_stands(), "closed");
+        assert_eq!(stands_at(&world, entity), point, "no second move");
+        assert_eq!(states.state_of(cannon), Some(SliceState::Healthy));
     }
 
     /// A saved depletion of a node on an instanced capital is not held again (the shared
@@ -5436,6 +7120,267 @@ pub(crate) mod tests {
             0,
             "no layout, no card"
         );
+    }
+
+    /// A node taken by hand whose `GatheringAction` is `None`.
+    const HAND_NODE: &str = "SingleStone";
+    /// A tree, `GatheringAction` `Chopping`.
+    const TREE: &str = "TreeHardwoodSmall";
+    /// A loot container, `GatheringAction` `LootContainer`.
+    const CHEST: &str = "LootSmallT1";
+    const NONE_ACTION: &str = "None";
+    const CHOPPING_ACTION: &str = "Chopping";
+    const CHEST_ACTION: &str = "LootContainer";
+    /// An interaction of the player that is no gather (a station's).
+    const STATION_INTERACTION: u64 = 9;
+
+    /// The test level gets, besides the vein, the gatherables `hand` at the player's feet:
+    /// (id, `GatheringAction`, `IsLootContainer`), each taken by hand and giving one [`KEY`].
+    fn with_hand_gatherables(world: &mut SimWorld, hand: &[(&str, &str, bool)]) {
+        use nw_content::loot::{LootRow, LootSource, LootTables};
+        const TABLE: &str = "HandGatherLoot";
+        const ALWAYS: &str = "0";
+        const MAX_ROLL: i64 = 100;
+        const ONE_ITEM: &str = "1";
+        let row = |id: &str, cell: &str, and_or: Option<&str>, max_roll: Option<i64>| LootRow {
+            id: id.to_owned(),
+            and_or: and_or.map(str::to_owned),
+            max_roll,
+            cells: [(1, cell.to_owned())].into(),
+            ..LootRow::default()
+        };
+        let mut content = (*world.content).clone();
+        content.loot = LootTables::build(LootSource {
+            rows: vec![
+                row(TABLE, KEY, Some("AND"), None),
+                row(&format!("{TABLE}_Qty"), ONE_ITEM, None, None),
+                row(&format!("{TABLE}_Probs"), ALWAYS, None, Some(MAX_ROLL)),
+            ],
+            bucket_items: Vec::new(),
+        });
+        content.gatherables = Gatherables::build(
+            hand.iter()
+                .map(|(id, action, loot_container)| Gatherable {
+                    loot_table: Some(TABLE.to_owned()),
+                    loot_container: *loot_container,
+                    action: Some((*action).to_owned()),
+                    ..gatherable(id, true)
+                })
+                .chain([gatherable(VEIN, false)]),
+        );
+        world.content = Arc::new(content);
+        let kinds: Vec<&str> = hand.iter().map(|(id, _, _)| *id).chain([VEIN]).collect();
+        place_nodes(world, NUMBER, &kinds);
+    }
+
+    /// Player `entity` gathers `gatherable` (interaction `interaction` of target `target`) at
+    /// `now_ms` to its end; the time of the end.
+    fn gather_to_end(
+        world: &mut SimWorld,
+        entity: Entity,
+        (interaction, target): (u64, u8),
+        gatherable: &str,
+        now_ms: u64,
+    ) -> u64 {
+        world.gather_open_world(
+            entity,
+            NUMBER,
+            request(interaction, target, gatherable),
+            &[],
+            now_ms,
+        );
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        end_ms
+    }
+
+    /// The sync reason of the bag record of `item_id` in the gear states of player `entity`.
+    fn bag_reason(world: &SimWorld, entity: Entity, item_id: &str) -> Option<u8> {
+        let gear = world.world.get::<Player>(entity)?.gear.as_ref()?;
+        let slot = usize::try_from(gear.bag_slot_of(item_id)?).ok()?;
+        let states = gear.states();
+        states
+            .bag
+            .items
+            .as_ref()?
+            .full()?
+            .elements
+            .get(slot)
+            .map(|record| record.sync_reason)
+    }
+
+    /// The name tag states the own states of player `entity` carry, in send order.
+    fn name_tags_sent(world: &SimWorld, entity: Entity) -> Vec<BundleMember> {
+        use nw_messages::player_components::NAME_TAG_COMPONENT;
+        world
+            .world
+            .get::<Player>(entity)
+            .map(|player| {
+                player
+                    .extra_members
+                    .iter()
+                    .filter(|member| member.component == NAME_TAG_COMPONENT)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Retail: a resource node's gather puts its items in with sync reason 1, a new stack and a
+    /// stack it adds to alike (`gathering_attempt_while_node_is_busy` 1781818123037 and
+    /// 1781818130321 ms).
+    #[test]
+    fn a_node_gather_puts_its_drop_in_the_bag_with_sync_reason_1() {
+        const STACK_AFTER_TWO_GATHERS: u32 = 2;
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        let bag_slot = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .and_then(|player| player.gear.as_ref()?.bag_slot_of(KEY))
+        };
+        assert_eq!(bag_slot(&world), None, "no stack before the gather");
+        let end_ms = gather_to_end(&mut world, entity, (1, 0x21), HAND_NODE, NOW);
+        assert_eq!(
+            bag_reason(&world, entity, KEY),
+            Some(SYNC_GATHERED),
+            "a new stack"
+        );
+        let new_slot = bag_slot(&world);
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        gather_to_end(&mut world, entity, (2, 0x22), HAND_NODE, end_ms + VEIN_MS);
+        assert_eq!(
+            bag_slot(&world),
+            new_slot,
+            "the second gather adds to the stack"
+        );
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(
+            player.gear.as_ref().expect("gear").bag_count(KEY),
+            STACK_AFTER_TWO_GATHERS
+        );
+        assert_eq!(
+            bag_reason(&world, entity, KEY),
+            Some(SYNC_GATHERED),
+            "a stack added to"
+        );
+    }
+
+    /// Retail: a loot container's gather puts its items in with sync reason 6 (5 of 5,
+    /// `newchar-retail-2026-09-18` 1792695905840 ms the first).
+    #[test]
+    fn a_loot_container_gather_keeps_sync_reason_6() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(CHEST, CHEST_ACTION, true)]);
+        gather_to_end(&mut world, entity, (1, 0x21), CHEST, NOW);
+        assert_eq!(bag_reason(&world, entity, KEY), Some(SYNC_MOVED));
+        assert!(
+            name_tags_sent(&world, entity).is_empty(),
+            "a loot container leaves the tag"
+        );
+    }
+
+    /// Retail `newchar-retail-2026-09-18` (a `SingleStone` at 1792696195591): the name tag 1
+    /// 49 ms after the accept, 0 77 ms after the client's end (2473) that came after the
+    /// gather's end; `gathering_attempt_while_node_is_busy` 1781818126373: 0 88 ms after the
+    /// client's cancel of a running gather.
+    #[test]
+    fn a_hand_gather_sets_the_name_tag_at_its_start_and_clears_it_at_the_clients_end() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        let name_tag = |world: &SimWorld| {
+            world
+                .world
+                .get::<Player>(entity)
+                .map(Player::name_tag)
+                .expect("player")
+        };
+        assert_eq!(
+            name_tag(&world),
+            None,
+            "no name tag on a card before a gather"
+        );
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, HAND_NODE), &[], NOW);
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [name_tag_member(NAME_TAG_GATHERING)]
+        );
+        assert_eq!(
+            name_tag(&world),
+            Some(NAME_TAG_GATHERING),
+            "a card mid-gather carries 1"
+        );
+        let end_ms = world.open_gathers.first().expect("the gather runs").end_ms;
+        world.gathers_due(end_ms);
+        assert_eq!(
+            name_tags_sent(&world, entity).len(),
+            1,
+            "the gather's end waits for the client's"
+        );
+        world.cancel_gather(entity, STATION_INTERACTION, end_ms + CLIENT_CANCEL_MS);
+        assert_eq!(
+            name_tags_sent(&world, entity).len(),
+            1,
+            "the end of another interaction leaves it"
+        );
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [
+                name_tag_member(NAME_TAG_GATHERING),
+                name_tag_member(NAME_TAG_IDLE)
+            ]
+        );
+        assert_eq!(
+            name_tag(&world),
+            Some(NAME_TAG_IDLE),
+            "a card after a gather carries 0"
+        );
+        let restart_ms = end_ms + VEIN_MS;
+        world.gather_open_world(entity, NUMBER, request(2, 0x22, HAND_NODE), &[], restart_ms);
+        world.cancel_gather(entity, 2, restart_ms + GATHER_TICK_MS);
+        assert!(world.open_gathers.is_empty(), "stopped before its end");
+        assert_eq!(
+            name_tags_sent(&world, entity),
+            [
+                NAME_TAG_GATHERING,
+                NAME_TAG_IDLE,
+                NAME_TAG_GATHERING,
+                NAME_TAG_IDLE
+            ]
+            .map(name_tag_member),
+            "a stop sets it back too"
+        );
+    }
+
+    /// Retail: no `Chopping` (12 of 12) or `Mining` (5 of 5) gather changed the name tag.
+    #[test]
+    fn a_chopping_or_mining_gather_leaves_the_name_tag() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(TREE, CHOPPING_ACTION, false)]);
+        let end_ms = gather_to_end(&mut world, entity, (1, 0x21), TREE, NOW);
+        world.cancel_gather(entity, 1, end_ms + CLIENT_CANCEL_MS);
+        let end_ms = gather_to_end(&mut world, entity, (2, 0x11), VEIN, end_ms + VEIN_MS);
+        world.cancel_gather(entity, 2, end_ms + CLIENT_CANCEL_MS);
+        assert!(mining(&world, entity) > 0, "the vein was gathered");
+        assert!(name_tags_sent(&world, entity).is_empty());
+    }
+
+    /// Retail `gathering_attempt_while_node_is_busy`: no refused gather (3743 status 2, 20 of
+    /// 20) changed the name tag.
+    #[test]
+    fn a_refused_gather_leaves_the_name_tag() {
+        let (mut world, entity) = admitted();
+        with_hand_gatherables(&mut world, &[(HAND_NODE, NONE_ACTION, false)]);
+        // The level holds the vein alone: the node is out of reach.
+        place_nodes(&mut world, NUMBER, &[VEIN]);
+        world.gather_open_world(entity, NUMBER, request(1, 0x21, HAND_NODE), &[], NOW);
+        assert!(world.open_gathers.is_empty(), "refused");
+        world.cancel_gather(entity, 1, NOW + CLIENT_CANCEL_MS);
+        assert!(name_tags_sent(&world, entity).is_empty());
+        let player = world.world.get::<Player>(entity).expect("player");
+        assert_eq!(player.name_tag(), None, "its cards still hold no name tag");
     }
 
     #[test]
@@ -5537,6 +7482,7 @@ mod retail_tests {
             content: None,
             player: Some(LOOT_LEVEL),
             poi: None,
+            pvp_rank: None,
             tags: &[],
             reached_limits: &[],
         };
@@ -5551,5 +7497,48 @@ mod retail_tests {
             !gathered.is_empty(),
             "the gather's content level gives the crate's items"
         );
+    }
+
+    /// The cursed doubloon chests of the free-for-all zone roll their `FinalLootTable`, whose
+    /// doubloons come only with the `CutlassKeys` tag of territory 10.
+    #[test]
+    fn the_retail_cursed_chests_give_doubloons_only_with_the_cutlass_keys_tag() {
+        const CHESTS: [(&str, &str); 3] = [
+            ("10ws_DoubloonChestPvP_Small", "DoubloonChestPvPSmall"),
+            ("10ws_DoubloonChestPvP_Medium", "DoubloonChestPvPMedium"),
+            ("10ws_DoubloonChestPvP_Large", "DoubloonChestPvPLarge"),
+        ];
+        const DOUBLOON: &str = "CK_PVPResource_DoubloonToken";
+        const CUTLASS_KEYS_TAG: &str = "CutlassKeys";
+        /// A gather's roll at [`LOOT_LEVEL`] that holds `tags`.
+        fn context(tags: &[String]) -> LootContext<'_> {
+            gather_levels(LootContext {
+                enemy: None,
+                content: None,
+                player: Some(LOOT_LEVEL),
+                poi: None,
+                pvp_rank: None,
+                tags,
+                reached_limits: &[],
+            })
+        }
+        let bundle = ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let loot = LootTables::from_tables(&bundle.tables);
+        let gatherables = nw_content::gathering::Gatherables::from_tables(&bundle.tables);
+        let tags = [CUTLASS_KEYS_TAG.to_owned()];
+        for (chest, table) in CHESTS {
+            let row = gatherables.get(lowercase_crc32(chest)).expect("chest row");
+            assert_eq!(row.loot_table.as_deref(), Some(table), "{chest}");
+            let mut middle = |below: u32| below / 2;
+            assert!(
+                loot.roll(table, context(&[]), &mut middle).items.is_empty(),
+                "{chest}: no tag, nothing"
+            );
+            let items = loot.roll(table, context(&tags), &mut middle).items;
+            assert!(
+                items.iter().any(|(item, _)| item == DOUBLOON),
+                "{chest}: {items:?}"
+            );
+        }
     }
 }

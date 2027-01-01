@@ -6,11 +6,13 @@
 //!
 //! The attribute points of a character are the `AttributePoints` of every level up to its own,
 //! less the spent ones. The client keeps them in its attribute state (type 129): whole at login
-//! and after a spend, the points alone at a level up (retail newchar 2026-09-18).
+//! and after a spend, the points alone at a level up (retail newchar 2026-09-18), the bonuses of
+//! the held effects alone when only they change (retail `CATACOMBS` 865.056 s: a food).
 
 use nw_bus::ConnectionRef;
 use nw_content::character_points::{ATTRIBUTE_COUNT, CONSTITUTION, CharacterPoints};
 use nw_content::progression::Progression;
+use nw_content::status_effects::StatusEffectRules;
 use nw_messages::items::FIRST_VERSION;
 use nw_messages::{
     AttributeState, AttributeValue, MasteryTreeRespecResponseMsg, PersistentAttributes,
@@ -22,6 +24,7 @@ use super::attack::Vitals;
 use super::progression::{TerritoryRefusal, territory_pool_of_standing};
 use super::wallet::CoinReason;
 use super::{Player, SimWorld, send_now};
+use crate::player_content::PlayerContent;
 
 /// The `m_chosenMagnifyBehavior` retail sends (5 for the new character of newchar 2026-09-18
 /// and the level 66 character of NH-MSQ-2.1; the client sets it with 6397, which this server
@@ -64,9 +67,8 @@ pub(super) struct Attributes {
     level_sent: Option<u32>,
     /// Whether a spend changed the values since the last bundle.
     spent_changed: bool,
-    /// Undying (T190): the points the worn perks add, by attribute id
-    /// ([`nw_content::gear_attributes`]).
-    gear: [u32; ATTRIBUTE_COUNT],
+    /// The effect bonuses the client has.
+    bonuses_sent: Vec<AttributeValue>,
 }
 
 impl Attributes {
@@ -149,20 +151,25 @@ impl Attributes {
         Ok(())
     }
 
-    /// The state for the client of a character of `level`: whole with the first card and
-    /// after a spend, the points alone after a level change; `None` without a change.
+    /// The state for the client of a character of `level` whose held effects add `bonuses`
+    /// ([`Player::effect_attribute_bonuses`]): whole with the first card and after a spend, the
+    /// points alone after a level change, the bonuses alone after a change of them; `None`
+    /// without a change.
     pub(super) fn take_state(
         &mut self,
         rules: &CharacterPoints,
         level: u32,
         first: bool,
+        bonuses: &[AttributeValue],
     ) -> Option<AttributeState> {
         // Before the first card the client has no state to change: the card sends it whole.
         if !first && self.level_sent.is_none() {
             return None;
         }
         let whole = first || std::mem::take(&mut self.spent_changed);
-        if !whole && self.level_sent == Some(level) {
+        let leveled = self.level_sent != Some(level);
+        let bonuses_changed = self.bonuses_sent != bonuses;
+        if !whole && !leveled && !bonuses_changed {
             return None;
         }
         self.version = if first && self.version < FIRST_VERSION {
@@ -171,7 +178,12 @@ impl Attributes {
             self.version.saturating_add(1)
         };
         self.level_sent = Some(level);
+        self.bonuses_sent = bonuses.to_vec();
+        let bonuses = self.bonuses_sent.clone();
         let placing = vec![RETAIL_PLACING_BONUS; ATTRIBUTE_COUNT];
+        if !whole && !leveled {
+            return Some(AttributeState::bonuses(self.version, bonuses, placing));
+        }
         let persistent = PersistentAttributes {
             unspent: self.unspent(rules, level),
             ignore_backstory_points: false,
@@ -180,48 +192,24 @@ impl Attributes {
             magnify_behavior: RETAIL_MAGNIFY_BEHAVIOR,
         };
         Some(if whole {
-            AttributeState::full(self.version, self.values(rules), placing, persistent)
+            AttributeState::full(
+                self.version,
+                self.values(rules),
+                bonuses,
+                placing,
+                persistent,
+            )
         } else {
-            AttributeState::points(self.version, placing, persistent)
+            AttributeState::points(self.version, bonuses, placing, persistent)
         })
     }
 
-    /// The final value of attribute `id`: its base, its spent points and (Undying, T190) the
-    /// points of the worn perks; 0 for an id the rules do not have.
+    /// The final value of attribute `id`: its base and its spent points; 0 for an id the rules
+    /// do not have.
     pub(super) fn value(&self, rules: &CharacterPoints, id: u32) -> u32 {
-        self.own_value(rules, id).saturating_add(if rules.attribute(id).is_some() {
-            self.gear_on(id)
-        } else {
-            0
-        })
-    }
-
-    /// The value of attribute `id` from the character's own points: its base and its spent
-    /// points; 0 for an id the rules do not have.
-    fn own_value(&self, rules: &CharacterPoints, id: u32) -> u32 {
         rules
             .attribute(id)
             .map_or(0, |range| range.base.saturating_add(self.spent_on(id)))
-    }
-
-    fn gear_on(&self, id: u32) -> u32 {
-        usize::try_from(id)
-            .ok()
-            .and_then(|index| self.gear.get(index))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Undying (T190): sets the points the worn perks add (by attribute id); a change sends the
-    /// whole state with the next bundle, as a spend does (retail: the attribute values are the
-    /// final ones, gear included). Whether they changed.
-    pub(super) fn set_gear(&mut self, gear: [u32; ATTRIBUTE_COUNT]) -> bool {
-        if self.gear == gear {
-            return false;
-        }
-        self.gear = gear;
-        self.spent_changed = true;
-        true
     }
 
     fn spent_on(&self, id: u32) -> u32 {
@@ -239,31 +227,47 @@ impl Attributes {
         rules.attribute_points_at(level).saturating_sub(spent)
     }
 
-    /// The final value of each attribute, highest id first (retail order), gear included.
+    /// The final value of each attribute, highest id first (retail order; a saved loadout keeps
+    /// them so, retail `Hiveloadouts`).
     pub(super) fn values(&self, rules: &CharacterPoints) -> Vec<AttributeValue> {
-        self.values_of(rules, Self::value)
-    }
-
-    /// The value of each attribute from the character's own points, highest id first (a saved
-    /// loadout keeps them so, retail `Hiveloadouts`; Undying: without the gear's points, as
-    /// before T190).
-    pub(super) fn own_values(&self, rules: &CharacterPoints) -> Vec<AttributeValue> {
-        self.values_of(rules, Self::own_value)
-    }
-
-    fn values_of(
-        &self,
-        rules: &CharacterPoints,
-        value: fn(&Self, &CharacterPoints, u32) -> u32,
-    ) -> Vec<AttributeValue> {
         (0..ATTRIBUTE_COUNT)
             .rev()
             .filter_map(|index| {
                 let id = u32::try_from(index).ok()?;
                 rules.attribute(id)?;
-                Some((id, value(self, rules, id)))
+                Some((id, self.value(rules, id)))
             })
             .collect()
+    }
+}
+
+impl Player {
+    /// The points its held effects add to each attribute (food), as the client's attribute
+    /// state carries them: the attributes above 0 only, highest id first (Observed, retail
+    /// `CATACOMBS` 865.056 s: `(4, 9), (3, 57), (2, 9), (1, 9), (0, 9)`; `Watering-the-Seed`
+    /// 110.488 s: `FoodCONT5` alone, `(0, 48)`).
+    pub(super) fn effect_attribute_bonuses(
+        &self,
+        rules: &StatusEffectRules,
+    ) -> Vec<AttributeValue> {
+        (0..ATTRIBUTE_COUNT)
+            .rev()
+            .filter_map(|index| {
+                let bonus = self.status_effects.attribute_bonus(rules, index);
+                Some((u32::try_from(index).ok()?, bonus)).filter(|_| bonus > 0)
+            })
+            .collect()
+    }
+
+    /// The value of each attribute, by its number, with the points its held effects add (food).
+    pub(super) fn attribute_values(&self, content: &PlayerContent) -> [u32; ATTRIBUTE_COUNT] {
+        let effects = &self.status_effects;
+        std::array::from_fn(|index| {
+            let id = u32::try_from(index).unwrap_or(u32::MAX);
+            self.attributes
+                .value(&content.progression.points, id)
+                .saturating_add(effects.attribute_bonus(&content.status_effects, index))
+        })
     }
 }
 
@@ -287,18 +291,6 @@ fn max_health(
     )
 }
 
-/// Undying (perks1): the max health `max` with the share `share` its held abilities add
-/// (`MaxHealth`: the Health perk), without the fraction.
-fn with_ability_share(max: u32, share: f64) -> u32 {
-    if share == 0.0 {
-        return max;
-    }
-    // A max of a few thousand.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let scaled = (f64::from(max) * (1.0 + share).max(0.0)).floor() as u32;
-    scaled.max(1)
-}
-
 impl SimWorld {
     /// The max health of a player of `experience` with the spent attribute points `spent`.
     pub(super) fn player_max_health(&self, experience: u32, spent: &[AttributeValue]) -> u32 {
@@ -311,34 +303,16 @@ impl SimWorld {
         )
     }
 
-    /// Undying (T190): sets each player's attribute points from its worn perks
-    /// ([`nw_content::gear_attributes`]): after an equip, an unequip, a weapon swap (the perks of
-    /// a weapon count while it is in the hand, [`super::gear::Gear::worn_perks`]) and a gear score
-    /// change. The max health follows in [`SimWorld::tick_max_health`].
-    pub(super) fn tick_gear_attributes(&mut self) {
-        let content = std::sync::Arc::clone(&self.content);
-        let mut query = self.world.query::<&mut Player>();
-        for mut player in query.iter_mut(&mut self.world) {
-            let gear = player.gear.as_ref().map_or([0; ATTRIBUTE_COUNT], |gear| {
-                content.gear_attributes.points(&gear.worn_perks())
-            });
-            if player.attributes.gear != gear {
-                player.attributes.set_gear(gear);
-            }
-        }
-    }
-
     /// Moves each player's max health to its level and Constitution: after a level up, a spend,
     /// a refund and a food that adds Constitution (`MODConstitution`; the vitals change goes with
-    /// the next bundle).
+    /// the next bundle), and by the share and the health its abilities add ([`super::standing`]:
+    /// "increase max health by 3 % of the base value").
     pub(super) fn tick_max_health(&mut self) {
-        // Undying (perks1): the lasting mods of the held abilities first.
-        self.refresh_ability_mods();
         let content = std::sync::Arc::clone(&self.content);
         let base = self.combat.data.player_base_health();
         let mut query = self.world.query::<(&Player, &mut Vitals)>();
         for (player, mut vitals) in query.iter_mut(&mut self.world) {
-            let max = max_health(
+            let base_max = max_health(
                 &content.progression,
                 base,
                 player.experience,
@@ -347,7 +321,12 @@ impl SimWorld {
                     .status_effects
                     .attribute_bonus(&content.status_effects, CONSTITUTION as usize),
             );
-            let max = with_ability_share(max, player.status_effects.ability_max_health());
+            // A max health of some ten thousand points.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let share = (f64::from(base_max) * player.standing.max_health).round() as u32;
+            let max = base_max
+                .saturating_add(share)
+                .saturating_add(player.standing.armor_health);
             if vitals.health.max() != max {
                 vitals.health.set_max(max);
             }
@@ -471,6 +450,11 @@ mod tests {
     const MAX: i64 = 500;
     /// The retail first level up: level 0 to 2.
     const LEVEL_TWO: u32 = 2;
+    const NO_BONUSES: &[AttributeValue] = &[];
+    /// Retail `CATACOMBS` 865.056 s: an artifact's 9 for each attribute and `FoodDEXT5`'s 48.
+    const RETAIL_FOOD_BONUSES: [AttributeValue; 5] = [(4, 9), (3, 57), (2, 9), (1, 9), (0, 9)];
+    /// Retail `CATACOMBS` 873.270 s: the food gone, the artifact's 9 left.
+    const RETAIL_ARTIFACT_BONUSES: [AttributeValue; 5] = [(4, 9), (3, 9), (2, 9), (1, 9), (0, 9)];
 
     fn rules() -> CharacterPoints {
         rules_with(&LEVEL_POINTS)
@@ -492,53 +476,24 @@ mod tests {
         )
     }
 
-    /// Undying (T190): the gear's points add to the final values, a change sends the whole
-    /// state, and the spend limit and a saved loadout count the own points alone.
-    #[test]
-    fn the_gear_points_add_to_the_values_and_a_change_sends_them() {
-        let rules = rules();
-        let mut attributes = Attributes::of(&[(STRENGTH, 5)], 0);
-        attributes.take_state(&rules, LEVEL_TWO, true);
-        assert_eq!(attributes.take_state(&rules, LEVEL_TWO, false), None);
-        let mut gear = [0; ATTRIBUTE_COUNT];
-        gear[CONSTITUTION as usize] = 12;
-        gear[STRENGTH as usize] = 3;
-        assert!(attributes.set_gear(gear));
-        assert!(!attributes.set_gear(gear), "the same points change nothing");
-        let state = attributes
-            .take_state(&rules, LEVEL_TWO, false)
-            .expect("the gear changed");
-        assert_eq!(
-            state.attributes,
-            Some(vec![(4, 5), (3, 5), (2, 13), (1, 5), (0, 17)])
-        );
-        assert_eq!(attributes.value(&rules, CONSTITUTION), 17);
-        assert_eq!(
-            attributes.own_values(&rules),
-            vec![(4, 5), (3, 5), (2, 10), (1, 5), (0, 5)]
-        );
-        assert_eq!(attributes.carried(), vec![(STRENGTH, 5)], "the save keeps the spent points");
-        // The 5 unspent points still fit under the largest value without the gear's.
-        attributes
-            .spend(&rules, LEVEL_TWO, &[STRENGTH], &[5])
-            .expect("spend");
-    }
-
     #[test]
     fn the_login_and_a_level_up_send_the_retail_points() {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
         assert_eq!(
-            attributes.take_state(&rules, LEVEL_TWO, false),
+            attributes.take_state(&rules, LEVEL_TWO, false, NO_BONUSES),
             None,
             "nothing before the card"
         );
-        let login = attributes.take_state(&rules, 0, true).expect("login");
+        let login = attributes
+            .take_state(&rules, 0, true, NO_BONUSES)
+            .expect("login");
         assert_eq!(
             login,
             AttributeState::full(
                 FIRST_VERSION,
                 vec![(4, 5), (3, 5), (2, 5), (1, 5), (0, 5)],
+                Vec::new(),
                 vec![0; ATTRIBUTE_COUNT],
                 PersistentAttributes {
                     magnify_behavior: RETAIL_MAGNIFY_BEHAVIOR,
@@ -546,15 +501,16 @@ mod tests {
                 },
             )
         );
-        assert_eq!(attributes.take_state(&rules, 0, false), None);
+        assert_eq!(attributes.take_state(&rules, 0, false, NO_BONUSES), None);
         // Retail: 10 unspent points after the gain from level 0 to 2, children 1 to 3.
         let level_up = attributes
-            .take_state(&rules, LEVEL_TWO, false)
+            .take_state(&rules, LEVEL_TWO, false, NO_BONUSES)
             .expect("level up");
         assert_eq!(
             level_up,
             AttributeState::points(
                 FIRST_VERSION + 1,
+                Vec::new(),
                 vec![0; ATTRIBUTE_COUNT],
                 PersistentAttributes {
                     unspent: 10,
@@ -565,11 +521,59 @@ mod tests {
         );
     }
 
+    /// Retail `CATACOMBS` 865.056 s and 873.270 s: a change of the effect bonuses alone sends
+    /// children 1 and 2 with a new version; a login and a level up carry the bonuses held.
+    #[test]
+    fn a_food_sends_its_bonuses_alone_and_they_go_when_it_ends() {
+        let rules = rules();
+        let mut attributes = Attributes::of(&[], 0);
+        let login = attributes
+            .take_state(&rules, 0, true, &RETAIL_ARTIFACT_BONUSES)
+            .expect("login");
+        assert_eq!(
+            login.bonuses,
+            AttributeState::bonuses(FIRST_VERSION, RETAIL_ARTIFACT_BONUSES.to_vec(), Vec::new())
+                .bonuses
+        );
+        assert_eq!(
+            attributes.take_state(&rules, 0, false, &RETAIL_ARTIFACT_BONUSES),
+            None,
+            "no change"
+        );
+        let eaten = attributes.take_state(&rules, 0, false, &RETAIL_FOOD_BONUSES);
+        assert_eq!(
+            eaten,
+            Some(AttributeState::bonuses(
+                FIRST_VERSION + 1,
+                RETAIL_FOOD_BONUSES.to_vec(),
+                vec![0; ATTRIBUTE_COUNT],
+            ))
+        );
+        let level_up = attributes
+            .take_state(&rules, LEVEL_TWO, false, &RETAIL_FOOD_BONUSES)
+            .expect("level up");
+        assert_eq!(level_up.persistent.map(|points| points.unspent), Some(10));
+        assert_eq!(
+            level_up.bonuses,
+            AttributeState::bonuses(FIRST_VERSION + 2, RETAIL_FOOD_BONUSES.to_vec(), Vec::new())
+                .bonuses
+        );
+        let ended = attributes.take_state(&rules, LEVEL_TWO, false, NO_BONUSES);
+        assert_eq!(
+            ended,
+            Some(AttributeState::bonuses(
+                FIRST_VERSION + 3,
+                Vec::new(),
+                vec![0; ATTRIBUTE_COUNT],
+            ))
+        );
+    }
+
     #[test]
     fn a_spend_sends_the_whole_state_and_keeps_the_first_spent_order() {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
-        attributes.take_state(&rules, 3, true);
+        attributes.take_state(&rules, 3, true, NO_BONUSES);
         // Retail: Strength 10, then Constitution 5 with Strength 0.
         attributes
             .spend(&rules, 3, &[STRENGTH], &[10])
@@ -577,7 +581,9 @@ mod tests {
         attributes
             .spend(&rules, 3, &[CONSTITUTION, STRENGTH], &[5, 0])
             .expect("constitution");
-        let state = attributes.take_state(&rules, 3, false).expect("spent");
+        let state = attributes
+            .take_state(&rules, 3, false, NO_BONUSES)
+            .expect("spent");
         assert_eq!(
             state.attributes,
             Some(vec![(4, 5), (3, 5), (2, 15), (1, 5), (0, 10)])
@@ -630,7 +636,9 @@ mod tests {
         let mut attributes = Attributes::of(&[(STRENGTH, 10)], 7);
         assert_eq!(attributes.carried(), vec![(STRENGTH, 10)]);
         // A handed-off player's lists go on above the version it had.
-        let state = attributes.take_state(&rules, 3, true).expect("first");
+        let state = attributes
+            .take_state(&rules, 3, true, NO_BONUSES)
+            .expect("first");
         assert_eq!(attributes.version(), 8);
         assert_eq!(state.persistent.expect("points").unspent, 5);
     }
@@ -639,15 +647,17 @@ mod tests {
     fn a_refund_returns_every_spent_point_and_sends_the_whole_state() {
         let rules = rules();
         let mut attributes = Attributes::of(&[], 0);
-        attributes.take_state(&rules, 3, true);
+        attributes.take_state(&rules, 3, true, NO_BONUSES);
         assert_eq!(attributes.refund(), Err(RefundRefusal::NothingSpent));
         attributes
             .spend(&rules, 3, &[STRENGTH, CONSTITUTION], &[10, 5])
             .expect("spend");
-        attributes.take_state(&rules, 3, false);
+        attributes.take_state(&rules, 3, false, NO_BONUSES);
         assert_eq!(attributes.refund(), Ok(()));
         // Retail 2026-08-26: every attribute back to the base, no spent entry.
-        let state = attributes.take_state(&rules, 3, false).expect("refunded");
+        let state = attributes
+            .take_state(&rules, 3, false, NO_BONUSES)
+            .expect("refunded");
         assert_eq!(
             state.attributes,
             Some(vec![(4, 5), (3, 5), (2, 5), (1, 5), (0, 5)])
@@ -764,6 +774,25 @@ mod tests {
 
         /// The attribute and ability states the own groups of `ticks` ticks from `from` sent.
         fn point_states(world: &mut SimWorld, from: u64, ticks: u64) -> Vec<MemberState> {
+            own_states(world, from, ticks)
+                .into_iter()
+                .filter(|state| {
+                    matches!(
+                        state,
+                        MemberState::Attributes(AttributeState {
+                            persistent: Some(_),
+                            ..
+                        }) | MemberState::Abilities(AbilityState {
+                            persistent: Some(_),
+                            ..
+                        })
+                    )
+                })
+                .collect()
+        }
+
+        /// The member states the own groups of `ticks` ticks from `from` sent.
+        fn own_states(world: &mut SimWorld, from: u64, ticks: u64) -> Vec<MemberState> {
             (0..ticks)
                 .flat_map(|tick| {
                     world
@@ -786,18 +815,16 @@ mod tests {
                 .filter(|update| update.interest == LOCAL_PLAYER_INTEREST)
                 .flat_map(|update| update.members)
                 .map(|member| member.state)
-                .filter(|state| {
-                    matches!(
-                        state,
-                        MemberState::Attributes(AttributeState {
-                            persistent: Some(_),
-                            ..
-                        }) | MemberState::Abilities(AbilityState {
-                            persistent: Some(_)
-                        })
-                    )
-                })
                 .collect()
+        }
+
+        /// The effect bonuses of a whole bonus list in `state`.
+        fn bonus_elements(state: &AttributeState) -> Option<Vec<AttributeValue>> {
+            state
+                .bonuses
+                .as_ref()
+                .and_then(|list| list.full())
+                .map(|list| list.elements.clone())
         }
 
         fn progress(world: &mut SimWorld) -> Option<nw_bus::PlayerProgression> {
@@ -812,6 +839,7 @@ mod tests {
         fn first_slot(state: &MemberState) -> Option<u32> {
             let MemberState::Abilities(AbilityState {
                 persistent: Some(abilities),
+                ..
             }) = state
             else {
                 return None;
@@ -843,9 +871,9 @@ mod tests {
             const TERRITORY: u16 = 12;
             const TERRITORY_ID: &str = "12";
             const POOL: &str = "TerritoryRankBonus_12";
-            /// The pool's points before any standing rank and its cap.
+            /// The pool's points before any standing rank and its retail `PointCap`.
             const INITIAL_POINTS: &str = "1";
-            const POINT_CAP: i64 = 14;
+            const POINT_CAP: i64 = 300;
             /// `TB_GainXP` `MaxLevel`.
             const BONUS_MAX_LEVEL: i64 = 100;
             let mut world = world();
@@ -854,16 +882,23 @@ mod tests {
                 [(0, i64::from(RANK_ONE_XP)), (1, 50)],
                 [(SWORD, 2), (TERRITORY_ID, 2)],
             );
-            progression.points = progression_rules().with_territory_pools(
-                [(POOL, POINT_CAP, Some(INITIAL_POINTS))],
-                [TerritoryBonusRow {
-                    id: TERRITORY_EXPERIENCE_BONUS,
-                    category: Some(TERRITORY_CATEGORY),
-                    max_level: BONUS_MAX_LEVEL,
-                    do_not_spend_point: None,
-                    required_rank: None,
-                }],
-            );
+            /// Retail rank 0 of `Territory_Standing` offers `TB_GainXP`.
+            const FIRST_RANK: i64 = 0;
+            progression.points = progression_rules()
+                .with_territory_pools(
+                    [(POOL, POINT_CAP, Some(INITIAL_POINTS))],
+                    [TerritoryBonusRow {
+                        id: TERRITORY_EXPERIENCE_BONUS,
+                        category: Some(TERRITORY_CATEGORY),
+                        max_level: BONUS_MAX_LEVEL,
+                        do_not_spend_point: None,
+                        required_rank: None,
+                    }],
+                )
+                .with_territory_offers([(
+                    FIRST_RANK,
+                    [Some(TERRITORY_EXPERIENCE_BONUS), None, None, None],
+                )]);
             world.content = Arc::new(PlayerContent {
                 progression,
                 ..PlayerContent::default()
@@ -926,8 +961,11 @@ mod tests {
                     .map(|rank| (rank, STANDING_RANK_XP))
                     .collect(),
             }]);
+            /// Every retail rank of `Territory_Standing` offers `TB_PurchaseHouse`.
+            const FIRST_RANK: i64 = 0;
             progression.points = progression_rules()
-                .with_territory_pools([(POOL, POINT_CAP, None)], [PURCHASE_HOUSE]);
+                .with_territory_pools([(POOL, POINT_CAP, None)], [PURCHASE_HOUSE])
+                .with_territory_offers([(FIRST_RANK, [Some(PURCHASE_HOUSE.id), None, None, None])]);
             let standing = progression
                 .categorical(TERRITORY_ID)
                 .expect("the standing")
@@ -1191,61 +1229,6 @@ mod tests {
             );
         }
 
-        /// Undying (T190): a worn perk's Constitution raises the max health while it is worn.
-        #[test]
-        fn constitution_of_a_worn_perk_raises_the_max_health_while_it_is_worn() {
-            use nw_content::gear_attributes::{GearAttributes, PerkAttributes};
-            use nw_messages::paperdoll::slot;
-            const PERK: &str = "PerkID_Undying_Constitution";
-            let mut world = world();
-            let mut content = (*world.content).clone();
-            content.gear_attributes = GearAttributes::build([(
-                PERK.to_owned(),
-                PerkAttributes::new([5, 0, 0, 0, 0], None),
-            )]);
-            world.content = Arc::new(content);
-            let at_level = world.combat.data.player_base_health() + LEVEL_TWO_HEALTH;
-            let entity = world.player_by_number(PLAYER).expect("player");
-            {
-                use crate::world::gear::tests::{gear_with_staff, kits};
-                let chest = kits()
-                    .item("MysticArchetypeChest")
-                    .expect("the kit's chest")
-                    .clone();
-                let mut gear = gear_with_staff();
-                gear.wear_new(&chest, slot::CHEST).expect("worn");
-                world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
-            }
-            let wear = |world: &mut SimWorld, perks: Vec<String>| {
-                let mut player = world.world.get_mut::<Player>(entity).expect("player");
-                let gear = player.gear.as_mut().expect("gear");
-                gear.set_worn_perks(slot::CHEST, perks);
-            };
-            wear(&mut world, vec![PERK.to_owned()]);
-            world.tick_gear_attributes();
-            world.tick_max_health();
-            assert_eq!(
-                health(&mut world).1,
-                at_level + 200,
-                "5 more Constitution: 10"
-            );
-            let points = world.content.progression.points.clone();
-            let value = |world: &SimWorld| {
-                world
-                    .world
-                    .get::<Player>(entity)
-                    .expect("player")
-                    .attributes
-                    .value(&points, CONSTITUTION)
-            };
-            assert_eq!(value(&world), 10);
-            wear(&mut world, Vec::new());
-            world.tick_gear_attributes();
-            world.tick_max_health();
-            assert_eq!(health(&mut world).1, at_level, "back when it is taken off");
-            assert_eq!(value(&world), 5);
-        }
-
         #[test]
         fn a_food_that_adds_constitution_raises_the_max_health_while_it_is_held() {
             use nw_content::status_effects::{
@@ -1261,7 +1244,7 @@ mod tests {
                     ..EffectSourceRow::default()
                 }],
                 damage_types: Vec::new(),
-                hit_effects: Vec::new(),
+                ..StatusEffectSource::default()
             });
             world.content = Arc::new(content);
             let base = world.combat.data.player_base_health();
@@ -1292,13 +1275,86 @@ mod tests {
             world.tick_max_health();
             assert_eq!(health(&mut world).1, at_level, "back when it ends");
         }
-    }
 
-    /// Undying (perks1): the Health perk's 3 % (at potency 1.2: 3.6 %) of a max of 14443.
-    #[test]
-    fn a_held_max_health_share_raises_the_max() {
-        assert_eq!(with_ability_share(14_443, 0.0), 14_443);
-        assert_eq!(with_ability_share(14_443, 0.036), 14_962);
-        assert_eq!(with_ability_share(1_000, -2.0), 1);
+        /// Retail `CATACOMBS` 865.056 s: `FoodDEXT5` (`MODDexterity` 48) comes with a Dexterity
+        /// bonus of 48 in the attribute state's children 1 and 2; 873.270 s: it goes when the
+        /// food goes. The final values (child 0) stay the base and the spent points.
+        #[test]
+        fn a_food_that_adds_dexterity_sends_its_bonus_and_takes_it_back() {
+            use nw_content::status_effects::{
+                EffectSourceRow, StatusEffectRules, StatusEffectSource,
+            };
+            const FOOD: &str = "FoodDEXT5";
+            const DEXTERITY: u32 = 3;
+            const FOOD_DEXTERITY: u32 = 48;
+            let mut world = world();
+            let mut content = (*world.content).clone();
+            content.status_effects = StatusEffectRules::build(StatusEffectSource {
+                effects: vec![EffectSourceRow {
+                    status_id: FOOD.to_owned(),
+                    attribute_mods: [None, None, None, Some(i64::from(FOOD_DEXTERITY)), None],
+                    ..EffectSourceRow::default()
+                }],
+                damage_types: Vec::new(),
+                ..StatusEffectSource::default()
+            });
+            world.content = Arc::new(content);
+            let entity = world.player_by_number(PLAYER).expect("player");
+            let rules = world.content.status_effects.clone();
+            let crc = rules.by_id(FOOD).expect("food").crc;
+            let bonuses = |states: Vec<MemberState>| -> Vec<AttributeState> {
+                states
+                    .into_iter()
+                    .filter_map(|state| match state {
+                        MemberState::Attributes(attributes) => Some(attributes),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            let card = bonuses(own_states(&mut world, NOW, CARD_TICKS));
+            let login = card.first().expect("the card's attributes");
+            assert_eq!(
+                bonus_elements(login),
+                Some(Vec::new()),
+                "no bonus before the food"
+            );
+            let later = NOW + CARD_TICKS * TICK_MS;
+            assert!(
+                world
+                    .world
+                    .get_mut::<Player>(entity)
+                    .expect("player")
+                    .status_effects
+                    .add_by_id(&rules, FOOD, 1.0, PLAYER, later)
+            );
+            let eaten = bonuses(own_states(&mut world, later, STATE_TICKS));
+            let [eaten] = eaten.as_slice() else {
+                panic!("one attribute state at the eat: {eaten:?}");
+            };
+            assert_eq!(eaten.attributes, None, "the final values stay");
+            assert_eq!(eaten.persistent, None, "the points stay");
+            assert_eq!(
+                bonus_elements(eaten),
+                Some(vec![(DEXTERITY, FOOD_DEXTERITY)]),
+                "the food's Dexterity"
+            );
+            let later = later + STATE_TICKS * TICK_MS;
+            assert!(
+                bonuses(own_states(&mut world, later, STATE_TICKS)).is_empty(),
+                "no change while it is held"
+            );
+            world
+                .world
+                .get_mut::<Player>(entity)
+                .expect("player")
+                .status_effects
+                .remove(crc);
+            let later = later + STATE_TICKS * TICK_MS;
+            let ended = bonuses(own_states(&mut world, later, STATE_TICKS));
+            let [ended] = ended.as_slice() else {
+                panic!("one attribute state at the end: {ended:?}");
+            };
+            assert_eq!(bonus_elements(ended), Some(Vec::new()), "no bonus left");
+        }
     }
 }

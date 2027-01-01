@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Stop the Project Undying LAN game processes started by lan-up.ps1.
+# Stop the Cursed Mists LAN game processes started by lan-up.ps1.
 [CmdletBinding()]
 param()
 

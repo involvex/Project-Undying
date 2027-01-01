@@ -4,11 +4,12 @@
 
 use crate::data::{
     AiData, Archetype, CageAction, Completion, FragmentLength, FragmentVariant, Grid, NavConfig,
-    ProcWindow, TagActivity, TreeAsset, TreeRef,
+    OutOfReach, ProcWindow, SightLine, TagActivity, TreeAsset, TreeRef,
 };
 use crate::node::{
     ActionTarget, CageParams, Children, CooldownOverride, CooldownSpec, Gates, Motion, NavRayCast,
-    NavigationParams, Node, NodeId, NodeKind, PositionType, SelectPositionParams, TargetLimits,
+    NavigationParams, Node, NodeId, NodeKind, PositionType, SelectPositionParams, StrafeParams,
+    TargetLimits,
 };
 use crate::value::{CompareOp, Condition, ConditionGroup, KeyId, NameId, Param, Value};
 
@@ -148,6 +149,14 @@ impl Build {
             weapon_variants: Vec::new(),
             activation: None,
             deactivation: None,
+            end_offset_s: None,
+            own_move: false,
+            gives_way: false,
+            hit_move: false,
+            death: None,
+            revive: None,
+            orders: Vec::new(),
+            effects: Vec::new(),
             blocks: Vec::new(),
             regen_off: None,
             stamina_reset: None,
@@ -185,34 +194,79 @@ impl Build {
     /// A navigation leaf playing `task` to the position `to`, with the slice navigation config
     /// named `config`.
     pub fn navigation_to(&mut self, task: &str, config: Option<&str>, to: PositionType) -> NodeId {
-        let exactly = Param::literal(Value::Float(0.0));
-        let once = Param::literal(Value::Int(1));
-        let pick = SelectPositionParams {
-            origin: to,
-            anchor: PositionType::Own,
-            direction: Param::UNSET,
-            mode: Param::UNSET,
-            check_path_to_origin: false,
-            check_path_to_anchor: false,
-            start_angle: exactly,
-            stop_angle: exactly,
-            favor_middle_angle: false,
-            range_min: exactly,
-            range_max: exactly,
-            distance_from_wall: Param::UNSET,
-            query_radius: Param::UNSET,
-            max_attempts: once,
-            start_angle_param: Param::UNSET,
-            stop_angle_param: Param::UNSET,
-            range_min_param: Param::UNSET,
-            range_max_param: Param::UNSET,
-            distance_from_wall_param: Param::UNSET,
-            query_radius_param: Param::UNSET,
-            max_attempts_param: Param::UNSET,
-            group_detector: Param::UNSET,
-            group_range: Param::UNSET,
-        };
-        self.navigation_with(task, config, Some(pick))
+        self.navigation_with(task, config, Some(point_pick(to)))
+    }
+
+    /// The motion fields with only the slice navigation config named `config` and a position set.
+    fn motion(
+        &mut self,
+        config: Option<&str>,
+        select_position: Option<SelectPositionParams>,
+    ) -> Motion {
+        let nav_config = config.map(|config| self.name(config));
+        Motion {
+            nav_config,
+            max_speed: Param::UNSET,
+            sets_max_speed: false,
+            min_speed: Param::UNSET,
+            linear_acceleration: Param::UNSET,
+            linear_deceleration: Param::UNSET,
+            arrival_threshold: Param::UNSET,
+            target_repath_distance: Param::UNSET,
+            allow_dynamic_scaling: true,
+            allowed_stuck_resolutions: Param::UNSET,
+            give_up_behavior: Param::UNSET,
+            select_position,
+        }
+    }
+
+    /// A strafe leaf playing `task` until something ends it.
+    pub fn strafe(&mut self, task: &str) -> NodeId {
+        self.action(task, FragmentLength::Loops, Vec::new(), Vec::new());
+        let cage = self.cage_params(task);
+        let motion = self.motion(None, None);
+        self.node(NodeKind::Strafe(Box::new(StrafeParams {
+            cage,
+            motion,
+            ideal_distance_min: Param::UNSET,
+            ideal_distance_max: Param::UNSET,
+            approach_distance_ratio: Param::UNSET,
+            retreat_distance_ratio: Param::UNSET,
+            lateral_frequency_min: Param::UNSET,
+            lateral_frequency_max: Param::UNSET,
+            lateral_angle_min: Param::UNSET,
+            lateral_angle_max: Param::UNSET,
+            direct_frequency_min: Param::UNSET,
+            direct_frequency_max: Param::UNSET,
+            allow_standing_still: Param::UNSET,
+            stand_still_frequency_min: Param::UNSET,
+            stand_still_frequency_max: Param::UNSET,
+            stand_still_duration_min: Param::UNSET,
+            stand_still_duration_max: Param::UNSET,
+            reposition_keep_away_distance: Param::UNSET,
+            facing_convergence_rate: Param::UNSET,
+            direction_change_rate: Param::UNSET,
+        })))
+    }
+
+    /// A sub-tree whose root is `root`.
+    pub fn sub_tree(&mut self, root: NodeId) -> NodeId {
+        let path = self.name("SubTree");
+        self.node(NodeKind::SubTree {
+            path,
+            root: Some(root),
+        })
+    }
+
+    /// A timer of `seconds` on `child` that succeeds at its end.
+    pub fn timer(&mut self, seconds: f32, child: NodeId) -> NodeId {
+        let time = Param::literal(Value::Float(seconds));
+        self.node(NodeKind::Timer {
+            child: Some(child),
+            min: time,
+            max: time,
+            succeed_on_timeout: true,
+        })
     }
 
     fn navigation_with(
@@ -223,20 +277,7 @@ impl Build {
     ) -> NodeId {
         self.action(task, FragmentLength::Loops, Vec::new(), Vec::new());
         let cage = self.cage_params(task);
-        let nav_config = config.map(|config| self.name(config));
-        let motion = Motion {
-            nav_config,
-            max_speed: Param::UNSET,
-            min_speed: Param::UNSET,
-            linear_acceleration: Param::UNSET,
-            linear_deceleration: Param::UNSET,
-            arrival_threshold: Param::UNSET,
-            target_repath_distance: Param::UNSET,
-            allow_dynamic_scaling: true,
-            allowed_stuck_resolutions: Param::UNSET,
-            give_up_behavior: Param::UNSET,
-            select_position,
-        };
+        let motion = self.motion(config, select_position);
         self.node(NodeKind::Navigation(Box::new(NavigationParams {
             cage,
             motion,
@@ -369,14 +410,26 @@ impl Build {
 
     /// The data with one tree of `root`, one grid of every action built and one archetype of
     /// that tree and grid.
-    pub fn finish(mut self, root: NodeId) -> AiData {
+    pub fn finish(self, root: NodeId) -> AiData {
+        self.finish_trees(&[root])
+    }
+
+    /// As [`Self::finish`], with one tree of each of `roots`.
+    pub fn finish_trees(mut self, roots: &[NodeId]) -> AiData {
         self.tasks.sort_unstable();
         let path = self.name("tree");
-        self.data.trees.push(TreeAsset {
+        let expanded_nodes = self.data.nodes.len() as u32;
+        self.data.trees.extend(roots.iter().map(|root| TreeAsset {
             path,
-            root: Some(root),
-            expanded_nodes: self.data.nodes.len() as u32,
-        });
+            root: Some(*root),
+            expanded_nodes,
+        }));
+        let trees = (0..roots.len() as u32)
+            .map(|tree| TreeRef {
+                path,
+                tree: Some(tree),
+            })
+            .collect();
         let slice = self.name("slice");
         self.data.grids.push(Grid {
             path,
@@ -387,33 +440,39 @@ impl Build {
         });
         self.data.archetypes.push(Archetype {
             slice,
-            trees: vec![TreeRef {
-                path,
-                tree: Some(0),
-            }],
+            trees,
             config: Vec::new(),
             auto_evaluate: Vec::new(),
             auto_evaluation_s: None,
             ambient_vision: None,
             combat_vision: None,
+            sight: SightLine::default(),
+            hearing: None,
             group_aggro_distance: None,
             group_aggro_cap: None,
+            call_classes: Vec::new(),
+            classes: Vec::new(),
             targeting_profile: None,
             aggro_delay_override_s: None,
             nav_configs: Vec::new(),
             max_slope_deg: None,
+            swims: true,
             grid: Some(0),
             animation_database: None,
             damage_table: None,
             damage_table_id: None,
             weapon_item: None,
             default_tags: Vec::new(),
+            nw_tags: Vec::new(),
             triggers: Vec::new(),
             initial_effects: Vec::new(),
+            abilities: Vec::new(),
             grit_uses_stamina: false,
             large_status_effects_fx: false,
-            ammo: Vec::new(),
-            weapon_projectile: None,
+            out_of_reach: OutOfReach::NoWipe,
+            beams: Vec::new(),
+            launcher: None,
+            own_launchers: Vec::new(),
         });
         self.data
     }
@@ -437,5 +496,37 @@ pub fn run_config(kind: NameId) -> NavConfig {
         start_action: None,
         start_rule: 1,
         action_params: Vec::new(),
+    }
+}
+
+/// The pick of the place `of` itself, at no distance from it.
+#[must_use]
+pub fn point_pick(of: PositionType) -> SelectPositionParams {
+    let exactly = Param::literal(Value::Float(0.0));
+    let once = Param::literal(Value::Int(1));
+    SelectPositionParams {
+        origin: of,
+        anchor: PositionType::Own,
+        direction: Param::UNSET,
+        mode: Param::UNSET,
+        check_path_to_origin: false,
+        check_path_to_anchor: false,
+        start_angle: exactly,
+        stop_angle: exactly,
+        favor_middle_angle: false,
+        range_min: exactly,
+        range_max: exactly,
+        distance_from_wall: Param::UNSET,
+        query_radius: Param::UNSET,
+        max_attempts: once,
+        start_angle_param: Param::UNSET,
+        stop_angle_param: Param::UNSET,
+        range_min_param: Param::UNSET,
+        range_max_param: Param::UNSET,
+        distance_from_wall_param: Param::UNSET,
+        query_radius_param: Param::UNSET,
+        max_attempts_param: Param::UNSET,
+        group_detector: Param::UNSET,
+        group_range: Param::UNSET,
     }
 }

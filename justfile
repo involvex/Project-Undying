@@ -1,4 +1,4 @@
-# Developer commands for the Blighted New World emulator.
+# Developer commands for Cursed Mists.
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
 sweep_age_days := "7"
@@ -25,9 +25,17 @@ test-scripts:
     scripts/no-game-data.test.sh
     scripts/live-stack.test.sh
     scripts/patch-client.test.sh
-    scripts/patch-client-lua.test.sh
     scripts/launcher-release-manifest.test.sh
-    scripts/realm-data.test.sh
+    scripts/sim-tests.test.sh
+    scripts/issue-cert.test.sh
+
+# Run the sim tests of the fast group (cargo-nextest, capped); a filter narrows it.
+test-sim-fast filter="all()":
+    scripts/sim-tests.sh fast '{{filter}}'
+
+# Run the sim tests of the slow group (real level and retail data), walk map off and on.
+test-sim-slow filter="all()":
+    scripts/sim-tests.sh slow '{{filter}}'
 
 # Start a local test world (edge-http on 8443, director, 1 to 8 sims, gateway) and the live
 # panel; 4 sims hold 16,000 players. Ctrl-C stops all. Build with `cargo build --release` and
@@ -37,7 +45,7 @@ live sims="4":
 
 # Run the tests of the admin page code (Node built-in test runner, no package).
 test-web:
-    node --test 'bins/blighted-admin/web/*.test.mjs'
+    node --test 'bins/mists-admin/web/*.test.mjs'
 
 # Print the build folder size; fails above 10 GiB (spec 10.6).
 size:
@@ -48,6 +56,19 @@ clean-old:
     cargo sweep --time {{sweep_age_days}}
 
 compose := "docker compose -f deploy/docker-compose.yml --env-file deploy/.env"
+compose_app := "docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.app.yml --env-file deploy/.env"
+
+# Parse the app overlay. Does not build images (that waits for the Docker-drive move).
+docker-config:
+    {{compose_app}} config
+
+# Start infra + app services. Only after the Docker-drive move and a content volume.
+docker-up:
+    {{compose_app}} up -d --wait
+
+# Stop infra + app services. Volumes are kept.
+docker-down:
+    {{compose_app}} down
 
 # Start the infrastructure and wait until every service is healthy.
 infra-up:
@@ -63,7 +84,7 @@ infra-test:
 
 # Tests that need the Docker Compose PostgreSQL, Valkey and NATS. Run `just infra-up` first.
 test-infra:
-    timeout --kill-after={{test_infra_kill_after_s}} {{test_infra_limit_s}} cargo test -p nw-db -p nw-login -p nw-bus -p sim -p rep-gateway -p world-director -p blighted-admin --features nw-db/infra,nw-login/infra,nw-bus/infra,sim/infra,rep-gateway/infra,world-director/infra,blighted-admin/infra
+    timeout --kill-after={{test_infra_kill_after_s}} {{test_infra_limit_s}} cargo test -p nw-db -p nw-login -p nw-bus -p sim -p rep-gateway -p world-director -p mists-admin --features nw-db/infra,nw-login/infra,nw-bus/infra,sim/infra,rep-gateway/infra,world-director/infra,mists-admin/infra
 
 # Tests that read your own New World install. Set NW_GAME_DIR first.
 test-local:
@@ -117,17 +138,18 @@ check-design:
 map-tiles:
     cargo run --release -p content-tool -- map-tiles
 
-# Write the item icons of the admin gear page into local-data/content/item-icons/ from your install.
+# Write the item icons of the admin gear page into `local-data/content/item-icons/` from your
+# install (NW_GAME_DIR). Run it after `just content`.
 item-icons:
     cargo run --release -p content-tool -- item-icons
 
-# Install the realm data pack zip (the capture-made tables) into the content folder
-# (NW_CONTENT_DIR) and build the tables made from it: `just realm-data <zip>`. `--rebuild` builds
-# the derived tables again, `--replace` replaces differing tables. Build the install tables first
-# (README, "Content data").
+# Issue the TLS certificate edge-http serves for the configured domain. With `domain = "localhost"`
+# it makes the self-signed development certificate; with a real domain it renews via certbot's
+# HTTP-01 webroot (set `[tls] acme_webroot`; edge-http must be running to serve the challenge).
+# `just cert [config]`. See README, "TLS certificate".
 [positional-arguments]
-realm-data *args:
-    scripts/realm-data.sh "$@"
+cert config="config/edge.toml":
+    scripts/issue-cert.sh {{config}}
 
 # Decode every capture ledger under local-data/captures (unpack the capture archives there first).
 capture-check:

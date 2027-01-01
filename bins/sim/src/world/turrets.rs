@@ -54,9 +54,9 @@
 //! are no body), 1,377 an index from 0 to 9 (0 in 791, 1 in 437); one mob always gets the same
 //! index (Tempest's Heart: each target only 0 or only 1), a player gets several (Outpost Rush:
 //! 0, 1, 2, 6 and 7 on one target), a structure none (`OPR_TEST3`: three repeater shots on a
-//! built `or_turretfire`, facet entity `d08ea7b0680df518`, all `ff`). Inferred: the sim does
-//! not hold the bodies' hit volumes, so a shot on a player or a mob names [`BODY_HIT_VOLUME`];
-//! a shot on a turret, a structure as that one, names none.
+//! built `or_turretfire`, facet entity `d08ea7b0680df518`, all `ff`). A shot on a mob names the
+//! volume nearest its impact point ([`volume_index`]); a shot on a turret, a structure as that
+//! one, names none.
 //!
 //! **Shots on structures** (Observed, `OPR_TEST3` 1719.807, 1720.042 and 1720.273 s): three
 //! shots of the repeater of slot 79 (team raid 4501) met the built vat of slot 123 of the same
@@ -138,6 +138,9 @@
 //! ([`SimWorld::structure_places`], [`TURRET_BODY`]); a hit takes the base damage of the
 //! player's level times its attack row's coefficient (Inferred: the structure damage rows of
 //! player weapons are not in the captures; the vitals of a hit are the Observed ones above).
+//! The player's passives that the hit fires add their share of its damage and run their effects,
+//! the perks against structures (`TargetCollisionFilters` `Structure`: `RuinousPerk1` to 3,
+//! `Global_Weapon_Siege`) with the others. A hit on a structure is no crit.
 //! The remote status effect 791 that a retail turret carried while it lost health
 //! (`everfall_war_2` 52.315 s, stacks 1 then 2 at 54.451 s) is key 791 of the status effect
 //! tables: `Status_Perk_Artifact_Set1_Bow_StaticCharge` (`Debuff+Tracking+Boltcaster`, 3 s, up
@@ -204,9 +207,10 @@
 
 use bevy_ecs::entity::Entity;
 use nw_bus::ConnectionRef;
+use nw_content::passive_abilities::Trigger;
+use nw_content::status_effects::RowKey;
 use nw_content::war_forts::{FortStructure, SiegeArea, TurretKind};
-use nw_messages::buildables::OwnerIdentification;
-use nw_messages::client_input::TRIGGER_KIND;
+use nw_messages::client_input::{PICKUP_BUILDABLE_KIND, REPAIR_BUILDABLE_KIND, TRIGGER_KIND};
 use nw_messages::combat_effects::{AUTHORITATIVE_PROJECTILE_FLAG, CombatEffectMsg};
 use nw_messages::entity_ids::{facet_of_raw_id, raw_id_of_entity};
 use nw_messages::facet::facet_entity;
@@ -227,11 +231,14 @@ use nw_sim_core::{Ground, Position};
 use super::attack::Vitals;
 use super::crafting::{Station, dynamic_ref};
 use super::gear::ItemReason;
+use super::hit_shape::MetVolume;
+use super::passives::HitAim;
 use super::projectile::AimLine;
-use super::shot_entity::{BODY_HIT_VOLUME, ProjectileSpawn, velocity};
-use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of};
+use super::shot_entity::{ProjectileSpawn, velocity, volume_index};
+use super::siege_areas::{AreaSource, LEVEL_SIDE, level_ownership, rotation_of, within};
 use super::siege_structures::{
-    Hurt, NO_INTERACTORS, OPEN_SELECTION_KIND, StructureBody, StructureRun, spawn_members,
+    Hurt, NO_INTERACTORS, OPEN_SELECTION_KIND, StructureBody, StructureRun, built_members,
+    spawn_members,
 };
 use super::supply_generators::CONTAINER_KIND;
 use super::war_fight::{WarFight, replace_member};
@@ -279,9 +286,6 @@ pub(super) const HEAT_RISE_SEND_MS: u64 = 530;
 const UNCOUNTED_AMMO: u16 = u16::MAX;
 /// The ownership of a turret (Observed, module doc).
 const TURRET_PERMISSION_RULE: u8 = 3;
-const TURRET_RAID: u64 = 0;
-const TURRET_FACTION: u8 = 0;
-const TURRET_PERMISSION_OPTIONS: u8 = 0;
 /// The step of the walk along a shot's line to the ground, metres.
 pub(super) const GROUND_STEP_M: f32 = 0.5;
 /// The step of a cannon ball's flight, seconds.
@@ -314,6 +318,7 @@ const ENCOUNTER_TURRET_NAMESPACE: u64 = 0x656e_6374_7572_6574;
 const TURRET_BODY: Capsule = Capsule {
     radius_m: 1.5,
     height_m: 3.0,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 /// The body a hit or a shot meets on the structure `body`: a gate's reaches its slice's
 /// physical radius and as high (Inferred: the gate slices' collision shapes are not read; their
@@ -323,6 +328,7 @@ fn structure_body(body: &StructureBody) -> Capsule {
     body.reach_m.map_or(TURRET_BODY, |reach_m| Capsule {
         radius_m: reach_m,
         height_m: reach_m,
+        half_line_m: crate::mobs::UPRIGHT,
     })
 }
 
@@ -332,6 +338,7 @@ fn structure_body(body: &StructureBody) -> Capsule {
 const CAPTURE_POINT_BODY: Capsule = Capsule {
     radius_m: 1.0,
     height_m: 1.0,
+    half_line_m: crate::mobs::UPRIGHT,
 };
 
 /// The player who uses a turret.
@@ -428,10 +435,10 @@ impl ShotTarget {
     }
 
     /// The 2720 result byte of a hit on it (module doc, **The 2720 result byte**): a body's
-    /// hit volume, none for a turret.
-    const fn hit_volume(self) -> u8 {
+    /// hit volume `met`, none for a turret.
+    fn hit_volume(self, met: Option<MetVolume>) -> u8 {
         match self {
-            Self::Body(_) => BODY_HIT_VOLUME,
+            Self::Body(_) => volume_index(met),
             Self::Turret { .. } => NO_HIT_VOLUME,
         }
     }
@@ -462,10 +469,18 @@ impl TurretShotTarget {
 
     /// The 2720 result byte of a hit on it: none for a structure (Observed, `OPR_TEST3`) and a
     /// capture point (`joining_defending_war_2` 1282.655 s).
-    const fn hit_volume(self) -> u8 {
+    fn hit_volume(self, met: Option<MetVolume>) -> u8 {
         match self {
-            Self::Shot(target) => target.hit_volume(),
+            Self::Shot(target) => target.hit_volume(met),
             Self::Structure { .. } | Self::Obstacle { .. } => NO_HIT_VOLUME,
+        }
+    }
+
+    /// The body it is; `None` for a structure and an obstacle.
+    const fn body(self) -> Option<u64> {
+        match self {
+            Self::Shot(ShotTarget::Body(number)) => Some(number),
+            _ => None,
         }
     }
 
@@ -782,14 +797,7 @@ pub(super) fn turret_ownership(owner: &ClaimOwner) -> OwnershipState {
         guild_id: Some(owner.guild_id),
         guild_owner: Some(owner.guild_name.clone()),
         guild_crest: Some(owner.crest),
-        owner: Some(OwnerIdentification::none()),
-        permission_rule: Some(TURRET_PERMISSION_RULE),
-        structure_name: Some(Vec::new()),
-        raid_id: Some(TURRET_RAID),
-        faction_type: Some(TURRET_FACTION),
-        owner_pvp: Some(false),
-        owner_ffa: Some(false),
-        permission_options: Some(TURRET_PERMISSION_OPTIONS),
+        ..OwnershipState::unowned(TURRET_PERMISSION_RULE)
     }
 }
 
@@ -821,11 +829,21 @@ pub(super) fn ground_along(
     range_m: f32,
     ground: impl Fn(f32, f32) -> Option<f32>,
 ) -> Option<f32> {
+    ground_along_path(range_m, ground, |along_m| point_on(from, line, along_m))
+}
+
+/// How far along `path` (the place `along_m` metres along it, in the ground plane) the ground
+/// is met within `range_m`, in steps of [`GROUND_STEP_M`]; `None` when the path stays above it.
+pub(super) fn ground_along_path(
+    range_m: f32,
+    ground: impl Fn(f32, f32) -> Option<f32>,
+    path: impl Fn(f32) -> Position,
+) -> Option<f32> {
     let steps = (range_m / GROUND_STEP_M).ceil() as u32;
     (1..=steps)
         .map(|step| (step as f32 * GROUND_STEP_M).min(range_m))
         .find(|along| {
-            let at = point_on(from, line, *along);
+            let at = path(*along);
             ground(at.x, at.y).is_some_and(|height| at.z <= height)
         })
 }
@@ -942,6 +960,46 @@ impl SimWorld {
         vulnerable: bool,
     ) -> Option<TurretRun> {
         let mut run = TurretRun::new(turret, kind)?;
+        self.stand_turret(&mut run, ownership, vulnerable);
+        Some(run)
+    }
+
+    /// [`Self::place_turret`] of a weapon a player just placed: unbuilt, its placer in
+    /// `ownership` ([`super::placed_weapons`]).
+    pub(super) fn place_unbuilt_turret(
+        &mut self,
+        turret: FortStructure,
+        kind: TurretKind,
+        ownership: OwnershipState,
+        vulnerable: bool,
+    ) -> Option<TurretRun> {
+        let mut run = TurretRun::new(turret, kind)?;
+        run.body.unbuilt = true;
+        run.used = true;
+        self.stand_turret(&mut run, ownership, vulnerable);
+        Some(run)
+    }
+
+    /// The build of `run` is done: it shows the states it brings.
+    pub(super) fn finish_turret(&mut self, run: &mut TurretRun) {
+        run.body.unbuilt = false;
+        let brought = built_members(&run.body, |member| run.own_member(member));
+        let mut partial = run.body.built_changes();
+        partial.extend(
+            brought
+                .iter()
+                .filter(|member| Some(member.component) != run.body.structure.interact_component)
+                .cloned(),
+        );
+        self.stations.change_camp(
+            run.body.number,
+            |members| members.extend(brought.iter().cloned()),
+            Vec::new(),
+        );
+        self.sync_turret(run, partial);
+    }
+
+    fn stand_turret(&mut self, run: &mut TurretRun, ownership: OwnershipState, vulnerable: bool) {
         run.body.invulnerable = !vulnerable;
         let members = spawn_members(&run.body, |member| run.own_member(member), ownership);
         let gde_ref = run.body.structure.gde_ref;
@@ -953,7 +1011,6 @@ impl SimWorld {
             name: Vec::new(),
             members,
         });
-        Some(run)
     }
 
     /// Runs `body` on the war fight of this sim and puts it back; `None` when it runs none (the
@@ -1105,6 +1162,50 @@ impl SimWorld {
         }
     }
 
+    /// The turret or structure of slot key `number` of this sim's war fight.
+    pub(super) fn war_structure(&self, number: u64) -> Option<HeldHit> {
+        let fight = self.war_fight()?;
+        fight
+            .turrets
+            .iter()
+            .position(|run| run.body.number == number)
+            .map(HeldHit::Turret)
+            .or_else(|| {
+                fight
+                    .structures
+                    .iter()
+                    .any(|run| run.body.number == number)
+                    .then_some(HeldHit::Structure(number))
+            })
+    }
+
+    /// The standing turrets and structures of this sim's war fight, by slot key, that a sphere
+    /// of `radius_m` around `centre` meets.
+    pub(super) fn fort_structures_within(
+        &self,
+        centre: Position,
+        radius_m: f32,
+    ) -> Vec<(u64, HeldHit)> {
+        let Some(fight) = self.war_fight() else {
+            return Vec::new();
+        };
+        let turrets = fight.turrets.iter().enumerate().map(|(index, run)| {
+            let held = HeldHit::Turret(index);
+            (&run.body, held, TURRET_BODY)
+        });
+        let structures = fight.structures.iter().map(|run| {
+            let held = HeldHit::Structure(run.body.number);
+            (&run.body, held, structure_body(&run.body))
+        });
+        turrets
+            .chain(structures)
+            .filter(|(body, _, capsule)| {
+                !body.broken && body.stands() && within(centre, radius_m, body.place(), *capsule)
+            })
+            .map(|(body, held, _)| (body.number, held))
+            .collect()
+    }
+
     /// An Outpost Rush structure of slot key `target` takes `amount` from a turret shot of
     /// player `shooter` as a hit of the shooter ([`Self::hit_outpost_rush_structure`]); the hit
     /// counts as the shooter's `DamageWithSiegeWeapons` on the war board.
@@ -1131,7 +1232,9 @@ impl SimWorld {
     /// A turret shot of player `shooter` hits body `number` for `amount` at `now_ms`: its
     /// outcome; a hit that landed counts as the shooter's `DamageWithSiegeWeapons` on the
     /// Outpost Rush war board (Inferred: the board's row of the damage a player dealt with a
-    /// siege weapon; [`super::outpost_rush::board`]).
+    /// siege weapon; [`super::outpost_rush::board`]). It ends a player at death's door (Observed:
+    /// `m_doNotKillOnDeathsDoor` is off in every shot and area of the turret, platform and dropper
+    /// slices of the game).
     fn turret_body_hit(
         &mut self,
         number: u64,
@@ -1139,6 +1242,12 @@ impl SimWorld {
         amount: u32,
         now_ms: u64,
     ) -> Option<Result<AttackOutcome, AttackRefusal>> {
+        if self
+            .player_by_number(number)
+            .is_some_and(|player| self.shield_takes_hit(player, (number, shooter), None, now_ms))
+        {
+            return None;
+        }
         let outcome = self.apply_hit(number, shooter, amount, 0, now_ms)?;
         self.count_siege_hit(&outcome, shooter, amount);
         Some(Ok(outcome))
@@ -1157,7 +1266,7 @@ impl SimWorld {
     }
 
     /// Sends the turret of `run`'s full state to its spawn members and `partial` to its viewers.
-    fn sync_turret(&mut self, run: &TurretRun, partial: Vec<BundleMember>) {
+    pub(super) fn sync_turret(&mut self, run: &TurretRun, partial: Vec<BundleMember>) {
         let full: Vec<BundleMember> = Self::turret_members(run)
             .into_iter()
             .chain(run.body.vitals_member())
@@ -1190,6 +1299,8 @@ impl SimWorld {
             OPEN_SELECTION_KIND => {
                 return self.open_structure_selection(entity, number, request, name);
             }
+            PICKUP_BUILDABLE_KIND => return self.take_down_weapon(entity, number, request, name),
+            REPAIR_BUILDABLE_KIND => return self.repair_structure(entity, number, request, name),
             TRIGGER_KIND => return self.structure_trigger(entity, number, request, name, now_ms),
             CONTAINER_KIND => return self.open_generator(entity, number, request, name),
             _ => return false,
@@ -1211,7 +1322,10 @@ impl SimWorld {
                 return false;
             };
             let run = &mut turrets[index];
-            let free = run.user.is_none() && !run.interaction_blocked && !run.body.broken;
+            let free = run.user.is_none()
+                && !run.interaction_blocked
+                && !run.body.broken
+                && !run.body.unbuilt;
             if !free || side != Some(run.body.structure.side) {
                 let refused = gather_answer(number, request, USE_REFUSED, name);
                 send_now(&mut world.combat_messages, &connection, &[refused]);
@@ -1543,7 +1657,7 @@ impl SimWorld {
                 fight
                     .structures
                     .iter()
-                    .filter(|run| !run.body.broken)
+                    .filter(|run| !run.body.broken && run.body.stands())
                     .map(|run| {
                         let body = &run.body;
                         let foe = body.structure.side != side;
@@ -1686,7 +1800,9 @@ impl SimWorld {
             .iter()
             .map(|run| &run.body)
             .chain(fight.structures.iter().map(|run| &run.body))
-            .filter(|body| body.structure.side != side && !body.broken && !body.invulnerable)
+            .filter(|body| {
+                body.structure.side != side && !body.broken && !body.invulnerable && body.stands()
+            })
             .map(|body| (body.number, body.place(), structure_body(body)))
             .collect()
     }
@@ -1696,17 +1812,58 @@ impl SimWorld {
     /// player's own side, or one before the start or from the result, is no target.
     pub(super) fn structure_hit(
         &mut self,
-        entity: Entity,
-        shooter: u64,
+        (entity, shooter): (Entity, u64),
         target: u64,
         damage_id: &str,
+        now_ms: u64,
+    ) -> Option<Result<AttackOutcome, AttackRefusal>> {
+        self.structure_health(target)?;
+        let row = self
+            .combat
+            .data
+            .attack(damage_id)
+            .map(|row| RowKey::of(&row.table, &row.damage_id));
+        let hit = [Trigger::Hit];
+        let share = self
+            .passive_hit_mods(entity, target, &hit, row, now_ms)
+            .dealt_share_for(HitAim::default());
+        let outcome = self.hurt_structure((entity, shooter), target, damage_id, 1.0 + share);
+        if let Some(Ok(AttackOutcome::Hit { amount, .. })) = &outcome {
+            self.run_passives((entity, target), &hit, (row, *amount), now_ms);
+        }
+        outcome
+    }
+
+    /// The health of the siege structure of slot key `number` of this sim's war or Outpost Rush
+    /// match as a share of its max; `None` when it is no such structure.
+    pub(super) fn structure_health(&self, number: u64) -> Option<f64> {
+        let outpost = self.outpost_rush_structure_health(number);
+        outpost.or_else(|| {
+            let fight = self.war_fight()?;
+            fight
+                .turrets
+                .iter()
+                .map(|run| &run.body)
+                .chain(fight.structures.iter().map(|run| &run.body))
+                .find(|body| body.number == number)
+                .map(StructureBody::health_share)
+        })
+    }
+
+    /// Carries out [`SimWorld::structure_hit`] with `scale` times the damage of its row.
+    fn hurt_structure(
+        &mut self,
+        (entity, shooter): (Entity, u64),
+        target: u64,
+        damage_id: &str,
+        scale: f64,
     ) -> Option<Result<AttackOutcome, AttackRefusal>> {
         let side = self.war_side(entity);
         let coefficient = self
             .combat
             .data
             .attack(damage_id)
-            .map(|row| row.coefficient);
+            .map(|row| row.coefficient * scale);
         if self.is_outpost_rush_structure(target) {
             let Some(coefficient) = coefficient else {
                 return Some(Err(AttackRefusal::NotWeaponAttack));
@@ -1792,7 +1949,10 @@ impl SimWorld {
                 || body.map_or(NO_TARGET, |(target, _)| target.facet()),
                 |stop| stop.entity.unwrap_or(NO_TARGET),
             ),
-            result: body.map_or(NO_HIT_VOLUME, |(target, _)| target.hit_volume()),
+            result: body.map_or(NO_HIT_VOLUME, |(target, _)| {
+                let met = target.body().and_then(|number| self.volume_at(number, at));
+                target.hit_volume(met)
+            }),
         };
         self.send_to_all(&[ServerMessage::CombatEffect(result)]);
         if run.kind.uses_ammo {
@@ -1819,7 +1979,7 @@ impl SimWorld {
             return (Vec::new(), None);
         };
         let amount = self.turret_hit_amount(&run.kind, shooter);
-        if let TurretShotTarget::Shot(ShotTarget::Body(number)) = target {
+        if let Some(number) = target.body() {
             return (
                 self.turret_body_hit(number, shooter, amount, now_ms)
                     .into_iter()
@@ -2027,6 +2187,7 @@ impl SimWorld {
     ) -> Vec<Result<AttackOutcome, AttackRefusal>> {
         self.spawn_level_droppers();
         self.with_turrets(|world, fight| world.tick_siege_builds(fight, now_ms));
+        self.tick_placed_weapons(now_ms);
         let mut outcomes = Vec::new();
         let (structure_hits, shell_areas) = self
             .with_turret_runs(|world, turrets| {
@@ -2110,15 +2271,15 @@ impl SimWorld {
         for ball in landed {
             // Inferred: a ball that met a turret ends at its impact point (the hit volume of a
             // structure is Unknown).
-            let body = match ball.target {
-                Some(TurretShotTarget::Shot(ShotTarget::Body(number))) => Some(number),
-                _ => None,
-            };
+            let body = ball.target.and_then(TurretShotTarget::body);
             match ball.target {
                 Some(TurretShotTarget::Obstacle { facet }) => {
                     self.shot_entity_on_level(ball.entity, Some(facet), ball.at, now_ms);
                 }
-                _ => self.shot_entity_impact(ball.entity, body, ball.at, now_ms),
+                _ => {
+                    let met = body.map(|number| (number, self.volume_at(number, ball.at)));
+                    self.shot_entity_impact(ball.entity, met, ball.at, now_ms);
+                }
             }
             if let Some(area) = &run.kind.area {
                 let source = self.area_source(
@@ -2145,6 +2306,7 @@ fn projectile_ref(gde_ref: [u8; nw_messages::wire::RAW_ID_LEN]) -> [u8; TURRET_G
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nw_messages::buildables::OwnerIdentification;
     use std::sync::Arc;
 
     use nw_bus::WarInstance;
@@ -2174,7 +2336,7 @@ pub(crate) mod tests {
         "siege": {"asset": "11111111111111111111111111111111", "gde_ref": "22222222222222222222222222222222",
                   "card_component": 0, "state_component": 2},
         "points": [{"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [13694.4, 6314.97, 57.7], "kind": 6, "position": "020d01034655f99d45c557b911c943f846",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}],
         "structures": [
@@ -2241,6 +2403,16 @@ pub(crate) mod tests {
         side: u8,
         content: impl FnOnce(PlayerContent) -> PlayerContent,
     ) -> (SimWorld, Entity) {
+        war_world_against(Uuid::from_u128(0xa1), forts, side, content)
+    }
+
+    /// [`war_world_with`] whose attacker is the company `attacker` (none: an invasion).
+    pub(crate) fn war_world_against(
+        attacker: Uuid,
+        forts: WarForts,
+        side: u8,
+        content: impl FnOnce(PlayerContent) -> PlayerContent,
+    ) -> (SimWorld, Entity) {
         let mut world = world_with_spawns(Vec::new());
         world.instance_sim = true;
         world.war_levels = war_levels(&forts);
@@ -2257,7 +2429,7 @@ pub(crate) mod tests {
         let war = TerritoryWar {
             war: Uuid::from_u128(0x77),
             territory: 11,
-            attacker: (Uuid::from_u128(0xa1), 2),
+            attacker: (attacker, 2),
             defender: (Uuid::from_u128(0xd1), 1),
             number: 4714,
             starts_ms: u64::MAX / 2,
@@ -2289,16 +2461,19 @@ pub(crate) mod tests {
         assert!(matches!(opened, nw_bus::InstanceOpened::Opened));
         world.admit(&admit, NOW, SERVER_TIME).expect("admit");
         let entity = world.player_by_number(DEFENDER).expect("defender");
-        let gear = crate::world::gear::Gear::starter(
-            &world.content.kits,
-            character,
-            Some(crate::world::gear::tests::BACKSTORY),
-        )
-        .expect("starter gear");
-        world.world.get_mut::<Player>(entity).expect("player").gear = Some(gear);
+        dress(&mut world, entity);
         world.tick_war_fight();
         world.take_messages();
         (world, entity)
+    }
+
+    /// Gives player `entity` the starter gear of the world's kits.
+    pub(crate) fn dress(world: &mut SimWorld, entity: Entity) {
+        let kits = &world.content.kits;
+        let mut player = world.world.get_mut::<Player>(entity).expect("player");
+        let backstory = Some(crate::world::gear::tests::BACKSTORY);
+        player.gear = crate::world::gear::Gear::starter(kits, player.character, backstory);
+        assert!(player.gear.is_some(), "starter gear");
     }
 
     pub(crate) fn use_request(target: [u8; 16]) -> InteractionRequest {
@@ -2357,6 +2532,26 @@ pub(crate) mod tests {
             })
             .expect("spawner");
         (state, interactors, spawner)
+    }
+
+    /// no shot of a turret spares a player at death's door
+    #[test]
+    fn a_turret_shot_ends_a_downed_player() {
+        use crate::world::attack::tests::put_at_door;
+        use crate::world::tests::join;
+        const DOWNED: u64 = 1;
+        const SHOOTER: u64 = 2;
+        const DELAY_MS: u64 = 1_000;
+        let mut world = world_with_spawns(Vec::new());
+        join(&mut world, DOWNED, 0.0);
+        join(&mut world, SHOOTER, 20.0);
+        put_at_door(&mut world, DOWNED, (NOW, DELAY_MS));
+        let mut shot = |at_ms| world.turret_body_hit(DOWNED, SHOOTER, 1, at_ms);
+        assert!(shot(NOW + DELAY_MS - 1).is_none(), "the delay");
+        assert!(matches!(
+            shot(NOW + DELAY_MS),
+            Some(Ok(AttackOutcome::Killed { target: DOWNED }))
+        ));
     }
 
     #[test]
@@ -3052,6 +3247,7 @@ pub(crate) mod tests {
         let capsule = Capsule {
             radius_m: 0.4,
             height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let bodies = [
             (
@@ -3120,6 +3316,7 @@ pub(crate) mod tests {
         let capsule = Capsule {
             radius_m: 0.4,
             height_m: 1.8,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let body = [(
             9,
@@ -3547,7 +3744,7 @@ pub(crate) mod tests {
         let (met, along) = body_on_line(from, line, (125.0, 0.2), &structure).expect("met");
         assert_eq!(met.facet(), cannon_facet, "the 2720 target of a turret hit");
         assert_eq!(
-            met.hit_volume(),
+            met.hit_volume(None),
             NO_HIT_VOLUME,
             "a turret has no hit volume"
         );
@@ -3589,7 +3786,7 @@ pub(crate) mod tests {
             POINT_KEY,
             "the 2720 target: the point's key"
         );
-        assert_eq!(target.hit_volume(), NO_HIT_VOLUME);
+        assert_eq!(target.hit_volume(None), NO_HIT_VOLUME);
         assert_eq!(target.held(), None, "a point takes no harm");
         assert_eq!((at.x, at.y, at.z), (13_694.4, 6_314.97, 57.7), "its place");
         assert_eq!(body, CAPTURE_POINT_BODY);
@@ -3597,14 +3794,17 @@ pub(crate) mod tests {
 
     #[test]
     fn a_body_hit_names_the_first_hit_volume_and_a_turret_hit_none() {
-        assert_eq!(ShotTarget::Body(DEFENDER).hit_volume(), BODY_HIT_VOLUME);
-        assert_eq!(BODY_HIT_VOLUME, 0, "retail's most common index");
+        assert_eq!(
+            ShotTarget::Body(DEFENDER).hit_volume(None),
+            0,
+            "retail's most common index"
+        );
         assert_eq!(
             ShotTarget::Turret {
                 index: 0,
                 facet: NO_TARGET
             }
-            .hit_volume(),
+            .hit_volume(None),
             NO_HIT_VOLUME
         );
         assert_eq!(NO_HIT_VOLUME, 0xff, "the client's none");
@@ -3734,11 +3934,11 @@ pub(crate) mod tests {
         assert!(world.wars.level.turrets.is_empty() && world.stations.members(number).is_none());
     }
 
-    /// A war table from the realm data pack: its owner member keeps its component but holds the
+    /// A war table whose owner member keeps its component but holds the
     /// values retail sends for a structure no one owns (no company name, ID, crest, owner or
     /// raid). The encounter turret still spawns, and its owner state names no company.
     #[test]
-    fn war_turret_with_a_scrubbed_owner_member_spawns() {
+    fn war_turret_with_an_owner_member_of_no_one_spawns() {
         use nw_messages::buildables::{GUILD_ID_LEN, NO_OWNER_KIND};
         use nw_messages::{BundleMember, GuildCrest, OwnershipState};
         const SLICE: &str = "slices/characters/expeditions/isleofnight/ion_ballista.dynamicslice";

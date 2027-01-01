@@ -275,6 +275,16 @@ enum Primitive {
     Text(String),
 }
 
+/// Whether the data sets the `BehaviorParameter` `element` itself: its `IsDefaultValue` is 0. The
+/// value does not tell: the heavy sand elemental's run node sets 5.0, which is the default too.
+fn is_set(element: &Element) -> Result<bool, DecodeError> {
+    const IS_DEFAULT: &str = "IsDefaultValue";
+    match Fields::of(Class::BehaviorParameter, element).take(IS_DEFAULT) {
+        Some(flag) => Ok(fixed::<1>(IS_DEFAULT, flag)?[0] == 0),
+        None => Ok(false),
+    }
+}
+
 fn primitive(field: &'static str, element: &Element) -> Result<Primitive, DecodeError> {
     Ok(match class(element)? {
         Class::Bool => Primitive::Bool(fixed::<1>(field, element)?[0] != 0),
@@ -310,6 +320,8 @@ pub struct TreeDecoder {
     name_index: HashMap<String, NameId>,
     keys: Vec<NameId>,
     key_index: HashMap<String, KeyId>,
+    /// The Mannequin tags by their lower-case name.
+    tag_index: HashMap<String, NameId>,
     nodes: Vec<Node>,
     /// Nodes by their postcard bytes (a node holds floats, so it has no `Hash`).
     node_index: HashMap<Vec<u8>, NodeId>,
@@ -340,20 +352,6 @@ struct Decoded {
 }
 
 impl TreeDecoder {
-    /// A decoder that already has `names` (their ids stay the same).
-    pub fn with_names(names: Vec<String>) -> Self {
-        let name_index = names
-            .iter()
-            .enumerate()
-            .filter_map(|(index, name)| Some((name.clone(), NameId::try_from(index).ok()?)))
-            .collect();
-        Self {
-            names,
-            name_index,
-            ..Self::default()
-        }
-    }
-
     /// The string `id`.
     pub fn name(&self, id: NameId) -> &str {
         self.names.get(id as usize).map_or("", String::as_str)
@@ -384,6 +382,21 @@ impl TreeDecoder {
         id
     }
 
+    /// The id of the Mannequin tag `text`, one id for every spelling (its first), added when new.
+    ///
+    /// The game's files spell a tag in two ways: the crypt keeper's slice says `cryptkeeper`,
+    /// its moves `Cryptkeeper`. Retail crypt keepers play these moves (Observed), so the client
+    /// compares tags without case (Inferred).
+    pub fn tag(&mut self, text: &str) -> NameId {
+        let lower = text.to_lowercase();
+        if let Some(id) = self.tag_index.get(&lower) {
+            return *id;
+        }
+        let id = self.intern(text);
+        self.tag_index.insert(lower, id);
+        id
+    }
+
     /// Reads one `.behaviortree` stream root (a `Tree`) found at `path` and returns its index.
     ///
     /// # Errors
@@ -410,6 +423,17 @@ impl TreeDecoder {
                 .then(|| u32::try_from(index).ok().map(|idx| (idx, tree.root)))
                 .flatten()
         })
+    }
+
+    /// the node `id`
+    pub fn node_of(&self, id: NodeId) -> Option<&Node> {
+        self.nodes.get(usize::try_from(id).ok()?)
+    }
+
+    /// the ids of `children`
+    pub fn ids_of(&self, children: Children) -> &[NodeId] {
+        let first = children.first as usize;
+        &self.child_ids[first..first + children.count as usize]
     }
 
     /// Interns `ids` in the shared child-id table and returns its slice descriptor.
@@ -471,106 +495,6 @@ impl TreeDecoder {
         Ok(index)
     }
 
-    /// Node `id`.
-    pub fn node_at(&self, id: NodeId) -> &Node {
-        &self.nodes[id as usize]
-    }
-
-    /// The ids of the child list `children`.
-    pub fn child_list(&self, children: Children) -> &[NodeId] {
-        let first = children.first as usize;
-        &self.child_ids[first..first + children.count as usize]
-    }
-
-    /// The nodes under `root` (itself included, sub-trees too) named `name`, in tree order.
-    pub fn nodes_named(&self, root: NodeId, name: &str) -> Vec<NodeId> {
-        let mut found = Vec::new();
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let node = self.node_at(id);
-            if self.name(node.name) == name && !found.contains(&id) {
-                found.push(id);
-            }
-            let mut next: Vec<NodeId> = node
-                .kind
-                .children()
-                .map(|children| self.child_list(children).to_vec())
-                .unwrap_or_default();
-            next.extend(node.kind.child());
-            stack.extend(next.into_iter().rev());
-        }
-        found
-    }
-
-    /// Nodes under `root` with every shared copy counted.
-    pub fn expanded_count(&self, root: NodeId) -> u32 {
-        let node = self.node_at(root);
-        let below: u32 = node
-            .kind
-            .children()
-            .map(|children| self.child_list(children).to_vec())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(node.kind.child())
-            .map(|child| self.expanded_count(child))
-            .sum();
-        below + 1
-    }
-
-    /// Undying: the tree under `root` with each node `swap` names replaced by its new node; the
-    /// parents of a replaced node are copied, every other node is shared.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DecodeError::Full`] when the arena cannot hold the copies.
-    pub fn swap_nodes(
-        &mut self,
-        root: NodeId,
-        swap: &HashMap<NodeId, NodeId>,
-    ) -> Result<NodeId, DecodeError> {
-        let mut done = HashMap::new();
-        self.swapped(root, swap, &mut done)
-    }
-
-    fn swapped(
-        &mut self,
-        id: NodeId,
-        swap: &HashMap<NodeId, NodeId>,
-        done: &mut HashMap<NodeId, NodeId>,
-    ) -> Result<NodeId, DecodeError> {
-        if let Some(new) = swap.get(&id).or_else(|| done.get(&id)) {
-            return Ok(*new);
-        }
-        let mut node = self.node_at(id).clone();
-        let mut changed = false;
-        if let Some(children) = node.kind.children() {
-            let old = self.child_list(children).to_vec();
-            let mut new = Vec::with_capacity(old.len());
-            for child in &old {
-                new.push(self.swapped(*child, swap, done)?);
-            }
-            if new != old {
-                let list = self.intern_children(new)?;
-                if let Some(slot) = node.kind.children_mut() {
-                    *slot = list;
-                }
-                changed = true;
-            }
-        }
-        if let Some(child) = node.kind.child() {
-            let new = self.swapped(child, swap, done)?;
-            if new != child {
-                if let Some(slot) = node.kind.child_mut() {
-                    *slot = Some(new);
-                }
-                changed = true;
-            }
-        }
-        let out = if changed { self.intern_node(node)? } else { id };
-        done.insert(id, out);
-        Ok(out)
-    }
-
     /// The literal of an element outside a tree (a slice field): a primitive, or a
     /// `BehaviorParameter` or `AZStd::any` that holds one.
     ///
@@ -627,6 +551,14 @@ impl TreeDecoder {
         self.select_position(element)
     }
 
+    /// The asset GUIDs of the targeting profiles the decoded nodes name.
+    pub fn targeting_profiles(&self) -> impl Iterator<Item = [u8; 16]> {
+        self.nodes
+            .iter()
+            .filter_map(|node| node.kind.targeting())
+            .map(|targeting| targeting.profile)
+    }
+
     /// The decoded trees and the arena.
     pub fn finish(self) -> DecodedTrees {
         DecodedTrees {
@@ -670,6 +602,13 @@ impl TreeDecoder {
                 value: i64::MIN,
             }),
         }
+    }
+
+    /// The Mannequin tag of a tag node ([`Self::tag`]).
+    fn mannequin_tag(&mut self, fields: &mut Fields<'_>) -> Result<NameId, DecodeError> {
+        let id = self.text(fields, "Tag")?;
+        let spelling = self.name(id).to_owned();
+        Ok(self.tag(&spelling))
     }
 
     /// A text parameter: a text literal, a key, or a key with a text fall-back.
@@ -764,6 +703,18 @@ impl TreeDecoder {
         match fields.take(name) {
             Some(element) => self.param_of(name, element),
             None => Ok(Param::UNSET),
+        }
+    }
+
+    /// The parameter `field` when the data sets it ([`is_set`]), else none.
+    fn set_param(
+        &mut self,
+        fields: &mut Fields<'_>,
+        field: &'static str,
+    ) -> Result<Param, DecodeError> {
+        match fields.take(field) {
+            Some(element) if is_set(element)? => self.param_of(field, element),
+            _ => Ok(Param::UNSET),
         }
     }
 
@@ -967,13 +918,13 @@ impl TreeDecoder {
             distance_from_wall: self.param(&mut fields, "DistanceFromWall")?,
             query_radius: self.param(&mut fields, "QueryRadius")?,
             max_attempts: self.param(&mut fields, "MaxAttempts")?,
-            start_angle_param: self.param(&mut fields, "StartAngleParam")?,
-            stop_angle_param: self.param(&mut fields, "StopAngleParam")?,
-            range_min_param: self.param(&mut fields, "RangeMinParam")?,
-            range_max_param: self.param(&mut fields, "RangeMaxParam")?,
-            distance_from_wall_param: self.param(&mut fields, "DistanceFromWallParam")?,
-            query_radius_param: self.param(&mut fields, "QueryRadiusParam")?,
-            max_attempts_param: self.param(&mut fields, "MaxAttemptsParam")?,
+            start_angle_param: self.set_param(&mut fields, "StartAngleParam")?,
+            stop_angle_param: self.set_param(&mut fields, "StopAngleParam")?,
+            range_min_param: self.set_param(&mut fields, "RangeMinParam")?,
+            range_max_param: self.set_param(&mut fields, "RangeMaxParam")?,
+            distance_from_wall_param: self.set_param(&mut fields, "DistanceFromWallParam")?,
+            query_radius_param: self.set_param(&mut fields, "QueryRadiusParam")?,
+            max_attempts_param: self.set_param(&mut fields, "MaxAttemptsParam")?,
             group_detector: self.param(&mut fields, "GroupDetector")?,
             group_range: self.param(&mut fields, "GroupRange")?,
         };
@@ -1014,8 +965,12 @@ impl TreeDecoder {
 
     /// The motion fields that navigation and strafe actions share.
     fn motion(&mut self, fields: &mut Fields<'_>) -> Result<Motion, DecodeError> {
+        const MAX_SPEED: &str = "MaxSpeed";
         let nav_config = self.optional_text(fields, "NavConfigType")?;
-        let max_speed = self.param(fields, "MaxSpeed")?;
+        let (max_speed, sets_max_speed) = match fields.take(MAX_SPEED) {
+            Some(element) => (self.param_of(MAX_SPEED, element)?, is_set(element)?),
+            None => (Param::UNSET, false),
+        };
         let min_speed = self.param(fields, "MinSpeed")?;
         let linear_acceleration = self.param(fields, "LinearAcceleration")?;
         let linear_deceleration = self.param(fields, "LinearDeceleration")?;
@@ -1029,6 +984,7 @@ impl TreeDecoder {
         Ok(Motion {
             nav_config,
             max_speed,
+            sets_max_speed,
             min_speed,
             linear_acceleration,
             linear_deceleration,
@@ -1328,12 +1284,12 @@ impl TreeDecoder {
             },
             Class::MannequinTagCondition => NodeKind::MannequinTag {
                 child: self.child(fields, expanded)?,
-                tag: self.text(fields, "Tag")?,
+                tag: self.mannequin_tag(fields)?,
                 invert: self.boolean(fields, "InvertCheck")?,
             },
             Class::SetMannequinTag => NodeKind::SetMannequinTag {
                 child: self.child(fields, expanded)?,
-                tag: self.text(fields, "Tag")?,
+                tag: self.mannequin_tag(fields)?,
             },
             Class::ActionTargetTrackerDecorator => {
                 let child = self.child(fields, expanded)?;
@@ -1881,6 +1837,58 @@ mod tests {
             param.key.expect("key"),
             "no case"
         );
+    }
+
+    /// Retail bytes (`blightfiend_combatbehavior`): the run node holds `IsDefaultValue` 0 with
+    /// 4.5, its other nodes hold 1 with the default 5.0.
+    #[test]
+    fn a_parameter_is_set_when_its_default_flag_is_0() {
+        const FLAG: usize = 3;
+        let mut param = key_param("MaxSpeed", "", Some(4.5));
+        assert!(is_set(&param).expect("a flag"));
+        param.children[FLAG] = flag("IsDefaultValue", true);
+        assert!(!is_set(&param).expect("a flag"));
+        param.children.remove(FLAG);
+        assert!(!is_set(&param).expect("no flag"));
+    }
+
+    /// A slice's navigation config holds each number of its pick twice: `RangeMin` 40, and
+    /// `RangeMinParam` 0 with `IsDefaultValue` 1. Taken as set, the 0 put the picked point of
+    /// 8,000 configs on its origin: a scorpion that fled had arrived at once (live 2026-12-26).
+    #[test]
+    fn a_default_pick_parameter_leaves_the_plain_one() {
+        const FLAG: usize = 3;
+        let mut decoder = TreeDecoder::default();
+        let mut pick = |set: bool| {
+            let mut param = key_param("RangeMinParam", "", Some(0.0));
+            param.children[FLAG] = flag("IsDefaultValue", !set);
+            let params = field("Params", Class::Parameters, Vec::new(), vec![param]);
+            decoder
+                .set_param(&mut Fields::of(Class::Parameters, &params), "RangeMinParam")
+                .expect("a parameter")
+        };
+        assert!(pick(false).is_unset());
+        assert_eq!(pick(true), Param::literal(Value::Float(0.0)));
+    }
+
+    #[test]
+    fn every_spelling_of_a_tag_is_one_tag() {
+        const IN_SLICE: &str = "cryptkeeper";
+        const IN_MOVES: &str = "Cryptkeeper";
+        let mut decoder = TreeDecoder::default();
+        let tag = decoder.tag(IN_SLICE);
+        assert_eq!(decoder.tag(IN_MOVES), tag);
+        assert_ne!(decoder.tag("Undead"), tag);
+        let condition = field(
+            ELEMENT,
+            Class::MannequinTagCondition,
+            Vec::new(),
+            vec![text("Tag", IN_MOVES)],
+        );
+        let read = decoder
+            .mannequin_tag(&mut Fields::of(Class::MannequinTagCondition, &condition))
+            .expect("a tag");
+        assert_eq!(read, tag);
     }
 
     #[test]

@@ -610,10 +610,9 @@ fn applicant_steps(seat: &GroupSeat, board: &Arc<SystemsBoard>, game_mode_crc: u
 mod tests {
     use super::*;
     use nw_messages::FullList;
+    use nw_messages::platform_account::NO_PLATFORM_TYPE;
     use nw_messages::social::CharacterRef;
-    use nw_messages::social::group_finder::{
-        GroupFinderListEntryTail, GroupFinderMemberBlob, NO_PLATFORM_ID_KIND,
-    };
+    use nw_messages::social::group_finder::{GroupFinderListEntryTail, GroupFinderMemberBlob};
 
     const APPLICANT: &str = "00000000-0000-4000-8000-000000000002";
     const OTHER: &str = "00000000-0000-4000-8000-000000000003";
@@ -625,12 +624,12 @@ mod tests {
     fn card(character: &str) -> GroupFinderMemberBlob {
         GroupFinderMemberBlob {
             character_id: character.to_owned(),
-            platform_id_kind: NO_PLATFORM_ID_KIND,
+            platform_id_kind: NO_PLATFORM_TYPE,
             platform_id: String::new(),
             role: APPLICANT_ROLE,
             level: 1,
             gear_score: 0,
-            tail: [0; nw_messages::social::group_finder::MEMBER_CARD_TAIL_LEN],
+            icon: [0; nw_messages::social::ICON_LEN],
         }
     }
 

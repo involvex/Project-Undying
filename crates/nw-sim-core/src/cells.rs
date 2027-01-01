@@ -2,8 +2,8 @@
 //! The cells of a level and who owns them (M5 spec section 4), with no I/O.
 //!
 //! The grid covers the level from (0, 0). Cells are squares of `cell_size_m`; the last column and
-//! row may be narrower, and the far edge of the level belongs to them. Owners get columns of
-//! cells in stripes, so each owner has the same number of columns, plus or minus one.
+//! row may be narrower, and the far edge of the level belongs to them. Owners get the blocks of
+//! the level's cut ([`crate::map_cut`]).
 
 use std::collections::BTreeSet;
 
@@ -131,26 +131,18 @@ impl CellGrid {
 
     /// The cells with a point within `radius_m` of (`x`, `y`) in the ground plane.
     pub fn cells_within(&self, x: f32, y: f32, radius_m: f32) -> Vec<CellId> {
-        self.cells_near(x, y, radius_m).collect()
-    }
-
-    /// Undying (loop3): the cells of [`Self::cells_within`], in its order, without a list (the
-    /// sim asks this for every player and awake mob each tick).
-    pub fn cells_near(&self, x: f32, y: f32, radius_m: f32) -> impl Iterator<Item = CellId> + '_ {
         let first = |centre: f32, lines: u32| self.line_of((centre - radius_m).max(0.0), lines);
         let last = |centre: f32, lines: u32, length: f32| {
             self.line_of((centre + radius_m).min(length), lines)
         };
-        let (columns, rows) = if x.is_finite() && y.is_finite() && radius_m.is_finite() {
-            (
-                first(x, self.columns)..=last(x, self.columns, self.width_m),
-                first(y, self.rows)..=last(y, self.rows, self.height_m),
-            )
-        } else {
-            (1..=0, 1..=0)
-        };
-        rows.flat_map(move |row| columns.clone().map(move |column| CellId { column, row }))
-            .filter(move |cell| self.distance_to(*cell, x, y) <= radius_m)
+        if !(x.is_finite() && y.is_finite() && radius_m.is_finite()) {
+            return Vec::new();
+        }
+        let columns = first(x, self.columns)..=last(x, self.columns, self.width_m);
+        let rows = first(y, self.rows)..=last(y, self.rows, self.height_m);
+        rows.flat_map(|row| columns.clone().map(move |column| CellId { column, row }))
+            .filter(|cell| self.distance_to(*cell, x, y) <= radius_m)
+            .collect()
     }
 
     /// The column or row of `value`; the far edge belongs to the last one.
@@ -183,57 +175,6 @@ pub fn level_bounds(level: &LevelInfo) -> CellBounds {
     }
 }
 
-/// The owner of each column: owner `i` of `owners` gets the columns from `floor(i * C / K)` up to
-/// the next owner's first column. With more owners than columns, some owners get none.
-pub fn assign_columns(columns: u32, owners: usize) -> Vec<usize> {
-    if owners == 0 {
-        return Vec::new();
-    }
-    let columns = columns as usize;
-    (0..columns)
-        .map(|column| {
-            // The last owner whose first column is at or before this column.
-            (0..owners)
-                .rev()
-                .find(|owner| owner * columns / owners <= column)
-                .unwrap_or_default()
-        })
-        .collect()
-}
-
-// Undying: stripes at chosen borders, so that no town lies on a border and the busy part of
-// the map is shared out (`stripe_borders_m` of the director).
-/// The owner of each column for stripes that end at the x values `borders_m` (rising, one less
-/// than the owners): each border moves to the nearest column edge, and owner `i` gets the
-/// columns from border `i - 1` up to border `i`. `None` when the borders do not rise, lie
-/// outside the columns, or would leave an owner no column.
-pub fn assign_columns_at(columns: u32, cell_size_m: f32, borders_m: &[f32]) -> Option<Vec<usize>> {
-    if !(cell_size_m.is_finite() && cell_size_m > 0.0) {
-        return None;
-    }
-    let mut edges = Vec::with_capacity(borders_m.len());
-    for border in borders_m {
-        if !border.is_finite() {
-            return None;
-        }
-        // The nearest column edge; the cast floors a value that is at least 0.
-        let edge = (f64::from(*border) / f64::from(cell_size_m)).round();
-        if edge < 1.0 || edge >= f64::from(columns) {
-            return None;
-        }
-        let edge = edge as u32;
-        if edges.last().is_some_and(|last| *last >= edge) {
-            return None;
-        }
-        edges.push(edge);
-    }
-    Some(
-        (0..columns)
-            .map(|column| edges.iter().filter(|edge| **edge <= column).count())
-            .collect(),
-    )
-}
-
 /// The owner of every cell of a grid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellOwners<O> {
@@ -242,35 +183,15 @@ pub struct CellOwners<O> {
 }
 
 impl<O: Copy + Ord> CellOwners<O> {
-    /// The cells of `grid` shared in column stripes over `owners`, in that order.
-    pub fn columns(grid: CellGrid, owners: &[O]) -> Self {
-        let by_column = assign_columns(grid.columns(), owners.len());
-        let cells = (0..grid.cell_count())
-            .map(|index| {
-                let column = index % grid.columns() as usize;
-                by_column.get(column).map(|owner| owners[*owner])
-            })
+    /// The owners of the cells of `grid` when each cell lies in a block (`cells`, row by row) and
+    /// each block has its owner in `owners`; `None` when the cells do not fit the grid. A cell of
+    /// a block that `owners` does not list has no owner.
+    pub fn of_blocks(grid: CellGrid, cells: &[u16], owners: &[Option<O>]) -> Option<Self> {
+        let cells = cells
+            .iter()
+            .map(|block| owners.get(usize::from(*block)).copied().flatten())
             .collect();
-        Self { grid, cells }
-    }
-
-    /// Undying: the cells of `grid` shared in column stripes over `owners` that end at the x
-    /// values `borders_m` ([`assign_columns_at`]); the even stripes of [`Self::columns`] when
-    /// the borders do not fit the owners or the grid.
-    pub fn columns_at(grid: CellGrid, owners: &[O], borders_m: &[f32]) -> Self {
-        let by_column = (borders_m.len() + 1 == owners.len())
-            .then(|| assign_columns_at(grid.columns(), grid.cell_size_m(), borders_m))
-            .flatten();
-        let Some(by_column) = by_column else {
-            return Self::columns(grid, owners);
-        };
-        let cells = (0..grid.cell_count())
-            .map(|index| {
-                let column = index % grid.columns() as usize;
-                by_column.get(column).map(|owner| owners[*owner])
-            })
-            .collect();
-        Self { grid, cells }
+        Self::from_cells(grid, cells)
     }
 
     /// Owners from a list of every cell, row by row; `None` when the list does not fit the grid.
@@ -309,10 +230,39 @@ impl<O: Copy + Ord> CellOwners<O> {
     /// Owners other than `me` with a cell within `radius_m` of `position`.
     pub fn others_within(&self, me: O, position: Position, radius_m: f32) -> BTreeSet<O> {
         self.grid
-            .cells_near(position.x, position.y, radius_m)
+            .cells_within(position.x, position.y, radius_m)
+            .into_iter()
             .filter_map(|cell| self.owner_of(cell))
             .filter(|owner| *owner != me)
             .collect()
+    }
+
+    /// For every cell, row by row, whether a cell of an owner other than `me` lies within
+    /// `radius_m` of a point of it: only there can [`Self::others_within`] find one.
+    pub fn cells_near_others(&self, me: O, radius_m: f32) -> Vec<bool> {
+        let mut near = vec![false; self.cells.len()];
+        let (columns, rows) = (self.grid.columns, self.grid.rows);
+        // The cells between a cell and the farthest one the radius touches, that one included.
+        let reach = (radius_m.max(0.0) / self.grid.cell_size_m) as u32 + 1;
+        for row in 0..rows {
+            for column in 0..columns {
+                let cell = CellId { column, row };
+                if self.owner_of(cell).is_none_or(|owner| owner == me) {
+                    continue;
+                }
+                for near_row in row.saturating_sub(reach)..=(row + reach).min(rows - 1) {
+                    for near_column in
+                        column.saturating_sub(reach)..=(column + reach).min(columns - 1)
+                    {
+                        near[self.grid.index(CellId {
+                            column: near_column,
+                            row: near_row,
+                        })] = true;
+                    }
+                }
+            }
+        }
+        near
     }
 
     fn owner_of(&self, cell: CellId) -> Option<O> {
@@ -339,49 +289,6 @@ mod tests {
 
     fn at(x: f32, y: f32) -> Position {
         Position { x, y, z: 0.0 }
-    }
-
-    /// Undying (loop3): the cells near a point without a list are those of the list it was
-    /// built as before, in order: inside, on edges and corners, outside, and not finite.
-    #[test]
-    fn the_cells_near_are_the_old_list() {
-        fn old(grid: &CellGrid, x: f32, y: f32, radius_m: f32) -> Vec<CellId> {
-            let first = |centre: f32, lines: u32| grid.line_of((centre - radius_m).max(0.0), lines);
-            let last = |centre: f32, lines: u32, length: f32| {
-                grid.line_of((centre + radius_m).min(length), lines)
-            };
-            if !(x.is_finite() && y.is_finite() && radius_m.is_finite()) {
-                return Vec::new();
-            }
-            let columns = first(x, grid.columns)..=last(x, grid.columns, grid.width_m);
-            let rows = first(y, grid.rows)..=last(y, grid.rows, grid.height_m);
-            rows.flat_map(|row| columns.clone().map(move |column| CellId { column, row }))
-                .filter(|cell| grid.distance_to(*cell, x, y) <= radius_m)
-                .collect()
-        }
-        let grid = grid();
-        let mut points = vec![
-            (0.0, 0.0),
-            (CELL_M, CELL_M),
-            (CELL_M - 1.0, CELL_M + 1.0),
-            (LEVEL_M, LEVEL_M),
-            (-50.0, 10.0),
-            (LEVEL_M + 50.0, 10.0),
-            (f32::NAN, 10.0),
-            (10.0, f32::INFINITY),
-        ];
-        for step in 0..400_u16 {
-            points.push((f32::from(step) * 37.3, f32::from(step % 97) * 151.1));
-        }
-        let mut found = 0;
-        for (x, y) in points {
-            for radius_m in [0.0, RADIUS_M, 3000.0, f32::NAN] {
-                let near: Vec<CellId> = grid.cells_near(x, y, radius_m).collect();
-                found += near.len();
-                assert_eq!(near, old(&grid, x, y, radius_m), "{x} {y} {radius_m}");
-            }
-        }
-        assert!(found > 800, "{found}");
     }
 
     #[test]
@@ -438,74 +345,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn columns_are_shared_in_stripes() {
-        assert_eq!(assign_columns(COLUMNS, 1), vec![0; 7]);
-        assert_eq!(assign_columns(COLUMNS, 2), vec![0, 0, 0, 1, 1, 1, 1]);
-        assert_eq!(assign_columns(COLUMNS, 4), vec![0, 1, 1, 2, 2, 3, 3]);
-        assert_eq!(assign_columns(COLUMNS, 7), vec![0, 1, 2, 3, 4, 5, 6]);
-        let eight = assign_columns(COLUMNS, 8);
-        assert_eq!(eight.len(), 7);
-        assert!(eight.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(assign_columns(COLUMNS, 0).is_empty());
-        let owners = CellOwners::columns(grid(), &['a', 'b']);
-        assert_eq!(owners.owner_at(at(10.0, LEVEL_M - 1.0)), Some('a'));
-        assert_eq!(owners.owner_at(at(LEVEL_M - 1.0, 10.0)), Some('b'));
-        assert_eq!(owners.owner_at(at(-5.0, 10.0)), None);
-        let nobody = CellOwners::<char>::columns(grid(), &[]);
-        assert!(nobody.cells().iter().all(Option::is_none));
+    /// Owners of `grid` by column: `owner_of_column` lists the owner of each column.
+    fn by_column<O: Copy + Ord>(owner_of_column: &[O]) -> CellOwners<O> {
+        let cells = (0..COLUMNS)
+            .flat_map(|_| owner_of_column.iter().map(|owner| Some(*owner)))
+            .collect();
+        CellOwners::from_cells(grid(), cells).expect("a column for each owner")
     }
 
-    /// Undying: stripes at chosen borders.
     #[test]
-    fn columns_are_shared_at_chosen_borders() {
-        // 28 columns of 512 m. One border at 8192 m: columns 0-15 and 16-27.
-        let two = assign_columns_at(28, 512.0, &[8192.0]).expect("fits");
-        assert_eq!(two.iter().filter(|owner| **owner == 0).count(), 16);
-        assert_eq!(two[15..17], [0, 1]);
-        // A border moves to the nearest column edge: 5000 m is nearer to 5120 than to 4608.
-        let four = assign_columns_at(28, 512.0, &[5000.0, 8192.0, 10752.0]).expect("fits");
-        assert_eq!(four[9..11], [0, 1]);
-        assert_eq!(four[15..17], [1, 2]);
-        assert_eq!(four[20..22], [2, 3]);
-        assert_eq!(assign_columns_at(28, 512.0, &[]), Some(vec![0; 28]));
-        for bad in [
-            &[8192.0, 8192.0][..],
-            &[9000.0, 8000.0],
-            &[8192.0, 8300.0],
-            &[0.0],
-            &[100.0],
-            &[14_336.0],
-            &[f32::NAN],
-        ] {
-            assert_eq!(assign_columns_at(28, 512.0, bad), None, "{bad:?}");
-        }
-        assert_eq!(assign_columns_at(28, 0.0, &[8192.0]), None);
+    fn a_cell_has_the_owner_of_its_block() {
+        let strip = CellGrid::new(3.0 * CELL_M, CELL_M, CELL_M).expect("grid");
+        let owners = CellOwners::of_blocks(strip, &[0, 1, 2], &[Some('a'), None]).expect("fits");
+        assert_eq!(owners.cells(), [Some('a'), None, None]);
+        assert!(CellOwners::of_blocks(strip, &[0], &[Some('a')]).is_none());
+    }
 
-        let grid = CellGrid::new(LEVEL_M, LEVEL_M, 512.0).expect("grid");
-        let owners = CellOwners::columns_at(grid, &['a', 'b'], &[8192.0]);
-        assert_eq!(owners.owner_at(at(8191.0, 100.0)), Some('a'));
-        assert_eq!(owners.owner_at(at(8193.0, LEVEL_M - 1.0)), Some('b'));
-        assert_eq!(
-            owners.handoff_target('a', at(8192.0 + MARGIN_M + 1.0, 100.0), MARGIN_M),
-            Some('b')
-        );
-        // Borders for another count of owners, or bad ones: the even stripes.
-        let even = CellOwners::columns(grid, &['a', 'b', 'c']);
-        assert_eq!(CellOwners::columns_at(grid, &['a', 'b', 'c'], &[8192.0]), even);
-        assert_eq!(
-            CellOwners::columns_at(grid, &['a', 'b', 'c'], &[9000.0, 100.0]),
-            even
-        );
-        assert_eq!(
-            CellOwners::columns_at(grid, &['a'], &[]),
-            CellOwners::columns(grid, &['a'])
-        );
+    #[test]
+    fn only_the_cells_near_another_owner_are_near_others() {
+        let owners = by_column(&['a', 'a', 'a', 'b', 'b', 'b', 'b']);
+        let near = owners.cells_near_others('a', RADIUS_M);
+        for column in 0..COLUMNS {
+            let index = owners.grid().index(CellId { column, row: 3 });
+            assert_eq!(near[index], column >= 2, "column {column}");
+        }
+        let alone = by_column(&['a'; COLUMNS as usize]);
+        assert!(!alone.cells_near_others('a', RADIUS_M).contains(&true));
     }
 
     #[test]
     fn owners_rebuild_from_their_cells() {
-        let owners = CellOwners::columns(grid(), &[1_u16, 2]);
+        let owners = by_column(&[1_u16, 1, 1, 2, 2, 2, 2]);
         let copy = CellOwners::from_cells(grid(), owners.cells().to_vec()).expect("same size");
         assert_eq!(copy.cells(), owners.cells());
         assert!(CellOwners::from_cells(grid(), vec![Some(1_u16)]).is_none());
@@ -513,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_handoff_needs_the_margin() {
-        let owners = CellOwners::columns(grid(), &['a', 'b']);
+        let owners = by_column(&['a', 'a', 'a', 'b', 'b', 'b', 'b']);
         // Column 3 (x 6144 to 8192) is the first column of `b`.
         let border = 3.0 * CELL_M;
         let y = 1000.0;
@@ -538,7 +408,7 @@ mod tests {
 
     #[test]
     fn others_within_the_radius_are_found() {
-        let owners = CellOwners::columns(grid(), &['a', 'b', 'c', 'd']);
+        let owners = by_column(&['a', 'b', 'b', 'c', 'c', 'd', 'd']);
         // Columns: a 0, b 1-2, c 3-4, d 5-6. At x = 6144 + 50 (c), b is 50 m away.
         let near_b = at(3.0 * CELL_M + 50.0, 5000.0);
         assert_eq!(

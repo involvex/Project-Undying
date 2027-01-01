@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Finds the paths the launch options need on this PC: the Steam install, its libraries, the
-//! patched game copy and the installed Proton builds. The options window offers what it finds;
-//! the player can still type any path.
+//! patched game copy (or the official exe `scripts/patch-client.py` makes it from) and the
+//! installed Proton builds. The options window offers what it finds; the player can still type any
+//! path.
 
 use std::path::{Path, PathBuf};
 
-use crate::game::PATCHED_EXE_NAME;
+use crate::patch_check::{PATCHED_EXE_NAME, official_exe_for};
 
 /// Steam's library list, under the Steam install.
 const LIBRARY_LIST: [&str; 2] = ["steamapps", "libraryfolders.vdf"];
@@ -34,11 +35,26 @@ const STEAM_HOME_DIRS: [&str; 3] = [
     ".steam/steam",
     ".var/app/com.valvesoftware.Steam/data/Steam",
 ];
-/// Program files variable on Windows, and the Steam folder under it.
+/// Program files variable on Windows, and Steam's default folder under it.
 #[cfg(windows)]
 const PROGRAM_FILES_ENV: &str = "ProgramFiles(x86)";
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const STEAM_PROGRAM_DIR: &str = "Steam";
+/// Where Steam writes its install folder in the Windows registry: the user's key, then the
+/// machine's key (a Steam install outside the default folder is found only here).
+#[cfg(windows)]
+const STEAM_REGISTRY_VALUES: [(&windows_registry::Key, &str, &str); 2] = [
+    (
+        windows_registry::CURRENT_USER,
+        "Software\\Valve\\Steam",
+        "SteamPath",
+    ),
+    (
+        windows_registry::LOCAL_MACHINE,
+        "SOFTWARE\\WOW6432Node\\Valve\\Steam",
+        "InstallPath",
+    ),
+];
 
 /// One Proton build found on this PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,13 +70,15 @@ pub struct ProtonBuild {
 pub struct Found {
     /// The first Steam install folder that has a library list.
     pub steam_install: Option<PathBuf>,
-    /// The patched game copy in a Steam library.
+    /// The patched game copy's path in a Steam library. The copy may not exist yet:
+    /// `scripts/patch-client.py` makes it from the official exe next to it.
     pub game_exe: Option<PathBuf>,
     /// The Proton builds, by name.
     pub protons: Vec<ProtonBuild>,
 }
 
-/// The Steam install folders to try, in order, from environment variables.
+/// The Steam install folders to try, in order: from environment variables, and on Windows first
+/// from the registry.
 pub fn steam_install_candidates(lookup: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -76,11 +94,42 @@ pub fn steam_install_candidates(lookup: impl Fn(&str) -> Option<String>) -> Vec<
     }
     #[cfg(windows)]
     {
-        lookup(PROGRAM_FILES_ENV)
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| vec![Path::new(&dir).join(STEAM_PROGRAM_DIR)])
-            .unwrap_or_default()
+        windows_install_candidates(registry_steam_folders(), lookup(PROGRAM_FILES_ENV))
     }
+}
+
+/// The Steam install folders Steam wrote in the Windows registry, in [`STEAM_REGISTRY_VALUES`]
+/// order.
+#[cfg(windows)]
+fn registry_steam_folders() -> Vec<String> {
+    STEAM_REGISTRY_VALUES
+        .iter()
+        .filter_map(|(root, key, value)| root.open(key).ok()?.get_string(value).ok())
+        .collect()
+}
+
+/// The Windows Steam install folders to try: the registry folders, then Steam's default folder
+/// under the program files folder, each once.
+#[cfg(any(windows, test))]
+fn windows_install_candidates(
+    registry_folders: Vec<String>,
+    program_files: Option<String>,
+) -> Vec<PathBuf> {
+    let default_folder = program_files
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| Path::new(&dir).join(STEAM_PROGRAM_DIR));
+    let mut folders: Vec<PathBuf> = Vec::new();
+    for folder in registry_folders
+        .into_iter()
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from)
+        .chain(default_folder)
+    {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
 }
 
 fn library_list(steam_install: &Path) -> PathBuf {
@@ -118,7 +167,7 @@ pub fn library_folders(steam_install: &Path) -> Vec<PathBuf> {
     folders
 }
 
-/// The patched game copy's path inside a library.
+/// The patched game copy's path inside a library, whether the copy exists yet or not.
 pub fn game_exe_in(library: &Path) -> PathBuf {
     GAMES_DIR
         .iter()
@@ -126,6 +175,21 @@ pub fn game_exe_in(library: &Path) -> PathBuf {
         .join(GAME_DIR)
         .join(GAME_BIN_DIR)
         .join(PATCHED_EXE_NAME)
+}
+
+/// The patched copy's path in the first library that has the game and the copy, else in the first
+/// library that has the game. None when no library has the game. `scripts/patch-client.py` picks
+/// the same one.
+pub fn game_exe_of(libraries: &[PathBuf]) -> Option<PathBuf> {
+    let exes: Vec<PathBuf> = libraries
+        .iter()
+        .map(|library| game_exe_in(library))
+        .filter(|exe| official_exe_for(exe).is_file())
+        .collect();
+    exes.iter()
+        .find(|exe| exe.is_file())
+        .or(exes.first())
+        .cloned()
 }
 
 /// The Proton builds in the sub-folders of `dir` that hold a `proton` program.
@@ -160,7 +224,7 @@ pub fn proton_builds(steam_install: &Path, libraries: &[PathBuf]) -> Vec<ProtonB
 }
 
 /// Scans this PC: the first Steam install with a library list, its libraries, the patched game
-/// copy and the Proton builds.
+/// copy's path ([`game_exe_of`]) and the Proton builds.
 pub fn scan(lookup: impl Fn(&str) -> Option<String>) -> Found {
     let Some(steam_install) = steam_install_candidates(lookup)
         .into_iter()
@@ -169,10 +233,7 @@ pub fn scan(lookup: impl Fn(&str) -> Option<String>) -> Found {
         return Found::default();
     };
     let libraries = library_folders(&steam_install);
-    let game_exe = libraries
-        .iter()
-        .map(|library| game_exe_in(library))
-        .find(|exe| exe.is_file());
+    let game_exe = game_exe_of(&libraries);
     let protons = proton_builds(&steam_install, &libraries);
     Found {
         steam_install: Some(steam_install),
@@ -184,6 +245,7 @@ pub fn scan(lookup: impl Fn(&str) -> Option<String>) -> Found {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patch_check::OFFICIAL_EXE_NAME;
 
     #[test]
     fn library_paths_are_read_from_the_library_list() {
@@ -221,7 +283,7 @@ mod tests {
             .expect("library list");
         let exe = game_exe_in(&library);
         std::fs::create_dir_all(exe.parent().expect("parent")).expect("game");
-        std::fs::write(&exe, "").expect("exe");
+        std::fs::write(official_exe_for(&exe), "").expect("exe");
         let ge = steam.join(COMPAT_TOOLS_DIR).join("GE-Proton10-12");
         let valve = library.join("steamapps/common/Proton 10.0");
         let runtime = library.join("steamapps/common/Proton EasyAntiCheat Runtime");
@@ -260,8 +322,108 @@ mod tests {
         }
     }
 
+    /// Writes an empty `name` file in the game folder of `library`.
+    fn put_game_file(library: &Path, name: &str) {
+        let exe = game_exe_in(library).with_file_name(name);
+        std::fs::create_dir_all(exe.parent().expect("parent")).expect("game");
+        std::fs::write(exe, "").expect("game file");
+    }
+
+    #[test]
+    fn a_first_install_gives_the_copy_path_next_to_the_official_exe() {
+        let root = tempfile::tempdir().expect("dir");
+        let library = root.path().join("Library");
+        put_game_file(&library, OFFICIAL_EXE_NAME);
+        assert_eq!(
+            game_exe_of(std::slice::from_ref(&library)),
+            Some(game_exe_in(&library))
+        );
+        assert!(game_exe_in(&library).ends_with(Path::new(GAME_BIN_DIR).join(PATCHED_EXE_NAME)));
+        #[cfg(not(windows))]
+        {
+            let steam = root.path().join(STEAM_HOME_DIRS[0]);
+            let list = library_list(&steam);
+            std::fs::create_dir_all(list.parent().expect("parent")).expect("steamapps");
+            std::fs::write(&list, format!("\"path\"\t\t\"{}\"\n", library.display()))
+                .expect("library list");
+            let home = root.path().to_string_lossy().into_owned();
+            let found = scan(|name| (name == HOME_ENV).then(|| home.clone()));
+            assert_eq!(found.game_exe, Some(game_exe_in(&library)));
+        }
+    }
+
+    #[test]
+    fn a_library_with_the_copy_wins_over_one_with_only_the_official_exe() {
+        let root = tempfile::tempdir().expect("dir");
+        let official_only = root.path().join("First");
+        let patched = root.path().join("Second");
+        put_game_file(&official_only, OFFICIAL_EXE_NAME);
+        put_game_file(&patched, OFFICIAL_EXE_NAME);
+        put_game_file(&patched, PATCHED_EXE_NAME);
+        assert_eq!(
+            game_exe_of(&[official_only, patched.clone()]),
+            Some(game_exe_in(&patched))
+        );
+    }
+
+    #[test]
+    fn a_copy_left_behind_without_the_game_does_not_count() {
+        let root = tempfile::tempdir().expect("dir");
+        let left_behind = root.path().join("First");
+        let installed = root.path().join("Second");
+        put_game_file(&left_behind, PATCHED_EXE_NAME);
+        put_game_file(&installed, OFFICIAL_EXE_NAME);
+        assert_eq!(
+            game_exe_of(&[left_behind, installed.clone()]),
+            Some(game_exe_in(&installed))
+        );
+    }
+
+    #[test]
+    fn a_library_with_no_game_gives_no_path() {
+        let root = tempfile::tempdir().expect("dir");
+        let library = root.path().join("Library");
+        std::fs::create_dir_all(game_exe_in(&library).parent().expect("parent")).expect("bin");
+        assert_eq!(game_exe_of(&[library]), None);
+    }
+
+    #[test]
+    fn windows_tries_the_registry_folders_then_the_default_folder_once() {
+        let program_files = "C:\\Program Files (x86)";
+        let default_folder = Path::new(program_files).join(STEAM_PROGRAM_DIR);
+        let registry = vec![
+            "d:/games/steam".to_owned(),
+            String::new(),
+            "d:/games/steam".to_owned(),
+        ];
+        assert_eq!(
+            windows_install_candidates(registry, Some(program_files.to_owned())),
+            [PathBuf::from("d:/games/steam"), default_folder.clone()]
+        );
+        assert_eq!(
+            windows_install_candidates(
+                vec![default_folder.display().to_string()],
+                Some(program_files.to_owned())
+            ),
+            [default_folder]
+        );
+        assert!(windows_install_candidates(Vec::new(), Some(String::new())).is_empty());
+    }
+
     #[test]
     fn no_steam_install_finds_nothing() {
+        // Windows always reads Steam's registry folders; a missing Program Files value is not
+        // "no Steam" on a PC that has the game installed.
+        #[cfg(not(windows))]
         assert_eq!(scan(|_| None), Found::default());
+        #[cfg(windows)]
+        {
+            let found = scan(|_| None);
+            if found.steam_install.is_none() {
+                assert_eq!(found, Found::default());
+            } else {
+                assert!(found.steam_install.is_some());
+            }
+        }
     }
 }

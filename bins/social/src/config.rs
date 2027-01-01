@@ -32,6 +32,9 @@ pub struct SocialConfig {
     pub world_database_password_env: String,
     /// The game install whose paks hold the profanity lists (`dictionary/*/profanity.csv`).
     pub game_dir: PathBuf,
+    /// The pinned client build file: it names the content folder of the territory names
+    /// (`services/territory-names.json`, `content-tool territory-names`).
+    pub client_build_config: PathBuf,
     /// Time between checks of the sim heartbeats; sims beat at this interval.
     pub heartbeat_interval_ms: u64,
     /// Missed sim heartbeats before its players count as offline.
@@ -53,6 +56,11 @@ pub struct SocialConfig {
     /// read each time).
     #[serde(default = "default_privacy_poll_ms")]
     pub privacy_poll_ms: u64,
+    /// The environment variable with the community's Steam web key; it starts with
+    /// `NW_SECRET_`. With it, the service reads the Steam friend list of each player with Steam
+    /// for the start beach pick; leave it out and the pick counts in-game friends only.
+    #[serde(default)]
+    pub steam_web_key_env: Option<String>,
     /// Internal Prometheus listener.
     pub metrics_listen: SocketAddr,
     /// `tracing` filter, for example `info`.
@@ -134,6 +142,13 @@ impl SocialConfig {
         {
             return invalid("global_database.password_env", "must start with NW_SECRET_");
         }
+        if self
+            .steam_web_key_env
+            .as_ref()
+            .is_some_and(|name| !name.starts_with(SECRET_ENV_PREFIX))
+        {
+            return invalid("steam_web_key_env", "must start with NW_SECRET_");
+        }
         if self.heartbeat_interval_ms == 0 || self.coin_timeout_ms == 0 || self.privacy_poll_ms == 0
         {
             return invalid("timeouts", "must be above 0");
@@ -213,5 +228,13 @@ mod tests {
             config.validate().is_err(),
             "the key must be a secret variable"
         );
+        let mut config = committed();
+        config.steam_web_key_env = Some("STEAM_KEY".to_owned());
+        assert!(
+            config.validate().is_err(),
+            "the Steam web key must be a secret variable"
+        );
+        config.steam_web_key_env = Some("NW_SECRET_STEAM_WEB_KEY".to_owned());
+        assert!(config.validate().is_ok());
     }
 }

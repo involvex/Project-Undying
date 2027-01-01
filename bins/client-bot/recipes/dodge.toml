@@ -1,0 +1,51 @@
+name = "dodge"
+action = "dodge"
+status = "built"
+pad = false
+
+[proof]
+ledger = "ow captures extracted/WEAPON-CODEX-9362e62a50f085a4/ledger.bin"
+connection = "1266441808:0"
+from_ms = 1789544655900
+to_ms = 1789544656190
+functions = [
+    "FUN_14486d870: the input step; it writes one input per frame at the rate 0x1e, or 0x14 while throttled (Observed)",
+    "action slots: the key sets of nw-messages client_keys, each checked frame by frame against this stretch by the recipe gate (Observed)",
+]
+note = "A dodge from a stand to a stand: the Dodge key alone; recorded inputs: 7 unnamed, 107 unnamed, 171 unnamed, 215 unnamed, 248 unnamed, 288 unnamed, 439 unnamed, 585 unnamed"
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 215, 248, 288, 439]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 1
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 215, 248, 288, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 5
+keys = ["Dodge"]
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 215, 248, 288, 439, 585]
+stretch = false
+
+[[steps]]
+kind = "frames"
+frames = 2
+keys = []
+activity = "idle"
+interaction = false
+recorded = [7, 107, 171, 215, 248, 288, 439, 585]
+stretch = false

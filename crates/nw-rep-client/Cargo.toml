@@ -1,0 +1,40 @@
+[package]
+name = "nw-rep-client"
+version = "0.1.0"
+description = "The client side of the game's wire: the HTTPS login walk, then DTLS, the carrier and the REP registration over UDP, the own-state read and the field rewrite of recorded client messages. No game rules and no server code."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+flate2.workspace = true
+nw-capture.workspace = true
+nw-carrier.workspace = true
+nw-common.workspace = true
+nw-dtls.workspace = true
+nw-formats.workspace = true
+nw-messages.workspace = true
+nw-protocol.workspace = true
+nw-reflect.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time"] }
+
+[dev-dependencies]
+nw-capture = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+# For other crates' tests: `test_support` (an in-process DTLS and carrier server), `test_data`
+# (made-up messages and ledgers) and `no_server_code` (the dependency walk).
+test-util = ["nw-capture/test-util", "dep:serde_json"]
+# Tests on the retail capture ledgers of local-data/captures (NW_CAPTURES_DIR).
+local-data = []
+
+[lints]
+workspace = true

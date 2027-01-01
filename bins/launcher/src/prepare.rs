@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Game preparation on Windows: the launcher makes the patched game copy
 //! ([`PATCHED_EXE_NAME`]) itself, so the player needs no script and no Python. It runs the patch
-//! script `resources/Undying-Patch.ps1` (built into the launcher) with Windows PowerShell, without
+//! script `resources/CursedMists-Patch.ps1` (built into the launcher) with Windows PowerShell, without
 //! a console window, and reads the lines it prints. Each line goes to the page as the `prepare`
 //! event ([`PrepareView`]), which drives the three steps "Found New World on Steam", "Preparing
 //! your copy" and "Ready". The script never changes the official `NewWorld.exe`.
 //!
 //! The lines this file knows are the ones the script prints: `found the game folder: <Bin64>`,
 //! `reading <file> (not changed)`, `patched copy: OK` and `error: <text>`. Keep them in sync with
-//! `resources/Undying-Patch.ps1`.
+//! `resources/CursedMists-Patch.ps1`.
 //!
 //! [`crate::commands`] starts a preparation when the patched copy is missing at the start of the
 //! launcher, or when the player presses "Prepare game". On other systems the launcher cannot
@@ -20,18 +20,18 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use crate::game::PATCHED_EXE_NAME;
+use crate::patch_check::PATCHED_EXE_NAME;
 
 /// Event with the [`PrepareView`], sent at each line of the patch script and at its end.
 pub const PREPARE_EVENT: &str = "prepare";
 
 /// The patch script, built into the launcher.
 #[cfg(windows)]
-const PATCH_SCRIPT: &str = include_str!("../resources/Undying-Patch.ps1");
+const PATCH_SCRIPT: &str = include_str!("../resources/CursedMists-Patch.ps1");
 /// Start and end of the script's file name in the temporary folder; the launcher's process id
 /// is between them.
 #[cfg(windows)]
-const SCRIPT_FILE_START: &str = "undying-patch-";
+const SCRIPT_FILE_START: &str = "cursed-mists-patch-";
 #[cfg(windows)]
 const SCRIPT_FILE_END: &str = ".ps1";
 /// The Windows folder variable, and Windows PowerShell under it.
@@ -301,10 +301,60 @@ pub fn run(
         path: script.clone(),
         source,
     })?;
+    if let Some(bin64) = bin64
+        && let Err(error) = crate::patch_check::require_own_official(bin64)
+    {
+        let _ = std::fs::remove_file(&script);
+        return Err(PrepareError::Failed(error));
+    }
     let result = run_script(&script, bin64, &mut progress);
     // The script file is only needed for the run; a file that stays is harmless.
     let _ = std::fs::remove_file(&script);
+    if let Ok(ref exe) = result {
+        if let Some(bin64) = exe.parent()
+            && let Err(error) = crate::patch_check::require_own_official(bin64)
+        {
+            return Err(PrepareError::Failed(error));
+        }
+        let _ = crate::patch_check::write_record(exe);
+    }
     result
+}
+
+/// Removes the patched copies and their records from `bin64`. The official `NewWorld.exe` is
+/// never touched. Returns how many files were deleted.
+///
+/// # Errors
+/// A patched copy is running, or a file could not be deleted.
+pub fn unpatch(bin64: &Path) -> Result<usize, String> {
+    use crate::patch_check::{
+        LEGACY_PATCHED_EXE_NAME, OFFICIAL_EXE_NAME, PATCH_RECORD_NAME, PATCHED_EXE_NAME,
+        UNDYING_PATCHED_EXE_NAME,
+    };
+    let official = bin64.join(OFFICIAL_EXE_NAME);
+    if !official.is_file() {
+        return Err("the official NewWorld.exe is not in that folder.".to_owned());
+    }
+    let names = [
+        PATCHED_EXE_NAME,
+        LEGACY_PATCHED_EXE_NAME,
+        UNDYING_PATCHED_EXE_NAME,
+        PATCH_RECORD_NAME,
+        "UndyingNewWorld.patch.json",
+        "BlightedNewWorld.patch.json",
+        "NewWorld.exe.orig",
+    ];
+    let mut removed = 0;
+    for name in names {
+        let path = bin64.join(name);
+        if !path.exists() {
+            continue;
+        }
+        std::fs::remove_file(&path)
+            .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
 }
 
 /// The launcher cannot prepare the game on this system.
@@ -463,5 +513,21 @@ mod tests {
             run(None, |_, _| {}),
             Err(PrepareError::NotWindows)
         ));
+    }
+
+    #[test]
+    fn unpatch_deletes_patched_copies_and_keeps_the_official_exe() {
+        let dir = tempfile::tempdir().expect("dir");
+        let bin64 = dir.path();
+        std::fs::write(bin64.join("NewWorld.exe"), b"official").expect("official");
+        std::fs::write(bin64.join(PATCHED_EXE_NAME), b"patched").expect("patched");
+        std::fs::write(bin64.join("UndyingNewWorld.exe"), b"legacy").expect("legacy");
+        std::fs::write(bin64.join("BlightedNewWorld.exe"), b"legacy").expect("blighted");
+        let removed = unpatch(bin64).expect("unpatch");
+        assert_eq!(removed, 3);
+        assert!(bin64.join("NewWorld.exe").is_file());
+        assert!(!bin64.join(PATCHED_EXE_NAME).exists());
+        assert!(!bin64.join("UndyingNewWorld.exe").exists());
+        assert!(!bin64.join("BlightedNewWorld.exe").exists());
     }
 }

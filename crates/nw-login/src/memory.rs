@@ -2,22 +2,24 @@
 //! In-memory stores for tests. They follow the same contract as the PostgreSQL and Valkey
 //! stores; [`contract`] checks both.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use nw_bus::LayerWish;
 use nw_db::{
-    Account, AccountConsumable, AccountEntitlement, AnalyticsRecord, BoardEntry, BoardOrder,
-    BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting, StatValues, Wallet,
+    Account, AccountConsumable, AccountEntitlement, AccountTotp, AnalyticsRecord, BanKey, BanKind,
+    BoardEntry, BoardOrder, BoardPage, Character, DiscordProfile, NewCharacter, PrivacySetting,
+    Sealed, StatValues, SteamIdBind, Wallet,
 };
 use nw_protocol::launcher_api::LauncherSession;
 use uuid::Uuid;
 
-use crate::gateways::GatewayEntry;
-use crate::layer_counts::LayerCount;
+use crate::layers::{LayerReport, LayerStore};
 use crate::queue::{
     ENTRY_TICKET_SECONDS, EntryRecord, QueueAction, QueueSettings, QueueStatus, QueueStore,
-    QueueTime, WorldListStatus,
+    QueueTime,
 };
 use crate::store::{
     AccountStore, AnalyticsStore, CharacterStore, DiscordAttempt, DiscordStateStore,
@@ -35,31 +37,37 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The Discord login of an account: the account, the newest profile and its sealed email.
+type DiscordRecord = (Uuid, DiscordProfile, Option<Sealed>);
+
 #[derive(Default)]
 struct Accounts {
     accounts: HashMap<Uuid, Account>,
     passwords: HashMap<String, (Uuid, String)>,
-    discord: HashMap<String, (Uuid, DiscordProfile)>,
+    discord: HashMap<String, DiscordRecord>,
     sessions: HashMap<[u8; 32], (Uuid, i64)>,
-    emails: HashMap<[u8; 32], Uuid>,
-    ips: HashMap<(Uuid, [u8; 32]), u64>,
-    value_bans: HashMap<(nw_db::BanKind, [u8; 32]), String>,
-    second: HashMap<Uuid, nw_db::SecondFactorRow>,
-    recovery: HashMap<(Uuid, [u8; 32]), bool>,
-    pending: HashMap<[u8; 32], nw_db::PendingLogin>,
-    verified: std::collections::HashSet<[u8; 32]>,
-    events: Vec<(Uuid, String)>,
+    login_bans: HashSet<BanKey>,
+    addresses: HashMap<Uuid, Sealed>,
+    totp: HashMap<Uuid, AccountTotp>,
+    /// The keyed hashes of each account's recovery codes, with whether each was used.
+    recovery_codes: HashMap<Uuid, Vec<(Vec<u8>, bool)>>,
 }
 
-/// Undying: the second factor of an account that has none yet.
-fn no_second_factor() -> nw_db::SecondFactorRow {
-    nw_db::SecondFactorRow {
-        factor: "none".to_owned(),
-        secret_enc: None,
-        last_step: None,
-        failures: 0,
-        locked_until_unix: None,
-        recovery_left: 0,
+impl Accounts {
+    /// The ban keys of the stored Discord email and user of `account`.
+    fn discord_ban_keys(&self, account: Uuid) -> Vec<BanKey> {
+        self.discord
+            .iter()
+            .filter(|(_, (id, _, _))| *id == account)
+            .flat_map(|(user_id, (_, _, email))| {
+                let user = crate::contact_keys::discord_ban_key(user_id);
+                let email = email.as_ref().map(|sealed| BanKey {
+                    kind: BanKind::Email,
+                    key: sealed.key.clone(),
+                });
+                std::iter::once(user).chain(email)
+            })
+            .collect()
     }
 }
 
@@ -68,63 +76,6 @@ fn no_second_factor() -> nw_db::SecondFactorRow {
 pub(crate) struct MemoryAccounts(Arc<Mutex<Accounts>>);
 
 impl MemoryAccounts {
-    /// Undying: the security events of an account.
-    pub(crate) fn events(&self, account: Uuid) -> Vec<String> {
-        lock(&self.0)
-            .events
-            .iter()
-            .filter(|(id, _)| *id == account)
-            .map(|(_, event)| event.clone())
-            .collect()
-    }
-
-    /// Undying: lets every pending login expire.
-    pub(crate) fn expire_pending_logins(&self) {
-        for pending in lock(&self.0).pending.values_mut() {
-            pending.expires_at_unix = 0;
-        }
-    }
-
-    /// Undying: the owner reset of the second factor.
-    pub(crate) fn reset_second_factor(&self, account: Uuid) {
-        let mut accounts = lock(&self.0);
-        accounts.second.remove(&account);
-        accounts.recovery.retain(|(id, _), _| *id != account);
-        accounts
-            .pending
-            .retain(|_, pending| pending.account_id != account);
-        let sessions: Vec<[u8; 32]> = accounts
-            .sessions
-            .iter()
-            .filter(|(_, (id, _))| *id == account)
-            .map(|(hash, _)| *hash)
-            .collect();
-        for hash in sessions {
-            accounts.sessions.remove(&hash);
-        }
-    }
-
-    /// Undying: bans a value by its lookup hash.
-    pub(crate) fn ban_value(&self, kind: nw_db::BanKind, hash: [u8; 32], reason: &str) {
-        lock(&self.0)
-            .value_bans
-            .insert((kind, hash), reason.to_owned());
-    }
-
-    /// Undying: how often `account` was seen from the address with lookup hash `hash`.
-    pub(crate) fn ip_count(&self, account: Uuid, hash: [u8; 32]) -> u64 {
-        lock(&self.0)
-            .ips
-            .get(&(account, hash))
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Undying: the account with an email of lookup hash `hash`.
-    pub(crate) fn email_account(&self, hash: [u8; 32]) -> Option<Uuid> {
-        lock(&self.0).emails.get(&hash).copied()
-    }
-
     /// Sets the ban flag of an account.
     pub(crate) fn set_banned(&self, account_id: Uuid, banned: bool) {
         if let Some(account) = lock(&self.0).accounts.get_mut(&account_id) {
@@ -132,12 +83,25 @@ impl MemoryAccounts {
         }
     }
 
-    /// The newest Discord profile stored for a Discord user id.
-    pub(crate) fn discord_profile(&self, discord_user_id: &str) -> Option<DiscordProfile> {
+    /// The newest Discord profile and sealed email stored for a Discord user id.
+    pub(crate) fn discord_profile(
+        &self,
+        discord_user_id: &str,
+    ) -> Option<(DiscordProfile, Option<Sealed>)> {
         lock(&self.0)
             .discord
             .get(discord_user_id)
-            .map(|(_, profile)| profile.clone())
+            .map(|(_, profile, email)| (profile.clone(), email.clone()))
+    }
+
+    /// Adds a login ban.
+    pub(crate) fn ban_login(&self, key: BanKey) {
+        lock(&self.0).login_bans.insert(key);
+    }
+
+    /// The sealed address of the newest login of an account.
+    pub(crate) fn login_address(&self, account_id: Uuid) -> Option<Sealed> {
+        lock(&self.0).addresses.get(&account_id).cloned()
     }
 }
 
@@ -147,6 +111,7 @@ fn new_account(accounts: &mut Accounts, display_name: &str) -> Account {
         display_name: display_name.to_owned(),
         created_at_unix: unix_seconds(),
         banned: false,
+        steam_id: None,
     };
     accounts.accounts.insert(account.id, account.clone());
     account
@@ -169,240 +134,6 @@ impl AccountStore for MemoryAccounts {
         Ok(account)
     }
 
-    async fn create_password_account_with_email(
-        &self,
-        username: &str,
-        password_hash: &str,
-        email: &crate::pii::Sealed,
-    ) -> Result<Account, StoreError> {
-        let mut accounts = lock(&self.0);
-        if accounts.passwords.contains_key(username) {
-            return Err(StoreError::DuplicateUsername);
-        }
-        if accounts.emails.contains_key(&email.hash) {
-            return Err(StoreError::DuplicateEmail);
-        }
-        let account = new_account(&mut accounts, username);
-        accounts
-            .passwords
-            .insert(username.to_owned(), (account.id, password_hash.to_owned()));
-        accounts.emails.insert(email.hash, account.id);
-        Ok(account)
-    }
-
-    async fn account_has_email(&self, account_id: Uuid) -> Result<bool, StoreError> {
-        Ok(lock(&self.0).emails.values().any(|id| *id == account_id))
-    }
-
-    async fn add_account_email(
-        &self,
-        account_id: Uuid,
-        email: &crate::pii::Sealed,
-    ) -> Result<bool, StoreError> {
-        let mut accounts = lock(&self.0);
-        if accounts.emails.values().any(|id| *id == account_id) {
-            return Ok(false);
-        }
-        if accounts.emails.contains_key(&email.hash) {
-            return Err(StoreError::DuplicateEmail);
-        }
-        accounts.emails.insert(email.hash, account_id);
-        Ok(true)
-    }
-
-    async fn record_ip(&self, account_id: Uuid, ip: &crate::pii::Sealed) -> Result<(), StoreError> {
-        *lock(&self.0).ips.entry((account_id, ip.hash)).or_default() += 1;
-        Ok(())
-    }
-
-    async fn value_ban(
-        &self,
-        kind: nw_db::BanKind,
-        hash: [u8; 32],
-    ) -> Result<Option<String>, StoreError> {
-        Ok(lock(&self.0).value_bans.get(&(kind, hash)).cloned())
-    }
-
-    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
-        Ok(lock(&self.0).accounts.get(&account_id).cloned())
-    }
-
-    async fn second_factor(
-        &self,
-        account_id: Uuid,
-    ) -> Result<Option<nw_db::SecondFactorRow>, StoreError> {
-        let accounts = lock(&self.0);
-        if !accounts.accounts.contains_key(&account_id) {
-            return Ok(None);
-        }
-        let mut row = accounts
-            .second
-            .get(&account_id)
-            .cloned()
-            .unwrap_or_else(no_second_factor);
-        row.locked_until_unix = row
-            .locked_until_unix
-            .filter(|until| *until > unix_seconds());
-        row.recovery_left = i64::try_from(
-            accounts
-                .recovery
-                .iter()
-                .filter(|((id, _), used)| *id == account_id && !**used)
-                .count(),
-        )
-        .unwrap_or(i64::MAX);
-        Ok(Some(row))
-    }
-
-    async fn set_enrol_secret(&self, account_id: Uuid, enc: &[u8]) -> Result<(), StoreError> {
-        let mut accounts = lock(&self.0);
-        let row = accounts
-            .second
-            .entry(account_id)
-            .or_insert_with(no_second_factor);
-        row.factor = "none".to_owned();
-        row.secret_enc = Some(enc.to_vec());
-        row.last_step = None;
-        Ok(())
-    }
-
-    async fn confirm_totp(
-        &self,
-        account_id: Uuid,
-        step: i64,
-        recovery_hashes: &[[u8; 32]],
-    ) -> Result<bool, StoreError> {
-        let mut accounts = lock(&self.0);
-        let Some(row) = accounts.second.get_mut(&account_id) else {
-            return Ok(false);
-        };
-        if row.factor != "none" || row.secret_enc.is_none() {
-            return Ok(false);
-        }
-        row.factor = "totp".to_owned();
-        row.last_step = Some(step);
-        row.failures = 0;
-        row.locked_until_unix = None;
-        accounts.recovery.retain(|(id, _), _| *id != account_id);
-        for hash in recovery_hashes {
-            accounts.recovery.insert((account_id, *hash), false);
-        }
-        Ok(true)
-    }
-
-    async fn accept_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
-        let mut accounts = lock(&self.0);
-        let Some(row) = accounts.second.get_mut(&account_id) else {
-            return Ok(false);
-        };
-        if row.factor != "totp" || row.last_step.is_some_and(|last| last >= step) {
-            return Ok(false);
-        }
-        row.last_step = Some(step);
-        row.failures = 0;
-        Ok(true)
-    }
-
-    async fn use_recovery_code(
-        &self,
-        account_id: Uuid,
-        hash: [u8; 32],
-    ) -> Result<bool, StoreError> {
-        let mut accounts = lock(&self.0);
-        match accounts.recovery.get_mut(&(account_id, hash)) {
-            Some(used) if !*used => {
-                *used = true;
-                if let Some(row) = accounts.second.get_mut(&account_id) {
-                    row.failures = 0;
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    async fn second_factor_failure(
-        &self,
-        account_id: Uuid,
-        max_failures: u32,
-        lock_seconds: u64,
-    ) -> Result<Option<i64>, StoreError> {
-        let mut accounts = lock(&self.0);
-        let row = accounts
-            .second
-            .entry(account_id)
-            .or_insert_with(no_second_factor);
-        row.failures += 1;
-        if u32::try_from(row.failures).unwrap_or(u32::MAX) < max_failures {
-            return Ok(None);
-        }
-        let until = unix_seconds() + i64::try_from(lock_seconds).unwrap_or(i64::MAX / 2);
-        row.failures = 0;
-        row.locked_until_unix = Some(until);
-        accounts
-            .pending
-            .retain(|_, pending| pending.account_id != account_id);
-        Ok(Some(until))
-    }
-
-    async fn create_pending_login(
-        &self,
-        token_hash: [u8; 32],
-        account_id: Uuid,
-        ip_hash: [u8; 32],
-        purpose: nw_db::PendingPurpose,
-        expires_at: i64,
-    ) -> Result<(), StoreError> {
-        lock(&self.0).pending.insert(
-            token_hash,
-            nw_db::PendingLogin {
-                account_id,
-                ip_hash: ip_hash.to_vec(),
-                purpose,
-                expires_at_unix: expires_at,
-            },
-        );
-        Ok(())
-    }
-
-    async fn pending_login(
-        &self,
-        token_hash: [u8; 32],
-    ) -> Result<Option<nw_db::PendingLogin>, StoreError> {
-        Ok(lock(&self.0)
-            .pending
-            .get(&token_hash)
-            .filter(|pending| pending.expires_at_unix > unix_seconds())
-            .cloned())
-    }
-
-    async fn take_pending_login(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
-        Ok(lock(&self.0)
-            .pending
-            .remove(&token_hash)
-            .is_some_and(|pending| pending.expires_at_unix > unix_seconds()))
-    }
-
-    async fn mark_session_verified(&self, token_hash: [u8; 32]) -> Result<(), StoreError> {
-        lock(&self.0).verified.insert(token_hash);
-        Ok(())
-    }
-
-    async fn session_verified(&self, token_hash: [u8; 32]) -> Result<bool, StoreError> {
-        let accounts = lock(&self.0);
-        Ok(accounts.verified.contains(&token_hash) && accounts.sessions.contains_key(&token_hash))
-    }
-
-    async fn security_event(
-        &self,
-        account_id: Uuid,
-        event: &str,
-        _ip: Option<&crate::pii::Sealed>,
-    ) -> Result<(), StoreError> {
-        lock(&self.0).events.push((account_id, event.to_owned()));
-        Ok(())
-    }
-
     async fn password_login(
         &self,
         username: &str,
@@ -416,18 +147,150 @@ impl AccountStore for MemoryAccounts {
         }))
     }
 
-    async fn discord_account(&self, profile: &DiscordProfile) -> Result<Account, StoreError> {
+    async fn discord_account(
+        &self,
+        profile: &DiscordProfile,
+        email: Option<&Sealed>,
+    ) -> Result<Account, StoreError> {
         let mut accounts = lock(&self.0);
         let known = accounts
             .discord
             .get(&profile.user_id)
-            .and_then(|(id, _)| accounts.accounts.get(id))
+            .and_then(|(id, _, _)| accounts.accounts.get(id))
             .cloned();
         let account = known.unwrap_or_else(|| new_account(&mut accounts, &profile.display_name));
-        accounts
-            .discord
-            .insert(profile.user_id.clone(), (account.id, profile.clone()));
+        accounts.discord.insert(
+            profile.user_id.clone(),
+            (account.id, profile.clone(), email.cloned()),
+        );
         Ok(account)
+    }
+
+    async fn account(&self, account_id: Uuid) -> Result<Option<Account>, StoreError> {
+        Ok(lock(&self.0).accounts.get(&account_id).cloned())
+    }
+
+    async fn login_ban(
+        &self,
+        account: Option<Uuid>,
+        keys: &[BanKey],
+    ) -> Result<Option<BanKind>, StoreError> {
+        let accounts = lock(&self.0);
+        let stored = account
+            .map(|account| accounts.discord_ban_keys(account))
+            .unwrap_or_default();
+        Ok(keys
+            .iter()
+            .chain(&stored)
+            .filter(|key| accounts.login_bans.contains(*key))
+            .map(|key| key.kind)
+            .min_by_key(|kind| kind.as_str()))
+    }
+
+    async fn record_login_address(
+        &self,
+        account_id: Uuid,
+        address: &Sealed,
+    ) -> Result<(), StoreError> {
+        let mut accounts = lock(&self.0);
+        if accounts.accounts.contains_key(&account_id) {
+            accounts.addresses.insert(account_id, address.clone());
+        }
+        Ok(())
+    }
+
+    async fn totp(&self, account_id: Uuid) -> Result<Option<AccountTotp>, StoreError> {
+        Ok(lock(&self.0).totp.get(&account_id).cloned())
+    }
+
+    async fn begin_totp(&self, account_id: Uuid, secret_sealed: &[u8]) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        if accounts
+            .totp
+            .get(&account_id)
+            .is_some_and(|totp| totp.confirmed)
+        {
+            return Ok(false);
+        }
+        accounts.totp.insert(
+            account_id,
+            AccountTotp {
+                secret_sealed: secret_sealed.to_vec(),
+                confirmed: false,
+                last_step: None,
+            },
+        );
+        Ok(true)
+    }
+
+    async fn confirm_totp(
+        &self,
+        account_id: Uuid,
+        step: i64,
+        recovery_code_keys: &[Vec<u8>],
+    ) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let Some(totp) = accounts
+            .totp
+            .get_mut(&account_id)
+            .filter(|totp| !totp.confirmed)
+        else {
+            return Ok(false);
+        };
+        totp.confirmed = true;
+        totp.last_step = Some(step);
+        accounts.recovery_codes.insert(
+            account_id,
+            recovery_code_keys
+                .iter()
+                .map(|key| (key.clone(), false))
+                .collect(),
+        );
+        Ok(true)
+    }
+
+    async fn use_totp_step(&self, account_id: Uuid, step: i64) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let Some(totp) = accounts
+            .totp
+            .get_mut(&account_id)
+            .filter(|totp| totp.confirmed && totp.last_step.is_none_or(|last| last < step))
+        else {
+            return Ok(false);
+        };
+        totp.last_step = Some(step);
+        Ok(true)
+    }
+
+    async fn use_recovery_code(
+        &self,
+        account_id: Uuid,
+        code_key: &[u8],
+    ) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        let found = accounts
+            .recovery_codes
+            .get_mut(&account_id)
+            .and_then(|codes| {
+                codes
+                    .iter_mut()
+                    .find(|(key, used)| key == code_key && !*used)
+            });
+        Ok(found.map(|(_, used)| *used = true).is_some())
+    }
+
+    async fn recovery_codes_left(&self, account_id: Uuid) -> Result<u32, StoreError> {
+        let left = lock(&self.0)
+            .recovery_codes
+            .get(&account_id)
+            .map_or(0, |codes| codes.iter().filter(|(_, used)| !used).count());
+        u32::try_from(left).map_err(StoreError::unavailable)
+    }
+
+    async fn clear_totp(&self, account_id: Uuid) -> Result<bool, StoreError> {
+        let mut accounts = lock(&self.0);
+        accounts.recovery_codes.remove(&account_id);
+        Ok(accounts.totp.remove(&account_id).is_some())
     }
 
     async fn discord_login(
@@ -437,8 +300,8 @@ impl AccountStore for MemoryAccounts {
         Ok(lock(&self.0)
             .discord
             .iter()
-            .find(|(_, (id, _))| *id == account_id)
-            .map(|(user_id, (_, profile))| nw_db::DiscordLogin {
+            .find(|(_, (id, _, _))| *id == account_id)
+            .map(|(user_id, (_, profile, _))| nw_db::DiscordLogin {
                 user_id: user_id.clone(),
                 guild_role_ids: profile.guild_role_ids.clone(),
             }))
@@ -529,7 +392,9 @@ impl GameSessionStore for MemoryGameSessions {
 struct Characters {
     worlds: HashMap<Uuid, Vec<Character>>,
     names: HashMap<String, Uuid>,
-    banned: std::collections::HashSet<Uuid>,
+    banned: HashSet<Uuid>,
+    banned_addresses: HashSet<BanKey>,
+    steam_ids: HashMap<Uuid, u64>,
 }
 
 /// Characters and names in memory.
@@ -542,14 +407,18 @@ impl MemoryCharacters {
         let worlds = world_ids.iter().map(|id| (*id, Vec::new())).collect();
         Self(Arc::new(Mutex::new(Characters {
             worlds,
-            names: HashMap::new(),
-            banned: std::collections::HashSet::new(),
+            ..Characters::default()
         })))
     }
 
     /// Bans `account`.
     pub(crate) fn ban(&self, account: Uuid) {
         lock(&self.0).banned.insert(account);
+    }
+
+    /// Bans the address of the ban key `address`.
+    pub(crate) fn ban_address(&self, address: BanKey) {
+        lock(&self.0).banned_addresses.insert(address);
     }
 }
 
@@ -591,8 +460,24 @@ impl CharacterStore for MemoryCharacters {
         Ok(lock(&self.0).names.contains_key(&name.to_lowercase()))
     }
 
-    async fn account_banned(&self, account: Uuid) -> Result<bool, StoreError> {
-        Ok(lock(&self.0).banned.contains(&account))
+    async fn login_refused(&self, account: Uuid, address: &BanKey) -> Result<bool, StoreError> {
+        let characters = lock(&self.0);
+        Ok(characters.banned.contains(&account) || characters.banned_addresses.contains(address))
+    }
+
+    async fn bind_steam_id(&self, account: Uuid, steam_id: u64) -> Result<SteamIdBind, StoreError> {
+        Ok(match lock(&self.0).steam_ids.entry(account) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(steam_id);
+                SteamIdBind::First
+            }
+            Entry::Occupied(kept) if *kept.get() == steam_id => SteamIdBind::Same,
+            Entry::Occupied(_) => SteamIdBind::Refused,
+        })
+    }
+
+    async fn account_steam_id(&self, account: Uuid) -> Result<Option<u64>, StoreError> {
+        Ok(lock(&self.0).steam_ids.get(&account).copied())
     }
 
     async fn create(&self, world_id: Uuid, new: &NewCharacter) -> Result<Character, StoreError> {
@@ -612,6 +497,7 @@ impl CharacterStore for MemoryCharacters {
             created_at_unix: unix_seconds(),
             level: NEW_CHARACTER_LEVEL,
             published_look: None,
+            last_played_unix: unix_seconds(),
         };
         characters.names.insert(name_key, new.id);
         characters
@@ -675,6 +561,7 @@ impl RateLimiter for MemoryRateLimiter {
 struct DiscordStates {
     verifiers: HashMap<String, Expiring<String>>,
     results: HashMap<String, Expiring<LauncherSession>>,
+    codes: HashMap<String, Expiring<Uuid>>,
 }
 
 /// Discord login attempts in memory.
@@ -717,6 +604,9 @@ impl DiscordStateStore for MemoryDiscordStates {
             states.verifiers.remove(state);
             return Ok(DiscordAttempt::Ready(result.value));
         }
+        if states.codes.get(state).is_some_and(|entry| entry.live()) {
+            return Ok(DiscordAttempt::CodeNeeded);
+        }
         if states
             .verifiers
             .get(state)
@@ -726,6 +616,33 @@ impl DiscordStateStore for MemoryDiscordStates {
         } else {
             Ok(DiscordAttempt::Unknown)
         }
+    }
+
+    async fn need_code(
+        &self,
+        state: &str,
+        account_id: Uuid,
+        ttl_seconds: u64,
+    ) -> Result<(), StoreError> {
+        lock(&self.0)
+            .codes
+            .insert(state.to_owned(), Expiring::new(account_id, ttl_seconds));
+        Ok(())
+    }
+
+    async fn code_account(&self, state: &str) -> Result<Option<Uuid>, StoreError> {
+        Ok(lock(&self.0)
+            .codes
+            .get(state)
+            .filter(|entry| entry.live())
+            .map(|entry| entry.value))
+    }
+
+    async fn end_attempt(&self, state: &str) -> Result<(), StoreError> {
+        let mut states = lock(&self.0);
+        states.codes.remove(state);
+        states.verifiers.remove(state);
+        Ok(())
     }
 }
 
@@ -744,30 +661,15 @@ struct WorldQueue {
     accounts: HashMap<Uuid, String>,
     /// Free player slots and their end, Unix ms of the real clock (like the Valkey key expiry).
     free_slots: Option<(u32, u64)>,
-    /// Undying (gateway per box): the director's gateway list and its end, Unix ms.
-    gateways: Option<(Vec<GatewayEntry>, u64)>,
-    /// Undying (gateway per box): the kept last layer of each character.
-    last_layers: HashMap<Uuid, u16>,
-    /// Undying (world list layers): the director's layer counts and their end, Unix ms.
-    layer_counts: Option<(Vec<LayerCount>, u64)>,
-    /// Undying (world list layers): the picked layer row of each character.
-    picks: HashMap<Uuid, u16>,
+    /// The live layers and the end of the report, like [`Self::free_slots`].
+    layers: Option<(Vec<LayerReport>, u64)>,
+    /// The layer wishes by account.
+    wishes: HashMap<Uuid, LayerWish>,
 }
 
 /// Login queues in memory, with the rules of the Valkey script.
 #[derive(Clone, Default)]
 pub(crate) struct MemoryQueue(Arc<Mutex<HashMap<Uuid, WorldQueue>>>);
-
-impl MemoryQueue {
-    /// Undying (gateway per box): `character` of `world_id` was last on `layer`.
-    pub(crate) fn note_last_layer(&self, world_id: Uuid, character: Uuid, layer: u16) {
-        lock(&self.0)
-            .entry(world_id)
-            .or_default()
-            .last_layers
-            .insert(character, layer);
-    }
-}
 
 impl WorldQueue {
     fn forget(&mut self, ticket: &str) {
@@ -787,6 +689,61 @@ impl WorldQueue {
             .into_iter()
             .map(|(ticket, _)| ticket.clone())
             .collect()
+    }
+}
+
+impl LayerStore for MemoryQueue {
+    async fn set_layers(
+        &self,
+        world: Uuid,
+        layers: &[LayerReport],
+        ttl_ms: u64,
+    ) -> Result<(), StoreError> {
+        lock(&self.0).entry(world).or_default().layers =
+            Some((layers.to_vec(), unix_ms().saturating_add(ttl_ms)));
+        Ok(())
+    }
+
+    async fn layers(&self, world: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+        Ok(lock(&self.0)
+            .get(&world)
+            .and_then(|queue| queue.layers.as_ref())
+            .filter(|(_, ends_ms)| *ends_ms > unix_ms())
+            .map(|(layers, _)| layers.clone())
+            .unwrap_or_default())
+    }
+
+    async fn set_wish(
+        &self,
+        world: Uuid,
+        account: Uuid,
+        wish: &LayerWish,
+    ) -> Result<(), StoreError> {
+        lock(&self.0)
+            .entry(world)
+            .or_default()
+            .wishes
+            .insert(account, wish.clone());
+        Ok(())
+    }
+
+    async fn wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        Ok(lock(&self.0)
+            .get(&world)
+            .and_then(|queue| queue.wishes.get(&account))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn take_wish(&self, world: Uuid, account: Uuid) -> Result<LayerWish, StoreError> {
+        let wish = self.wish(world, account).await?;
+        if let Some(kept) = lock(&self.0)
+            .get_mut(&world)
+            .and_then(|queue| queue.wishes.get_mut(&account))
+        {
+            kept.layer = None;
+        }
+        Ok(wish)
     }
 }
 
@@ -926,14 +883,6 @@ impl QueueStore for MemoryQueue {
             .map_or(0, |(slots, _)| slots))
     }
 
-    async fn peek_entry(&self, ticket_id: &str) -> Result<Option<EntryRecord>, StoreError> {
-        let worlds = lock(&self.0);
-        Ok(worlds
-            .values()
-            .find_map(|queue| queue.admitted.get(ticket_id))
-            .map(|(record, _)| record.clone()))
-    }
-
     async fn take_entry(&self, ticket_id: &str) -> Result<Option<EntryRecord>, StoreError> {
         let mut worlds = lock(&self.0);
         for queue in worlds.values_mut() {
@@ -943,109 +892,6 @@ impl QueueStore for MemoryQueue {
             }
         }
         Ok(None)
-    }
-
-    async fn set_gateways(
-        &self,
-        world_id: Uuid,
-        gateways: &[GatewayEntry],
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        lock(&self.0).entry(world_id).or_default().gateways =
-            Some((gateways.to_vec(), unix_ms().saturating_add(ttl_ms)));
-        Ok(())
-    }
-
-    async fn entry_gateways(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-    ) -> Result<(Vec<GatewayEntry>, Option<u16>), StoreError> {
-        let worlds = lock(&self.0);
-        let Some(queue) = worlds.get(&world_id) else {
-            return Ok((Vec::new(), None));
-        };
-        let gateways = queue
-            .gateways
-            .as_ref()
-            .filter(|(_, ends_ms)| *ends_ms > unix_ms())
-            .map(|(gateways, _)| gateways.clone())
-            .unwrap_or_default();
-        let layer = queue
-            .picks
-            .get(&character)
-            .or_else(|| queue.last_layers.get(&character))
-            .copied();
-        Ok((gateways, layer))
-    }
-
-    async fn world_list_status(
-        &self,
-        world_id: Uuid,
-        stale_after_ms: u64,
-        now_ms: u64,
-    ) -> Result<WorldListStatus, StoreError> {
-        let free_slots = self.free_slots(world_id).await?;
-        let worlds = lock(&self.0);
-        let Some(queue) = worlds.get(&world_id) else {
-            return Ok(WorldListStatus {
-                free_slots,
-                ..WorldListStatus::default()
-            });
-        };
-        let since = now_ms.saturating_sub(stale_after_ms);
-        let waiting = queue
-            .waiting
-            .values()
-            .filter(|entry| entry.refreshed_ms >= since)
-            .count() as u64;
-        let layers = queue
-            .layer_counts
-            .as_ref()
-            .filter(|(_, ends_ms)| *ends_ms > unix_ms())
-            .map(|(counts, _)| counts.clone())
-            .unwrap_or_default();
-        Ok(WorldListStatus {
-            free_slots,
-            waiting,
-            layers,
-        })
-    }
-
-    async fn set_layer_counts(
-        &self,
-        world_id: Uuid,
-        counts: &[LayerCount],
-        ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        lock(&self.0).entry(world_id).or_default().layer_counts =
-            Some((counts.to_vec(), unix_ms().saturating_add(ttl_ms)));
-        Ok(())
-    }
-
-    async fn note_layer_pick(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-        layer: u16,
-        _ttl_ms: u64,
-    ) -> Result<(), StoreError> {
-        lock(&self.0)
-            .entry(world_id)
-            .or_default()
-            .picks
-            .insert(character, layer);
-        Ok(())
-    }
-
-    async fn take_layer_pick(
-        &self,
-        world_id: Uuid,
-        character: Uuid,
-    ) -> Result<Option<u16>, StoreError> {
-        Ok(lock(&self.0)
-            .get_mut(&world_id)
-            .and_then(|queue| queue.picks.remove(&character)))
     }
 }
 
@@ -1270,6 +1116,8 @@ impl PrivacyStore for MemoryPrivacy {
 
 /// Contract checks shared by the in-memory and the real stores.
 pub(crate) mod contract {
+    use nw_bus::{LayerId, LayerPing};
+
     use super::*;
 
     const HASH: &str = "$argon2id$stored";
@@ -1285,122 +1133,117 @@ pub(crate) mod contract {
         format!("{prefix}{}", Uuid::new_v4().simple())
     }
 
-    /// Checks an [`AccountStore`].
-    /// Undying: adding an email to an account without one.
-    pub(crate) async fn emails(store: impl AccountStore) {
-        let key = crate::pii::tests::test_key();
-        let email = |text: &str| key.seal(crate::pii::PiiKind::Email, text).expect("seal");
-        let taken = email(&format!("{}@example.org", unique("e")));
-        store
-            .create_password_account_with_email(&unique("w"), HASH, &taken)
-            .await
-            .expect("with email");
-        let id = store
-            .create_password_account(&unique("n"), HASH)
-            .await
-            .expect("create")
-            .id;
-        assert!(!store.account_has_email(id).await.expect("none yet"));
-        assert!(matches!(
-            store.add_account_email(id, &taken).await,
-            Err(StoreError::DuplicateEmail)
-        ));
-        assert!(!store.account_has_email(id).await.expect("still none"));
-        let own = email(&format!("{}@example.org", unique("e")));
-        assert!(store.add_account_email(id, &own).await.expect("added"));
-        assert!(store.account_has_email(id).await.expect("has one"));
-        let other = email(&format!("{}@example.org", unique("e")));
-        assert!(
-            !store
-                .add_account_email(id, &other)
+    /// Checks the login bans and the stored address of an [`AccountStore`]: `account` logged in
+    /// with Discord `profile` and the sealed `email`. Each ban is added through `nw_db` for
+    /// PostgreSQL and through [`MemoryAccounts::ban_login`] in memory, by [`BanLogin`].
+    async fn login_bans<S: AccountStore + BanLogin>(
+        store: &S,
+        account: &Account,
+        profile: &DiscordProfile,
+        email: &Sealed,
+    ) {
+        let address = BanKey {
+            kind: BanKind::Address,
+            key: unique("a").into_bytes(),
+        };
+        let email_key = BanKey {
+            kind: BanKind::Email,
+            key: email.key.clone(),
+        };
+        let user = crate::contact_keys::discord_ban_key(&profile.user_id);
+        assert_eq!(
+            store
+                .login_ban(Some(account.id), std::slice::from_ref(&address))
                 .await
-                .expect("only once")
-        );
-    }
-
-    /// Undying: the second-factor calls of a store.
-    pub(crate) async fn second_factor(store: impl AccountStore) {
-        use nw_db::PendingPurpose;
-        let id = store
-            .create_password_account(&unique("t"), HASH)
-            .await
-            .expect("create")
-            .id;
-        let state = store.second_factor(id).await.expect("state").expect("row");
-        assert!(!state.confirmed());
-        assert_eq!(
-            (state.failures, state.recovery_left, state.locked_until_unix),
-            (0, 0, None)
-        );
-        store
-            .set_enrol_secret(id, b"\x01sealed")
-            .await
-            .expect("secret");
-        assert!(!store.accept_totp_step(id, 5).await.expect("not confirmed"));
-        let codes = [[1_u8; 32], [2_u8; 32]];
-        assert!(store.confirm_totp(id, 5, &codes).await.expect("confirm"));
-        assert!(!store.confirm_totp(id, 6, &codes).await.expect("only once"));
-        let state = store.second_factor(id).await.expect("state").expect("row");
-        assert!(state.confirmed());
-        assert_eq!((state.last_step, state.recovery_left), (Some(5), 2));
-        assert!(!store.accept_totp_step(id, 5).await.expect("replay"));
-        assert!(store.accept_totp_step(id, 6).await.expect("next"));
-        assert!(store.use_recovery_code(id, [1; 32]).await.expect("burn"));
-        assert!(!store.use_recovery_code(id, [1; 32]).await.expect("burnt"));
-        assert!(!store.use_recovery_code(id, [9; 32]).await.expect("unknown"));
-        let state = store.second_factor(id).await.expect("state").expect("row");
-        assert_eq!(state.recovery_left, 1);
-
-        let token = [7_u8; 32];
-        store
-            .create_pending_login(token, id, [4; 32], PendingPurpose::Login, FAR_FUTURE)
-            .await
-            .expect("pending");
-        let pending = store
-            .pending_login(token)
-            .await
-            .expect("read")
-            .expect("pending");
-        assert!(pending.account_id == id && pending.ip_hash == [4; 32]);
-        assert!(pending.purpose == PendingPurpose::Login);
-        assert!(store.take_pending_login(token).await.expect("take"));
-        assert!(!store.take_pending_login(token).await.expect("single use"));
-        assert!(store.pending_login(token).await.expect("read").is_none());
-        store
-            .create_pending_login([8; 32], id, [4; 32], PendingPurpose::Enrol, PAST)
-            .await
-            .expect("old pending");
-        assert!(store.pending_login([8; 32]).await.expect("read").is_none());
-        assert!(!store.take_pending_login([8; 32]).await.expect("expired"));
-
-        assert_eq!(
-            store.second_factor_failure(id, 2, 600).await.expect("fail"),
+                .expect("clean"),
             None
         );
-        let until = store
-            .second_factor_failure(id, 2, 600)
-            .await
-            .expect("fail")
-            .expect("locked");
-        let state = store.second_factor(id).await.expect("state").expect("row");
-        assert_eq!((state.locked_until_unix, state.failures), (Some(until), 0));
-
-        let session = [5_u8; 32];
         store
-            .create_launcher_session(session, id, FAR_FUTURE)
+            .record_login_address(account.id, email)
             .await
-            .expect("session");
-        assert!(!store.session_verified(session).await.expect("plain"));
-        store.mark_session_verified(session).await.expect("mark");
-        assert!(store.session_verified(session).await.expect("verified"));
-        assert!(!store.session_verified([6; 32]).await.expect("none"));
-        store
-            .security_event(id, "contract_event", None)
-            .await
-            .expect("event");
+            .expect("address");
+        for key in [address.clone(), email_key.clone(), user.clone()] {
+            let ban = unique("b");
+            store.ban(&key, &ban).await;
+            let by_key = store
+                .login_ban(None, std::slice::from_ref(&key))
+                .await
+                .expect("by key");
+            assert_eq!(by_key, Some(key.kind), "a login that gives the {ban}");
+            let by_account = store
+                .login_ban(Some(account.id), &[])
+                .await
+                .expect("by account");
+            let stored = key.kind != BanKind::Address;
+            assert_eq!(
+                by_account,
+                stored.then_some(key.kind),
+                "the stored email and user of the account"
+            );
+            store.unban(&key).await;
+        }
     }
 
-    pub(crate) async fn accounts(store: impl AccountStore) {
+    /// Checks the authenticator rows of an [`AccountStore`] for `account`.
+    async fn authenticator<S: AccountStore>(store: &S, account: Uuid) {
+        const STEP: i64 = 58_000_000;
+        let codes = vec![unique("c").into_bytes(), unique("c").into_bytes()];
+        assert_eq!(store.totp(account).await.expect("none"), None);
+        assert!(store.begin_totp(account, b"first").await.expect("begin"));
+        assert!(store.begin_totp(account, b"second").await.expect("again"));
+        assert!(!store.use_totp_step(account, STEP).await.expect("early"));
+        assert!(
+            store
+                .confirm_totp(account, STEP, &codes)
+                .await
+                .expect("confirm")
+        );
+        assert!(
+            !store
+                .confirm_totp(account, STEP, &codes)
+                .await
+                .expect("again")
+        );
+        assert_eq!(
+            store.totp(account).await.expect("row"),
+            Some(AccountTotp {
+                secret_sealed: b"second".to_vec(),
+                confirmed: true,
+                last_step: Some(STEP),
+            })
+        );
+        assert!(!store.begin_totp(account, b"third").await.expect("kept"));
+        assert!(!store.use_totp_step(account, STEP).await.expect("used"));
+        assert!(store.use_totp_step(account, STEP + 1).await.expect("next"));
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 2);
+        assert!(
+            store
+                .use_recovery_code(account, &codes[0])
+                .await
+                .expect("code")
+        );
+        assert!(
+            !store
+                .use_recovery_code(account, &codes[0])
+                .await
+                .expect("used")
+        );
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 1);
+        assert!(store.clear_totp(account).await.expect("clear"));
+        assert!(!store.clear_totp(account).await.expect("again"));
+        assert_eq!(store.recovery_codes_left(account).await.expect("left"), 0);
+    }
+
+    /// Adds and removes a login ban in the store under test.
+    pub(crate) trait BanLogin {
+        /// Adds a ban of `key` with `reason`.
+        async fn ban(&self, key: &BanKey, reason: &str);
+        /// Removes the ban of `key`.
+        async fn unban(&self, key: &BanKey);
+    }
+
+    /// Checks an [`AccountStore`].
+    pub(crate) async fn accounts(store: impl AccountStore + BanLogin) {
         let username = unique("u");
         let account = store
             .create_password_account(&username, HASH)
@@ -1427,13 +1270,30 @@ pub(crate) mod contract {
             email_verified: true,
             guild_role_ids: Vec::new(),
         };
-        let first = store.discord_account(&profile).await.expect("discord");
+        let email = Sealed {
+            sealed: b"sealed email".to_vec(),
+            key: unique("e").into_bytes(),
+        };
+        let first = store
+            .discord_account(&profile, Some(&email))
+            .await
+            .expect("discord");
         let renamed = DiscordProfile {
             display_name: "Renamed".to_owned(),
-            ..profile
+            ..profile.clone()
         };
-        let again = store.discord_account(&renamed).await.expect("again");
+        let again = store
+            .discord_account(&renamed, Some(&email))
+            .await
+            .expect("again");
         assert_eq!(first, again);
+        assert_eq!(
+            store.account(first.id).await.expect("account"),
+            Some(first.clone())
+        );
+        assert_eq!(store.account(Uuid::new_v4()).await.expect("none"), None);
+        login_bans(&store, &first, &profile, &email).await;
+        authenticator(&store, account.id).await;
 
         let live = crate::keys::token_hash(&unique("t"));
         let old = crate::keys::token_hash(&unique("t"));
@@ -1672,23 +1532,46 @@ pub(crate) mod contract {
                 .await
                 .expect("third"),
         );
-        // Undying (world list layers): the Queue column counts live waiting entries only.
-        let now_ms = START_MS + 2 * SECOND_MS;
-        let status = store
-            .world_list_status(settings.world_id, STALE_AFTER_MS, now_ms)
+    }
+
+    /// Checks that a [`LayerStore`] gives the layers and the wish of a world back, and that the
+    /// layer asked for by hand counts for one login.
+    pub(crate) async fn layers(store: impl LayerStore) {
+        const PING_MS: u32 = 40;
+        let (world, account) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(store.layers(world).await.expect("no report"), []);
+        let reports = [LayerReport {
+            layer: LayerId::FIRST,
+            players: ONE_SLOT,
+            full: false,
+        }];
+        store
+            .set_layers(world, &reports, SLOTS_TTL_MS)
             .await
-            .expect("status");
-        assert_eq!(status.waiting, 1, "the third entry waits");
-        assert_eq!(status.free_slots, FIVE_SLOTS);
-        let later = store
-            .world_list_status(
-                settings.world_id,
-                STALE_AFTER_MS,
-                now_ms + STALE_AFTER_MS + SECOND_MS,
-            )
-            .await
-            .expect("later");
-        assert_eq!(later.waiting, 0, "a stale entry is not counted");
+            .expect("report");
+        assert_eq!(store.layers(world).await.expect("layers"), reports);
+        let empty = LayerWish::default();
+        assert_eq!(store.wish(world, account).await.expect("no wish"), empty);
+        let wish = LayerWish {
+            layer: Some(LayerId::FIRST),
+            pings: vec![LayerPing {
+                layer: LayerId::FIRST,
+                ping_ms: PING_MS,
+            }],
+        };
+        store.set_wish(world, account, &wish).await.expect("wish");
+        assert_eq!(store.wish(world, account).await.expect("read"), wish);
+        assert_eq!(store.take_wish(world, account).await.expect("taken"), wish);
+        let times = LayerWish {
+            layer: None,
+            ..wish.clone()
+        };
+        assert_eq!(store.take_wish(world, account).await.expect("again"), times);
+        store.set_wish(world, account, &wish).await.expect("wish");
+        store.set_wish(world, account, &empty).await.expect("none");
+        assert_eq!(store.wish(world, account).await.expect("cleared"), empty);
+        let other = store.wish(Uuid::new_v4(), account).await;
+        assert_eq!(other.expect("another world"), empty);
     }
 
     /// Start time of the queue checks, ms.
@@ -1855,23 +1738,9 @@ pub(crate) mod contract {
                 .await
                 .expect("second"),
         );
-        // Undying (T383): a peek leaves the record.
-        for _ in 0..2 {
-            assert_eq!(
-                store.peek_entry(&record.ticket_id).await.expect("peek"),
-                Some(record.clone())
-            );
-        }
         assert_eq!(
             store.take_entry(&record.ticket_id).await.expect("take"),
             Some(record.clone())
-        );
-        assert_eq!(
-            store
-                .peek_entry(&record.ticket_id)
-                .await
-                .expect("peek after"),
-            None
         );
         assert_eq!(
             store.take_entry(&record.ticket_id).await.expect("again"),
@@ -1934,6 +1803,36 @@ pub(crate) mod contract {
             store.poll(&state).await.expect("taken"),
             DiscordAttempt::Unknown
         );
+
+        let coded = unique("s");
+        let account = Uuid::new_v4();
+        store
+            .begin(&coded, "verifier", LONG_SECONDS)
+            .await
+            .expect("begin");
+        store.take_verifier(&coded).await.expect("verifier");
+        assert_eq!(store.code_account(&coded).await.expect("none"), None);
+        store
+            .need_code(&coded, account, LONG_SECONDS)
+            .await
+            .expect("need code");
+        for _ in 0..2 {
+            assert_eq!(
+                store.poll(&coded).await.expect("code needed"),
+                DiscordAttempt::CodeNeeded,
+                "a poll does not take the wait for the code"
+            );
+        }
+        assert_eq!(
+            store.code_account(&coded).await.expect("account"),
+            Some(account)
+        );
+        store.end_attempt(&coded).await.expect("end");
+        assert_eq!(store.code_account(&coded).await.expect("ended"), None);
+        assert_eq!(
+            store.poll(&coded).await.expect("ended"),
+            DiscordAttempt::Unknown
+        );
     }
 }
 
@@ -1941,11 +1840,19 @@ pub(crate) mod contract {
 mod tests {
     use super::*;
 
+    impl contract::BanLogin for MemoryAccounts {
+        async fn ban(&self, key: &BanKey, _reason: &str) {
+            self.ban_login(key.clone());
+        }
+
+        async fn unban(&self, key: &BanKey) {
+            lock(&self.0).login_bans.remove(key);
+        }
+    }
+
     #[tokio::test]
     async fn memory_accounts_follow_the_contract() {
         contract::accounts(MemoryAccounts::default()).await;
-        contract::second_factor(MemoryAccounts::default()).await;
-        contract::emails(MemoryAccounts::default()).await;
     }
 
     #[tokio::test]
@@ -1975,6 +1882,7 @@ mod tests {
         contract::queue_store_clock(MemoryQueue::default()).await;
         contract::take_entry(MemoryQueue::default()).await;
         contract::free_slots(MemoryQueue::default()).await;
+        contract::layers(MemoryQueue::default()).await;
     }
 
     const ALREADY_EXPIRED: u64 = 0;

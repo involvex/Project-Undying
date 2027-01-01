@@ -9,7 +9,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nw_login::certificate::{
-    CertificateUse, read_chain, read_file, read_private_key, self_signed_certificate, write_new,
+    CertificateUse, read_chain, read_file, read_private_key, self_signed_certificate,
+    write_new_pair,
 };
 use nw_login::config::{AwsMirrorConfig, EdgeConfig};
 use rustls::ServerConfig;
@@ -24,7 +25,7 @@ pub use nw_login::certificate::CertificateError as TlsError;
 /// one reaches players at once.
 pub const MIRROR_VALID_DAYS: u32 = 825;
 /// Subject common name of the mirror certificate.
-const MIRROR_COMMON_NAME: &str = "Project Undying AWS mirror";
+const MIRROR_COMMON_NAME: &str = "Blighted AWS mirror";
 /// Protocols offered in ALPN, as `axum-server` offers them.
 const ALPN_PROTOCOLS: [&[u8]; 2] = [b"h2", b"http/1.1"];
 
@@ -108,8 +109,29 @@ fn mirror_certificate(hosts: &[String]) -> Result<(Vec<u8>, Vec<u8>), TlsError> 
 /// configured files. Existing files are never replaced: move them away to make a new one.
 pub fn write_mirror_certificate(mirror: &AwsMirrorConfig) -> Result<(), TlsError> {
     let (certificate, key) = mirror_certificate(&mirror.hosts)?;
-    write_new(&mirror.private_key_pem_path, &key)?;
-    write_new(&mirror.certificate_pem_path, &certificate)
+    write_new_pair(
+        (&mirror.certificate_pem_path, &certificate),
+        (&mirror.private_key_pem_path, &key),
+    )
+}
+
+/// Validity of the self-signed development certificate, in days. Browsers cap server
+/// certificates at roughly this length anyway, so a longer-lived dev certificate simply means
+/// fewer regenerations.
+pub const DEV_VALID_DAYS: u32 = 825;
+
+/// Makes the self-signed `[tls]` certificate covering `login.<domain>` and `game.<domain>`: the
+/// development certificate for local testing (`domain = "localhost"`), or a stand-in until an
+/// ACME tool issues the real one. Never replaces a file; delete the pair to regenerate.
+pub fn write_dev_certificate(config: &EdgeConfig) -> Result<(), TlsError> {
+    let common_name = config.login_host();
+    let hosts = vec![common_name.clone(), config.game_host()];
+    let (certificate, key) =
+        self_signed_certificate(&common_name, &hosts, CertificateUse::Server, DEV_VALID_DAYS)?;
+    write_new_pair(
+        (&config.tls.certificate_pem_path, &certificate),
+        (&config.tls.private_key_pem_path, &key),
+    )
 }
 
 #[cfg(test)]

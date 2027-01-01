@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The quests of a character (admin studio spec section 6.3): the running quests and the
-//! finished objectives. `sim` saves them; the director loads them at a join. The run is the sim's own
-//! value, kept as JSON.
+//! The quests of a character (admin studio spec section 6.3): the running quests, the
+//! finished objectives, the cooldowns of the finished repeatable ones (world migration 0061) and
+//! the pushed objectives that may not be given again (world migration 0094).
+//! `sim` saves them; the director loads them at a join. The run is the sim's own value, kept as
+//! JSON.
 //!
 //! Each save carries the time its state was taken; an older state never overwrites a newer one.
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::position::SaveOutcome;
 use crate::progression::{from_column, to_column};
@@ -17,6 +18,8 @@ use crate::progression::{from_column, to_column};
 const MILLIS_PER_SECOND: f64 = 1000.0;
 const ACTIVE: &str = "active";
 const DONE: &str = "done";
+
+type QuestRow = (String, String, Option<serde_json::Value>, Option<i64>);
 
 /// A character's quests.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -28,6 +31,8 @@ pub struct SavedQuests {
     /// The end of the cooldown of finished objectives, Unix ms, sorted; one of an objective
     /// not in `done` is not saved.
     pub cooldowns: Vec<(String, u64)>,
+    /// pushed quests the game may not give again
+    pub pushed: Vec<String>,
 }
 
 /// The saved quests of a character: `Ok(None)` when it exists and never saved quests.
@@ -39,24 +44,28 @@ pub async fn character_quests(
     world: &PgPool,
     character_id: Uuid,
 ) -> Result<Option<SavedQuests>, DbError> {
-    let saved: Option<(bool,)> = sqlx::query_as(
-        "SELECT quests_saved_at IS NOT NULL FROM player_character WHERE character_id = $1",
+    let saved: Option<(bool, Vec<String>)> = sqlx::query_as(
+        "SELECT quests_saved_at IS NOT NULL, pushed_objectives FROM player_character \
+         WHERE character_id = $1",
     )
     .bind(character_id)
     .fetch_optional(world)
     .await?;
-    let (ever_saved,) = saved.ok_or(DbError::NoSuchCharacter)?;
+    let (ever_saved, pushed) = saved.ok_or(DbError::NoSuchCharacter)?;
     if !ever_saved {
         return Ok(None);
     }
-    let rows: Vec<(String, String, Option<serde_json::Value>, Option<i64>)> = sqlx::query_as(
+    let rows: Vec<QuestRow> = sqlx::query_as(
         "SELECT objective_id, state, run, cooldown_ends_ms FROM character_quest \
          WHERE character_id = $1 ORDER BY objective_id",
     )
     .bind(character_id)
     .fetch_all(world)
     .await?;
-    let mut quests = SavedQuests::default();
+    let mut quests = SavedQuests {
+        pushed,
+        ..SavedQuests::default()
+    };
     for (objective, state, run, cooldown_ends_ms) in rows {
         if let Some(ends_ms) = cooldown_ends_ms {
             quests.cooldowns.push((
@@ -89,12 +98,14 @@ pub async fn save_character_quests(
     let taken_at_seconds = taken_at_ms as f64 / MILLIS_PER_SECOND;
     let mut transaction = world.begin().await?;
     let updated = sqlx::query(
-        "UPDATE player_character SET quests_saved_at = to_timestamp($2) \
+        "UPDATE player_character SET quests_saved_at = to_timestamp($2), \
+         pushed_objectives = $3 \
          WHERE character_id = $1 \
          AND (quests_saved_at IS NULL OR quests_saved_at < to_timestamp($2))",
     )
     .bind(character_id)
     .bind(taken_at_seconds)
+    .bind(&quests.pushed)
     .execute(&mut *transaction)
     .await?;
     if updated.rows_affected() == 0 {
@@ -119,27 +130,30 @@ pub async fn save_character_quests(
             .map(|(_, ends_ms)| to_column(*ends_ms, "quest cooldown end"))
             .transpose()
     };
-    let mut rows = Vec::new();
-    for (objective, run) in &quests.active {
-        rows.push((objective, ACTIVE, Some(run), None));
+    let rows = quests
+        .active
+        .iter()
+        .map(|(objective, run)| (objective, ACTIVE, Some(run), None))
+        .chain(
+            quests
+                .done
+                .iter()
+                .map(|objective| (objective, DONE, None, Some(objective))),
+        );
+    for (objective, state, run, cooled) in rows {
+        let cooldown_ends_ms = cooled.map(cooldown_of).transpose()?.flatten();
+        sqlx::query(
+            "INSERT INTO character_quest (character_id, objective_id, state, run, \
+             cooldown_ends_ms) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(character_id)
+        .bind(objective)
+        .bind(state)
+        .bind(run)
+        .bind(cooldown_ends_ms)
+        .execute(&mut *transaction)
+        .await?;
     }
-    for objective in &quests.done {
-        let cooldown = cooldown_of(objective)?;
-        rows.push((objective, DONE, None, cooldown));
-    }
-    insert_rows(
-        &mut transaction,
-        "INSERT INTO character_quest (character_id, objective_id, state, run, cooldown_ends_ms) ",
-        &rows,
-        |row, (objective, state, run, cooldown)| {
-            row.push_bind(character_id)
-                .push_bind(*objective)
-                .push_bind(*state)
-                .push_bind(*run)
-                .push_bind(*cooldown);
-        },
-    )
-    .await?;
     transaction.commit().await?;
     Ok(SaveOutcome::Saved)
 }
@@ -168,8 +182,14 @@ mod tests {
                     serde_json::json!({"tasks": ["Idle"], "listed": [], "tracker_version": 4}),
                 ),
             ],
-            done: vec!["01_Tutorial".to_owned(), "12_GetOffBeach".to_owned()],
-            cooldowns: Vec::new(),
+            done: vec![
+                "01_Tutorial".to_owned(),
+                "0699_0101_Barkimedes_v2".to_owned(),
+                "12_GetOffBeach".to_owned(),
+            ],
+            // The daily reset after the retail completion of 2026-06-13 16:49:22 UTC.
+            cooldowns: vec![("0699_0101_Barkimedes_v2".to_owned(), 1_781_406_000_000)],
+            pushed: vec!["Quest_18000".to_owned()],
         }
     }
 
@@ -186,46 +206,6 @@ mod tests {
         .await
         .expect("insert")
         .id
-    }
-
-    /// t-10: one active quest (the unique index allows one) and 40 finished objectives store the
-    /// same rows in one statement as one INSERT per row, also across statement boundaries.
-    #[tokio::test]
-    async fn the_batched_save_stores_the_rows_of_the_per_row_save() {
-        use crate::batch::compare::character_rows;
-        use crate::batch::with_rows_per_statement;
-        let quests = SavedQuests {
-            active: vec![(
-                "13_Wolves".to_owned(),
-                serde_json::json!({"tasks": ["Idle", null], "listed": [1.5], "note": "a'b\"c"}),
-            )],
-            done: (0..40).map(|n| format!("{n:02}_Objective")).collect(),
-            cooldowns: Vec::new(),
-        };
-        let (rows, loaded) = with_test_schema(async |pool| {
-            WORLD_MIGRATOR.run(pool).await.expect("migrate");
-            let mut rows = Vec::new();
-            let mut loaded = Vec::new();
-            for size in [1, crate::batch::ROWS_PER_STATEMENT, 7] {
-                let character = new_character(pool).await;
-                with_rows_per_statement(size, async || {
-                    save_character_quests(pool, character, &quests, TAKEN_AT_MS)
-                        .await
-                        .expect("save")
-                })
-                .await;
-                rows.push(character_rows(pool, "character_quest", character).await);
-                loaded.push(character_quests(pool, character).await.expect("load"));
-            }
-            (rows, loaded)
-        })
-        .await;
-        assert_eq!(rows[0].len(), 41);
-        assert_eq!(rows[1], rows[0]);
-        assert_eq!(rows[2], rows[0]);
-        for quests_loaded in loaded {
-            assert_eq!(quests_loaded.as_ref(), Some(&quests));
-        }
     }
 
     #[tokio::test]

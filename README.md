@@ -1,52 +1,12 @@
-# Project Undying
-
-Project Undying is a preservation server for New World: Aeternum. It is a fork of
-[BlightedEmu](https://github.com/BlightedEmu/blighted-emu), and this repository holds the full
-source of the servers that run it.
-
-- You need your own legal copy of the final PC client. Nothing in this repository is an Amazon
-  game file, and the project never distributes one.
-- It is non-commercial. The in-game store uses points that you earn by playing. It never takes
-  money.
-- The licence is the same as upstream: AGPL-3.0-or-later for the servers. See [Licences](#licences).
-
-## Play
-
-1. Install New World on Steam and let it finish updating.
-2. Download the launcher from the [latest release](https://github.com/ExoticSquids/Project-Undying/releases/latest) and run it. Windows warns because the file is not code-signed: click **More info**, then **Run anyway**.
-3. Let the launcher prepare your game. It makes one extra file next to your game; your normal game is not changed.
-4. Press **Create account**, then **Play**.
-
-The launcher's source is in [bins/launcher](bins/launcher). Each release lists the SHA-256 of its files so that you can check your download:
-
-```
-Get-FileHash .\UndyingLauncher-0.3.1.exe
-```
-
-If you would rather not run our file, build the launcher yourself: `cargo build --release -p launcher` (you need Rust and the Tauri requirements for your system). Release 0.3.1 was built by hand on the owner's PC. Later releases will be built here by GitHub Actions, so that every file can be traced to the source.
-
-## What Undying adds to BlightedEmu
-
-- Many open-world sims that share one world, with hand-over between them and layers.
-- Expeditions: queue, instance start, door and group entry, and scripts for the first dungeons.
-- Mob AI, pathing on the walk map, loot, gathering, crafting, perks and weapon skills.
-- The earned-points store, accounts with a second factor, and encrypted emails and addresses.
-- GM commands for staff, and load tools that run hundreds of bot players.
-
-Much of this is unfinished. Expect bugs.
-
-## Thanks
-
-BlightedEmu by PikkonMG and HighlandJewls is the base of everything here. Their history is kept
-in this repository, and the Undying work is the commit on top.
-
-The rest of this file is the upstream guide, which also applies to this fork.
-
----
-
-# Blighted New World emulator
+# Cursed Mists
 
 A preservation server emulator for New World: Aeternum. The official servers shut down on 2027-01-31.
+
+> [!WARNING]
+> **This is not ready for a server that people play on.** It is early development work. Many parts of
+> the game are missing or wrong, things that work today can break tomorrow, and characters can be lost.
+> Please do not use it to set up a private server. The code is public so that people can read it, test
+> it and help. [docs/progress.json](docs/progress.json) lists what does not work yet.
 
 - Players use their own legal copy of the final PC client. This project never distributes Amazon game files.
 - The emulator runs on standard dedicated servers, with no AWS dependency.
@@ -55,7 +15,7 @@ A preservation server emulator for New World: Aeternum. The official servers shu
 Design: the architecture spec is kept locally (not in git).
 Research: [docs/NEW_WORLD_EMULATOR_RESEARCH.md](docs/NEW_WORLD_EMULATOR_RESEARCH.md)
 Progress: [docs/progress.json](docs/progress.json) holds what is done, what is missing, and what comes next. [docs/progress.html](docs/progress.html) shows it: serve `docs/` with a web server (for example `python3 -m http.server -d docs`) and open the page.
-Client patch: [docs/client-patch.md](docs/client-patch.md) tells how to make `BlightedNewWorld.exe` (cert bypass) so that the real client can enter the emulator, and how to make it again after a game update.
+Client patch: the launcher (or `scripts/patch-client.py`) makes `CursedMistsNewWorld.exe` from your own copy of the game, which can enter the emulator, and leaves `NewWorld.exe` as it is. [docs/client-patch.md](docs/client-patch.md) tells what it changes and when to run it again.
 
 ## Licences
 
@@ -70,11 +30,20 @@ Each crate states its licence in its `Cargo.toml`. `cargo deny check` enforces t
 
 ## Requirements
 
+To play, you need the launcher and a patched copy of your own game. Follow [docs/launcher.md](docs/launcher.md). The list below is for people who run a server or change the code.
+
 - Rust (the version in `rust-toolchain.toml` is installed automatically by rustup)
 - Docker with Compose v2
 - Node.js (`just test-web` uses its built-in test runner; no npm packages)
 - Python 3 (`scripts/patch-client.py` and its test)
 - `cargo install --locked cargo-deny cargo-sweep just`
+- Windows builds also need: Visual Studio with the C++ workload (the MSVC toolchain) and
+  Strawberry Perl — the vendored OpenSSL build runs `perl ./Configure`, and the Perl bundled
+  with Git lacks required modules such as `ExtUtils::MakeMaker`. `nasm` is optional (it enables
+  the OpenSSL assembly routines; without it the build uses `no-asm`).
+- On Windows, run the commands of this README in Git Bash: `just` and the scripts in `scripts/`
+  run under bash. `just test-sim-fast` and `just test-sim-slow` need `flock` and `ionice`, so they
+  run on Linux only.
 
 ## Quick start
 
@@ -92,17 +61,20 @@ just infra-test
 
 ## Start a server
 
-This is the full order to start one world that players can enter. Each step names the section that holds its details. Run every command from the repository folder.
+This is the full order to start one world that players can enter, for work on the code and for tests. It is not ready for a public or private server (see the warning at the top). Each step names the section that holds its details. Run every command from the repository folder.
 
 ### Set up once
 
 1. Start the databases and the message bus: `just infra-up` (see "Quick start").
 2. Make the environment file. Copy `config/servers.env.example` to `local-data/m3-test.env` and set the secrets: `NW_SECRET_SIGNING_KEY` (`openssl rand -hex 32`), and the two database passwords (the `POSTGRES_PASSWORD` of `deploy/.env`). Set `NW_GAME_DIR` to your New World install.
-3. Build the content files: `just content`, then `just realm-data <pack.zip>` (see "Content data"). Some tables, and the tutorial's entities, come only from the realm data pack. `just content-status` shows each file and what is missing.
-4. Set your domain in `config/edge.toml` and put the certificate of `login.<domain>` and `game.<domain>` where `[tls]` points (see "Login server and launcher"). Run `cargo run -p edge-http -- aws-mirror-certificate` once.
-5. Make the gateway's certificate: `cargo run -p rep-gateway -- generate-certificate` (see "World gateway and test client").
-6. Check that `world_id` is the same in `config/world-director.toml`, `config/sim.toml`, `config/rep-gateway.toml` and `config/social.toml`, and that it is the `[[world]] id` of `config/edge.toml`. The example files match.
-7. Set `game_dir` in `config/social.toml` to your New World install.
+3. Check the build of your New World install: it must be the one that `config/client-build.toml` names. `content-tool` stops with both builds when it is another one.
+4. Get `Server.pak`, the file with the mob AI, by a Steam depot download with the account that owns the game, and copy it to `local-data/server-pak/Server.pak` (see "Server.pak (mob AI)").
+5. Build the content files from your own install and that file: `just content` (see "Content data"). An empty content folder gets every table the servers read; nothing else is needed. `just content-status` shows each file and what is missing.
+6. Make the key that seals the emails and login addresses in the database: `cargo run -p edge-http -- make-contact-key`. It writes `contact_key_file` of `config/edge.toml` once. Leave the file on this machine. When it is lost, the stored values cannot be read again.
+7. Set your domain in `config/edge.toml` and put the certificate of `login.<domain>` and `game.<domain>` where `[tls]` points (see "Login server and launcher"). Run `cargo run -p edge-http -- aws-mirror-certificate` once.
+8. Make the gateway's certificate: `cargo run -p rep-gateway -- generate-certificate` (see "World gateway and test client").
+9. Check that `world_id` is the same in `config/world-director.toml`, `config/sim.toml`, `config/rep-gateway.toml` and `config/social.toml`, and that it is the `[[world]] id` of `config/edge.toml`. The example files match.
+10. Set `game_dir` in `config/social.toml` to your New World install.
 
 ### Build and start
 
@@ -119,11 +91,19 @@ Apply the database migrations. Do this again after every update:
 target/release/edge-http migrate
 ```
 
-On Linux, give the login server the right to use ports 443 and 80. Do this again after every build:
+On Linux, the login server needs the right to use ports 443 and 80. Give it once to every program of the PC:
+
+```bash
+echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/60-blighted-ports.conf && sudo sysctl -p /etc/sysctl.d/60-blighted-ports.conf
+```
+
+Or give it to the login server only. Do this again after every build:
 
 ```bash
 sudo setcap 'cap_net_bind_service=+ep' target/release/edge-http
 ```
+
+Windows needs neither: it has no such limit on ports.
 
 Start the servers in this order, each in its own terminal (or as its own service) with the environment file loaded:
 
@@ -132,7 +112,7 @@ target/release/edge-http serve
 target/release/world-director
 target/release/social
 NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 target/release/sim
-NW_SIM_SIM_ID=tut-1 NW_SIM_LEVEL=ftue_v2 NW_SIM_METRICS_LISTEN=127.0.0.1:9106 target/release/sim
+NW_SIM_SIM_ID=tut-1 NW_SIM_LEVEL=ftue_v2 NW_SIM_METRICS_LISTEN=127.0.0.1:9112 target/release/sim
 target/release/rep-gateway serve
 ```
 
@@ -141,29 +121,29 @@ target/release/rep-gateway serve
 | 1 | `edge-http serve` | The login server and the game's web routes | Ports 443 and 80 listen |
 | 2 | `world-director` | Puts each player on a sim | Its log says `serving` |
 | 3 | `social` | Chat, friends, groups, companies | Its log says `serving`. It reads every character and the game files first, so this can take more than a minute |
-| 4 | `sim` (`sim-1`) | The open world | Its log says `serving`, and the director's log says `cells assigned` |
+| 4 | `sim` (`sim-1`) | The open world | Its log says `serving`, and the director's log says `blocks assigned` |
 | 5 | `sim` (`tut-1`, level `ftue_v2`) | The tutorial: the ship and the shipwreck | Its log says `serving` |
 | 6 | `rep-gateway serve` | The UDP entry point of the world | Its log says `serving UDP` (port 33435) |
 
-Start the gateway last, after the sims have their cells. Let players log in only after `social` serves: a login before that gets no chat and no friends.
+Start the gateway last, after the sims have their blocks. Let players log in only after `social` serves: a login before that gets no chat and no friends.
 
-The tutorial sim is a part of a normal server. While one runs, the director puts each new character there, and the character goes to the open world when the tutorial ends. Without one, a new character starts in the open world at the next of the director's `start_positions`. The tutorial sim needs the level files of `ftue_v2` in the content folder: `collision.bin` and `water.bin`, and `entities.json` from the realm data pack.
+The tutorial sim is a part of a normal server. While one runs, the director puts each new character there, and the character goes to the open world when the tutorial ends. Without one, a new character starts in the open world at the next of the director's `start_positions`. The tutorial sim needs the level files of `ftue_v2` in the content folder: `collision.bin`, `water.bin` and `entities.json`.
 
-Each more open-world sim needs its own `NW_SIM_SIM_ID` and `NW_SIM_METRICS_LISTEN` (see "World simulation"). Expeditions, raids and trials need instance sims: remove the `#` marks of `[instances.launch]` in `config/world-director.toml`, and the director starts and stops them itself. Voice chat needs `voice-server` and the `[voice]` section of `config/social.toml`; without them the game keeps its voice chat off.
+Each more open-world sim needs its own `NW_SIM_SIM_ID` and `NW_SIM_METRICS_LISTEN`, and the map cut `services/map-cut.json` in the content folder (see "World simulation" and "Layers"). Expeditions, raids and trials need instance sims: remove the `#` marks of `[instances.launch]` in `config/world-director.toml`, and the director starts and stops them itself. Voice chat needs `voice-server` and the `[voice]` section of `config/social.toml`; without them the game keeps its voice chat off.
 
 To stop a server, press Ctrl-C or send it SIGTERM. A sim saves its players before it ends.
 
 ### Play
 
-Players use the launcher (see "Login server and launcher" and [docs/launcher.md](docs/launcher.md)). It starts the patched game executable (see [docs/client-patch.md](docs/client-patch.md)).
+Players use the launcher, which they build from this source code: [docs/launcher.md](docs/launcher.md) has each step for Windows and Linux. They also patch their own copy of the game with one command, `scripts/patch-client.py` (see [docs/client-patch.md](docs/client-patch.md)).
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `just check` | Game-data guard, format, lint, test, dependency policy, script tests, web tests |
-| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` |
-| `just test-web` | Tests of the admin page code (`bins/blighted-admin/web/*.test.mjs`) |
+| `just test-scripts` | Tests of the shell and Python scripts in `scripts/` (tests needing Linux-only tools skip on other platforms) |
+| `just test-web` | Tests of the admin page code (`bins/mists-admin/web/*.test.mjs`) |
 | `just size` | Prints the build folder size; fails above 10 GiB |
 | `just clean-old` | Deletes build files older than 7 days |
 | `just infra-up` / `just infra-down` | Starts / stops PostgreSQL, Valkey, NATS, Prometheus, Grafana |
@@ -179,7 +159,7 @@ Players use the launcher (see "Login server and launcher" and [docs/launcher.md]
 | `just design` | Merges the design files of `content/` over the retail files into `local-data/content/<build>/` (run `just bundle` and `just world` first) |
 | `just check-design` | Checks the design files against the retail files; writes nothing |
 | `just collision` | Builds the collision files of the tutorial, the open world, the 12 expeditions and the 13 trial and raid levels into `local-data/content/<build>/levels/` |
-| `just realm-data <pack.zip>` | Installs the realm data pack and builds the tables made from it (see "Realm data pack") |
+| `just cert [config]` | Makes the TLS certificate of the config's domain: a self-signed one for `localhost`, or a Let's Encrypt one through certbot (see "TLS certificate") |
 | `just live <sims>` | Starts a local test world and the live panel (see "Live panel") |
 | `just capture-check` | Decodes every capture ledger under `local-data/captures/` and prints counts |
 | `just map-tiles` | Writes the open world map tiles into `local-data/content/map/` from your install |
@@ -195,9 +175,11 @@ just content
 just content-status
 ```
 
-`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. The capture-made files are never built: when one is missing, the build names it and skips the steps that read it (install the realm data pack, below). `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time.
+`just content` runs every step of `content-tool` in order (`content-tool content build`). A file that exists, is in the manifest and is newer than all its inputs is kept, so a second run builds only what changed. `--rebuild` builds every file again. A step that reads the install is skipped with a line when `NW_GAME_DIR` is not set and its files exist, and stops the build when they are missing. `just content-status` (`content-tool content status`) prints every file with its topic, source, state (`ok`, `old` or `missing`) and build time.
 
-The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the capture-made files. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
+Water maps now include the lower limit of each water column. The sim still reads version 1 maps, which have no lower limit. An incremental build can keep those files. With `NW_GAME_DIR` set, run `content-tool water` once to regenerate the default maps, or `content-tool water <level>` for a specific level. A full `content-tool content build --rebuild` also writes version 2.
+
+The content folder holds one folder per client build: `local-data/content/<build>/`, the build of `config/client-build.toml`. In it, each file has a topic folder, and the file names hold no build number. `manifest.json` holds the build and, for each file, its source, the `content-tool` commit that made it (with `-dirty` for a build with changes that are not committed), when, the files it was made from, and its size and file time. A file that is written again with the same bytes keeps its time, so the files made from it stay fresh. A file whose size or file time differs from its manifest entry counts as changed (a copy back from a backup), and so do the design files of the design step when one is added, changed or removed. A program that opens the folder refuses a manifest of another build, and reads a manifest of a newer `content-tool`. `README.md` of the build folder lists the folders and the source of each file. `manifest.lock` is the lock of the manifest: a copy of the build folder to another machine leaves it out (`rsync -a --exclude manifest.lock`); `rsync -t` and `cp -a` keep the file times, so the copy stays fresh. The admin map tiles stay in `local-data/content/map/`. Every file is written under a temporary name and renamed, so a reader never sees half a file. One list in `nw-content` (`nw_content::layout`) names every file, its folder, its source and the step that makes it; the table below and the build order come from it.
 
 `just bundle` (`content-tool build`) writes the retail bundle `retail/bundle.bin`, then reloads it and checks every table and row.
 
@@ -207,7 +189,7 @@ The content folder holds one folder per client build: `local-data/content/<build
 
 `just collision` writes the level collision files `levels/<level>/collision.bin` of the tutorial, the open world, the 12 expedition levels (`nw_dungeon_*`) and the 13 trial and raid levels (`nw_ori_*`, `nw_trial_*`, `nw_raid_*`; about 180 MB in all). A collision file holds the solid shapes of the placed slices of a level, read from the game's physics assets (`.rnr`). It includes the variant capitals as their variation data shows them, and the slices that encounters spawn later. The sims stand the players and mobs on these shapes. A sim does not start without the collision file of its level. See `docs/re/2026-09-20-level-collision.md`.
 
-A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `pack` from the realm data pack (capture-made), `derived` from other content files.
+A sim needs only the bundle, the world file and the collision file of its level. It also reads the other files below when they exist. When one is missing, the sim logs a warning and runs without that part. The paths are in the build folder; `<level>` is a level folder name. The sources: `retail` and `install` come from your install, `merged` from `just design`, `derived` from other content files.
 
 | File | Source | Made by | Without it |
 |---|---|---|---|
@@ -216,66 +198,90 @@ A sim needs only the bundle, the world file and the collision file of its level.
 | `game-data/bundle.bin` | merged | `content-tool design` (`just design`) | No sim starts |
 | `game-data/design.json` | merged | `content-tool design` (`just design`) | No scripts or events |
 | `levels/<level>/world.bin` | merged | `content-tool design` (`just design`) | No sim of the level starts |
-| `levels/<level>/water.bin` | install | `content-tool water [levels]` (default `ftue_v2` and `newworld_vitaeeterna`) | The sea level is the only water |
-| `levels/<level>/collision.bin` | install | `content-tool collision [levels]` (`just collision`; default `ftue_v2`, `newworld_vitaeeterna`, the 12 `nw_dungeon_*` levels and the 13 `nw_ori_*`, `nw_trial_*` and `nw_raid_*` levels; reads the level's world and water files). The catacombs file (`nw_catacomb_00`) comes from `content-tool catacomb-tiles` | No sim of the level starts |
+| `levels/<level>/water.bin` | install | `content-tool water [levels]` and `content build` cover [17 levels](crates/nw-content/src/layout.rs) by default. Use `content-tool water ftue_v2` for just the tutorial | The sea level is the only water |
+| `levels/<level>/collision.bin` | install | `content-tool collision [levels]` (`just collision`; default `ftue_v2`, `newworld_vitaeeterna`, the 12 `nw_dungeon_*` levels and the 13 `nw_ori_*`, `nw_trial_*` and `nw_raid_*` levels; reads the level's world and water files, and the town and encounter object files for the slices that the sim places itself). The catacombs file (`nw_catacomb_00`) comes from `content-tool catacomb-tiles` | No sim of the level starts |
 | `levels/<level>/roads.bin` | install | `content-tool roads [levels]` (default `newworld_vitaeeterna`) | No road sprint boost |
+| `levels/<level>/beams.json` | install | `content-tool level-beams [levels]` (default `newworld_vitaeeterna`; reads the level's world file, the game paks and the data tables) | No world laser of the level stands or shows its beams |
 | `levels/<level>/doors.json` | install | `content-tool level-doors [levels]` (default `newworld_vitaeeterna`; reads the level's world file) | No door capital of the level is shown |
+| `levels/<level>/loot-locks.json` | install | `content-tool loot-locks [levels]` (default `newworld_vitaeeterna`; reads the level's world file and the bundle) | Glyph chests, tombs, tarot chests and buried treasures are not shown |
 | `levels/<level>/quest-volumes.json` | install | `content-tool quest-volumes [levels]` (default: every level with a collision file) | Each quest trigger area step of the level waits 18 m around its map place, not in its volume |
-| `levels/ftue_v2/entities.json` | pack | The realm data pack (`just realm-data`), or: `content-tool ftue-entities <ledger.bin>` (a capture of a new character's tutorial) | The tutorial's level entities are not sent |
+| `levels/<level>/quest-guide.json` | derived | `content-tool quest-guide [levels]` (default: every level with a collision file; reads the merged bundle, the world and quest volume files of the level, and the plants of the install). Read by the light client bot, not by the sim | The bots have no quest guide |
+| `levels/<level>/way-map.bin` | derived | `content-tool way-map [levels]` (default: the levels of `quest-guide`; reads the world, collision, water, road and door files of the level and `effect-areas.json`); `content-tool tile-ways` writes the one of `nw_catacomb_00` (reads `instances/catacomb-tiles.json` and the collision file of the level): a sheet of every catacombs tile, from which the bot makes the map of a run. Read by the light client bot, not by the sim | The bots walk straight at their goals |
+| `levels/<level>/territory-areas.json` | install | `content-tool territory-areas` (the open world) | No player is in any zone, area or point of interest: area-bound quest steps, charts, discoveries and town home points do not start |
+| `levels/ftue_v2/entities.json` | install | `content-tool ftue-entities` (reads the slices): the entities and creatures of the tutorial, and what makes each one come, change and go | The tutorial's level entities are not sent |
 | `combat/player-attacks.json` | install | `content-tool player-attacks` | Players cannot attack |
-| `combat/player-abilities.json` | install | `content-tool player-abilities` | Players cannot use abilities |
-| `combat/player-sequences.json` | pack | The realm data pack (`just realm-data`), or: No tool. It was mined from capture ledgers. A copy of the table of the pinned build is `bins/sim/src/world/testdata/player-sequences-25810808.json` | The server starts no attack, block, aim, dodge or jump |
+| `combat/player-abilities.json` | install | `content-tool player-abilities` | The sim does not start: it holds the input names of the player's script, and its hits, spells, cooldowns and weapon accuracy |
+| `combat/hit-volumes.json` | install | `content-tool hit-volumes` (reads `mobs/mob-prefabs.json` and the creature slices). Read by the light client bot, not by the sim | The bots fire no blunderbuss (`hit_volumes_file` of `config/client-bot.toml`) |
+| `combat/player-builds.json` | derived | `content-tool player-builds` (reads the merged bundle; needs no install). Read by the light client bot, not by the sim | The bots have no build (`builds_file` of `config/client-bot.toml`) |
 | `combat/ability-instances.json` | install | `content-tool ability-instances` | No placed ability is tracked |
-| `combat/spell-slices.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`cardsurvey` and `spellslices.py` of the capture tools) | A cast spell shows nothing |
-| `combat/shot-entities.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures with the capture tools | No player sees a shot fly |
+| `combat/spell-slices.json` | install | `content-tool spell-slices`: the slice each spell row names, with the component numbers and first states of its entity | A cast spell shows nothing |
+| `combat/slayer-recipes.json` | install | `content-tool slayer-recipes` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script; and the clip names and entries of the animation databases) | `content-tool player-slayer` cannot run |
+| `combat/player-slayer.json` | install | `content-tool player-slayer` | The sim does not start: its hits read the fragment and tags of each player sequence here |
+| `combat/player-script.bin` | install | `content-tool player-script` (reads the game program `Bin64/NewWorld.exe` of the install: the player's compiled Slayer script functions as programs, and every call they make of the server; it runs the script through first and writes no table with a call the server does not answer; a table of another build is refused) | The player's Slayer script cannot run on the server |
+| `combat/shot-entities.json` | install | `content-tool shot-entities`: the projectile slice, attack, speed and lifetimes of each weapon shot and flying spell | No player sees a shot fly |
 | `combat/effect-areas.json` | derived | `content-tool effect-areas` (reads the dungeon scripts) | No level area or spell gas gives an affliction |
-| `mobs/mob-prefabs.json` | pack | The realm data pack (`just realm-data`), or: `content-tool mob-prefabs [folders]` (reads the ledgers in `local-data/captures` and `local-data/open world captures`) | Mobs are not shown to clients |
+| `mobs/mob-prefabs.json` | install | `content-tool mob-prefabs` (reads the bundle): for each vitals row and creature slice that shows it, the asset, the components and the first states of its spawn card | Mobs are not shown to clients |
+| `mobs/spawner-buckets.json` | install | `content-tool spawner-buckets`: the buff buckets each spawner slice gives its mobs | A mob gets the buffs of its own vitals row alone |
 | `mobs/creature-animations.json` | derived | `content-tool creature-animations` (reads the mob prefab table) | Mobs move without animations |
+| `mobs/creature-poses.bin` | derived | `content-tool creature-animations`: where each clip of a creature moves the joints of its hit parts | Mobs move without animations |
 | `mobs/ai-data.bin` | derived | `content-tool ai-data` (reads `local-data/server-pak/Server.pak` and the creature animation table) | Every mob stands at its spawn |
-| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the breach tiers and the mob prefab table) | Instances run without encounters |
+| `instances/dungeon-scripts.json` | derived | `content-tool dungeon-scripts` (reads the territory areas and the mob prefab table; each breach has its difficulty per territory level; each encounter boss keeps its fight stages, `m_bossPhaseData`, and each cutscene stage its retail time limit) | Instances run without encounters, and bosses without their fight stages |
+| `instances/level-scripts.bin` | install | `content-tool level-scripts`: the compiled Slayer scripts of the dungeon, trial and raid levels, read out of the game program | No level script runs |
 | `instances/dungeon-gates.json` | install | `content-tool dungeon-gates` | An instance shows no gate or door |
-| `instances/dungeon-gate-rules.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`gaterules.py` of the capture tools) | Every gate is open from the start |
-| `instances/dungeon-entrances.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`entrancetable` of the capture tools) | No entrance shows its runs |
-| `instances/breach-tiers.json` | pack | The realm data pack (`just realm-data`), or: `content-tool breach-tiers <ledger.bin>...` (the world map points of the retail ledgers) | `dungeon-scripts` gives the open world breaches no observed difficulty |
+| `instances/dungeon-entrances.json` | install | `content-tool dungeon-entrances` (reads the slices): the entrance state component and the first states of each instance entrance | No entrance shows its runs |
 | `instances/catacomb-tiles.json` | derived | `content-tool catacomb-tiles` (reads the mob prefab table; also writes the catacombs collision file) | A catacombs run has no tile entities |
-| `open-world/town-props.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`cardsurvey` and `townprops.py` of the capture tools) | Station buildings, lights and house plots do not show |
-| `open-world/town-stations.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`townstations`, `stationslices`, `claimtiers` and `townstations.py` of the capture tools) | The settlements have no crafting or refining station |
-| `open-world/encounter-roots.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | The world events show no encounter states |
-| `open-world/encounter-objects.json` | pack | The realm data pack (`just realm-data`), or: Mined with `town-props` | World events that wait for a start object do not go on |
+| `open-world/town-props.json` | install | `content-tool town-stations` | Lights, armories and house plots do not show |
+| `open-world/town-stations.json` | install | `content-tool town-stations` | The settlements have no crafting station, refining station or trading post |
+| `open-world/encounter-roots.json` | install | `content-tool encounter-slices` (reads the slices, the dungeon scripts, the catacomb tiles, the seasonal spawns and the merged bundle): the first states of each encounter's entity | The world events show no encounter states |
+| `open-world/encounter-objects.json` | install | The same `content-tool encounter-slices` run: the first states of each object that an encounter, a tile or a seasonal group spawns | World events that wait for a start object do not go on |
 | `open-world/claim-plots.json` | install | `content-tool claim-plots` | No land claim entity is shown |
 | `open-world/camp-slices.json` | install | `content-tool camp-slices` | No camp can be placed |
-| `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner stands one mob per alias entry, all of one look |
-| `open-world/random-encounters.json` | install | `content-tool random-encounters` | A random encounter master stands the mobs of all its listed scenes |
-| `wars/war-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`warforts` of the capture tools) | No war instance runs on this sim |
-| `wars/invasion-forts.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`invasionforts` of the capture tools) | No invasion runs on this sim |
-| `wars/outpost-structures.json` | pack | The realm data pack (`just realm-data`), or: No tool here. It is mined from the retail captures (`oprstructures/mine.py` of the capture tools) | Outpost Rush has no structures |
-| `game-data/emote-texts.json` | install | `content-tool emote-texts` | An emote typed in a client language other than English shows only as a chat line |
+| `open-world/station-buildings.json` | install | `content-tool station-buildings` | The settlement stations stand without their buildings |
+| `open-world/interaction-animations.json` | install | `content-tool interaction-animations` (reads the open world file) | The sim does not start: the player script runner needs it |
+| `open-world/alias-spawners.json` | install | `content-tool alias-spawners` (reads the open world file) | An alias point spawner spawns one mob per alias entry on one place (two axe throwers where retail has one), all with the row's most seen look |
+| `open-world/random-encounters.json` | install | `content-tool random-encounters` (reads the merged bundle and the open world file) | A random encounter master stands the mobs of all its scenes at once (20 to 69 mobs where retail shows one scene), and world boss props and shrine rabbits stand at load |
+| `open-world/seasonal-spawns.json` | install | `content-tool seasonal-spawns` | No seasonal spawn group (the Winter Convergence lost presents) spawns |
+| `open-world/structure-boxes.json` | install | `content-tool structure-boxes` | A damageable structure (the Demon Storm veil) takes hits on a small body at its spawn point only, not on its own box |
+| `open-world/territory-plots.json` | install | `content-tool territory-plots` (reads the world and territory area files, the merged bundle and the slices). Read by the light client bot, not by the sim | The bots do not report the territories they go into and out of (`territory_plots_file` of `config/client-bot.toml`) |
+| `wars/war-forts.json` | install | `content-tool war-forts` (reads the merged bundle and the territory areas): every fort with its war camp, points, gates, sockets and arrivals, and what each siege slice does | No war instance runs on this sim |
+| `wars/invasion-forts.json` | install | `content-tool invasion-forts` (reads the merged bundle and the territory areas): the encounter, the waves, the claim and the objectives of each fort | No invasion runs on this sim |
+| `wars/outpost-structures.json` | install | `content-tool outpost-structures` (reads the merged bundle): the structure spawners of each Outpost Rush map and the first members of each structure slice, as a foundation and built | Outpost Rush has no structures |
 | `activities/music-charts.json` | install | `content-tool music-charts` | Each played note counts as missed |
 | `activities/quick-courses.json` | install | `content-tool quick-courses` | No course can be ridden |
 | `services/store.json` | derived | `content-tool store` (reads the merged bundle; for `edge-http`) | The game's store sells nothing (the sims build the same table from the bundle themselves) |
 | `services/leaderboards.json` | derived | `content-tool leaderboards` (reads the merged bundle; for `status-reporter`) | `status-reporter` does not start |
+| `services/territory-names.json` | derived | `content-tool territory-names` (reads the merged bundle; for `social`) | `social` does not start |
+| `services/map-cut.json` | derived | `content-tool map-cut` (reads the open world's world, road, quest volume and territory area files; for `world-director`) | The whole map is one block: only one open-world sim of each layer gets a part of it |
 
-`content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. The tools that read ledgers (`mob-prefabs`, `ftue-entities`) use a lot of memory. Run them under a limit, for example `ulimit -v 4000000`. `cargo run -p content-tool -- --help` lists every subcommand.
+`content-tool` (`cargo run --release -p content-tool -- <command>`) writes each file at its path in the build folder and records it in the manifest; `just content` runs the commands of the table in this order. The tools that take a bundle read the merged bundle, so run `just design` first. `cargo run -p content-tool -- --help` lists every subcommand.
 
 An older checkout wrote one flat folder (`local-data/content/<table>-<build>.json`, `<kind>-<build>-<level>.bin`, `retail/`). `just content-migrate` moves it into the layout: renames only, and a merged file that equals its retail file becomes a hard link to it. It refuses when a target holds other bytes, prints every move, writes the manifest and removes the empty old `retail/` folder. It never deletes a file that has no equal copy. It can run again after a run that stopped half-way: an old file whose new path holds the same bytes is removed, a merged file still becomes a hard link to a retail file already moved, and every file in place that the manifest does not have is recorded. `just content-migrate --dry-run` prints the moves only.
 
+### Check and work commands
+
+These commands make no table that a server reads. They check the tables or help with work on the code:
+
+| Command | What it does |
+|---|---|
+| `content-tool check-tables` | Checks every JSON table of the content folder: that it loads, that its ids are unique, and that its links, positions and sizes are right. It writes nothing. In `quest-guide.json` it checks `slice_areas` as local offsets and `areas` as world positions. Each `ERROR` line needs a look |
+| `content-tool catacomb-check` | Makes the layouts of 100 catacombs runs (`--runs`) and checks their tiles against the game files |
+| `content-tool player-script-run <file>` | Runs the player script table through and writes what it asks of the server |
+| `content-tool player-script-listing <file>` | Writes the player script table as JSON |
+| `content-tool ai-trace <ledger>` | Writes what the mobs of a capture ledger did, as JSON. Run it under a memory limit |
+| `content-tool dungeon-trace <ledger>` | Prints the level entity traffic of a capture ledger, to compare a dungeon run with the server's |
+
+### Server.pak (mob AI)
+
+The mob AI data (`mobs/ai-data.bin`) is made from one more game file, `Server.pak`. Without it, every mob stands at its spawn. This repository does not hold the file and nobody may share it: get your own copy.
+
+- The current game build does not hold `Server.pak`. The pinned client build does not hold it either. It is in the game build of 2024-02-13.
+- Get it with a Steam depot download: app `1063730`, depot `1063731`, manifest `3129454692625577733` ([the manifest on SteamDB](https://steamdb.info/depot/1063731/history/?changeid=M:3129454692625577733)).
+- You must own the game on Steam and log in with that account for the download.
+- The file is `assets/Server.pak` of the download. Copy it to `local-data/server-pak/Server.pak`, or set `NW_SERVER_PAK` to its path. Then run `just content` again.
+
 ### Where the content folder lives
 
-One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, blighted-admin, nw-testclient), `content-tool` (its `--content-dir` option reads the variable), every `just` recipe and `scripts/realm-data.sh` read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
-
-### Realm data pack
-
-A few tables come only from retail captures, so no game install can make them: the rows above that start with "The realm data pack". The realm data pack holds those tables, and `breach-tiers`, for the pinned build. It has no captures and no player data. Before the tool writes a pack, it sets every owner state to that of a structure no one owns (no company name, company ID, crest, owner or raid), clears the player at every turret, zeroes the capturing player's IDs in the tutorial table, and drops capture file names, tool notes and capture times.
-
-```bash
-just realm-data realm-data-25810808.zip
-```
-
-Build the install tables first (`just content`). The recipe checks the pack (client build, pack format, checksums, and that every table loads), writes its tables into the build folder of the content folder (`NW_CONTENT_DIR`, default `local-data/content/`) and records them in its manifest. Then it builds the derived tables (`content-tool content build --derived`, the `derived` rows of the table; they read the game install, so set `NW_GAME_DIR` as for `just content`), `ai-data` only if `Server.pak` is there (`NW_SERVER_PAK`, default `local-data/server-pak/Server.pak`; get it with a depot download of the pinned build). A relative zip path starts at the folder you run the command in. The recipe keeps the tables you already have: `--rebuild` builds the derived tables again, and `--replace` replaces pack tables that differ from yours. The zip names its tables `<table>-<build>.json`.
-
-You get the pack from the project's community; it is not on GitHub. The tables come from New World game data and belong to its owners (see "What our licence does not cover").
-
-To make a pack (maintainers): `cargo run --release -p content-tool -- realm-pack make --pack-version <n> --source-commit "$(git rev-parse HEAD)"` writes `realm-data-<build>.zip`, `SHA256SUMS` and `scan-report.txt` into `local-data/realm-pack/` (`--out-dir local-data/realm-pack/v<n>` keeps each version in its own folder; the zip name is the same for every version). The make stops when its privacy scan finds an owner state that still names someone, a war roster with players, the capturing player's IDs anywhere, a Steam ID, an email, an ID written as text or a name-shaped run of words in the binary fields, a field named for a player or an account, or a capture name. A one-word name in binary data looks the same as random bytes, so the scan lists such words in `scan-report.txt`. Read it before you share the pack.
+One setting names the content folder: the environment variable `NW_CONTENT_DIR`. When it is not set, the folder is `local-data/content`. A relative value starts at the folder the program runs in; an absolute value works from anywhere. Every server (sim, world-director, edge-http, status-reporter, mists-admin, old-client-bot), `content-tool` (its `--content-dir` option reads the variable), and every `just` recipe read it, so no config file names the folder. Set it in your shell (`export NW_CONTENT_DIR=/srv/blighted/content`), or in `local-data/m3-test.env`: `scripts/live-stack.sh` loads that file with `set -a` before it starts each server, and so do the real-client stack scripts of the tools repo. A server that you start another way (a systemd unit, for example) needs the variable in its own environment. `content-tool` finds `Server.pak` the same way: `NW_SERVER_PAK` (or `--server-pak`), default `local-data/server-pak/Server.pak`. Its design files are `--design-dir`, default `content`.
 
 ### Recovery
 
@@ -302,8 +308,6 @@ just capture-check
 
 To print class names next to type indexes, add `--names local-data/Aeternum-World-main/Catalog/uuid_to_class.json` (Aeternum-World, AGPL-3.0). The tool joins it to `typeindex.json` in your install by UUID.
 
-`nw-tcp-sniff` records the raw bytes that a client sends over TCP, to learn the transport framing. It listens on `127.0.0.1:33435` (the client's `rep-default-port`) and writes dump files to `local-data/tcp-sniff/` (`--listen` and `--out-dir` change them). See `docs/re/2026-09-06-tcp-sniff-run.md`.
-
 ## Login server and launcher
 
 `edge-http` is the HTTPS login server. Players log in with the `launcher` program, by username and password or with Discord (one mode per server, `[auth] mode` in `config/edge.toml`).
@@ -313,7 +317,44 @@ The server needs a domain name of your own with two host names that point to the
 - `login.<domain>`: the launcher API and the channel document that the game downloads first.
 - `game.<domain>`: the game routes. Every game request carries the game session key in its path (`/s/<session>/...`).
 
-Get one normal public certificate that covers both names (for example from Let's Encrypt with `certbot` or `lego`). The DNS challenge also works when the names point to a LAN address. Put the PEM files where `[tls]` points. The default ports are 443 (`https_listen`) and 80 (`ping_listen`). On Linux, give the program the right to use them once after each build: `sudo setcap 'cap_net_bind_service=+ep' target/debug/edge-http`. To use other ports, set `public_https_port` and `public_ping_port` in `config/edge.toml` to the ports that players reach. Players then type the HTTPS port after the domain in the launcher (`example.org:8443`), and need a client patched with `--aws-proxy`. See "Servers on other ports" in [docs/client-patch.md](docs/client-patch.md).
+Get one normal public certificate that covers both names (for example from Let's Encrypt with `certbot` or `lego`). The DNS challenge also works when the names point to a LAN address. Put the PEM files where `[tls]` points. The default ports are 443 (`https_listen`) and 80 (`ping_listen`). On Linux, give the program the right to use them once after each build: `sudo setcap 'cap_net_bind_service=+ep' target/debug/edge-http`. To use other ports, set `public_https_port` and `public_ping_port` in `config/edge.toml` to the ports that players reach. Players then type the HTTPS port after the domain in the launcher (`example.org:8443`). Linux players also need the Amazon names on ports 443 and 80. See "Servers on other ports" in [docs/client-patch.md](docs/client-patch.md).
+
+### TLS certificate
+
+The certificate covers `login.<domain>` and `game.<domain>`. The kind you need depends on `domain` in `config/edge.toml`.
+
+**Local development (`domain = "localhost"`).** Run `just cert` (or `edge-http --config config/edge.toml make-dev-certificate`) to make a self-signed certificate for `login.localhost` and `game.localhost`, valid 825 days. It never replaces an existing pair. To make a new one, delete the two files that `[tls]` names. Players must accept the self-signed certificate (or trust it) in the launcher.
+
+**A real domain (Let's Encrypt).** edge-http answers the ACME HTTP-01 challenge itself. On its plain HTTP listener (port 80) it serves `/.well-known/acme-challenge/<token>` from the folder that `[tls] acme_webroot` names. Renewal needs no downtime and no second web server. Point ports 80 and 443 of your domain at the server (forward them on your router if it is behind NAT), set `acme_webroot`, then:
+
+1. Make a stand-in certificate first so edge-http can start: `edge-http --config config/edge.toml make-dev-certificate` self-signs for `login.<domain>` and `game.<domain>`. For a real domain `just cert` runs certbot instead, so use this command here.
+2. Start edge-http. Keep it running while certbot works: it answers the challenge.
+3. Issue the certificate with certbot, as described for your operating system below. Certbot names its folder after the first domain: `/etc/letsencrypt/live/login.<domain>/` on Linux, `C:\Certbot\live\login.<domain>\` on Windows.
+4. Copy certbot's `fullchain.pem` and `privkey.pem` over the two files `[tls]` names, and restart edge-http.
+
+**Linux.** Install certbot (`sudo apt install certbot`, or `pip install certbot`), then run `just cert` from the repository root. It reads `domain` and `acme_webroot` from the config and runs `sudo certbot certonly --webroot -w <acme_webroot> -d login.<domain> -d game.<domain>`. Certbot writes under `/etc/letsencrypt`, which only root may change, so `sudo` asks for your password. When you are already root, the script runs certbot without `sudo`. The first run asks for an email and your agreement to the terms; to skip the questions, run that certbot command yourself with `-m you@example.org --agree-tos --non-interactive` (or `--register-unsafely-without-email`). Only root can read `/etc/letsencrypt/live/`. Copy the two files to the `[tls]` paths, owned by your own user and readable only by you:
+
+```bash
+sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/fullchain.pem local-data/edge-http/fullchain.pem
+sudo install -o "$USER" -m 600 /etc/letsencrypt/live/login.example.org/privkey.pem local-data/edge-http/privkey.pem
+```
+
+Then restart edge-http. Certbot renews a certificate when it has under 30 days left. A monthly cron job or systemd timer that runs `certbot renew`, then copies the files and restarts edge-http, keeps it current with no one at the keyboard. `just cert` makes the same renewal check when you run it by hand.
+
+**Windows.** Install certbot with `pip install certbot` (any recent Python 3). Certbot runs only from an elevated shell (UAC). `just` runs its recipes in bash (Git Bash on Windows). For `localhost`, `just cert` works as on Linux. For a real domain it stops before certbot unless Windows `sudo` is turned on. Put the certbot command in a `.cmd` file that writes its output to a log, and start that file elevated from PowerShell:
+
+```bat
+:: certbot.cmd: put your own domain and webroot here; the log shows what happened
+C:\Python315\Scripts\certbot.exe certonly --webroot -w local-data\acme-webroot -d login.example.org -d game.example.org --agree-tos --register-unsafely-without-email --non-interactive > C:\Certbot\certbot.log 2>&1
+```
+
+```powershell
+Start-Process -FilePath certbot.cmd -Verb RunAs -Wait
+```
+
+`-RedirectStandardOutput` does not work together with `-Verb RunAs`, so the `.cmd` file writes the log itself. This first run registers without an email. Give a real one with `-m you@example.org` before you run a world that players use. Copy `fullchain.pem` and `privkey.pem` from `C:\Certbot\live\login.<domain>\` into the `[tls]` paths (keep them under `local-data/`, which the normal user can read) and restart edge-http. To renew, do the same elevated run (certbot renews when under 30 days are left), then copy the files and restart. The project sets up no scheduled task for this. Run every certificate script from the repository root, because certbot finds the webroot from the working directory.
+
+`just cert` runs `scripts/issue-cert.sh`. It reads `domain` and `acme_webroot` from the config file: for `localhost` it makes the development certificate, for a real domain it runs certbot. `just cert [config]` uses another config than `config/edge.toml`.
 
 Every server reads its file in `config/`, and `--config <file>` picks another. An environment variable can override any key. Its name is the program's prefix, then the key, with nested keys joined by `__` (for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`).
 
@@ -326,10 +367,13 @@ Every server reads its file in `config/`, and `--config <file>` picks another. A
 | `social` | `config/social.toml` | `NW_SOCIAL_` |
 | `voice-server` | `config/voice-server.toml` | `NW_VOICE_` |
 | `status-reporter` | `config/status-reporter.toml` | `NW_REPORTER_` |
-| `nw-testclient` | `config/nw-testclient.toml` | `NW_TESTCLIENT_` |
-| `blighted-admin` | `config/blighted-admin.toml` | `BLIGHTED_ADMIN_` |
-| `blighted-admin relay` | `config/blighted-admin-relay.toml` | `BLIGHTED_ADMIN_RELAY_` |
-| every server (client build) | `config/client-build.toml` | `NW_CLIENT_` |
+| `client-bot` | `config/client-bot.toml` | `NW_BOT_` |
+| `old-client-bot` | `config/old-client-bot.toml` | `NW_BOT_` |
+| `mists-admin` | `config/mists-admin.toml` | `CURSED_MISTS_ADMIN_` |
+| `mists-admin relay` | `config/mists-admin-relay.toml` | `CURSED_MISTS_ADMIN_RELAY_` |
+| every server but `rep-gateway` and `voice-server` (client build) | `config/client-build.toml` | `NW_CLIENT_` |
+
+A variable with a program's prefix that names no key of its file stops that program at its start, so a typo shows at once. Two variables are left to another program: `mists-admin` skips the relay's `CURSED_MISTS_ADMIN_RELAY_` variables, and the bots skip `NW_BOT_LINK_FAULTS`. So one environment file can hold the variables of every program.
 
 A comment above each key of these files says what the key does and which values it takes. [`config/servers.env.example`](config/servers.env.example) lists every environment variable that the servers read: the secrets, the content and game folders, and the debug switches. Copy it to `local-data/m3-test.env` and set your own values. A server that you start with systemd needs the file as its `EnvironmentFile=`.
 
@@ -350,11 +394,13 @@ cargo run -p launcher
 
 `edge-http aws-mirror-certificate` makes the self-signed certificate of the `[aws_mirror]` hosts in `config/edge.toml`. It never replaces a file. When the host list changes, move the two old files away and make the certificate again. The launcher maps those Amazon host names to this server for the game process only (see [docs/client-patch.md](docs/client-patch.md)). The two news hosts serve the files in `config/cms/` (`[cms]` in `config/edge.toml`): the message of the day, the news stories and the menu tiles, and their images. The tracked files have no news. `ping_listen` (port 80, plain HTTP) answers the client's region ping on `dynamodb.us-east-1.amazonaws.com`; the `setcap` right covers it too.
 
-The game's store sells the store mounts of the game data. `[shop]` in `config/edge.toml` turns it on or off (`enabled`). Each mount costs its retail price in Marks of Fortune (`mount_price`, `[shop.mount_prices]`), paid from the account's wallet; `free = true` makes every mount cost 0, as retail did in its last weeks. Every account holds the Rise of the Angry Earth expansion. `blighted-admin give-marks <login name> <amount>` gives an account Marks of Fortune. `edge-http` serves the catalog, each account's unlocks and its wallet from the store table (`services/store.json` of the build folder of the content folder); a purchase in the game unlocks the mount for the account (global migration 0005; run `edge-http migrate` after this update). Each `sim` also sends the game what the account holds (the expansion, its store mounts, its Marks of Fortune and its tokens) on the game connection, at login and after each purchase; an account that gets Marks of Fortune from `give-marks` while it plays sees them after its next login. Each store call is logged (`store call`).
+The game's store sells the store mounts of the game data. `[shop]` in `config/edge.toml` turns it on or off (`enabled`). Each mount costs its retail price in Marks of Fortune (`mount_price`, `[shop.mount_prices]`), paid from the account's wallet; `free = true` makes every mount cost 0, as retail did in its last weeks. Every account holds the Rise of the Angry Earth expansion. `mists-admin give-marks <login name> <amount>` gives an account Marks of Fortune. `edge-http` serves the catalog, each account's unlocks and its wallet from the store table (`services/store.json` of the build folder of the content folder); a purchase in the game unlocks the mount for the account (global migration 0005; run `edge-http migrate` after this update). Each `sim` also sends the game what the account holds (the expansion, its store mounts, its Marks of Fortune and its tokens) on the game connection, at login and after each purchase; an account that gets Marks of Fortune from `give-marks` while it plays sees them after its next login. Each store call is logged (`store call`).
 
 Experience is normal by default: 1.0 for every gain, as retail without an event. The `[experience]` section of `config/edge.toml` sets each kind on its own: `character`, `umbral_crystals`, one value per trade skill (`[experience.trade_skills]`), per weapon mastery (`[experience.weapon_masteries]`) and per territory's standing (`[experience.territory_standing]`). A comment above each setting says what it changes. The server sends these values to the game, and the sims use the same values. Restart `edge-http` and the sims after a change.
 
 Fast travel costs azoth by default, as on retail (20 azoth to a settlement or a shrine, 10 within your own territory). Set `free = true` in the `[fast_travel]` section of `config/edge.toml` to make every fast travel free. The server sends this setting to the game (`javelin.playtest-disable-fast-travel-costs`), and the sims use the same value. Restart `edge-http` and the sims after a change.
+
+A dungeon needs a group by default, as on retail (3 players for an expedition, 5 for a raid or a season trial). Set `allowed = true` in the `[solo_dungeons]` section of `config/edge.toml`, or `NW_EDGE_SOLO_DUNGEONS__ALLOWED=true` in the environment file, to let one player enter each of them alone. Level, quest, key item and cooldown rules stay. The server sends this setting to the game (`javelin.enable-easy-dungeon-testing`), and the sims use the same value. Restart `edge-http` and the sims after a change; players start the game again.
 
 For a release build, `setcap` takes `target/release/edge-http`. Run `setcap` again after each build, because a new file loses the right.
 
@@ -366,7 +412,7 @@ To keep the characters of a password account when a server moves to Discord mode
 
 To remove an account for good, run `edge-http delete-account --account <name> --confirm <name>` (`<name>` is the login name, the Discord user id or the Discord username; `--confirm` repeats it). It removes the account's characters from every world with all they own (items, quests, homes, storage, company memberships, skins and titles), then the account with its logins, admin rank, store mounts, Marks of Fortune and character names. A company that loses its last member is removed too; a company that loses its governor gets its highest member as governor. The audit rows stay, and one new audit row records the removal. It cannot be undone, so make a database dump first. Run it while the account is not in the game, and start the `social` service again after it: `social` keeps the characters it read at its start.
 
-The launcher keeps a list of saved servers (the same on Windows and Linux). Type a domain and click Connect: once it connects, the server is saved under the server's own name. Click a saved server to connect to it. Each saved server keeps its own login, so a switch does not log you out of the other one. "Saved as" renames the selected server; Remove forgets it and its login. The list is in `settings.json` (Settings, "Saved in"); the one server of an older launcher's file becomes the first saved server.
+The launcher keeps a list of saved servers (the same on Windows and Linux). Type a domain and click Connect: once it connects, the server is saved under the server's own name. Click a saved server to connect to it. Each saved server keeps its own login, so a switch does not log you out of the other one. "Saved as" renames the selected server; Remove forgets it and its login. The list is in `settings.json` (Settings, "Saved in"); the one server of an older launcher's file becomes the first saved server. On Linux the logins are in `settings.json` too, a file that only its owner can read. On Windows each saved server's login is in the Windows Credential Manager instead: a generic credential of `blighted-launcher`, with the server's launcher address as its user name.
 
 `edge-http` logs every request that no route serves (`request for an unknown route`, with the session key masked). These lines show what the client asks for that the server does not answer yet.
 
@@ -375,8 +421,8 @@ The launcher keeps a list of saved servers (the same on Windows and Linux). Type
 Do this once in password mode and once in Discord mode (`[auth] mode`).
 
 1. Start the services (`just infra-up`), set the secrets, then run `edge-http migrate` and `edge-http serve`.
-2. Start Steam. Start the launcher, type your domain, and log in (or make an account).
-3. Click Play. The launcher starts the patched game executable directly, never through the Steam launcher. On Linux it runs the game under Proton inside `bwrap`. On Windows it runs the game behind a loopback proxy. The game gets `-ChannelService https://login.<domain>`, `-LoginChannelOverride <game session key>`, `-AuthBackend nw` and `-CognitoPool <id>`. `-AuthBackend nw` makes the game call our `/steam` route. The patched client sends an empty ticket, so Steam may be offline, but a Steam user must be logged in. In `Game.log`, `Persona failed to initialize!` or `Omni metadata is NOT present` means that the game took another auth path.
+2. Start Steam and log in, with Steam online (the game asks Steam for its login ticket). Start the launcher, type your domain, and log in (or make an account).
+3. Click Play. The launcher checks the patched copy (made before with `scripts/patch-client.py`) and starts the patched game executable directly, never through the Steam launcher. On Linux it runs the game under Proton inside `bwrap`. On Windows it runs the game behind a loopback proxy. The game gets `-ChannelService https://login.<domain>`, `-LoginChannelOverride <game session key>`, `-AuthBackend nw` and `-CognitoPool <id>`. `-AuthBackend nw` makes the game call our `/steam` route with its Steam ticket, as retail does, so Steam must be online. In `Game.log`, `Persona failed to initialize!` or `Omni metadata is NOT present` means that the game took another auth path.
 4. The game must reach the character select screen. Make a character.
 5. Close the game. Click Play again. The new character must be in the list.
 6. Save the `Game.log` lines of the login steps and the `edge-http` log lines of the run in a new note in `docs/re/` as evidence. Remove your account name, Steam ids and IP addresses first.
@@ -387,9 +433,9 @@ If the game stops before character select, keep the `Game.log` lines and the `re
 
 `rep-gateway` is the UDP entry point of a world. The game connects to the `rep_address` in `config/edge.toml` after the login queue. The gateway runs DTLS 1.2 and the GridMate carrier, checks the entry ticket in the registration message, answers with a status, and keeps the connection alive with pings. Each ticket works one time only.
 
-`nw-testclient` does what the game does up to that point. It logs in over HTTPS, makes a character when the account has none, waits in the queue, and registers with the gateway.
+`old-client-bot` does what the game does up to that point. It logs in over HTTPS, makes a character when the account has none, waits in the queue, and registers with the gateway.
 
-The stock game client cannot connect to the gateway. It trusts only one certificate that is built into the game. The patched copy `BlightedNewWorld.exe` does not verify the server certificate, so it can connect (see [docs/client-patch.md](docs/client-patch.md)). The test client trusts the gateway's own certificate instead.
+The stock game client cannot connect to the gateway. It trusts only one certificate that is built into the game. The patched copy `CursedMistsNewWorld.exe` does not verify the server certificate, so it can connect (see [docs/client-patch.md](docs/client-patch.md)). The test client trusts the gateway's own certificate instead.
 
 Set up the gateway once:
 
@@ -405,14 +451,14 @@ Secrets come from environment variables:
 | Variable | Value |
 |---|---|
 | `NW_SECRET_SIGNING_KEY` | The same entry ticket key as `edge-http` |
-| `NW_SECRET_TESTCLIENT_PASSWORD` | Password of the test account (`nw-testclient` only) |
+| `NW_SECRET_BOT_PASSWORD` | Password of the test account (`old-client-bot` only) |
 
 ```bash
-cargo run -p rep-gateway -- serve
-cargo run -p nw-testclient
+cargo run --release -p rep-gateway -- serve
+cargo run -p old-client-bot
 ```
 
-`nw-testclient` reads `config/nw-testclient.toml`. Set `login_url` and `game_url` to your domain. The account is made on the first run.
+`old-client-bot` reads `config/old-client-bot.toml`. Set `login_url` and `game_url` to your domain. The account is made on the first run.
 
 The gateway serves Prometheus metrics on `metrics_listen` (`rep_gateway_*`, among them datagrams and UDP payload bytes in and out, and the player round trip). Keep that address internal.
 
@@ -421,25 +467,39 @@ The gateway serves Prometheus metrics on `metrics_listen` (`rep_gateway_*`, amon
 1. `cargo test --workspace` passes.
 2. `just capture-check` reads every local ledger with 0 decode errors.
 3. Start the services (`just infra-up`), set the secrets, then start `edge-http serve` and `rep-gateway serve`.
-4. Run `cargo run -p nw-testclient`. It must print `registration status 0`, then about 60 echoed pings (at least half of one per second of hold) with `closed by server: false`, then a non-zero status for the second registration with the same ticket. The exit code must be 0.
+4. Run `cargo run -p old-client-bot`. It must print `registration status 0`, then about 60 echoed pings (at least half of one per second of hold) with `closed by server: false`, then a non-zero status for the second registration with the same ticket. The exit code must be 0.
 
 `just test-infra` runs the same walk without the network. The test client logs in through the `edge-http` routes on the Docker PostgreSQL and Valkey, then registers with a gateway on a loopback port.
 
+## Light client bot
+
+`client-bot` is the light client bot. It acts as the retail game client acts and uses no server code (`bins/client-bot/tests/no_server_code.rs`). The old test client is `old-client-bot`; the next sections describe it.
+
+- `client-bot scan <ledger> [context:number]` prints the client side of a retail capture: each input frame with its keys by the client's key sets, the inputs those keys do not explain, and the other client messages. It refuses a capture that is not retail.
+- `client-bot recipes draft <name> <action> <ledger> <context:number> <from-ms> <to-ms>` prints the draft recipe of a retail stretch. A recipe (`bins/client-bot/recipes/*.toml`) is the exact message stream of one player action, with its proof: the capture, the stretch and the client functions. `client-bot recipes check` is the gate of every recipe: each built recipe must equal its retail stretch frame by frame. An action with an Unknown part has a recipe with `status = "unknown"`, and the bot never plays it.
+- `client-bot fleet [--bots <n>]` runs `[fleet]` of `config/client-bot.toml`: many bots in one process. Each bot logs in, enters the world, plays the recipes of `course` in order and then walks to `walk_to`, or goes after its `goals` again and again (quest POIs, spawned gather nodes, the players of another team, or enemies, each read from its own world as retail sends it) and plays a recipe of the goal's action at each one. It sends one input a frame at the client's rate (20 a second while the server throttles it), the answers the client owes the server, and each recipe message as recorded in its retail capture. Bots 0 and 1, 2 and 3, and so on are pairs: a duel challenge or a group invite names the partner's character id from its login, a group accept names the invite of the bot's own groups state, and the second bot of each pair plays `partner_course` when it is set. It reads its own place back from the server and never moves itself. It prints each bot error, the sim checks, and the memory and CPU time of the process. With `duration_seconds = 0` it runs until the standard input closes. The bot password comes from `NW_SECRET_BOT_SWARM_PASSWORD`.
+- `client-bot recipes played --course <a,b,...> [--partner-course <a,b,...>] <ledgers...>` is the live gate of a fleet run: with `client_ledger_dir` of `config/rep-gateway.toml` set, the gateway writes each bot connection to a ledger, and each one must hold its course (or the partner course), recipe after recipe, frame by frame as the recipe gate checks it.
+- `client-bot activities` prints each activity of the plan (main story to dungeon bosses) with the recipes and facts it still lacks.
+
+The recipes read their messages from the retail captures in `captures_dir` at start (`NW_BOT_CAPTURES_DIR`); no capture byte is in the repository.
+
 ## World simulation
 
-The open map (`newworld_vitaeeterna`) runs on one or more `sim` processes at 30 ticks per second. `world-director` cuts the map into square cells of `cell_size_m` and gives each live `sim` a stripe of cell columns. Every second it publishes this cell table and writes the free player slots of the world to Valkey. The login queue admits players only while there are free slots.
+The open map (`newworld_vitaeeterna`) runs on one or more `sim` processes at 30 ticks per second. The file `services/map-cut.json` (`content-tool map-cut`) cuts the map into blocks: connected pieces with short borders in quiet land. `world-director` gives the blocks to the live `sim` processes, a busy block together with quiet ones. One `sim` alone gets the whole map. Every second the director publishes this cell table and writes the free player slots of the world to Valkey. The login queue admits players only while there are free slots.
 
 After the gateway checks a ticket, it asks the director to place the character. The director loads the saved position (or, the first time, the next of its `start_positions` in turn, on the ground of the world file), takes a new entity number, and asks the `sim` that owns that cell to take the player. The `sim` sends the login messages. Only then does the gateway send registration status 0.
 
 Every tick, each player gets its own state first, then the players, mobs and ghosts inside `interest_radius_m`. Ghosts are the players of other `sim` processes near a border. A player sees at most `max_visible_players` other players: those that fight it first, then the nearest. Players that are near or in a fight go every tick, and players farther away go less often.
 
-A client moves by sending its input (type 1589). The `sim` checks the position. It must be finite and inside the level. It must not be faster than `run_speed_mps` x (1 + `speed_margin`), which is 13 m/s in the committed config, over a budget of `burst_seconds`. For a rider, the limit grows with the top speed of its mount. It must not be under the ground or more than `max_height_above_ground_m` above it. A refused move keeps the last good position. When the moves of a player stay refused for 1 s, the `sim` moves the player back to its last good position, because the client does not see a refused move.
+A client moves by sending its input (type 1589). The `sim` checks the position. It must be finite and inside the level. It must not be faster than `run_speed_mps` x (1 + `speed_margin`), which is 13 m/s in the committed config, over a budget of `burst_seconds`. For a rider, the limit grows with the top speed of its mount. It must not be more than `ground_tolerance_m` under the floor (the terrain or a building's floor). A refused move keeps the last good position. When the moves of a player stay refused for 1 s, the `sim` moves the player back to its last good position, because the client does not see a refused move.
 
-A player who walks `handoff_margin_m` into a cell of another `sim` moves to that `sim` (handoff). The player keeps its entity number and does not notice. The gateway sends the player's input to the new `sim` from then on. When a `sim` stops, the director gives its cells to the others. Its players stay connected and continue on another `sim` at their last saved position. The gateway tells a `sim` to drop a player when that `sim` keeps sending for the connection for more than 2 s after the gateway routes it to another `sim`. Each `sim` saves every player every `save_interval_ms` and when the player leaves. Each save carries the time of the player's last accepted move, and the database keeps only the newest.
+A player who walks `handoff_margin_m` into a cell of another `sim` moves to that `sim` (handoff). The player keeps its entity number and does not notice. The gateway sends the player's input to the new `sim` from then on. When a `sim` stops, the director gives its blocks to the others of its layer. Its players stay connected and continue on another `sim` at their last saved position. The gateway tells a `sim` to drop a player when that `sim` keeps sending for the connection for more than 2 s after the gateway routes it to another `sim`. Each `sim` saves every player every `save_interval_ms` and when the player leaves. Each save carries the time of the player's last accepted move, and the database keeps only the newest.
 
 When no `sim` heartbeat reaches the director for a whole silence window, the director most likely lost its own NATS link. It keeps its table, and the players continue. So a world whose every `sim` stops at the same time waits until a `sim` comes back.
 
 NATS carries the messages between the gateway, the director and the `sim` processes. NATS has no login in this setup, so keep it on an internal address.
+
+Keep every `sim`, the director, the gateway, NATS and the database of one world in one data center: on one machine, or on several machines on the same fast local network. The `sim` processes talk to each other all the time (handoffs, ghosts near a border, hits across a border), and each of these waits for the network between them. Inside one data center that takes well under 1 ms; between two regions it takes tens of milliseconds, and the players feel it at every sim border. Never put the `sim` processes of one world in two regions or two data centers. Players can be far away: only the gateway talks to them.
 
 Set up once:
 
@@ -453,52 +513,83 @@ Secrets:
 |---|---|
 | `NW_SECRET_WORLD_1_DATABASE_PASSWORD` | Password of the world database (the director, `sim` and `social` use the variable named by `world_database_password_env`) |
 | `NW_SECRET_GLOBAL_DATABASE_PASSWORD` | Password of the global database (`sim` uses the variable named by `global_database_password_env`; the director uses the one named by `global_database.password_env`) |
-| `NW_SECRET_TESTCLIENT_PASSWORD_B` | Password of the second test account (`nw-testclient pair` only) |
-| `NW_SECRET_TESTCLIENT_SWARM_PASSWORD` | Password of every bot account (`nw-testclient swarm`, `hunt` and `gather` only) |
+| `NW_SECRET_BOT_PASSWORD_B` | Password of the second test account (`old-client-bot pair` only) |
+| `NW_SECRET_BOT_SWARM_PASSWORD` | Password of every bot account (`old-client-bot swarm`, `hunt` and `gather` only) |
 
-Start the director and the social service, then the `sim` processes, then the gateway. Each `sim` needs its own `sim_id` and `metrics_listen`. Override them with environment variables:
+Start the director and the social service, then the `sim` processes, then the gateway. Run them with `--release`: without it, a `sim` is slow. It can fall behind the input of its players and pull them back. Each `sim` needs its own `sim_id` and `metrics_listen`. Override them with environment variables:
 
 ```bash
-cargo run -p world-director
-NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run -p social
-NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 cargo run -p sim
-NW_SIM_SIM_ID=sim-2 NW_SIM_METRICS_LISTEN=127.0.0.1:9104 cargo run -p sim
-cargo run -p rep-gateway -- serve
-cargo run -p nw-testclient -- pair
+cargo run --release -p world-director
+NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run --release -p social
+NW_SIM_SIM_ID=sim-1 NW_SIM_METRICS_LISTEN=127.0.0.1:9102 cargo run --release -p sim
+NW_SIM_SIM_ID=sim-2 NW_SIM_METRICS_LISTEN=127.0.0.1:9104 cargo run --release -p sim
+cargo run --release -p rep-gateway -- serve
+cargo run -p old-client-bot -- pair
 ```
 
-The director logs the x range of each `sim` (`cells assigned`). The same ids always give the same stripes.
+The director logs the blocks of each `sim` (`blocks assigned`). Without `services/map-cut.json` it logs an error with the command that makes the file, and only one open-world `sim` of each layer gets a part of the map.
 
 The tutorial (the ship and the shipwreck, level `ftue_v2`) runs on its own `sim`: "Start a server" has its command and what it needs.
 
-`nw-testclient pair` logs in two accounts (`account` and `second_account`) and keeps both in the world for `hold_seconds`. Each client must see the other. The first walks `route_m` (points east and north of where it stands) with key records (`--input pad` walks with a game pad's stick), and the second must see it where its own body walked, within `path_tolerance_m`. Then the first sends one move `jump_m` east, which `sim` must refuse. Then the first account logs in again and must appear at its saved position, within `position_tolerance_m`. It prints `pass` or `FAIL` for each check. The exit code is 0 only when every check passed. `hold_seconds` must be longer than the walk.
+`old-client-bot pair` logs in two accounts (`account` and `second_account`) and keeps both in the world for `hold_seconds`. Each client must see the other. The first walks `route_m` (points east and north of where it stands) with key records (`--input pad` walks with a game pad's stick), and the second must see it where its own body walked, within `path_tolerance_m`. Then the first sends one move `jump_m` east, which `sim` must refuse. Then the first account logs in again and must appear at its saved position, within `position_tolerance_m`. It prints `pass` or `FAIL` for each check. The exit code is 0 only when every check passed. `hold_seconds` must be longer than the walk.
 
-`nw-testclient swarm` runs `[swarm] bots` bots (`--bots <n>` sets another count). Each bot takes the entry of `starts_m` nearest to where it appears. It walks to its own lane north or south of that start, then east and west across the line through it for `duration_seconds`, with input records over the level's ground. Set `starts_m` to the director's `start_positions` and put each on a `sim` border, so that every crossing is a handoff. Each bot also changes its block every `block_toggle_ms`. The swarm checks that every bot registered, crossed its line at least `min_crossings` times, stayed on its route and was not closed. It checks that every bot got its bundles with no gap above `max_bundle_gap_ms` and got at least 99 % of its bundles (one per tick). It checks that 99 % of the block changes of the other bots were seen within `max_sync_latency_ms`. From the metrics of every `sim` in `metrics_urls`, it checks the handoffs (enough, and none refused or late) and that no move was refused. It also checks that 99 % of the handoffs and of the ticks took at most one tick (33 ms), and that every metrics page was read. It also prints the UDP receive buffer errors of the PC during the step. With `duration_seconds = 0` (also in `[hunt]`), the bots stay until Ctrl-C or until standard input reaches its end. Then every bot closes and the report is printed.
+`old-client-bot swarm` runs `[swarm] bots` bots (`--bots <n>` sets another count). Each bot takes the entry of `starts_m` nearest to where it appears. It walks to its own lane north or south of that start, then east and west across the line through it for `duration_seconds`, with input records over the level's ground. Set `starts_m` to the director's `start_positions` and put each on a `sim` border, so that every crossing is a handoff. New characters appear at the director's starts; a character that played before logs in where it stood, so use new swarm names for a run on new starts. A bot that dies waits 2.5 s (the retail wait), sends a 1938 and walks back to its lane from the respawn point. Each bot also changes its block every `block_toggle_ms`. The swarm checks that every bot registered, began within `lane_spread_m + swing_m` of a start, crossed its line at least `min_crossings` times, stayed on its route and was not closed. It checks that every bot got its bundles with no gap above `max_bundle_gap_ms` and got at least 99 % of its bundles (one per tick). It checks that 99 % of the block changes of the other bots were seen within `max_sync_latency_ms`. From the metrics of every `sim` in `metrics_urls`, it checks the handoffs (enough, and none refused or late) and that no move was refused. It also checks that 99 % of the handoffs and of the ticks took at most one tick (33 ms), and that every metrics page was read. It also prints the UDP receive buffer errors of the PC during the step. With `duration_seconds = 0` (also in `[hunt]`), the bots stay until Ctrl-C or until standard input reaches its end. Then every bot closes and the report is printed.
 
-Every bot walks as the game client walks (`nw_testclient::record_walk`). It sends one input record a frame, about 30 a second, with a rising counter, the frame time, the view, the camera on a boom behind its own body, and the keys or the pad's stick. It moves its own body by the server's movement rules over the level's ground (terrain, level collision, water and roads). Where the straight way is closed, it asks the server's own way search for a way around, at most once a second. When it still gets no nearer, it tries 16 directions with copies of its own body and walks the best one, as a player tries another side. A walk is stuck after 15 s with no progress. It jumps onto a rise that is higher than a step and lower than a jump. When the server moves it, its body goes to the server's place. Attacks, the block, the summon key, the fishing key and the interactions go in these records. No bot sends a bare point any more.
+Every bot walks as the game client walks (`old_client_bot::record_walk`). It sends one input record a frame, about 30 a second, with a rising counter, the frame time, the view, the camera on a boom behind the place the server last gave it, and the keys or the pad's stick. The bot does not move its own body: the server moves it from the keys, and the bot takes each place the server sends. The bot uses no server code (`bins/old-client-bot/tests/no_server_code.rs`): from the sim core it reads only the level's ground (terrain, level collision, water and roads) and the way search over it. Where the straight way is closed, it asks the way search for a way around, at most once a second. When it still gets no nearer, it reads the ground in 16 directions and walks the open one that ends nearest the goal, as a player tries another side. A walk is stuck after 15 s with no progress. It jumps onto a rise that is higher than a step and lower than a jump. Attacks, the block, the summon key, the fishing key and the interactions go in these records. No bot sends a bare point any more.
 
-The quest, expedition and arena runs (`play`, `expedition`, `arena`) are in retail mode by default. After the setup at the start (the level, the gear, the tools, and the quests that `--gm-start` starts), the bot gets no game master help. It does not use god mode, heals, teleports, items or spawned mobs. It walks where the old mode teleported, takes real damage, and asks to respawn after it dies. A step that needs a help line stops as not played, and the report names that line. A line that only takes help away (`!god off`) is no help, and an activity's leading game master lines and teleports are its setup. A kill step fights the mobs that the map places, not a spawned mob. A walk that gets stuck more than the gather reach (15 m) short of its place fails its step. A lone bot does not play a quest whose instance needs a group (`NotEnoughMembers`); `expedition` runs groups. A queued match run first leaves a match that the bot came back into at its login, and the war, invasion and social checks keep the company that their bots made in an earlier run. The lines that only ask (`!queststate`, `!questplan`, `!state`, `!where`, `!help`) are the bot's planner and go in every mode. Add `--game-master` for the old mode. `systems` keeps the game master mode.
+The quest, expedition and arena runs (`play`, `expedition`, `arena`) are in retail mode by default. After the setup at the start (the level, the gear, the tools, and the quests that `--gm-start` starts), the bot gets no game master help. It does not use god mode, heals, teleports, items or spawned mobs. It walks where the old mode teleported, takes real damage, and asks to respawn after it dies. A step that needs a help line stops as not played, and the report names that line. A line that only takes help away (`!god off`) is no help, and an activity's leading game master lines and teleports are its setup. A kill step fights the mobs that the map places, not a spawned mob. A walk that gets stuck more than 15 m short of its place fails its step. A lone bot does not play a quest whose instance needs a group (`NotEnoughMembers`); `expedition` runs groups. A queued match run first leaves a match that the bot came back into at its login, and the war, invasion and social checks keep the company that their bots made in an earlier run. The lines that only ask (`!queststate`, `!questplan`, `!state`, `!where`, `!help`) are the bot's planner and go in every mode. Add `--game-master` for the old mode. `systems` keeps the game master mode.
 
 Each play report has three more sections:
 
 - Findings: a walk that pressed forward with no move (stuck), a server place under the ground or inside a solid, a door, gate, unstuck or teleport landing that is not where the server's own rule puts it (a door lands 3.00 m past the door plane, in the door's frame), and a move that did not come. Each one has its place and its time.
 - Game master lines: each command that the run used, in the setup and after it.
-- Against retail: the server's answers to the bot's door passes, gathers, quest takes, turn-ins, unstucks and fast travels, against retail recordings of the same actions (`nw_testclient::retail_compare`, with the capture of each). An answer that is missing, later than retail's latest, out of retail's order, or an error that retail never sent is a difference. Each card that the bot sees of a slice in the content's retail tables (town props, encounter roots and objects) must hold every member of retail's card.
+- Against retail: the server's answers to the bot's door passes, gathers, quest takes, turn-ins, unstucks and fast travels, against retail recordings of the same actions (`old_client_bot::retail_compare`, with the capture of each). An answer that is missing, later than retail's latest, out of retail's order, or an error that retail never sent is a difference. Each card that the bot sees of a slice in the content's retail tables (town props, encounter roots and objects) must hold every member of retail's card.
 
 Two activities check the landings: `--activities door-pass` passes the level's first teleport door and back, and `--activities unstuck` walks three legs and then asks for an unstuck.
 
-For many players on one PC (M5 load spec), do these steps. Give the gateway one `workers` per core that you can spare (the workers share `udp_listen`). Keep `udp_buffer_bytes` at 4 MiB (Linux caps it at `net.core.rmem_max`). Set `tick_threads` of each `sim` so that the sims together do not ask for more cores than the PC has.
+For many players on one PC (M5 load spec), do these steps. Give the gateway one `workers` per core that you can spare (the workers share `udp_listen` through `SO_REUSEPORT`, so on Windows `workers` must be 1). Keep `udp_buffer_bytes` at 4 MiB (Linux caps it at `net.core.rmem_max`). Set `tick_threads` of each `sim` so that the sims together do not ask for more cores than the PC has.
 
-The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`, and the open connections per IP address (8 in the committed config) above the number of bots, for example `NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=5000`.
+The bots register their accounts on the first run. `edge-http` counts every registration per IP address against `auth.login_fail_limit`, so raise it for that run, for example `NW_EDGE_AUTH__LOGIN_FAIL_LIMIT=5000`. The gateway also counts new connections per IP address. Raise `limits.handshakes_per_ip_per_second`, for example `NW_GATEWAY_LIMITS__HANDSHAKES_PER_IP_PER_SECOND=200`. It also counts the open connections per IP address when `limits.max_connections_per_ip` is above 0: keep it at 0 (no limit) or above the number of bots, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS_PER_IP=0`.
 
 The director serves Prometheus metrics on `metrics_listen` (`director_*`). Each `sim` serves them on its own `metrics_listen` (`sim_*`). Among them is `sim_bundle_members_total`, the members put in bundles. Keep those addresses internal. When `[admin] snapshot_interval_ms` is above 0, each `sim` publishes a snapshot of its players and awake mobs on `nw.<world id>.sim.<id>.snapshot` for the admin live panel, and times it in `sim_snapshot_seconds`. The value must be 0 or at least 100. The committed value is 0, which is off.
 
+### Layers
+
+A layer is a whole copy of the open world with its own players, mobs, gather nodes, chests and world events. Players of different layers do not see, hear in near chat, or hit each other. The characters, companies, groups, territories, wars and prices are one for all layers. One layer is the default, and then nothing here needs a setting.
+
+Which layers a world has is set in `config/sim.toml` alone:
+
+| Setup | What to set |
+|---|---|
+| One layer on one `sim` | Nothing |
+| One layer on several `sim` processes | A `sim_id` for each `sim` |
+| Several layers in one `sim` process | `layers = [1, 2]` (or `NW_SIM_LAYERS='[1, 2]'`). Each layer runs its own world on its own thread; they share the game data and the helper threads. Start more such processes to share the blocks of each layer |
+| Several layers, each on its own `sim` processes | One number for each `sim`: `layers = [1]` for some, `layers = [2]` for the others |
+
+The last setup also works with one machine for each layer. Each machine then runs its own `rep-gateway` with a `ping_listen`, and `config/edge.toml` names it in a `[[world.layers]]` section, so the launcher can measure the way to it. The machines share one director, one social service, one NATS and one database.
+
+Expeditions, raids, trials, arenas, wars and the tutorial run on `sim` processes that all layers share, so players of any layer meet there. Each player goes back to its own layer.
+
+The director picks the layer at login, in this order, and never at random:
+
+1. The layer that the player picked in the launcher.
+2. The layer of the player's group, then the layer with most of its online friends.
+3. The layer with the best measured ping, then the next closest. On a tie it is the layer the character was on last.
+
+The first of them that takes a player at the character's place is the one. A `sim` whose ticks run late takes no new players until it is on time again (`[load_gate]` of `config/sim.toml`); `max_players` stays the hard limit. Players who walk over a border or come back from an instance always get in. When every layer is full, the player waits in the login queue.
+
+A player changes the layer in the world with `!layer <number>`, on any chat channel; `!layer` alone lists the layers. The character stays at its place and keeps its group, chats and company. The move is refused in a fight, while dead, in an instance, and for `switch_wait_s` after the last one (`[layers]` of `config/world-director.toml`).
+
+When every `sim` of a layer stops, its players go to the next closest layer with their last save. With `move_blocks = true` the director also moves a block from a `sim` that is slow for `hot_for_s` to one of the same layer with time left. The players in the block stay online, and the dead mobs, empty gather nodes and loot bags of the block go along. A block where players fight in a world event or take a fort stays until that is over.
+
+To see how the map is cut, run `cargo run --release -p content-tool -- map-cut --check`. It prints each block, the length of each border and what the border passes. `--blocks <n>` with no `--check` makes another cut (16 is the default); start the director again after it. Every layer uses the same cut.
+
 ### Social service
 
-`social` runs once per world. It keeps the social state of the world (chat, friends, blocks, groups, companies, voice setup). It takes the social calls and the presence that the sims send, and it sends each sim the messages for its players. It reads `config/social.toml`: `world_id`, `nats_url`, the world database, and `game_dir`. `game_dir` is the game install, because the profanity lists come from its paks. It serves metrics on `metrics_listen` (`127.0.0.1:9111`).
+`social` runs once per world. It keeps the social state of the world (chat, friends, blocks, groups, companies, voice setup). It takes the social calls and the presence that the sims send, and it sends each sim the messages for its players. It reads `config/social.toml`: `world_id`, `nats_url`, the world database, `game_dir` and `client_build_config`. `game_dir` is the game install, because the profanity lists come from its paks. `client_build_config` names the pinned build, whose `services/territory-names.json` (`content-tool territory-names`) gives the territory names of the system chat lines: a war declared (to every online player) and the start and end of an influence race (to the players in that territory). It serves metrics on `metrics_listen` (`127.0.0.1:9111`).
 
 ```bash
-NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run -p social
+NW_SOCIAL_GAME_DIR="$NW_GAME_DIR" cargo run --release -p social
 ```
 
 Voice chat needs a Vivox-compatible voice service and the `[voice]` section. Its token key comes from the variable named by `voice.key_env` (`NW_SECRET_VOICE_KEY` in the example). Without that section, the client keeps its voice chat off.
@@ -520,39 +611,41 @@ Known gaps:
 1. `cargo test --workspace` and `just test-infra` pass.
 2. `just capture-check` reads every local ledger with 0 decode errors.
 3. Start the services (`just infra-up`), set the secrets, then start `edge-http serve`, `world-director`, `sim`, and `rep-gateway serve`.
-4. Run `cargo run -p nw-testclient -- pair`. Every check must print `pass`, and the exit code must be 0.
+4. Run `cargo run -p old-client-bot -- pair`. Every check must print `pass`, and the exit code must be 0.
 
 `just test-infra` runs the same pair check without the network, on the Docker PostgreSQL, Valkey and NATS, with a level without height data and two `sim` processes. The walk crosses their border and back. It also writes a saved position to the database and checks that the next login appears there. It also stops one `sim` while a client is on it. On the real level, the walk of `pair` must stay inside the ground band. Keep `route_m` short and on flat ground near the start position.
 
 ### M5 load test
 
-1. Start `edge-http serve`, `world-director` with `cell_size_m = 1024` and a list of `start_positions` on the `sim` borders, eight `sim` processes, and `rep-gateway serve` with several `workers`, all release builds.
-   The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`, and `limits.connections_per_ip` with it, for example `NW_GATEWAY_LIMITS__CONNECTIONS_PER_IP=12000`.
-2. Run `nw-testclient swarm --bots 1000`, then 2,500, 5,000 and 10,000, with `mpstat 5` beside it. A step passes when every check prints `pass`. A step that fails while the PC has less than 5 % idle CPU shows the limit of the PC.
+1. Start `edge-http serve`, `world-director` with a list of `start_positions` on the `sim` borders, eight `sim` processes, and `rep-gateway serve` with several `workers`, all release builds.
+   The gateway refuses connections above `limits.max_connections` (2,000 in the committed config). Raise it above the largest step, for example `NW_GATEWAY_LIMITS__MAX_CONNECTIONS=12000`.
+2. Run `old-client-bot swarm --bots 1000`, then 2,500, 5,000 and 10,000, with `mpstat 5` beside it. A step passes when every check prints `pass`. A step that fails while the PC has less than 5 % idle CPU shows the limit of the PC.
+
+`sim --config config/sim.toml loop-bench` measures the main loop of one `sim` without a database, a bus or a gateway: by default 200 players in one town and 200 at mob camps. `--layers` adds more layers to the process.
 
 ### M5 exit test
 
 1. `cargo test --workspace` and `just test-infra` pass.
 2. Start the services, set the secrets, then start `edge-http serve`, `world-director`, four `sim` processes, and `rep-gateway serve` on one PC, with the director's `start_positions` on a `sim` border.
-3. `cargo run -p nw-testclient -- pair` passes every check.
-4. `cargo run -p nw-testclient -- swarm` with 1,000 bots and the `metrics_urls` of the four `sim` processes passes every check.
+3. `cargo run -p old-client-bot -- pair` passes every check.
+4. `cargo run -p old-client-bot -- swarm` with 1,000 bots and the `metrics_urls` of the four `sim` processes passes every check.
 
 ## Mobs and combat (M6-A, M6-B)
 
-Each `sim` loads the content bundle at start (the content folder, the pinned build), keeps only the combat rows and the player content, and spawns the vitals spawns of the world file that lie in its cells. Each mob belongs to the `sim` of its spawn. Its leash keeps it near the spawn, so it never hands off. A mob sleeps until a player comes within `wake_radius_m` (default: `interest_radius_m`). An awake mob runs the behavior tree of its creature slice from the AI data file. Three tutorial mobs have no tree and fight with the paces measured from the retail tutorial. Any other mob with no tree stands at its spawn. An awake mob with no target and no player within the wake radius for `sleep_after_ms` falls asleep again. A mob that dies respawns after `mob_respawn_ms`. Mob health and damage come from `VitalsLevelData` (by level) times the mods of the mob type and the category mods of its creature type (`VitalsModifierData`).
+Each `sim` loads the content bundle at start (the content folder, the pinned build), keeps only the combat rows and the player content, and spawns the vitals spawns of the world file that lie in its cells. Each mob belongs to the `sim` of its spawn. Its leash keeps it near the spawn, so it never hands off. A mob sleeps until a player comes within `wake_radius_m` (default: `interest_radius_m`). An awake mob runs the behavior tree of its creature slice from the AI data file. Three tutorial mobs have no tree and fight with the paces measured from the retail tutorial. Any other mob with no tree stands at its spawn. An awake mob with no target and no player within the wake radius for `sleep_after_ms` falls asleep again. A mob that dies comes back by the refresh zone of its spawner (game data): after the zone's time, or sooner, once no player was in the zone for its short time. A mob whose spawner stands in no zone takes the spawner's own time. In the zones of four configs, where captures do not show the game's time, a measured rule stays: 90 s for a named mob, the spawner's own time for an elite, and `mob_respawn_ms` with no player near for the others. Mob health and damage come from `VitalsLevelData` (by level) times the mods of the mob type and the category mods of its creature type (`VitalsModifierData`).
 
 Players have health (the `Player` row of `VitalsBaseData`). A mob that kills a player makes it dead. A dead player cannot move or attack, and the character is saved at once. When its client sends a respawn request (type 1938) at least `min_respawn_ms` after the death, the player lives again with full health where it died. A handoff keeps the player's health. Awake mobs near a border are ghosts in the next `sim`. A hit on a ghost goes to the owner `sim` as a bus message.
 
-Combat on the wire (M6-B): the `sim` sends a mob that comes into the view of a player once with its spawn card (type 10) and vitals block (type 15), then its position. The attack bits of the input records start the basic attacks of the weapon's stance from the player attack table. A press during the combo link of an attack starts the next step of the link, and the hold picks the light, heavy or charged attack. A melee attack sweeps its damage shapes through their time windows against every target. A projectile or a hit scan fires. The attacker gets a 2071 for each hit it makes. A player hit by a mob gets a 3601, a player hit by a mob's melee attack also gets a 2218, and a killed player gets a 4299. The numbers marked Unknown in `config/sim.toml` section `[combat]` are not in the game files or the captures.
+Combat on the wire (M6-B): the `sim` sends a mob that comes into the view of a player once with its spawn card (type 10) and vitals block (type 15), then its position. Players run the client's compiled Slayer script on the server (`nw_sim_core::slayer_script`): it reads each input record and starts the player's actions and attacks. The CAGE action lists drive mobs and NPCs only. A melee attack sweeps its damage shapes through their time windows against every target. A projectile or a hit scan fires. The attacker gets a 2071 for each hit it makes. A player hit by a mob gets a 3601, a player hit by a mob's melee attack also gets a 2218, and a killed player gets a 4299. The numbers marked Unknown in `config/sim.toml` section `[combat]` are not in the game files or the captures.
 
 Checks:
 
 - `content-tool combat-check` (local data, see "Capture check") checks that every spawn finds its rows, and compares our mob health with nwdb.info.
 - The fight stress test is `cargo test --release -p sim fight_stress -- --ignored --nocapture`. It runs 1,000 players in one `sim`, each fighting one mob, and the tick p99 must be under 33 ms.
-- `nw-testclient chat` logs in the first account (`account`) and waits until it knows its own entity. Then it says one line in area chat (`--line`, default `!help`) and stays for `hold_seconds`. It checks that the session registered, that the line went out, and that an answer came back after it. For a GM command of an account with the `game_master` rank, the answer is system chat lines. For any other line, the answer is the line itself as area chat, through `social`. It prints each system line.
-- `nw-testclient gather` runs `[gather] bots` bots with accounts of their own (`account_prefix`) and the sockets of `[swarm]`. Each bot wears the start tools of `tradeskills`, looks for nodes of those tradeskills within `search_m`, walks within `reach_m` of the nearest and gathers it. It checks that every bot found nodes near it, gathered, and got an answer to each gather, and it prints how many nodes of each kind the bots gathered and how many gathers the server refused.
-- `nw-testclient voice` logs in the first account and sets up its voice chat as the client does: the voice service, a login token, the positional channels and a join token for the first channel.
-- `nw-testclient hunt` runs `[hunt] bots` bots (`--bots <n>` sets another count) with their own accounts and with the sockets, walking speed and ground of `[swarm]`. Each bot walks to the nearest mob it sees, stops within `reach_m`, and attacks every `attack_interval_ms`. With no mob in view, bot `n` walks to its own point on an 8 m ring around entry `n` modulo the count of `starts_m`. Use at most 30 bots per start, because each player sees its 47 nearest entities, bots and mobs together. After a 4299, a bot waits `respawn_wait_ms`, sends a 1938, and steps 1 m to show that it lives again. The hunt checks that every bot began near a hunt start, registered, was not closed, hit a mob (a 2071), and lived again after each request. It checks that every bot got its bundles with no gap above `max_bundle_gap_ms`, and that every server message was read. From the metrics of every `sim` in `metrics_urls`, it checks that at least one mob died per 10 bots and that no move of a living player was refused. A move that arrives after a death, before the bot has its 4299, is counted apart. It also checks that 99 % of the ticks took at most one tick, and that every metrics page was read.
+- `old-client-bot chat` logs in the first account (`account`) and waits until it knows its own entity. Then it says one line in area chat (`--line`, default `!help`) and stays for `hold_seconds`. It checks that the session registered, that the line went out, and that an answer came back after it. For a GM command of an account with the `game_master` rank, the answer is system chat lines. For any other line, the answer is the line itself as area chat, through `social`. It prints each system line.
+- `old-client-bot gather` runs `[gather] bots` bots with accounts of their own (`account_prefix`) and the sockets of `[swarm]`. Each bot wears the start tools of `tradeskills`, looks for nodes of those tradeskills within `search_m`, walks within `reach_m` of the nearest and gathers it. It checks that every bot found nodes near it, gathered, and got an answer to each gather, and it prints how many nodes of each kind the bots gathered and how many gathers the server refused.
+- `old-client-bot voice` logs in the first account and sets up its voice chat as the client does: the voice service, a login token, the positional channels and a join token for the first channel.
+- `old-client-bot hunt` runs `[hunt] bots` bots (`--bots <n>` sets another count) with their own accounts and with the sockets, walking speed and ground of `[swarm]`. Each bot walks to the nearest mob it sees, stops within `reach_m`, and attacks every `attack_interval_ms`. With no mob in view, bot `n` walks to its own point on an 8 m ring around entry `n` modulo the count of `starts_m`. Use at most 30 bots per start, because each player sees its 47 nearest entities, bots and mobs together. After a 4299, a bot waits `respawn_wait_ms`, sends a 1938, and steps 1 m to show that it lives again. The hunt checks that every bot began near a hunt start, registered, was not closed, hit a mob (a 2071), and lived again after each request. It checks that every bot got its bundles with no gap above `max_bundle_gap_ms`, and that every server message was read. From the metrics of every `sim` in `metrics_urls`, it checks that at least one mob died per 10 bots and that no move of a living player was refused. A move that arrives after a death, before the bot has its 4299, is counted apart. It also checks that 99 % of the ticks took at most one tick, and that every metrics page was read.
 
 ## Admin tools
 
@@ -574,12 +667,12 @@ export NW_GAME_DIR="/path/to/steamapps/common/New World"
 just item-icons
 ```
 
-### blighted-admin
+### mists-admin
 
-`blighted-admin serve` serves the admin pages on `http://127.0.0.1:9180/` (`config/blighted-admin.toml`, overrides `BLIGHTED_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. The gear page (`/gear`) lists every item a game master can give and shows an icon when `just item-icons` wrote it; a give goes through the same GM give-item route as the GM page. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Blighted-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
+`mists-admin serve` serves the admin pages on `http://127.0.0.1:9181/` (`config/mists-admin.toml`, overrides `CURSED_MISTS_ADMIN_<KEY>`, nested keys joined by `__`). It reads the merged world file and content bundle of the build folder of the content folder (`NW_CONTENT_DIR`, `just content`). It reads the map tiles from `just map-tiles` when they exist. Without them, the map shows only the height relief. In local mode it listens on a loopback address only, because the tools have no login there. A request other than `GET` needs the header `X-Cursed-Mists-Admin: 1`. When the browser sends an `Origin`, it must be the origin of the admin pages. So another web site in your browser cannot use the tools.
 
 ```bash
-cargo run --release -p blighted-admin -- serve
+cargo run --release -p mists-admin -- serve
 ```
 
 For the capture viewer, it lists every `ledger.bin` under `local-data/captures/` with the name of its `metadata.json`. For an open-world session, it also shows the title of the saved Discord post that holds its archive. Message type names come from the install's `typeindex.json` joined with the Aeternum-World names (set `NW_GAME_DIR`). Then they come from the local packet catalog archive (`local-data/packet-catalog/types.json`, saved by its `archive.py` from their public API).
@@ -596,13 +689,13 @@ The capture viewer page (`/web/captures.html`) opens a session and shows these i
 
 Capture data stays on this PC. The pages run on a loopback address and keep nothing.
 
-`nw-testclient --ledger <file> <command>` writes the plain carrier datagrams of its first client as a capture ledger. Received datagrams are written after DTLS decryption, and sent datagrams before DTLS encryption. Put the ledger under `local-data/captures/`, and the capture viewer opens it like a recorded session. So you can compare a session with our servers to a session with the real game. The ledger holds the login token of the registration of the test account, so keep it in `local-data/`. `.gitignore` ignores every `ledger.bin`, and `scripts/no-game-data.sh` refuses any tracked file named `ledger.bin` or that starts with `NWDL`.
+`old-client-bot --ledger <file> <command>` writes the plain carrier datagrams of its first client as a capture ledger. Received datagrams are written after DTLS decryption, and sent datagrams before DTLS encryption. Put the ledger under `local-data/captures/`, and the capture viewer opens it like a recorded session. So you can compare a session with our servers to a session with the real game. The ledger holds the login token of the registration of the test account, so keep it in `local-data/`. `.gitignore` ignores every `ledger.bin`, and `scripts/no-game-data.sh` refuses any tracked file named `ledger.bin` or that starts with `NWDL`.
 
-The world map page (`/web/map.html`) shows the map tiles, the relief, or the relief over the tiles at half strength (the check that both line up). Closer than 4 m per pixel, it also shows the mob spawns, gatherables and landmarks of the world file. The page code is plain JavaScript modules built into the program. `just test-web` runs their tests with the built-in test runner of Node.
+The world map of the live page (`/live`, Layers) shows the map tiles, the relief, or the relief over the tiles at half strength (the check that both line up). Closer than 4 m per pixel, it also shows the mob spawns, gatherables and landmarks of the world file. The page code is plain JavaScript modules built into the program. `just test-web` runs their tests with the built-in test runner of Node.
 
 ### Live panel
 
-The live page (`/live`) shows the running servers. It has tiles for the sims, players, bots, CPU per program, tick time per sim, packets and bandwidth of the gateway, bundle members, and awake and asleep mobs. It shows the map with the sim cells, the players and the awake mobs. It also shows the player list, the selected entity and the event log. Its buttons start and stop bot batches of 1, 10, 100 or 1,000. A batch is `nw-testclient swarm` until stopped, and the batches start one after another. The page reads the bus (`[live] nats_url`: the heartbeats, the cell table and the sim snapshots), the metrics pages in `[live] metrics_urls`, and `/proc` for CPU (Linux only). Bot batches take the `NW_SECRET_*` lines of `[live] testclient_env_file`. The page sends only a size and a batch number. A sim publishes snapshots only when `[admin] snapshot_interval_ms` is above 0.
+The live page (`/live`) shows the running servers. It has tiles for the sims, players, bots, CPU per program, tick time per sim, packets and bandwidth of the gateway, bundle members, and awake and asleep mobs. It shows the map with the sim cells, the players and the awake mobs. It also shows the player list, the selected entity and the event log. Its buttons start and stop bot batches of 1, 10, 100 or 1,000. A batch is `client-bot fleet` (the light bot, `[fleet]` of its config) until stopped, and the batches start one after another. The page reads the bus (`[live] nats_url`: the heartbeats, the cell table and the sim snapshots), the metrics pages in `[live] metrics_urls`, and `/proc` for CPU (Linux only). Bot batches take the `NW_SECRET_*` lines of `[live] bot_env_file`. The page sends only a size and a batch number. A sim publishes snapshots only when `[admin] snapshot_interval_ms` is above 0.
 
 `just live <sims>` starts a whole local test world for the panel, then the panel. The test world is edge-http on port 8443, the director, the social service, 1 to 8 sims with snapshots every 250 ms, and the gateway. Ctrl-C stops all of them. The default is 4 sims. Before you start it, do these steps:
 
@@ -612,14 +705,17 @@ The live page (`/live`) shows the running servers. It has tiles for the sims, pl
    - `local-data/m3-test.env`: the `NW_SECRET_*` lines that the servers get.
    - `local-data/edge-http/edge.toml`: the edge-http config of the test world.
    - `local-data/world-director.toml`: the director config of the test world.
+4. Build the content the sims read (`just content` → `just bundle` → `just world` → `just design` → `just collision`; see "Content data"). A sim does not start without its level's bundle, world and collision files, and the script does not check for them. The open-world collision is the slow one: about 143 MB and roughly 12 minutes.
 
-Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core). The exit test is in `docs/re/2026-09-06-admin-live-panel.md`.
+In Git Bash on Windows the script starts one gateway worker, not 12 (more need `SO_REUSEPORT`).
+
+Logs go to `local-data/logs/live/`. `LIVE_STACK_SNAPSHOT_MS=0 just live 8` runs it with snapshots off, to compare tick times. `LIVE_STACK_TICK_THREADS` sets the `tick_threads` of each sim (default 4; 0 is every core).
 
 ### Studio
 
-The studio page (`/studio`) shows the team's design files in `content/` (see [content/README.md](content/README.md)) with their problems. **Check** runs the full check against the retail files and writes nothing. **Apply** does the check and writes the merged files into the build folder of the content folder, as `just design` does. Then it restarts the world-director, the social service and the sims through the control FIFO of `just live` (`local-data/logs/live/control`, line `restart-world`). It waits until every sim sends a heartbeat with a new start time, for at most `[studio] restart_timeout_s` (600 s), because a spinning disk with a cold cache needs minutes. A design problem stops Apply before anything is written. Without `just live` (no FIFO), Apply writes the files and tells you to restart the sims yourself. The restart disconnects the players on the local world.
+The studio page (`/studio`, labelled "Creatures" in the top bar) shows the team's design files in `content/` (see [content/README.md](content/README.md)) with their problems. **Check** runs the full check against the retail files and writes nothing. **Apply** does the check and writes the merged files into the build folder of the content folder, as `just design` does. Then it restarts the world-director, the social service and the sims through the control FIFO of `just live` (`local-data/logs/live/control`, line `restart-world`). It waits until every sim sends a heartbeat with a new start time, for at most `[studio] restart_timeout_s` (600 s), because a spinning disk with a cold cache needs minutes. A design problem stops Apply before anything is written. Without `just live` (no FIFO), Apply writes the files and tells you to restart the sims yourself. The restart disconnects the players on the local world.
 
-To find the design key of a mob spawn, turn on "Mob spawns" on the Map page and click a spawn.
+To find the design key of a mob spawn, open the studio page, zoom in and click the mob. Its card shows the key.
 
 The **Editors** on the studio page write one design file each, through `/api/studio/file`. That route runs the schema check first and refuses a file with a problem. One editor is an AI profile form. The other is a map for patrol paths and spawn groups. On that map, a right-click adds a point, the terrain gives the height of the point, and **Go** moves the map to an x, y. Click a row of the design file list to open the file again.
 
@@ -627,9 +723,9 @@ The records page (`/records`) searches the client records of the table kinds by 
 
 On a loot table, the records page also has the **drop simulator**. It rolls the table up to 100,000 times with the server's own roll code over the client data and the design files, and shows the chance of each item. It writes nothing. For tables with a tag condition, give the loot tags of the mob (`Common`, ...). **Mobs with no loot** lists the mob types without a loot table. A mob killed by a player rolls its table for the killer and drops a loot bag at its corpse. The killer takes the items from the bag.
 
-The script editor (`/scripts`) builds visual block scripts for the level of the admin tools. Pick blocks (triggers, conditions, actions, `wait`) and drag them. Click an output dot and then a block to link them. Set the values of each block, and click Save. Apply runs the scripts on the sims. The run log under the canvas shows each block that a script passes. Events are waves of mobs (see [content/README.md](content/README.md)). A game master starts and stops them on the live page under "GM events", at the point picked with a right-click on the map.
+Block scripts (triggers, conditions, actions, `wait`) are design files in `content/` (see [content/README.md](content/README.md)); Apply runs them on the sims. The admin site has no script editor. Events are waves of mobs (see [content/README.md](content/README.md)). A game master starts and stops them on the live page under "GM events", at the point picked with a right-click on the map.
 
-The to-do page (`/todo`) keeps the team's tasks in `content/todo.toml`. You can add a task, or import a GitHub issue as a one-time copy. For a private repository, set `[studio] github_token_env`. You can mark who took a task and when it is done, and link the design files that it touches. "Changed design files" lists what differs from the last commit, so you can link those files before you commit.
+The Issues page (`/issues`) keeps the list of known problems in the global database (migration 0014: run `edge-http migrate`). Each issue has a title, a short text, a status (new, seen again, being fixed, fixed, not a bug), who took it, and links. It works on its own. An outside list (for example a bug triage ledger) can be imported when `[issues] import_url` is set; it is off by default, and a second import changes the same rows. One GitHub issue can be imported by its address (for a private repository, set `[studio] github_token_env`). A site without the global database says so on the page. Its Coverage tab lists each message type with its retail recordings, what our sims handled or sent since their start, and the retail-bot proof; its Record next tab says which types to record next and how, and where retail saw each type, on the world map or the instance's floor plan, with pins that open the recording at that time (`[coverage]` in the admin config). The Settings page (`/settings`) picks the captures folder and the retail-bot results folder from the allowed folders of `[folders] roots`, without a restart; a pick is kept in the global database (migration 0015: run `edge-http migrate`).
 
 Quests: a game master starts any objective for the selected player with **Start quest** on the live page. A player runs many quests at one time, up to the journal limit of each quest kind. A finished quest gives its item reward (`ItemRewardName`, `ItemRewardQty`). It starts again only when it is repeatable. The world database keeps the active runs and the finished quests (`character_quest`). On the records page, an objective shows its task tree.
 
@@ -648,13 +744,13 @@ The site then serves HTTPS only. It refuses to start when one of these keys or a
 Users log in with their game account and need an admin rank: `csr`, `game_master` or `head_admin`. Give or remove a rank from the server shell. Name the account by its login name, or a Discord account by its Discord username or Discord user id:
 
 ```bash
-blighted-admin grant-rank ada game_master
-blighted-admin revoke-rank ada
+mists-admin grant-rank ada game_master
+mists-admin revoke-rank ada
 ```
 
 A server in Discord mode adds `[access.discord]` with the `client_id` of the game login's Discord app and `client_secret_env`, the variable with its secret. The login page then shows only **Log in with Discord**: a site has one login method, and name and password login is off. Add `https://<first [access] host>/login/discord/callback` as a redirect of that app. Only a Discord user who has logged in to the game, with an admin rank, gets in. The ban and rank forms of the GM page also take a Discord username or Discord user id.
 
-Five wrong passwords in 10 minutes lock a name for 15 minutes. The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and lasts 12 hours. In server mode, the site refuses the design routes (Check, Apply), the bot batches and the to-do routes. Design work happens on the PC of a team member and reaches the server through git.
+Five wrong passwords in 10 minutes lock a name for 15 minutes. The session cookie is `HttpOnly`, `Secure` and `SameSite=Strict`, and lasts 12 hours. In server mode, the site refuses the design routes (Check, Apply) and the bot batches. Design work happens on the PC of a team member and reaches the server through git.
 
 #### Admin site on another machine (relay)
 
@@ -663,12 +759,12 @@ The admin site reads the files, the bus and the processes of the game machine, s
 1. Make the certificates once. Use the name by which the game machine reaches the relay:
 
    ```bash
-   blighted-admin relay-keys --relay-name admin-relay.example.org
+   mists-admin relay-keys --relay-name admin-relay.example.org
    ```
 
    This writes `relay.pem`, `relay-key.pem`, `agent.pem` and `agent-key.pem` into `local-data/admin-relay/`. It never replaces a file.
-2. On the relay machine, put `relay.pem`, `relay-key.pem` and `agent.pem` in `local-data/admin-relay/` and run `blighted-admin relay` (`config/blighted-admin-relay.toml`). `listen` takes the browsers. Without `tls` it serves plain HTTP, so put a TLS proxy in front (the session cookie is `Secure`). `agent_listen` takes the game machine; open it to the game machine only.
-3. On the game machine, put `agent.pem`, `agent-key.pem` and `relay.pem` in `local-data/admin-relay/`. In a copy of `config/blighted-admin.toml`, set server mode with `hosts` (the public admin name) and the global database, remove `listen`, and add:
+2. On the relay machine, put `relay.pem`, `relay-key.pem` and `agent.pem` in `local-data/admin-relay/` and run `mists-admin relay` (`config/mists-admin-relay.toml`). `listen` takes the browsers. Without `tls` it serves plain HTTP, so put a TLS proxy in front (the session cookie is `Secure`). `agent_listen` takes the game machine; open it to the game machine only.
+3. On the game machine, put `agent.pem`, `agent-key.pem` and `relay.pem` in `local-data/admin-relay/`. In a copy of `config/mists-admin.toml`, set server mode with `hosts` (the public admin name) and the global database, remove `listen`, and add:
 
    ```toml
    [access.relay]
@@ -679,7 +775,7 @@ The admin site reads the files, the bus and the processes of the game machine, s
    private_key_pem_path = "local-data/admin-relay/agent-key.pem"
    ```
 
-   Then run `blighted-admin serve --config <that file>`. It connects again 5 s after a lost connection. While it is not connected, the relay answers 503.
+   Then run `mists-admin serve --config <that file>`. It connects again 5 s after a lost connection. While it is not connected, the relay answers 503.
 
 GM commands go to the sim that owns the target, which the site finds from the sim snapshots and the cell table. A command waits up to 5 s for the answer of the sim. Every command and every login writes a row to the audit log. On the live page, select a player or a bot for these commands:
 
@@ -700,12 +796,13 @@ An account with the `game_master` rank (or higher) gets the client's own GM mode
 
 #### GM chat commands
 
-The client has no menu or console command for its GM calls, so a game master types commands in chat instead. A line that starts with `!`, on any channel, from an account with the `game_master` rank (or higher) goes to the sim and never reaches the other players. The sim runs it as the admin action of the same name. It answers in the System channel, which only the sender sees. From an account without the rank, the line is ordinary chat. A command acts on the sender, or on the player named by one more word at the end. That player must be on the same sim. Levels and ranks are the ones that the game shows. Coins are the raw number, as on the live page. Mastery ids are `CategoricalProgressionData` ids such as `GreatSwordAbilityTable`.
+The client has no menu or console command for its GM calls, so a game master types commands in chat instead. A line that starts with `!`, on any channel, from an account with the `game_master` rank (or higher) goes to the sim and never reaches the other players. The sim runs it as the admin action of the same name. It answers in the System channel, which only the sender sees. From an account without the rank, the line is ordinary chat. A command acts on the sender, or on the player named by one more word at the end. That player can be on any sim and any layer. Levels and ranks are the ones that the game shows. Coins are the raw number, as on the live page. Mastery ids are `CategoricalProgressionData` ids such as `GreatSwordAbilityTable`.
 
 | Command | What it does |
 |---|---|
 | `!help` | Lists the commands |
 | `!where [player]` | Says x, y and z |
+| `!echo <text>` | Answers with the text and changes nothing; a bot that reads the chat panel uses it as a mark |
 | `!level <level> [player]` | Sets the level |
 | `!xp <amount> [player]` | Gives experience |
 | `!coins <amount> [player]` | Sets the coins |
@@ -717,12 +814,13 @@ The client has no menu or console command for its GM calls, so a game master typ
 | `!kick <player>` | Saves the player and closes its connection |
 | `!give <item id> <quantity> [player]` / `!take <item id> [player]` | Puts items in the bag, or takes every stack of one item |
 | `!gearup [player]` | Wears, for each worn item, the best item of its kind (same item classes, no fixed gear score) at its highest gear score; the old item goes into the bag |
+| `!wear <item id \| #item index> <slot id> <gear score> [player]` / `!takeoff <slot id> [player]` | Wears a new item in one paperdoll slot at a gear score (within the item's range), or takes the slot's item off into the bag; the retail bot's setup dresses its character with them |
 | `!quest <objective id> [player]` | Starts a quest |
 | `!questreset <objective id> [player]` | Resets a running or done quest so it can be taken again from its first step: its progress, its done mark and the achievements it set go (items and rewards stay; the journal shows it as done until the next login) |
 | `!queststate <objective id> [player]` | Says whether the quest runs (and each step it waits on), waits for its turn-in, is done, or was not taken (and why no NPC offers it) |
 | `!questplan <objective id> [player]` | Says what each waiting step of a running quest needs next, with its place (the plan the quest walk uses) |
 | `!state [player]` | Says the level, experience, coins, faction, PvP flag, bound inn, mount phase and quest counts |
-| `!tp <x> <y> <z> [player]` / `!tp <player>` | Teleports to a point, or the sender to a player |
+| `!tp <x> <y> <z> [player]` / `!tp <player>` | Teleports to a point, or the sender to a player, also on another layer |
 | `!spawn <vitals id> <level> <count>` | Spawns GM mobs around the sender (at most 50) |
 | `!despawn` | Removes every GM mob of the sim |
 | `!event <start\|stop> <event id>` / `!events` | Starts an event at the sender, stops one, or lists the running ones |
@@ -737,15 +835,17 @@ The client has no menu or console command for its GM calls, so a game master typ
 
 When the server refuses a camp, the game client shows no reason (it only logs a code). A game master gets a System line with the reason instead, for example "Camp refused: camps are not allowed in this area."
 
+Every player may type `!layer` and `!layer <number>` (see "Layers"). A game master does not wait between two moves and may go to a full layer.
+
 Chat commands skip the admin site's audit log. The sim logs each line and its answer (`GM chat command`, `GM chat answer`).
 
 #### Quest walk and play bot
 
 `sim --config config/sim.toml quest-walk --report <file.md> [--only <id prefix>]` plays every quest of the sim's level with a test character in a world of its own (no database, no bus) and writes which quests end and, for each other one, the step it stops at and why. Talks, accepts, territory entries, topics, cinematics and turn-ins go through the client's calls; kills, gathers, crafts and catches go in as the server's game events, after a check that the level has the mob, the item source, the recipe or the place.
 
-`nw-testclient play --account <name> --backstory <Archetype_X> --quests <ids> --activities <kinds> --report <file.md>` runs one bot on running servers through the client's calls. Its account needs the `game_master` rank (`blighted-admin grant-rank`). It leaves the tutorial, plays the quests in the order their requirements allow (it plays the quest that gives a missing achievement first), and then the activities: `level`, `pvp`, `harvest`, `craft`, `town-craft` (at a settlement station), `inn`, `shrine`, `dungeon`, `board`, `group`, `mount` (after the mount quest), `music`, `company` (a game master's company owns a town and the bot opens its war board), `enemy-company` (the bot makes a company of another faction, the attacker of a war test), `war-signup` and `invasion-signup` (the bot signs up at a war board for a game master's war or invasion, which ends with the run). Each step waits for the server's proof. It gathers a quest object or a gatherable for a step's item, and fights the placed mobs when a step counts only one spawn group; else a game master line spawns the mobs or gives the item. The bot logs in with a password, so it needs an edge in `password` mode.
+`old-client-bot play --account <name> --backstory <Archetype_X> --quests <ids> --activities <kinds> --report <file.md>` runs one bot on running servers through the client's calls. Its account needs the `game_master` rank (`mists-admin grant-rank`). `--character <name>` names the character it plays; a name the account does not have makes a new character on that account. It leaves the tutorial, plays the quests in the order their requirements allow (it plays the quest that gives a missing achievement first), and then the activities: `level`, `pvp`, `harvest`, `craft`, `town-craft` (at a settlement station), `inn`, `shrine`, `dungeon`, `board`, `group`, `mount` (after the mount quest), `music`, `company` (a game master's company owns a town and the bot opens its war board), `enemy-company` (the bot makes a company of another faction, the attacker of a war test), `war-signup` and `invasion-signup` (the bot signs up at a war board for a game master's war or invasion, which ends with the run). Each step waits for the server's proof. It gathers a quest object or a gatherable for a step's item, and fights the placed mobs when a step counts only one spawn group; else a game master line spawns the mobs or gives the item. The bot logs in with a password, so it needs an edge in `password` mode.
 
-`nw-testclient expedition --accounts <leader>,<member>,... --report <file.md> [--game-mode DungeonAmrine]` runs a group of such bots (each account with the `game_master` rank, all with the first account's password): an expedition opens only for at least its game mode's `MinGroupSize`. The leader invites the others once they are in the world, each accepts, the leader enters from afar and the others follow into the same instance. Each bot then walks a few metres around the entry with input records (the keyboard on even seats, a game pad on odd ones) and asks `!where` after each leg; the report sets each server place against the level's collision floor.
+`old-client-bot expedition --accounts <leader>,<member>,... --report <file.md> [--game-mode DungeonAmrine]` runs a group of such bots (each account with the `game_master` rank, all with the first account's password): an expedition opens only for at least its game mode's `MinGroupSize`. The leader invites the others once they are in the world, each accepts, the leader enters from afar and the others follow into the same instance. Each bot then walks a few metres around the entry with input records (the keyboard on even seats, a game pad on odd ones) and asks `!where` after each leg; the report sets each server place against the level's collision floor.
 
 `LIVE_STACK_INSTANCE=2 just live` starts a second test world next to the first. Every port moves up by 100 (the admin site is on 9280). The second world has its own world id, bot names and log folder (`local-data/logs/live-2/`).
 
@@ -800,7 +900,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and commit rules.
 
 ### Our code
 
-Blighted Emu is free software. The code written for this project is under the GNU Affero General Public License, version 3 or later (`LICENSE`), unless the `Cargo.toml` of a crate names another licence. The launcher and `nw-oodle` are GPL-3.0-or-later, and `nw-formats` is MIT OR Apache-2.0. Third-party libraries keep their own licences, which you must respect. `deny.toml` lists the licences that this project accepts. OpenSSL 3 is under the Apache License 2.0, which is compatible with the GPL and AGPL version 3, so no extra linking exception is needed.
+Cursed Mists is free software. The code written for this project is under the GNU Affero General Public License, version 3 or later (`LICENSE`), unless the `Cargo.toml` of a crate names another licence. The launcher and `nw-oodle` are GPL-3.0-or-later, and `nw-formats` is MIT OR Apache-2.0. Third-party libraries keep their own licences, which you must respect. `deny.toml` lists the licences that this project accepts. OpenSSL 3 is under the Apache License 2.0, which is compatible with the GPL and AGPL version 3, so no extra linking exception is needed.
 
 ### What our licence does not cover
 
@@ -808,13 +908,39 @@ Our licence covers only the code and documents written for this project. It give
 
 - the New World game, its client, its files and data, its art, sound, text and other content;
 - the names, logos and trademarks New World, New World: Aeternum, Amazon Games and Amazon;
-- any value, table or byte sequence taken from the game or from captures of it, including the small extracts in test files (`testdata/`), which are here only so the tests can check this project against the real game.
+- any value, table or byte sequence taken from the game or from captures of it, including the short samples in the tests, which are here only so the tests can check this project against the real game.
 
 Those remain the property of their respective owners and are used here only for interoperability. This repository ships no game files. The tools read game data only from a New World install that you own. Never connect a changed client to Amazon's servers.
 
 ### Not affiliated
 
-Blighted Emu is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
+Cursed Mists is not affiliated with, endorsed by, or connected to Amazon Games or Amazon.com, Inc. New World and New World: Aeternum are trademarks of their respective owners. This is an independent, community-built implementation based on reverse engineering and the work of the New World emulation and preservation community. It is provided for educational and game-preservation purposes only.
+
+### Fork and change the code
+
+You are welcome to fork this project and change it. Please do not set up a private server with it: it is early development work and not ready for that (see the warning at the top).
+
+The AGPL-3.0-or-later (`LICENSE`) asks one thing in return: keep the code open.
+
+- If you run a changed version as a server that players connect to, offer those players the full source of the version that runs, at no charge. A public fork with your changes does this.
+- If you share a copy (source or programs), share the full source with it, under the same licence, and keep the copyright and licence notices.
+- Say what you changed and when. A public git history does this.
+
+Because your changes are open under the same licence, any fix you make can come back to this project and to every fork.
+
+### Give back
+
+Every fork starts from the same code, so one fix helps all of them. Please:
+
+- report the bugs you find: [open an issue](https://github.com/involvex/Project-Undying/issues);
+- send your fixes as a pull request against the `main` branch (see [CONTRIBUTING.md](CONTRIBUTING.md));
+- link back to this project from your fork.
+
+The project comes with no warranty (see `LICENSE`).
+
+## Thanks
+
+Special thanks to ratbuddy and kyza for their guidance on player movement.
 
 ---
 

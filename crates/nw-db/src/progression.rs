@@ -2,10 +2,11 @@
 //! The progression of a character besides its items and quests (world migrations 0006 to
 //! 0008, 0010 for its travel state, 0012 for its mounts, 0013 for its ability slots and meta
 //! achievements, 0024 for its recipe cooldowns, 0025 for its faction, 0026 for its consumable
-//! status effects, 0034 for its log out state and 0048 for its rested experience): its experience,
-//! coins, achievement bits, loot limit counts, weapon masteries, spent points, travel state,
+//! status effects, 0034 for its log out state, 0048 for its rested experience, 0060 for its
+//! loot tracker and 0090 for its town board state): its experience, coins, achievement bits,
+//! loot limit counts, loot tracker entries, weapon masteries, spent points, travel state,
 //! mounts, mapped ability slots, meta achievements, recipe cooldown counts, faction, held
-//! consumable effects, vitals, ability cooldowns and rested experience. `sim` saves it; the director
+//! consumable effects, vitals, ability cooldowns, rested experience and town board state. `sim` saves it; the director
 //! loads it at a join.
 //!
 //! Each save carries the time its state was taken; an older state never overwrites a newer one.
@@ -16,7 +17,6 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::arena::{SavedArena, character_arena, save_character_arena};
-use crate::batch::insert_rows;
 use crate::community_goals::{
     SavedCommunityGoal, character_community_goals, save_character_community_goals,
 };
@@ -36,6 +36,7 @@ use crate::notifications::{
     SavedNotifications, character_notifications, save_character_notifications,
 };
 use crate::position::SaveOutcome;
+use crate::pvp_track::{character_pvp_track, save_character_pvp_track};
 use crate::recipe_cooldowns::{
     SavedRecipeCooldown, character_recipe_cooldowns, save_character_recipe_cooldowns,
 };
@@ -124,6 +125,11 @@ pub struct SavedProgression {
     pub rested: SavedRested,
     /// The town board state of each territory, in the order they came (world migration 0090).
     pub community_goals: Vec<SavedCommunityGoal>,
+    /// The PvP rank and reward track as the sim carries it; JSON null for none (world
+    /// migration 0093).
+    pub pvp_track: serde_json::Value,
+    /// The stored track did not read: a save leaves its row as it is.
+    pub keep_pvp_track: bool,
 }
 
 type ProgressionRow = (bool, i64, i64, Vec<i32>);
@@ -217,6 +223,7 @@ pub async fn character_progression(
     let rested = character_rested(world, character_id).await?;
     let loot_tracker = character_loot_tracker(world, character_id).await?;
     let community_goals = character_community_goals(world, character_id).await?;
+    let pvp_track = character_pvp_track(world, character_id).await?;
     Ok(Some(SavedProgression {
         experience: from_column(experience, "experience")?,
         coins: from_column(coins, "coins")?,
@@ -280,6 +287,8 @@ pub async fn character_progression(
         log_out_state,
         rested,
         community_goals,
+        pvp_track,
+        keep_pvp_track: false,
     }))
 }
 
@@ -363,130 +372,87 @@ pub(crate) async fn save_progression_in(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_loot_limit (character_id, limit_id, count, counted_ns, ends_ns) ",
-        &limits,
-        |row, (limit_id, count, counted_ns, ends_ns)| {
-            row.push_bind(character_id)
-                .push_bind(*limit_id)
-                .push_bind(*count)
-                .push_bind(*counted_ns)
-                .push_bind(*ends_ns);
-        },
-    )
-    .await?;
+    for (limit_id, count, counted_ns, ends_ns) in limits {
+        sqlx::query(
+            "INSERT INTO character_loot_limit (character_id, limit_id, count, counted_ns, ends_ns) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(character_id)
+        .bind(limit_id)
+        .bind(count)
+        .bind(counted_ns)
+        .bind(ends_ns)
+        .execute(&mut **transaction)
+        .await?;
+    }
     sqlx::query("DELETE FROM character_mastery WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let masteries: Vec<(&String, u32)> = progression
-        .masteries
-        .iter()
-        .map(|(category, experience)| (category, *experience))
-        .collect();
-    insert_rows(
-        transaction,
-        "INSERT INTO character_mastery (character_id, category, experience) ",
-        &masteries,
-        |row, (category, experience)| {
-            row.push_bind(character_id)
-                .push_bind(*category)
-                .push_bind(i64::from(*experience));
-        },
-    )
-    .await?;
+    for (category, experience) in &progression.masteries {
+        sqlx::query(
+            "INSERT INTO character_mastery (character_id, category, experience) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(character_id)
+        .bind(category)
+        .bind(i64::from(*experience))
+        .execute(&mut **transaction)
+        .await?;
+    }
     sqlx::query("DELETE FROM character_attribute WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let attributes = progression
-        .attributes
-        .iter()
-        .enumerate()
-        .map(|(position, (attribute, points))| {
-            Ok((
-                small_column(*attribute, "attribute")?,
-                i64::from(*points),
-                small_column(position, "attribute position")?,
-            ))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_attribute (character_id, attribute, points, position) ",
-        &attributes,
-        |row, (attribute, points, position)| {
-            row.push_bind(character_id)
-                .push_bind(*attribute)
-                .push_bind(*points)
-                .push_bind(*position);
-        },
-    )
-    .await?;
+    for (position, (attribute, points)) in progression.attributes.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO character_attribute (character_id, attribute, points, position) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(character_id)
+        .bind(small_column(*attribute, "attribute")?)
+        .bind(i64::from(*points))
+        .bind(small_column(position, "attribute position")?)
+        .execute(&mut **transaction)
+        .await?;
+    }
     sqlx::query("DELETE FROM character_weapon_point WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let weapon_points = progression
-        .weapon_points
-        .iter()
-        .enumerate()
-        .map(|(position, (point, level))| {
-            Ok((
-                point,
-                i32::from(*level),
-                i32::try_from(position).map_err(|_| DbError::OutOfRange {
-                    field: "weapon point position",
-                })?,
-            ))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_weapon_point (character_id, point_id, level, position) ",
-        &weapon_points,
-        |row, (point, level, position)| {
-            row.push_bind(character_id)
-                .push_bind(*point)
-                .push_bind(*level)
-                .push_bind(*position);
-        },
-    )
-    .await?;
+    for (position, (point, level)) in progression.weapon_points.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO character_weapon_point (character_id, point_id, level, position) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(character_id)
+        .bind(point)
+        .bind(i32::from(*level))
+        .bind(i32::try_from(position).map_err(|_| DbError::OutOfRange {
+            field: "weapon point position",
+        })?)
+        .execute(&mut **transaction)
+        .await?;
+    }
     sqlx::query("DELETE FROM character_territory_point WHERE character_id = $1")
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let territory_points = progression
-        .territory_points
-        .iter()
-        .enumerate()
-        .map(|(position, (pool, point, level))| {
-            Ok((
-                i64::from(*pool),
-                i64::from(*point),
-                i32::from(*level),
-                i32::try_from(position).map_err(|_| DbError::OutOfRange {
-                    field: "territory point position",
-                })?,
-            ))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_territory_point \
-         (character_id, pool_id, point_id, level, position) ",
-        &territory_points,
-        |row, (pool, point, level, position)| {
-            row.push_bind(character_id)
-                .push_bind(*pool)
-                .push_bind(*point)
-                .push_bind(*level)
-                .push_bind(*position);
-        },
-    )
-    .await?;
+    for (position, (pool, point, level)) in progression.territory_points.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO character_territory_point \
+             (character_id, pool_id, point_id, level, position) VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(character_id)
+        .bind(i64::from(*pool))
+        .bind(i64::from(*point))
+        .bind(i32::from(*level))
+        .bind(i32::try_from(position).map_err(|_| DbError::OutOfRange {
+            field: "territory point position",
+        })?)
+        .execute(&mut **transaction)
+        .await?;
+    }
     save_character_travel(transaction, character_id, &progression.travel).await?;
     save_character_mounts(transaction, character_id, &progression.mounts).await?;
     let meta = SavedMeta {
@@ -514,6 +480,9 @@ pub(crate) async fn save_progression_in(
     save_character_rested(transaction, character_id, &progression.rested).await?;
     save_character_loot_tracker(transaction, character_id, &progression.loot_tracker).await?;
     save_character_community_goals(transaction, character_id, &progression.community_goals).await?;
+    if !progression.keep_pvp_track {
+        save_character_pvp_track(transaction, character_id, &progression.pvp_track).await?;
+    }
     Ok(SaveOutcome::Saved)
 }
 
@@ -561,8 +530,6 @@ mod infra_tests {
             experience: 1_250,
             coins: 375,
             achievements: vec![14_809, 15_317],
-            loot_tracker: Vec::new(),
-            community_goals: Vec::new(),
             loot_limits: vec![
                 SavedLootLimit {
                     limit_id: "2hwarhammer_ftue_corruptedsailer_v2".to_owned(),
@@ -575,6 +542,40 @@ mod infra_tests {
                     count: 32,
                     counted_ns: 1_792_696_951_894_621_000,
                     ends_ns: 1_792_746_000_894_621_000,
+                },
+            ],
+            // The retail bag that the login state of `arvaysa_empyrean_m1_first_time_4` listed,
+            // and a gathered object off the list with the 100 m range of `master_quest_instanced`.
+            loot_tracker: vec![
+                SavedTrackedLoot {
+                    bag: [0x3c; 16],
+                    state: 1,
+                    kind: 1,
+                    reset_ns: 1_782_920_592_215_169_300,
+                    looted_ns: 1_782_920_292_215_169_000,
+                    privileged: true,
+                    position: [
+                        1.5_f32.to_bits(),
+                        (-2.0_f32).to_bits(),
+                        300.25_f32.to_bits(),
+                    ],
+                    interact_tag: 0,
+                    rarity: 4,
+                    away: false,
+                    range: None,
+                },
+                SavedTrackedLoot {
+                    bag: [0xf7; 16],
+                    state: 2,
+                    kind: 4,
+                    reset_ns: 1_781_380_181_546_513_170,
+                    looted_ns: 1_781_379_985_371_577_600,
+                    privileged: false,
+                    position: [u32::MAX; 3],
+                    interact_tag: u32::MAX,
+                    rarity: 0,
+                    away: true,
+                    range: Some((100.0_f32.to_bits(), true)),
                 },
             ],
             masteries: BTreeMap::from([
@@ -622,13 +623,21 @@ mod infra_tests {
                 changed_ns: 0x18e1_bb69_e04f_ba64,
             },
             // The retail `target-lock-test` food, 303.5 s left at the save.
-            // A potion cooldown of 20 s.
-            consumable_cooldowns: vec![crate::SavedConsumableCooldown {
-                group: 0x7a1d_2c34,
-                consumable: 0x0b6e_19f2,
-                end_us: 846_118_020_000_000,
-                started_by: 0x0b6e_19f2,
-            }],
+            // A potion cooldown of 20 s, and the 16 s share of another potion of its group.
+            consumable_cooldowns: vec![
+                crate::SavedConsumableCooldown {
+                    group: 0x7a1d_2c34,
+                    consumable: 0x0b6e_19f2,
+                    end_us: 846_118_020_000_000,
+                    started_by: 0x0b6e_19f2,
+                },
+                crate::SavedConsumableCooldown {
+                    group: 0x7a1d_2c34,
+                    consumable: 0x5c3a_9e01,
+                    end_us: 846_118_016_000_000,
+                    started_by: 0x0b6e_19f2,
+                },
+            ],
             status_effects: vec![crate::SavedStatusEffect {
                 status_id: "FoodRecoveryT2".to_owned(),
                 consumable_id: "FoodRecoveryT2".to_owned(),
@@ -671,6 +680,21 @@ mod infra_tests {
                 experience: 1_261,
                 saved_ns: TAKEN_AT_MS * NS_PER_MS,
             },
+            // Two retail entries (`Hivetownboardmissions` login, 0.507 s).
+            community_goals: vec![
+                SavedCommunityGoal {
+                    territory: 12,
+                    mission_seed: 236_942_369,
+                    unavailable_missions: vec![0x6579_7156, 0xd852_dd13, 0xacf0_576c, 0x3a8c_6975],
+                },
+                SavedCommunityGoal {
+                    territory: 8,
+                    mission_seed: 236_956_645,
+                    unavailable_missions: vec![0xece0_b45c],
+                },
+            ],
+            pvp_track: serde_json::json!({ "rank": 156, "rewards": [], "selected": [1, 3] }),
+            keep_pvp_track: false,
         }
     }
 
@@ -781,6 +805,9 @@ mod infra_tests {
                 blueprint: 0x5e2a_0c11,
             }),
             visited_towns: vec![53_010, 40_406],
+            inside_home: Some([
+                0xc7, 0x37, 0x66, 0xcd, 0xa0, 0x43, 0x41, 0x6a, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]),
         }
     }
 
@@ -801,218 +828,83 @@ mod infra_tests {
 
     #[tokio::test]
     async fn progression_round_trips_and_an_older_state_loses() {
-        let (before, after, older, cleared, missing, too_rich) = with_test_schema(async |pool| {
-            WORLD_MIGRATOR.run(pool).await.expect("migrate");
-            let character = new_character(pool).await;
-            let before = character_progression(pool, character).await.expect("load");
-            save_character_progression(pool, character, &progression(), TAKEN_AT_MS)
+        let (before, after, older, cleared, kept, missing, too_rich) =
+            with_test_schema(async |pool| {
+                WORLD_MIGRATOR.run(pool).await.expect("migrate");
+                let character = new_character(pool).await;
+                let before = character_progression(pool, character).await.expect("load");
+                save_character_progression(pool, character, &progression(), TAKEN_AT_MS)
+                    .await
+                    .expect("save");
+                let after = character_progression(pool, character).await.expect("load");
+                let older = save_character_progression(
+                    pool,
+                    character,
+                    &SavedProgression::default(),
+                    TAKEN_AT_MS,
+                )
                 .await
                 .expect("save");
-            let after = character_progression(pool, character).await.expect("load");
-            let older = save_character_progression(
-                pool,
-                character,
-                &SavedProgression::default(),
-                TAKEN_AT_MS,
-            )
-            .await
-            .expect("save");
-            save_character_progression(
-                pool,
-                character,
-                &SavedProgression::default(),
-                TAKEN_AT_MS + LATER_MS,
-            )
-            .await
-            .expect("save");
-            let cleared = character_progression(pool, character).await.expect("load");
-            let missing = character_progression(pool, Uuid::new_v4()).await;
-            let too_rich = save_character_progression(
-                pool,
-                character,
-                &SavedProgression {
-                    coins: u64::MAX,
-                    ..progression()
-                },
-                TAKEN_AT_MS + LATER_MS + LATER_MS,
-            )
+                save_character_progression(
+                    pool,
+                    character,
+                    &SavedProgression::default(),
+                    TAKEN_AT_MS + LATER_MS,
+                )
+                .await
+                .expect("save");
+                let cleared = character_progression(pool, character).await.expect("load");
+                save_character_progression(
+                    pool,
+                    character,
+                    &progression(),
+                    TAKEN_AT_MS + 2 * LATER_MS,
+                )
+                .await
+                .expect("save");
+                save_character_progression(
+                    pool,
+                    character,
+                    &SavedProgression {
+                        keep_pvp_track: true,
+                        ..SavedProgression::default()
+                    },
+                    TAKEN_AT_MS + 3 * LATER_MS,
+                )
+                .await
+                .expect("save");
+                let kept = character_progression(pool, character)
+                    .await
+                    .expect("load")
+                    .map(|saved| saved.pvp_track);
+                let missing = character_progression(pool, Uuid::new_v4()).await;
+                let too_rich = save_character_progression(
+                    pool,
+                    character,
+                    &SavedProgression {
+                        coins: u64::MAX,
+                        ..progression()
+                    },
+                    TAKEN_AT_MS + 4 * LATER_MS,
+                )
+                .await;
+                (before, after, older, cleared, kept, missing, too_rich)
+            })
             .await;
-            (before, after, older, cleared, missing, too_rich)
-        })
-        .await;
         assert_eq!(before, None, "a new character has saved no progression");
         assert_eq!(after, Some(progression()));
         assert_eq!(older, SaveOutcome::Older);
         assert_eq!(cleared, Some(SavedProgression::default()));
+        assert_eq!(
+            kept,
+            Some(progression().pvp_track),
+            "a track that did not read stays"
+        );
         assert!(matches!(missing, Err(DbError::NoSuchCharacter)));
         assert!(matches!(
             too_rich,
             Err(DbError::OutOfRange { field: "coins" })
         ));
-    }
-
-    /// A long-played character: many rows in every per-row table of the save.
-    fn big_progression() -> SavedProgression {
-        SavedProgression {
-            loot_limits: (0..30_u64)
-                .map(|n| SavedLootLimit {
-                    limit_id: format!("limit_{n:02}"),
-                    count: n,
-                    counted_ns: n * 1_000_000_007,
-                    ends_ns: if n == 3 { 0 } else { u64::try_from(i64::MAX).expect("max") - n },
-                })
-                .collect(),
-            masteries: (0..12_u32)
-                .map(|n| (format!("Mastery{n}Table"), n * 1_000 + u32::from(n == 5) * u32::MAX / 2))
-                .collect(),
-            attributes: vec![(4, 0), (2, 25), (0, 5), (3, u32::MAX), (1, 1)],
-            weapon_points: (0..40_u16)
-                .map(|n| (format!("Point_{}", 39 - n), n * 1_000))
-                .collect(),
-            territory_points: (0..20_u32)
-                .map(|n| (u32::MAX - n, n, u16::try_from(n).expect("level") * 3_000))
-                .collect(),
-            ..progression()
-        }
-    }
-
-    /// The tables a progression save fills, rows by character.
-    const PROGRESSION_TABLES: [&str; 16] = [
-        "character_loot_limit",
-        "character_mastery",
-        "character_attribute",
-        "character_weapon_point",
-        "character_territory_point",
-        "character_ability_slot",
-        "character_meta_counter",
-        "character_meta_achievement",
-        "character_notification",
-        "character_recipe_cooldown",
-        "character_status_effect",
-        "character_consumable_cooldown",
-        "character_ability_cooldown",
-        "character_mount",
-        "character_home",
-        "character_home_item",
-    ];
-
-    /// [`big_progression`]'s rows of the tables its parts save.
-    fn big_parts(progression: &mut SavedProgression) {
-        progression.ability_slots = (0..12_u8)
-            .map(|n| (format!("Mastery{}", n / 3), n % 3, format!("Ability_{n}")))
-            .collect();
-        progression.meta_counters = (0..50_u64)
-            .map(|n| (format!("counter_{n:02}"), n * 3))
-            .collect();
-        progression.meta_completed = (0..60)
-            .map(|n| (format!("Meta{}", 59 - n), n % 2 == 0))
-            .collect();
-        progression.notifications.shown = (0..15_u32).map(|n| (n * 1_000 + 1, n + 1)).collect();
-        progression.recipe_cooldowns = (0..10_u32)
-            .map(|n| crate::SavedRecipeCooldown {
-                recipe_id: format!("recipe{n}"),
-                count: n,
-                ends_ns: u64::from(n) * 10,
-            })
-            .collect();
-        progression.status_effects = (0..6_u8)
-            .map(|n| crate::SavedStatusEffect {
-                status_id: format!("Status{n}"),
-                consumable_id: format!("Food{n}"),
-                ends_ns: u64::from(n) * 99,
-                stacks: n + 1,
-                runs_offline: n % 2 == 0,
-                repeat: (n % 2 == 1).then_some((u64::from(n), u64::from(n) + 5)),
-                saved_ns: 7,
-            })
-            .collect();
-        progression.consumable_cooldowns = (0..8_u32)
-            .map(|n| crate::SavedConsumableCooldown {
-                group: n + 1,
-                consumable: n * 7,
-                end_us: u64::from(n) * 1_000,
-                started_by: n * 7,
-            })
-            .collect();
-        progression.log_out_state.ability_cooldowns = (0..9_u32)
-            .map(|n| crate::SavedAbilityCooldown {
-                ability: n + 100,
-                key: u8::try_from(n % 3).expect("key"),
-                start_us: u64::from(n) * 10,
-                end_us: u64::from(n) * 10 + 5,
-            })
-            .collect();
-        progression.mounts.customized = (0..4_u8)
-            .map(|n| crate::SavedMount {
-                mount_id: u32::from(n) + 40,
-                dye: [n; 4],
-                name: if n == 0 { Vec::new() } else { vec![b'a' + n; 3] },
-            })
-            .collect();
-        let home = progression.travel.homes[0].clone();
-        progression.travel.homes = (0..2_u8)
-            .map(|n| crate::SavedHome {
-                plot: [n + 1; crate::PLOT_ID_LEN],
-                items: (0..30_u16)
-                    .map(|index| crate::SavedHousingItem {
-                        index: index * 2 + u16::from(n),
-                        item: u32::from(index) + 0xb39e,
-                        ..home.items[0]
-                    })
-                    .collect(),
-                ..home.clone()
-            })
-            .collect();
-    }
-
-    /// t-10: the multi-row save stores the same rows as one INSERT per row, also across
-    /// statement boundaries, and loads back the same progression.
-    #[tokio::test]
-    async fn the_batched_save_stores_the_rows_of_the_per_row_save() {
-        use crate::batch::compare::character_rows;
-        use crate::batch::with_rows_per_statement;
-        let mut saved = big_progression();
-        big_parts(&mut saved);
-        let (rows, loaded) = with_test_schema(async |pool| {
-            WORLD_MIGRATOR.run(pool).await.expect("migrate");
-            let mut rows = Vec::new();
-            let mut loaded = Vec::new();
-            for size in [1, crate::batch::ROWS_PER_STATEMENT, 7] {
-                let character = new_character(pool).await;
-                with_rows_per_statement(size, async || {
-                    save_character_progression(pool, character, &saved, TAKEN_AT_MS)
-                        .await
-                        .expect("save")
-                })
-                .await;
-                let mut tables = Vec::new();
-                for table in PROGRESSION_TABLES {
-                    tables.push(character_rows(pool, table, character).await);
-                }
-                rows.push(tables);
-                loaded.push(character_progression(pool, character).await.expect("load"));
-            }
-            (rows, loaded)
-        })
-        .await;
-        let lengths: Vec<usize> = rows[0].iter().map(Vec::len).collect();
-        assert_eq!(
-            lengths,
-            [30, 12, 5, 40, 20, 12, 50, 60, 15, 10, 6, 8, 9, 4, 2, 60]
-        );
-        assert_eq!(rows[1], rows[0]);
-        assert_eq!(rows[2], rows[0]);
-        assert!(loaded[0].is_some());
-        assert_eq!(loaded[1], loaded[0]);
-        assert_eq!(loaded[2], loaded[0]);
-        let first = loaded[0].as_ref().expect("loaded");
-        assert_eq!(first.loot_limits, saved.loot_limits);
-        assert_eq!(first.masteries, saved.masteries);
-        assert_eq!(first.attributes, saved.attributes);
-        assert_eq!(first.weapon_points, saved.weapon_points);
-        assert_eq!(first.territory_points, saved.territory_points);
-        assert_eq!(first.meta_counters, saved.meta_counters);
-        assert_eq!(first.meta_completed, saved.meta_completed);
     }
 
     #[tokio::test]

@@ -14,19 +14,28 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::datagram::{DATAGRAM_HEADER_LEN, MAX_DATAGRAM_LEN, encode_datagram};
 use crate::error::CarrierError;
-use crate::frame::{CHANNEL_COUNT, Frame, MAX_FRAME_HEADER_LEN, encode_frames};
-use crate::system::Acks;
+use crate::frame::{CHANNEL_COUNT, Frame, MAX_FRAME_HEADER_LEN, SYSTEM_CHANNEL, encode_frames};
+use crate::system::{Acks, MAX_ACK_BITMAP_LEN};
 
 /// Largest chunk payload: one chunk with the largest frame header fills one datagram.
 pub const MAX_CHUNK_PAYLOAD: usize = MAX_DATAGRAM_LEN - DATAGRAM_HEADER_LEN - MAX_FRAME_HEADER_LEN;
 /// Time before an unacked reliable frame is sent again.
 pub const RESEND_AFTER_MS: u64 = 200;
+/// Time after which a sent datagram that no ack named counts as lost, for [`Sender::counts`]
+/// only. Our own choice: far above the ack delay and any round trip that plays.
+pub const LOSS_AFTER_MS: u64 = 2000;
 /// Sends of one reliable frame before the connection fails.
 pub const MAX_SEND_ATTEMPTS: u32 = 10;
 /// Sequence number of the first datagram (2 in every captured connection).
 pub const FIRST_DATAGRAM_SEQUENCE: u16 = 2;
 /// Largest chunk count (M3 spec section 5).
 pub const MAX_CHUNKS: usize = 1024;
+/// The send window: the most datagram sequence numbers from the oldest datagram that waits for
+/// an ack up to the next datagram. While it is full, only system frames (acks, keep-alives,
+/// connect and disconnect) go out; data frames wait in the queue for acks. Our own choice (no
+/// capture shows a retail window): half of the 512 datagrams one ack can name
+/// ([`MAX_ACK_BITMAP_LEN`] bytes of bits), so one ack of the peer names every waiting datagram.
+pub const SEND_WINDOW: u16 = (MAX_ACK_BITMAP_LEN * u8::BITS as usize / 2) as u16;
 
 /// How one message travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +71,20 @@ pub struct Sender {
     /// The reliable frames each sent datagram carried, by datagram sequence, while one of them
     /// waits for an ack: an ack of any datagram that carried a frame clears it.
     carried: BTreeMap<u16, Vec<FrameKey>>,
+    /// Sent datagrams no ack named yet, oldest first, with their send times.
+    awaiting: VecDeque<(u16, u64)>,
+    counts: SendCounts,
+}
+
+/// What the sending side saw; the counts only grow.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SendCounts {
+    /// Datagrams sent.
+    pub sent: u64,
+    /// Sent datagrams no ack named within [`LOSS_AFTER_MS`].
+    pub lost: u64,
+    /// Sends of reliable frames again, one per expired datagram.
+    pub resent: u64,
 }
 
 /// A reliable frame across its resends: its channel and reliable sequence.
@@ -79,6 +102,8 @@ impl Default for Sender {
             queue: VecDeque::new(),
             in_flight: BTreeMap::new(),
             carried: BTreeMap::new(),
+            awaiting: VecDeque::new(),
+            counts: SendCounts::default(),
         }
     }
 }
@@ -143,6 +168,8 @@ impl Sender {
 
     /// Clears the reliable frames of the acked datagrams, of any of their sends.
     pub fn handle_acks(&mut self, acks: &Acks) {
+        self.awaiting
+            .retain(|(sequence, _)| !acks.contains(*sequence));
         let acked: std::collections::BTreeSet<FrameKey> = self
             .carried
             .iter()
@@ -164,6 +191,11 @@ impl Sender {
             .retain(|_, keys| keys.iter().any(|key| waiting.contains(key)));
     }
 
+    /// What this side saw so far.
+    pub const fn counts(&self) -> SendCounts {
+        self.counts
+    }
+
     /// Whether any frame is queued or waits for an ack.
     pub fn is_idle(&self) -> bool {
         self.queue.is_empty() && self.in_flight.is_empty()
@@ -176,6 +208,13 @@ impl Sender {
     /// Returns [`CarrierError::TooManyAttempts`] when a reliable frame was sent
     /// [`MAX_SEND_ATTEMPTS`] times without an ack. The caller closes the connection.
     pub fn poll(&mut self, now_ms: u64) -> Result<Vec<Vec<u8>>, CarrierError> {
+        while let Some(&(_, sent_at_ms)) = self.awaiting.front() {
+            if now_ms.saturating_sub(sent_at_ms) < LOSS_AFTER_MS {
+                break;
+            }
+            self.awaiting.pop_front();
+            self.counts.lost += 1;
+        }
         let expired: Vec<u16> = self
             .in_flight
             .iter()
@@ -192,6 +231,7 @@ impl Sender {
                     attempts: flight.attempt,
                 });
             }
+            self.counts.resent += 1;
             resend.extend(
                 flight
                     .frames
@@ -204,9 +244,28 @@ impl Sender {
         }
         let mut datagrams = Vec::new();
         while !self.queue.is_empty() {
+            if self.window_full() {
+                let (system, data) = std::mem::take(&mut self.queue)
+                    .into_iter()
+                    .partition(|(frame, _)| frame.channel == SYSTEM_CHANNEL);
+                self.queue = system;
+                while !self.queue.is_empty() {
+                    datagrams.push(self.pack(now_ms)?);
+                }
+                self.queue = data;
+                break;
+            }
             datagrams.push(self.pack(now_ms)?);
         }
         Ok(datagrams)
+    }
+
+    /// Whether the oldest datagram that waits for an ack is [`SEND_WINDOW`] or more datagrams
+    /// back.
+    fn window_full(&self) -> bool {
+        self.in_flight
+            .keys()
+            .any(|sequence| self.next_datagram.wrapping_sub(*sequence) >= SEND_WINDOW)
     }
 
     /// Packs queued frames into one datagram.
@@ -226,6 +285,8 @@ impl Sender {
         }
         let sequence = self.next_datagram;
         self.next_datagram = self.next_datagram.wrapping_add(1);
+        self.awaiting.push_back((sequence, now_ms));
+        self.counts.sent += 1;
         let body = encode_frames(&frames)?;
         let reliable: Vec<Frame> = frames.into_iter().filter(|frame| frame.reliable).collect();
         if !reliable.is_empty() {
@@ -330,6 +391,88 @@ mod tests {
         assert!(first[0].reliable);
         let mut receiver = Receiver::new(ReceiveLimits::SESSION);
         assert_eq!(delivered(&mut receiver, &datagrams), vec![payload]);
+    }
+
+    /// The datagram sequence numbers from the oldest one that waits for an ack to the next one.
+    fn window_span(sender: &Sender) -> u16 {
+        sender
+            .in_flight
+            .keys()
+            .map(|sequence| sender.next_datagram.wrapping_sub(*sequence))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_long_queue_goes_out_one_send_window_at_a_time() {
+        /// Messages that each fill one datagram: three windows of them.
+        const MESSAGES: usize = 3 * SEND_WINDOW as usize;
+        let mut sender = Sender::new();
+        let payloads: Vec<Vec<u8>> = (0..MESSAGES)
+            .map(|index| vec![index as u8; MAX_CHUNK_PAYLOAD])
+            .collect();
+        for payload in &payloads {
+            sender.send(DATA, payload).expect("send");
+        }
+        let first = sender.poll(NOW).expect("first window");
+        assert_eq!(first.len(), usize::from(SEND_WINDOW));
+        assert!(
+            sender.poll(NOW).expect("full").is_empty(),
+            "no ack, no room"
+        );
+        let mut receiver = Receiver::new(ReceiveLimits::SESSION);
+        let mut got = delivered(&mut receiver, &first);
+        while got.len() < MESSAGES {
+            sender.handle_acks(&receiver.take_acks().expect("acks"));
+            let more = sender.poll(NOW).expect("next");
+            assert!(!more.is_empty(), "acks free the window");
+            assert!(window_span(&sender) <= SEND_WINDOW);
+            got.extend(delivered(&mut receiver, &more));
+        }
+        assert_eq!(got, payloads, "every message, in order");
+    }
+
+    #[test]
+    fn system_frames_go_out_while_the_send_window_is_full() {
+        const SYSTEM: Delivery = Delivery {
+            channel: SYSTEM_CHANNEL,
+            reliable: false,
+            connecting: false,
+        };
+        let mut sender = Sender::new();
+        for _ in 0..=SEND_WINDOW {
+            sender.send(DATA, &[0; MAX_CHUNK_PAYLOAD]).expect("send");
+        }
+        assert_eq!(
+            sender.poll(NOW).expect("window").len(),
+            usize::from(SEND_WINDOW)
+        );
+        sender.send(SYSTEM, SMALL).expect("system");
+        let sent = sender.poll(NOW).expect("system only");
+        assert_eq!(sent.len(), 1);
+        let frames =
+            decode_frames(&decode_datagram(&sent[0]).expect("decode").body).expect("frames");
+        assert!(frames.iter().all(|frame| frame.channel == SYSTEM_CHANNEL));
+        assert!(!sender.queue.is_empty(), "the data frame still waits");
+    }
+
+    #[test]
+    fn a_datagram_counts_as_lost_only_without_an_ack() {
+        let mut sender = Sender::new();
+        sender.send(LOOSE, SMALL).expect("send");
+        sender.poll(NOW).expect("acked");
+        sender.handle_acks(&Acks::Last(FIRST_DATAGRAM_SEQUENCE));
+        sender.send(LOOSE, SMALL).expect("send");
+        sender.poll(NOW).expect("lost");
+        sender.poll(NOW + LOSS_AFTER_MS).expect("poll");
+        assert_eq!(
+            sender.counts(),
+            SendCounts {
+                sent: 2,
+                lost: 1,
+                resent: 0
+            }
+        );
     }
 
     #[test]

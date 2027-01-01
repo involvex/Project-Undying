@@ -1,186 +1,214 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The world entity's global map data (`Javelin::GlobalMapDataManagerComponentReplicatedState`,
-//! class 3780): the live world map points (corrupted breaches, world events).
+//! The world map points of the whole world, `Javelin::GlobalMapDataManagerComponentReplicatedState`
+//! (3780) on the slot-2 world entity, component 1: slot 0 child 0 `globalMapData`, a keyed list
+//! of [`MapPoint`] (player state study 2026-11-11).
 //!
-//! Observed (member layout table, client reader classing; retail Windsward capture
-//! `replay-1400`, 125 points): slot 0, child 0 `globalMapData`, a keyed list. Its full form is the
-//! header 0, the version flag 1, a wide version, the count and one entry per point: key `u64`,
-//! x `f32`, y `f32`, type `u16`, number `u32`, flag `u8` (big-endian, 23 bytes). Breach points
-//! have types 8001 to 8009, their difficulty as the number and flag 0. Only the full form is
-//! written here; the delta form (with removals) is in no capture we hold.
+//! **Observed** (1,171 retail ledgers): the full form with a version and the points, each a key
+//! `u64` and a value of x and y (`f32`), a type (`u16`), a number (`u32`) and a flag (`u8`), all
+//! big-endian: retail N0 1792695698348 starts `01 01 00 01 ca6404 75 566e9728a86a026c 462950ef
+//! 45baeff1 1f41 00000002 00` (version 35978, 117 points, the first at 10836.2, 5982.0 of type
+//! 8001, number 2, flag 0). 44,522 of 48,328 retail changes were whole lists again, so this
+//! server sends only the full form. The list is the same for every player of a server.
 
-use crate::slots::SLOT_0;
+use crate::items::FullList;
+use crate::keyed_list::KeyedList;
+use crate::payload::{BundleMember, MemberState};
+use crate::slots::{read_slot_0, write_known};
 use crate::wire::{MessageError, Reader, Writer};
 
-/// The class type index.
-pub const GLOBAL_MAP_DATA_CLASS: u64 = 3780;
-/// Child byte: child 0 (`globalMapData`) only.
-const CHILD_0: u8 = 0x01;
-/// List header of the full form.
-const FULL_FORM: u64 = 0;
-/// Version flag: a version follows.
-const VERSION_PRESENT: u8 = 1;
-/// The field of this class's errors.
-const FIELD: &str = "global map data";
-/// The most points a body may hold (a larger count is a misread body).
-const MAX_POINTS: u64 = 100_000;
+/// `Javelin::GlobalMapDataManagerComponentReplicatedState`.
+pub const GLOBAL_MAP_DATA_TYPE_INDEX: u64 = 3780;
+/// Its component on the world entity (Observed: component 1 in 1,171 retail ledgers).
+pub const GLOBAL_MAP_DATA_COMPONENT: u64 = 1;
+/// The children of its slot 0.
+const CHILDREN: u8 = 1;
+const FIELD: &str = "map points";
+/// The child bit of `globalMapData`.
+const MAP_DATA_CHILD: u16 = 1;
 
 /// One world map point.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapPoint {
-    /// Its key in the list.
+    /// The key of the point (Observed: one stable key for the life of a point).
     pub key: u64,
-    /// Its place on the map, world metres: x.
+    /// The world x, metres.
     pub x: f32,
-    /// And y.
+    /// The world y, metres.
     pub y: f32,
-    /// Its type (8001 to 8009: a breach).
+    /// The point's type: the map type its slice names (Observed: `8001` in the minor monolith
+    /// breach slice; 8001 to 8009 at breaches, 8029 to 8074 at world events).
     pub kind: u16,
-    /// A breach's difficulty.
+    /// Its number (Observed: a breach's difficulty, the `DT<n>` of its reward event; 0 for the
+    /// world event types).
     pub number: u32,
-    /// Its flag (0 for every retail breach point).
-    pub flag: u8,
+    /// Its flag (Observed: 0 or 1, only this field changed in place; Inferred: 1 while players
+    /// fight at the point).
+    pub flag: bool,
 }
 
-/// The whole list of map points at one version.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct GlobalMapData {
-    /// The list version; a client keeps a list of the version it has (Inferred, as the
-    /// sign-up lists).
-    pub version: u64,
-    /// The points.
-    pub points: Vec<MapPoint>,
+/// The map points of the world.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalMapDataState {
+    /// `globalMapData`, in its full form.
+    pub points: FullList<MapPoint>,
 }
 
-impl GlobalMapData {
-    /// The body: slot 0, child 0, the full form of the list.
+impl GlobalMapDataState {
+    /// The state's body bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError`] when the count does not fit its prefix.
-    pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
+    /// Returns [`MessageError`] when the list cannot be written.
+    pub fn body(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
-        writer.u8(SLOT_0).u8(CHILD_0);
-        // The header and count are prefix-coded (member layout); a wide prefix reads the same
-        // below 128.
-        writer
-            .prefixed(FULL_FORM)?
-            .u8(VERSION_PRESENT)
-            .wide_prefixed(self.version);
-        writer.prefixed(self.points.len() as u64)?;
-        for point in &self.points {
-            writer
-                .u64(point.key)
-                .f32(point.x)
-                .f32(point.y)
-                .u16(point.kind)
-                .u32(point.number)
-                .u8(point.flag);
-        }
-        Ok(writer.finish())
+        let mut result = Ok(());
+        write_known(&mut writer, MAP_DATA_CHILD, CHILDREN, |writer, _| {
+            result = self.points.write(writer, |writer, point| {
+                writer
+                    .u64(point.key)
+                    .f32(point.x)
+                    .f32(point.y)
+                    .u16(point.kind)
+                    .u32(point.number)
+                    .boolean(point.flag);
+                Ok(())
+            });
+        });
+        result.map(|()| writer.finish())
     }
 
-    /// Reads a body in the full form.
+    /// The points of a retail state body `body`, whole or changed, by their key.
     ///
     /// # Errors
     ///
-    /// Returns [`MessageError::Unsized`] for another slot, child or a delta form, and another
-    /// [`MessageError`] when the bytes do not fit.
-    pub fn decode(body: &[u8]) -> Result<Self, MessageError> {
-        let mut reader = Reader::new(body);
-        for expected in [SLOT_0, CHILD_0] {
-            let byte = reader.u8()?;
-            if byte != expected {
-                return Err(MessageError::Unsized { field: FIELD, byte });
-            }
-        }
-        let header = reader.prefixed()?;
-        if header != FULL_FORM {
-            return Err(MessageError::Unsized {
-                field: FIELD,
-                byte: u8::try_from(header).unwrap_or(u8::MAX),
-            });
-        }
-        let version = match reader.u8()? {
-            VERSION_PRESENT => reader.wide_prefixed()?,
-            value => return Err(MessageError::NotBoolean { value }),
-        };
-        let count = reader.prefixed()?;
-        if count > MAX_POINTS {
-            return Err(MessageError::CountTooLarge {
-                count,
-                limit: MAX_POINTS,
-            });
-        }
-        let points = (0..count)
-            .map(|_| {
+    /// Returns [`MessageError`] when the body does not read.
+    pub fn points_in(body: &[u8]) -> Result<Option<KeyedList<u64, MapPoint>>, MessageError> {
+        let mut points = None;
+        read_slot_0(&mut Reader::new(body), FIELD, CHILDREN, |reader, _| {
+            let mut list = KeyedList::read(reader, |reader| {
                 Ok(MapPoint {
-                    key: reader.u64()?,
+                    key: 0,
                     x: reader.f32()?,
                     y: reader.f32()?,
                     kind: reader.u16()?,
                     number: reader.u32()?,
-                    flag: reader.u8()?,
+                    flag: reader.boolean()?,
                 })
-            })
-            .collect::<Result<_, MessageError>>()?;
-        reader.finish()?;
-        Ok(Self { version, points })
+            })?;
+            match &mut list {
+                KeyedList::Full(full) => {
+                    for (key, point) in &mut full.elements {
+                        point.key = *key;
+                    }
+                }
+                KeyedList::Changes(changes) => {
+                    for change in changes {
+                        if let Some(point) = &mut change.value {
+                            point.key = change.key;
+                        }
+                    }
+                }
+            }
+            points = Some(list);
+            Ok(())
+        })?;
+        Ok(points)
+    }
+
+    /// The member of the state on the world entity.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::body`].
+    pub fn member(&self) -> Result<BundleMember, MessageError> {
+        Ok(BundleMember {
+            component: GLOBAL_MAP_DATA_COMPONENT,
+            state: MemberState::Recorded {
+                class: GLOBAL_MAP_DATA_TYPE_INDEX,
+                body: self.body()?,
+            },
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
-    /// A retail body: our Windsward capture (`world/replay-1400.json`, the world entity's
-    /// component 1), 2,883 bytes.
-    const RETAIL_HEX: &str = include_str!("global_map_data_retail.hex");
+    /// The first retail point's bytes (retail N0 1792695698348).
+    const RETAIL_POINT: &str = "566e9728a86a026c462950ef45baeff11f410000000200";
+    /// The retail version of that list.
+    const RETAIL_VERSION: u64 = 35_978;
 
-    fn retail() -> Vec<u8> {
-        let hex: String = RETAIL_HEX.split_whitespace().collect();
-        (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).expect("hex"))
-            .collect()
+    fn retail_point() -> MapPoint {
+        MapPoint {
+            key: 0x566e_9728_a86a_026c,
+            x: f32::from_be_bytes([0x46, 0x29, 0x50, 0xef]),
+            y: f32::from_be_bytes([0x45, 0xba, 0xef, 0xf1]),
+            kind: 8001,
+            number: 2,
+            flag: false,
+        }
     }
 
     #[test]
-    fn a_retail_body_decodes_and_encodes_to_the_same_bytes() {
-        let body = retail();
-        assert_eq!(body.len(), 2_883);
-        let data = GlobalMapData::decode(&body).expect("decode");
-        assert_eq!(data.points.len(), 125);
-        assert_eq!(data.version, 18_405, "wide c5 3f 02");
-        let breaches = data
-            .points
-            .iter()
-            .filter(|point| (8001..=8009).contains(&point.kind))
-            .count();
-        assert_eq!(breaches, 123);
-        let first = data.points[0];
-        assert_eq!(first.key, 0x4fb7_35f8_6021_105a);
-        assert_eq!((first.kind, first.number, first.flag), (8006, 3, 0));
-        assert!((first.x - 13_530.8).abs() < 0.1 && (first.y - 7_839.5).abs() < 0.1);
-        assert_eq!(data.encode().expect("encode"), body, "byte for byte");
-    }
-
-    #[test]
-    fn the_empty_first_list_is_the_old_constant() {
-        let empty = GlobalMapData {
-            version: crate::items::FIRST_VERSION,
-            points: Vec::new(),
+    fn a_list_of_one_point_is_the_retail_form() {
+        let state = GlobalMapDataState {
+            points: FullList {
+                version: Some(RETAIL_VERSION),
+                elements: vec![retail_point()],
+            },
         };
-        let body = empty.encode().expect("encode");
-        assert_eq!(body, [0x01, 0x01, 0x00, 0x01, 0x03, 0x00]);
-        assert_eq!(GlobalMapData::decode(&body), Ok(empty));
+        assert_eq!(
+            hex::encode(state.body().expect("body")),
+            format!("01010001ca640401{RETAIL_POINT}")
+        );
     }
 
     #[test]
-    fn a_delta_form_is_refused() {
-        assert!(matches!(
-            GlobalMapData::decode(&[0x01, 0x01, 0x01, 0x01]),
-            Err(MessageError::Unsized { .. })
-        ));
+    fn the_retail_form_reads_back() {
+        let body = hex::decode(format!("01010001ca640401{RETAIL_POINT}")).expect("hex");
+        let points = GlobalMapDataState::points_in(&body)
+            .expect("reads")
+            .expect("points");
+        let mut map = BTreeMap::new();
+        points.apply_to(&mut map);
+        assert_eq!(map, BTreeMap::from([(retail_point().key, retail_point())]));
+    }
+
+    #[test]
+    fn an_empty_list_is_the_empty_form_and_rides_component_1() {
+        let state = GlobalMapDataState {
+            points: FullList {
+                version: Some(3),
+                elements: Vec::new(),
+            },
+        };
+        let member = state.member().expect("member");
+        assert_eq!(member.component, GLOBAL_MAP_DATA_COMPONENT);
+        assert_eq!(
+            member.state,
+            MemberState::Recorded {
+                class: GLOBAL_MAP_DATA_TYPE_INDEX,
+                body: vec![0x01, 0x01, 0x00, 0x01, 0x03, 0x00]
+            }
+        );
+    }
+
+    #[test]
+    fn an_engaged_point_sets_its_flag_byte() {
+        let state = GlobalMapDataState {
+            points: FullList {
+                version: Some(1),
+                elements: vec![MapPoint {
+                    flag: true,
+                    ..retail_point()
+                }],
+            },
+        };
+        let body = state.body().expect("body");
+        assert_eq!(body.last(), Some(&1));
     }
 }

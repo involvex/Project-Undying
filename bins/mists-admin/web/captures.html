@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Captures · Cursed Mists</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script src="/web/theme.js"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/web/three.module.min.js",
+        "three/addons/controls/OrbitControls.js": "/web/OrbitControls.js"
+      }
+    }
+  </script>
+</head>
+<body class="viewer-page game">
+  <nav class="rail" aria-label="Pages">
+    <span class="brand">Cursed Mists</span>
+    <script src="/web/nav.js"></script>
+    <span class="bar-end">
+      <span class="status" id="session-title">No session open</span>
+      <button type="button" class="theme" id="theme"></button>
+    </span>
+  </nav>
+  <main class="work sheet">
+  <h1 class="unseen">Cursed Mists · Captures</h1>
+  <p class="page-line" id="page-line">Pick a recording on the left to watch it again.</p>
+  <div class="viewer">
+    <aside class="pane game-panel" id="left">
+      <div class="pane-head">
+        <input type="search" id="search" placeholder="Search recordings" aria-label="Search recordings">
+      </div>
+      <label class="non-retail"><input type="checkbox" id="non-retail"> Show non-retail recordings <span class="tag">not proof</span></label>
+      <ul class="list" id="sessions"></ul>
+      <div class="pane-head" id="entities-head" hidden>
+        <strong>On the map</strong>
+      </div>
+      <ul class="list" id="entities" hidden></ul>
+    </aside>
+    <section class="centre game-panel">
+      <div class="facts" id="summary"></div>
+      <div class="chart stage" aria-label="Recording view">
+        <canvas id="map" class="map"></canvas>
+        <canvas id="scene" class="map" hidden></canvas>
+        <div class="view-switch" role="group" aria-label="View">
+          <button type="button" data-view="map" class="active">Map</button>
+          <button type="button" data-view="3d">3D</button>
+        </div>
+      </div>
+      <div class="timeline">
+        <button type="button" id="play" disabled>Play</button>
+        <span class="speeds" id="speeds" role="group" aria-label="Speed"></span>
+        <input type="range" id="time" min="0" max="0" value="0" aria-label="Time" disabled>
+        <span class="status" id="time-label">—</span>
+      </div>
+    </section>
+    <aside class="pane game-panel" id="right">
+      <div class="pane-head"><strong>Selection</strong></div>
+      <pre class="detail" id="selection"><span class="hint">Click a dot on the map, a row on the left or a message below.</span></pre>
+    </aside>
+  </div>
+  <section class="game-panel capture-tabs" aria-label="Session details">
+  <nav class="tabs" id="tabs">
+    <button type="button" data-tab="types" class="active">Message types</button>
+    <button type="button" data-tab="messages">Messages</button>
+    <button type="button" data-tab="bytes">Bytes</button>
+    <button type="button" data-tab="coverage">Walk stops</button>
+    <button type="button" data-tab="compare">Compare</button>
+  </nav>
+  <section class="tab-body">
+    <div data-panel="types"><table class="grid" id="types-table"></table><canvas id="rate" class="rate" height="80"></canvas></div>
+    <div data-panel="messages" hidden><table class="grid" id="messages-table"></table></div>
+    <div data-panel="bytes" hidden><ul class="list inline" id="members"></ul><pre class="hex" id="hex"></pre></div>
+    <div data-panel="coverage" hidden><table class="grid" id="coverage-table"></table></div>
+    <div data-panel="compare" hidden>
+      <div class="pane-head">
+        <input type="search" id="compare-search" placeholder="Session to compare" aria-label="Session to compare" list="compare-ids">
+        <datalist id="compare-ids"></datalist>
+        <button type="button" id="compare-open">Compare</button>
+        <span class="status" id="compare-status"></span>
+      </div>
+      <table class="grid" id="compare-table"></table>
+    </div>
+  </section>
+  </section>
+  </main>
+  <script type="module" src="/web/captures.js"></script>
+</body>
+</html>

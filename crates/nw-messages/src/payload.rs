@@ -70,6 +70,7 @@ use crate::social::states::{
     GroupsState, GuildsState, SocialState,
 };
 use crate::spell_state::{SPELL_TYPE_INDEX, SpellState};
+use crate::stat_multipliers::{STAT_MULTIPLIER_TABLE_TYPE_INDEX, StatMultiplierTableState};
 use crate::status_effects::{STATUS_EFFECTS_TYPE_INDEX, StatusEffectsState};
 use crate::temporary_affiliation::{TEMPORARY_AFFILIATION_TYPE_INDEX, TemporaryAffiliationState};
 use crate::title_choice::SOCIAL_TYPE_INDEX;
@@ -182,6 +183,9 @@ pub enum MemberState {
     ObjectiveInteractor(ObjectiveInteractorState),
     /// `Javelin::GameEventComponentReplicatedState`.
     GameEvents(GameEventState),
+    /// `MB::StatMultiplierTableComponentReplicatedState` (type 1525): a body other than retail's
+    /// new-character table, which stays the empty state.
+    StatMultiplierTable(StatMultiplierTableState),
     /// `MB::TemporaryAffiliationReplicatedState`.
     TemporaryAffiliation(TemporaryAffiliationState),
     /// `MB::MountComponentReplicatedState`.
@@ -314,6 +318,7 @@ impl MemberState {
             Self::Abilities(_) => ABILITY_TYPE_INDEX,
             Self::ObjectiveInteractor(_) => OBJECTIVE_INTERACTOR_TYPE_INDEX,
             Self::GameEvents(_) => GAME_EVENT_TYPE_INDEX,
+            Self::StatMultiplierTable(_) => STAT_MULTIPLIER_TABLE_TYPE_INDEX,
             Self::TemporaryAffiliation(_) => TEMPORARY_AFFILIATION_TYPE_INDEX,
             Self::Mount(_) => MOUNT_TYPE_INDEX,
             Self::P2PTrade(_) => P2P_TRADE_STATE_TYPE_INDEX,
@@ -489,6 +494,12 @@ impl MemberState {
                     GameEventState::read(reader).map(Self::GameEvents)
                 })
             }
+            TypeId::FileSlot(STAT_MULTIPLIER_TABLE_TYPE_INDEX) => {
+                // The new-character table stays the empty state ([`EmptyState`]).
+                empty_player_body(STAT_MULTIPLIER_TABLE_TYPE_INDEX, reader, |reader| {
+                    StatMultiplierTableState::read(reader).map(Self::StatMultiplierTable)
+                })
+            }
             TypeId::FileSlot(TEMPORARY_AFFILIATION_TYPE_INDEX) => {
                 // No affiliation yet: one slot byte of 0, the empty state.
                 empty_player_body(TEMPORARY_AFFILIATION_TYPE_INDEX, reader, |reader| {
@@ -580,7 +591,18 @@ impl MemberState {
         }
     }
 
-    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
+    /// The state's body: the bytes after a member's component and class.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MessageError`] when a field cannot be encoded.
+    pub fn body(&self) -> Result<Vec<u8>, MessageError> {
+        let mut writer = Writer::new();
+        self.write(&mut writer)?;
+        Ok(writer.finish())
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         match self {
             Self::Position(state) => state.write(writer),
             Self::GdeMetadata(state) => {
@@ -679,12 +701,10 @@ impl MemberState {
             Self::CategoricalProgression(state) => state.write(writer),
             Self::ProgressionPoints(state) => state.write(writer),
             Self::Attributes(state) => state.write(writer),
-            Self::Abilities(state) => {
-                state.write(writer);
-                Ok(())
-            }
+            Self::Abilities(state) => state.write(writer),
             Self::ObjectiveInteractor(state) => state.write(writer),
             Self::GameEvents(state) => state.write(writer),
+            Self::StatMultiplierTable(state) => state.write(writer),
             Self::TemporaryAffiliation(state) => state.write(writer),
             Self::Mount(state) => state.write(writer),
             Self::P2PTrade(state) => state.write(writer),
@@ -763,22 +783,15 @@ impl BundleMember {
     /// Returns [`MessageError::Prefix`] when the integer does not fit the prefix code.
     pub fn encode(&self) -> Result<Vec<u8>, MessageError> {
         let mut writer = Writer::new();
-        self.write_to(&mut writer)?;
+        self.write(&mut writer)?;
         Ok(writer.finish())
     }
 
-    /// Undying (T389): the member bytes ([`Self::encode`]) written at the end of `writer`, the
-    /// class id too, with no list of their own (a payload copied each member's list).
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::encode`].
-    pub fn write_to(&self, writer: &mut Writer) -> Result<(), MessageError> {
+    fn write(&self, writer: &mut Writer) -> Result<(), MessageError> {
         writer
             .prefixed(self.component)?
             .type_id(&self.state.class())?;
-        self.state.write(writer)?;
-        Ok(())
+        self.state.write(writer)
     }
 
     /// Reads the member at the start of `bytes` (the integer, the class type id and the state)
@@ -840,8 +853,7 @@ impl BundlePayload {
                 })?;
             writer.prefixed(group.interest)?.u8(count);
             for member in &group.members {
-                // Undying (T389): straight into the payload.
-                member.write_to(&mut writer)?;
+                member.write(&mut writer)?;
             }
         }
         Ok(writer.finish())
@@ -959,6 +971,7 @@ mod tests {
     use super::*;
     use crate::gde::{AssetId, GDE_ID_LEN, GdeMetadataReplicatedState};
     use crate::position::WorldPosition;
+    use crate::transform_links::TRANSFORM_LINK_TYPE_INDEX;
     use crate::vitals::{VITALS_TYPE_INDEX, VitalsSlot0, VitalsState};
     use crate::wire::RAW_ID_LEN;
 
@@ -1099,12 +1112,14 @@ mod tests {
     fn a_member_of_a_class_without_a_reader_is_passed_by_its_layout() {
         // `MB::TransformLinkComponentReplicatedState` (5980) has no reader here; its layout
         // passes it: slot 0, child 0 `m_childGDEVector`, the full form of an empty list.
-        const TRANSFORM_LINK: u64 = 5980;
         let mut bytes = Writer::new();
         bytes.prefixed(LEADING).expect("leading").u8(3);
         bytes.bytes(&position_member(1.0).encode().expect("member"));
         bytes.prefixed(ENTITY).expect("entity");
-        bytes.bytes(&nw_reflect::encode_type_id(&TypeId::FileSlot(TRANSFORM_LINK)).expect("class"));
+        bytes.bytes(
+            &nw_reflect::encode_type_id(&TypeId::FileSlot(TRANSFORM_LINK_TYPE_INDEX))
+                .expect("class"),
+        );
         let body = [0x01, 0x01, 0x00, 0x00, 0x00];
         bytes.bytes(&body);
         bytes.bytes(&position_member(2.0).encode().expect("member"));
@@ -1115,7 +1130,7 @@ mod tests {
         assert_eq!(
             known.members[1].0.state,
             MemberState::Recorded {
-                class: TRANSFORM_LINK,
+                class: TRANSFORM_LINK_TYPE_INDEX,
                 body: body.to_vec()
             }
         );

@@ -24,7 +24,7 @@ mod store {
     use keyring::Entry;
 
     /// Service name of the credentials (shown in Credential Manager).
-    const SERVICE: &str = "Project Undying launcher";
+    const SERVICE: &str = "Cursed Mists launcher";
 
     pub fn load(key: &str) -> Option<String> {
         Entry::new(SERVICE, key).ok()?.get_password().ok()

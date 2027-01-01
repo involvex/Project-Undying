@@ -5,7 +5,8 @@
 //! accepts or rejects it; an invite to a player who already invited the sender makes them
 //! friends at once. The friend list reaches the client in the `SocialReplicatedState`
 //! (`friends`, `friendInvites`, `socialBlocks`: [`crate::views`]), and both sides get the
-//! friend's online notice (4128) at once.
+//! friend's online notice (4128) at once. The inviter of a rejected invite gets a 4138 that
+//! names the player who rejected it.
 
 use nw_db::{LinkKind, PlayerReport};
 use nw_messages::FacetHeader;
@@ -14,6 +15,7 @@ use nw_messages::player_data::{
 };
 use nw_messages::social::players::{
     FAILURE_NO_DATA, ONLINE_STATE_OFFLINE, ONLINE_STATE_ONLINE, PHASE_ID_TRAILER,
+    STREAMER_MODE_FRIEND,
 };
 use nw_messages::social::voice::{
     CHANNEL_POSITIONAL, REGISTERED_FLAG, TOKEN_JOIN, TOKEN_LOGIN, TOKEN_TRANSCRIPTION,
@@ -27,7 +29,7 @@ use uuid::Uuid;
 
 use crate::effects::StoreOp;
 use crate::privacy::Audience;
-use crate::voice::{TokenAction, VoiceService, channel_layer};
+use crate::voice::{TOKEN_LIFETIME_S, TokenAction, VoiceService, channel_layer};
 use crate::world::{METRIC_CALLS, REFUSED, RESULT_LABEL, SocialWorld};
 
 /// The 6675 of a player in no phase (retail `Hive 3v3 group`: every field 0).
@@ -40,6 +42,35 @@ const OPEN_WORLD_PHASE: u64 = 0;
 const MS_PER_SECOND: u64 = 1000;
 /// Metric: voice calls with no voice service.
 const NO_VOICE: &str = "no_voice";
+/// How long a positional channel listed to a player (405) stays one it may join, milliseconds:
+/// one token lifetime, as long as a join token issued at the list would stay good. The client
+/// joins the channels of a list one at a time and waits for each token up to
+/// `javelin.voice-chat-action-timeout-ms` (60,000 ms, client config table) before it shows its
+/// voice failure and asks the next one. Live 2026-12-30 01:23:37: a list came at one place, a
+/// teleport came before its fourth join, and every join of the lists before it then waited out
+/// that timeout, one a minute. Our choice: retail's rule is Unknown.
+const LISTED_CHANNEL_JOINABLE_MS: u64 = TOKEN_LIFETIME_S * MS_PER_SECOND;
+
+/// A positional voice channel the service listed to a player (405).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedVoiceChannel {
+    /// The layer of the player at the list ([`channel_layer`]).
+    layer: String,
+    /// When it was listed, Unix milliseconds.
+    listed_ms: u64,
+}
+
+/// Why a voice token is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceRefusal {
+    /// The service holds no online place of the player.
+    Offline,
+    /// The player's voice privacy setting lets no one hear it.
+    Private,
+    /// The channel is not its group's or raid's, not at or next to its place and not listed to
+    /// it within [`LISTED_CHANNEL_JOINABLE_MS`].
+    NotItsChannel,
+}
 
 impl SocialWorld {
     pub(crate) fn player_call(
@@ -95,11 +126,6 @@ impl SocialWorld {
                 }
                 self.store_settings(character);
             }
-            PlayerCall::ChattingState { state } => {
-                // Others see it in the `SocialReplicatedState` (`chattingStateMessageType`),
-                // whose layout is Unknown.
-                tracing::debug!(%character, state, "chatting state");
-            }
             PlayerCall::Block { character: other } => self.set_mute(character, &other, true, true),
             PlayerCall::Unblock { character: other } => {
                 self.set_mute(character, &other, false, true);
@@ -147,29 +173,29 @@ impl SocialWorld {
     /// The data of `character` as other players see it.
     pub(crate) fn player_view(&self, character: Uuid) -> Option<PlayerDataView> {
         let person = self.people.get(&character)?;
-        Some(PlayerDataView {
-            character: character.hyphenated().to_string().into_bytes(),
-            name: person.name.as_bytes().to_vec(),
-            pronoun: person.settings.pronoun,
-            icon: person
-                .settings
-                .icon
-                .as_ref()
-                .map(icon_of_bytes)
-                .unwrap_or_default(),
-            guild: person
-                .company
-                .map_or(NO_GUILD, |(company, _)| *company.as_bytes()),
-            level: person.settings.level,
-            faction: person.settings.faction,
-            world: self.rules.world_id.hyphenated().to_string().into_bytes(),
-            presence: NO_PLATFORM_PRESENCE,
-            platform: NO_PLATFORM,
-            platform_user: Vec::new(),
-            faction_tail: nw_messages::player_data::FACTION_TAIL,
-            tail_flag: nw_messages::player_data::ENTRY_TAIL_FLAG,
-            tail_value: nw_messages::player_data::ENTRY_TAIL_VALUE,
-        })
+        Some(
+            PlayerDataView {
+                character: character.hyphenated().to_string().into_bytes(),
+                name: person.name.as_bytes().to_vec(),
+                pronoun: person.settings.pronoun,
+                icon: person
+                    .settings
+                    .icon
+                    .as_ref()
+                    .map(icon_of_bytes)
+                    .unwrap_or_default(),
+                guild: person
+                    .company
+                    .map_or(NO_GUILD, |(company, _)| *company.as_bytes()),
+                level: person.settings.level,
+                faction: person.settings.faction,
+                world: self.rules.world_id.hyphenated().to_string().into_bytes(),
+                presence: NO_PLATFORM_PRESENCE,
+                platform: NO_PLATFORM,
+                platform_user: Vec::new(),
+            }
+            .with_steam_id(person.online.as_ref().and(person.steam_id)),
+        )
     }
 
     fn search(
@@ -192,13 +218,7 @@ impl SocialWorld {
         let players: Vec<PlayerDataView> = found
             .into_iter()
             .take(most)
-            .filter_map(|(_, character)| {
-                let mut view = self.player_view(character)?;
-                if self.is_online(character) && self.sees_online(character, caller) {
-                    view.presence = ONLINE_STATE_ONLINE;
-                }
-                Some(view)
-            })
+            .filter_map(|(_, character)| self.player_view(character))
             .collect();
         let push = if players.is_empty() {
             PlayerPush::RequestFailed(RequestFailedMsg {
@@ -227,9 +247,10 @@ impl SocialWorld {
             }
             FriendRequest::Invite
                 if !self.lets_in(other, self.privacy_of(other).friend_requests, character)
-                    || self.blocked_by(other, character) =>
+                    || self.streamer_blocks(other, STREAMER_MODE_FRIEND) =>
             {
-                // Its privacy settings refuse the request; retail's answer to the sender is
+                // Its privacy or streamer-mode settings refuse the request; the client has no
+                // streamer-mode text for a friend request, and retail's answer to the sender is
                 // Unknown, so it gets none (Inferred).
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
@@ -251,41 +272,40 @@ impl SocialWorld {
             FriendRequest::Accept => {
                 metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
             }
-            FriendRequest::Reject => self.drop_friend_invite(other, character),
-            FriendRequest::Remove => self.unfriend(character, other),
+            FriendRequest::Reject => {
+                if self.drop_friend_invite(other, character) {
+                    self.push(
+                        &[other],
+                        SocialPush::Player(PlayerPush::FriendInviteRejected {
+                            character: character.hyphenated().to_string(),
+                        }),
+                    );
+                }
+            }
+            FriendRequest::Remove => {
+                self.drop_friend_invite(character, other);
+                let removed = self
+                    .people
+                    .get_mut(&character)
+                    .is_some_and(|person| person.friends.remove(&other));
+                if removed {
+                    if let Some(friend) = self.people.get_mut(&other) {
+                        friend.friends.remove(&character);
+                    }
+                    for (from, to) in [(character, other), (other, character)] {
+                        self.store(StoreOp::RemoveLink {
+                            character: from,
+                            other: to,
+                            kind: LinkKind::Friend,
+                        });
+                    }
+                }
+            }
         }
     }
 
-    /// Ends the friendship of `character` and `other` both ways, and its invite from `character`.
-    pub(crate) fn unfriend(&mut self, character: Uuid, other: Uuid) {
-        self.drop_friend_invite(character, other);
-        let removed = self
-            .people
-            .get_mut(&character)
-            .is_some_and(|person| person.friends.remove(&other));
-        if removed {
-            if let Some(friend) = self.people.get_mut(&other) {
-                friend.friends.remove(&character);
-            }
-            for (from, to) in [(character, other), (other, character)] {
-                self.store(StoreOp::RemoveLink {
-                    character: from,
-                    other: to,
-                    kind: LinkKind::Friend,
-                });
-            }
-        }
-    }
-
-    /// Whether `character` blocked `other` (Undying: a blocked player's friend invite is dropped).
-    fn blocked_by(&self, character: Uuid, other: Uuid) -> bool {
-        self.people
-            .get(&character)
-            .is_some_and(|person| person.blocks.contains(&other))
-    }
-
-    /// Ends the friend invite of `inviter` to `invitee`.
-    fn drop_friend_invite(&mut self, inviter: Uuid, invitee: Uuid) {
+    /// Ends the friend invite of `inviter` to `invitee`; whether there was one.
+    fn drop_friend_invite(&mut self, inviter: Uuid, invitee: Uuid) -> bool {
         let removed = self
             .people
             .get_mut(&inviter)
@@ -300,6 +320,7 @@ impl SocialWorld {
                 kind: LinkKind::Invite,
             });
         }
+        removed
     }
 
     /// `character` accepts the invite of `other`: they are friends, and each gets the other's
@@ -380,8 +401,7 @@ impl SocialWorld {
                 } else {
                     service.group_uri(&channel)
                 };
-                if !self.may_hear(&service, character, &target) {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                if !self.may_hear(&service, character, &target, now_ms) {
                     return;
                 }
                 VoicePush::Token {
@@ -400,8 +420,7 @@ impl SocialWorld {
                 request,
                 channel_uri,
             } => {
-                if !self.may_hear(&service, character, &channel_uri) {
-                    metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+                if !self.may_hear(&service, character, &channel_uri, now_ms) {
                     return;
                 }
                 VoicePush::Token {
@@ -417,24 +436,34 @@ impl SocialWorld {
                 }
             }
             VoiceCall::WorldChannels => {
-                let Some(online) = self
-                    .people
-                    .get(&character)
-                    .and_then(|person| person.online.as_ref())
-                else {
+                let Some(person) = self.people.get_mut(&character) else {
                     return;
                 };
-                let layer = channel_layer(online.instanced, online.sim.as_str());
-                VoicePush::WorldChannels {
-                    channels: service
-                        .positional_channels(online.position, &layer)
-                        .into_iter()
-                        .map(|channel| {
-                            let uri = service.positional_uri(&channel);
-                            (channel, uri)
-                        })
-                        .collect(),
+                let Some(online) = person.online.as_ref() else {
+                    return;
+                };
+                let layer = channel_layer(online);
+                let channels: Vec<(String, String)> = service
+                    .positional_channels(online.position, &layer)
+                    .into_iter()
+                    .map(|channel| {
+                        let uri = service.positional_uri(&channel);
+                        (channel, uri)
+                    })
+                    .collect();
+                person.listed_voice_channels.retain(|_, listed| {
+                    now_ms.saturating_sub(listed.listed_ms) < LISTED_CHANNEL_JOINABLE_MS
+                });
+                for (_, uri) in &channels {
+                    person.listed_voice_channels.insert(
+                        uri.clone(),
+                        ListedVoiceChannel {
+                            layer: layer.clone(),
+                            listed_ms: now_ms,
+                        },
+                    );
                 }
+                VoicePush::WorldChannels { channels }
             }
             VoiceCall::GroupChannel => {
                 let Some(channel) = self.own_voice_channel(character) else {
@@ -465,41 +494,79 @@ impl SocialWorld {
             .map(|group| group.voice_channel.clone())
     }
 
-    /// Whether `character` may get a token for the channel at address `uri`: its raid's or
-    /// group's channel ([`Self::own_voice_channel`]), or a positional channel at or next to its place, as its voice privacy setting allows
-    /// ([`crate::privacy`]). Any other channel is refused with no
-    /// answer (Inferred: retail's refusal of a token is Unknown; no token is the safe answer).
-    fn may_hear(&self, service: &VoiceService, character: Uuid, uri: &str) -> bool {
+    /// Whether `character` may get a token for the channel at address `uri` at Unix
+    /// milliseconds `now_ms` ([`Self::voice_refusal`]). A refusal sends no answer (Inferred:
+    /// retail's refusal of a token is Unknown; no token is the safe answer), counts in the
+    /// metric and writes a log line.
+    fn may_hear(&self, service: &VoiceService, character: Uuid, uri: &str, now_ms: u64) -> bool {
+        let Some(refusal) = self.voice_refusal(service, character, uri, now_ms) else {
+            return true;
+        };
+        metrics::counter!(METRIC_CALLS, RESULT_LABEL => REFUSED).increment(1);
+        let held = self
+            .people
+            .get(&character)
+            .and_then(|person| person.online.as_ref())
+            .map(|online| online.position);
+        tracing::info!(%character, uri, ?refusal, ?held, "voice token refused");
+        false
+    }
+
+    /// Why `character` may not get a token for the channel at address `uri` at Unix
+    /// milliseconds `now_ms`, or `None` when it may: its raid's or group's channel
+    /// ([`Self::own_voice_channel`]), or, as its voice privacy setting allows
+    /// ([`crate::privacy`]), a positional channel of its layer at or next to its place or listed
+    /// to it within [`LISTED_CHANNEL_JOINABLE_MS`].
+    fn voice_refusal(
+        &self,
+        service: &VoiceService,
+        character: Uuid,
+        uri: &str,
+        now_ms: u64,
+    ) -> Option<VoiceRefusal> {
         let Some(person) = self.people.get(&character) else {
-            return false;
+            return Some(VoiceRefusal::Offline);
         };
         let voice = self.privacy_of(character).voice;
         if voice == Audience::NoOne {
-            return false;
+            return Some(VoiceRefusal::Private);
         }
         let in_group = self
             .own_voice_channel(character)
             .is_some_and(|channel| service.group_uri(&channel) == uri);
-        let near = voice == Audience::Everyone
-            && person.online.as_ref().is_some_and(|online| {
-                service
-                    .positional_channels_near(
-                        online.position,
-                        &channel_layer(online.instanced, online.sim.as_str()),
-                    )
-                    .iter()
-                    .any(|channel| service.positional_uri(channel) == uri)
-            });
-        in_group || near
+        if in_group {
+            return None;
+        }
+        if voice != Audience::Everyone {
+            return Some(VoiceRefusal::NotItsChannel);
+        }
+        let Some(online) = person.online.as_ref() else {
+            return Some(VoiceRefusal::Offline);
+        };
+        let layer = channel_layer(online);
+        let near = service
+            .positional_channels_near(online.position, &layer)
+            .iter()
+            .any(|channel| service.positional_uri(channel) == uri);
+        let listed = person.listed_voice_channels.get(uri).is_some_and(|listed| {
+            listed.layer == layer
+                && now_ms.saturating_sub(listed.listed_ms) < LISTED_CHANNEL_JOINABLE_MS
+        });
+        if near || listed {
+            None
+        } else {
+            Some(VoiceRefusal::NotItsChannel)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use nw_messages::social::players::{
-        FRIEND_STATUS_CHANGE_TYPE_INDEX, ONLINE_STATE_CHANGE_TYPE_INDEX,
-        PLAYER_DATA_RESPONSE_TYPE_INDEX, PLAYER_PHASE_ID_TYPE_INDEX, REPORT_PLAYER_TYPE_INDEX,
-        REQUEST_FAILED_TYPE_INDEX, SEARCH_PLAYERS_TYPE_INDEX,
+        FRIEND_INVITE_REJECTED_TYPE_INDEX, FRIEND_STATUS_CHANGE_TYPE_INDEX,
+        ONLINE_STATE_CHANGE_TYPE_INDEX, PLAYER_DATA_RESPONSE_TYPE_INDEX,
+        PLAYER_PHASE_ID_TYPE_INDEX, REPORT_PLAYER_TYPE_INDEX, REQUEST_FAILED_TYPE_INDEX,
+        SEARCH_PLAYERS_TYPE_INDEX,
     };
     use nw_messages::social::voice::{
         CHANNEL_GROUP, JOIN_TOKEN_TYPE_INDEX, REGISTER_TYPE_INDEX, REGISTERED_TYPE_INDEX,
@@ -507,10 +574,12 @@ mod tests {
         WORLD_CHANNELS_TYPE_INDEX,
     };
 
+    use nw_bus::SocialInput;
+
     use super::*;
     use crate::Effect;
     use crate::voice::VoiceService;
-    use crate::world::tests::{NOW_MS, call, character, join, pushes, sim, text, world};
+    use crate::world::tests::{NOW_MS, call, character, join, player, pushes, sim, text, world};
 
     const REQUEST: [u8; 16] = [9; 16];
 
@@ -609,31 +678,94 @@ mod tests {
     }
 
     #[test]
-    fn a_block_ends_the_friendship_and_mutes_chat_as_retail() {
-        use nw_messages::social::players::{
-            CLEAR_SOCIAL_BLOCK_TYPE_INDEX, SET_SOCIAL_BLOCK_TYPE_INDEX,
-        };
+    fn streamer_mode_with_the_friend_bit_blocks_a_request() {
+        use nw_messages::social::players::{STREAMER_MODE_MAIN, STREAMER_MODE_SYNC_TYPE_INDEX};
+        /// `FriendRequestTypes`: 1 invite.
+        const INVITE: u32 = 1;
+
         let mut world = world();
         join(&mut world, 1, "Ann", "sim-a");
         join(&mut world, 2, "Bob", "sim-a");
-        let bob = character(2).hyphenated().to_string();
+        let mut request = INVITE.to_be_bytes().to_vec();
+        request.extend(text(&character(2).hyphenated().to_string()));
+        for (bits, invited) in [
+            (STREAMER_MODE_MAIN | STREAMER_MODE_FRIEND, false),
+            (STREAMER_MODE_FRIEND, true),
+        ] {
+            call(
+                &mut world,
+                2,
+                "sim-a",
+                STREAMER_MODE_SYNC_TYPE_INDEX,
+                &bits.to_le_bytes(),
+                NOW_MS,
+            );
+            call(
+                &mut world,
+                1,
+                "sim-a",
+                FRIEND_STATUS_CHANGE_TYPE_INDEX,
+                &request,
+                NOW_MS,
+            );
+            assert_eq!(
+                world.people[&character(2)]
+                    .invites_in
+                    .contains(&character(1)),
+                invited,
+                "bits {bits:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_invite_tells_the_inviter_who_rejected_it_once() {
+        /// `FriendRequestTypes`: 1 invite, 3 reject.
+        const INVITE: u32 = 1;
+        const REJECT: u32 = 3;
+        let mut world = world();
+        join(&mut world, 1, "Ann", "sim-a");
+        join(&mut world, 2, "Bob", "sim-a");
         let friend = |request: u32, other: u128| {
             let mut args = request.to_be_bytes().to_vec();
             args.extend(text(&character(other).hyphenated().to_string()));
             args
         };
-        call(&mut world, 1, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(1, 2), NOW_MS);
-        call(&mut world, 2, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(2, 1), NOW_MS);
-        assert!(world.people[&character(1)].friends.contains(&character(2)));
-        call(&mut world, 1, "sim-a", SET_SOCIAL_BLOCK_TYPE_INDEX, &text(&bob), NOW_MS);
-        assert!(world.people[&character(1)].friends.is_empty());
-        assert!(world.people[&character(2)].friends.is_empty());
-        assert_eq!(world.chat_view(character(1)), vec![bob.clone()]);
-        // A blocked player's invite is dropped.
-        call(&mut world, 2, "sim-a", FRIEND_STATUS_CHANGE_TYPE_INDEX, &friend(1, 1), NOW_MS);
-        assert!(world.people[&character(1)].invites_in.is_empty());
-        call(&mut world, 1, "sim-a", CLEAR_SOCIAL_BLOCK_TYPE_INDEX, &text(&bob), NOW_MS);
-        assert!(world.chat_view(character(1)).is_empty());
+        call(
+            &mut world,
+            1,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(INVITE, 2),
+            NOW_MS,
+        );
+        let effects = call(
+            &mut world,
+            2,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(REJECT, 1),
+            NOW_MS,
+        );
+        assert!(world.people[&character(1)].invites_out.is_empty());
+        assert_eq!(
+            pushes(&effects, FRIEND_INVITE_REJECTED_TYPE_INDEX),
+            vec![(
+                vec![character(1)],
+                SocialPush::Player(PlayerPush::FriendInviteRejected {
+                    character: character(2).hyphenated().to_string(),
+                })
+            )]
+        );
+        let again = call(
+            &mut world,
+            2,
+            "sim-a",
+            FRIEND_STATUS_CHANGE_TYPE_INDEX,
+            &friend(REJECT, 1),
+            NOW_MS,
+        );
+        assert!(pushes(&again, FRIEND_INVITE_REJECTED_TYPE_INDEX).is_empty());
     }
 
     #[test]
@@ -727,14 +859,7 @@ mod tests {
         let mut world = world();
         join(&mut world, 1, "Ann", "sim-a");
         assert!(call(&mut world, 1, "sim-a", REGISTER_TYPE_INDEX, &[], NOW_MS).is_empty());
-        world.rules.voice = Some(VoiceService {
-            api_url: "https://voice.example/api2/".to_owned(),
-            issuer: "issuer".to_owned(),
-            domain: "voice.example".to_owned(),
-            key: b"key".to_vec(),
-            channel_suffix: "S".to_owned(),
-            cell_size_m: 512.0,
-        });
+        world.rules.voice = Some(voice_service());
         let effects = call(&mut world, 1, "sim-a", REGISTER_TYPE_INDEX, &[], NOW_MS);
         assert_eq!(pushes(&effects, REGISTERED_TYPE_INDEX).len(), 1);
         let effects = call(
@@ -817,5 +942,79 @@ mod tests {
         };
         assert_eq!(transcribe(&mut world, &service.group_uri("own-group")), 1);
         assert_eq!(transcribe(&mut world, &service.group_uri("other")), 0);
+    }
+
+    /// A test voice service with places of 512 m.
+    fn voice_service() -> VoiceService {
+        VoiceService {
+            api_url: "https://voice.example/api2/".to_owned(),
+            issuer: "issuer".to_owned(),
+            domain: "voice.example".to_owned(),
+            key: b"key".to_vec(),
+            channel_suffix: "S".to_owned(),
+            cell_size_m: 512.0,
+        }
+    }
+
+    /// The tokens a join of positional channel `channel` by Ann gets at `now_ms`.
+    fn positional_tokens(world: &mut SocialWorld, channel: &str, now_ms: u64) -> usize {
+        let mut args = 5_u16.to_be_bytes().to_vec();
+        args.extend(text(channel));
+        args.extend(CHANNEL_POSITIONAL.to_be_bytes());
+        let effects = call(world, 1, "sim-a", JOIN_TOKEN_TYPE_INDEX, &args, now_ms);
+        pushes(&effects, TOKEN_TYPE_INDEX).len()
+    }
+
+    /// Live 2026-12-30 (VM `social.log` 01:23:37 to 01:27:53, `sim-1.log` 01:23:38.717): the 405
+    /// listed the places around 3514 6414, a server teleport to 2879 5937 came before the join
+    /// of `006013_0`, and that join and each later one of the lists before waited out the
+    /// client's 60 s voice action timeout. A channel listed before a move stays joinable.
+    #[test]
+    fn a_channel_listed_before_a_teleport_stays_joinable() {
+        let mut world = world();
+        world.rules.voice = Some(voice_service());
+        let mut ann = player(1, "Ann", "sim-a");
+        ann.position = [3514.1, 6414.0];
+        world.input(&sim("sim-a"), SocialInput::Joined(ann.clone()), NOW_MS);
+        let effects = call(
+            &mut world,
+            1,
+            "sim-a",
+            WORLD_CHANNELS_TYPE_INDEX,
+            &[],
+            NOW_MS,
+        );
+        let [(_, SocialPush::Voice(VoicePush::WorldChannels { channels }))]: [_; 1] =
+            pushes(&effects, WORLD_CHANNEL_URIS_TYPE_INDEX)
+                .try_into()
+                .expect("one answer")
+        else {
+            panic!("channels");
+        };
+        assert!(channels.iter().any(|(channel, _)| channel == "006013_0"));
+        ann.position = [2879.1, 5937.5];
+        world.input(&sim("sim-a"), SocialInput::Updated(ann.clone()), NOW_MS);
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS),
+            1,
+            "listed before the teleport"
+        );
+        assert_eq!(
+            positional_tokens(&mut world, "009009_0", NOW_MS),
+            0,
+            "never listed and far away"
+        );
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS + LISTED_CHANNEL_JOINABLE_MS),
+            0,
+            "listed too long ago"
+        );
+        ann.instanced = true;
+        world.input(&sim("sim-a"), SocialInput::Updated(ann), NOW_MS);
+        assert_eq!(
+            positional_tokens(&mut world, "006013_0", NOW_MS),
+            0,
+            "listed in the open world, asked in an instance"
+        );
     }
 }

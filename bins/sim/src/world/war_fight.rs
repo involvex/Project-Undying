@@ -14,8 +14,8 @@
 //! director's news comes ([`SimWorld::war_instance_news`]), the roster's players on an
 //! open-world sim get the raid invite, and the accept brings the loading screen and the move
 //! ([`super::raids`]).
-//! A player arrives at its side's Observed arrival place, else at the fort's first Observed one
-//! (the spawn camps of the sides are Unknown).
+//! A player arrives at one of its side's respawn points (`RespawnPoint` slices of the fort and
+//! its war camp; Observed: every retail arrival is within 3 m of one).
 //!
 //! **The fight** (Observed in the six war forts of the table; times of the ES ledger from its
 //! 3454 at 1783537199900): the siege data entity (card and 4103) is in the instance from the
@@ -35,19 +35,9 @@
 //!
 //! **PvP and respawn**: only the two sides fight each other, from the start to the result
 //! (Inferred: the roster's sides; the open-world faction rule of `pvp_foes` does not hold here).
-//! A dead player respawns at its side's arrival place at the next respawn wave
-//! ([`next_wave_ms`]). At its death its client gets the seconds to that wave as the 3935
-//! `onDeathRespawnCooldown`; the death screen counts them down and the 1938 comes once they ran
-//! out (Observed: the 16 war and invasion deaths of `arvaysa_ES_attacker_war_45vs45`,
-//! `CK_won_offensive_war`, `joining_defending_war_2` and `Reekwater_Invasion` waited 0.3 to
-//! 52.1 s; each 1938 came 2.1 to 13.9 s after the end, none before). No retail 1938 came before
-//! its wave, so the answer to one is Inferred: the client gets the seconds left again
-//! ([`SimWorld::send_war_wave_wait`]).
-//! Retail sent the 3454 again about every [`STARTED_RESEND_MS`] while the war ran, after a 1628
-//! and with two 1635 (Observed: ES 8 times, 136 to 160 s apart; `nighthaven_defensive_war` 12,
-//! `invasion` 11, `joining_defending_war_2` 13). These are not the respawn waves: the 1628 and
-//! 1635 came at the same pace before the start too, and with no death. Only the 3454 goes again
-//! here (the 1628 and 1635 resends are not built).
+//! Retail sent the instance's 1635 again in pairs about every 155 s, each pair followed by a new
+//! 3454 and the four 4062 (Inferred: the respawn waves): a dead player of a side respawns at its
+//! side's arrival place at the next wave, every [`RESPAWN_WAVE_MS`] from the start (Inferred).
 //!
 //! **The end** (Observed, ES 2189.303 s): the player's leave (2252) got 3455 (value 0), the 5283
 //! of its own member, then the loading screen and the return to where it was. Inferred: the
@@ -62,8 +52,7 @@ use nw_messages::buildables::OwnerIdentification;
 use nw_messages::facet::FacetHeader;
 use nw_messages::keyed_list::KeyedList;
 use nw_messages::level_info::OPEN_WORLD_LEVEL;
-use nw_messages::social::groups::REMOVED_LEFT;
-use nw_messages::social::{CharacterRef, GroupPush};
+use nw_messages::social::GroupPush;
 use nw_messages::war::WarServerMsg;
 use nw_messages::war_states::{
     CAPTURE_POINT_CAPTURING, CAPTURE_POINT_FLAG, CAPTURE_POINT_LOCKED, CAPTURE_POINT_OPEN,
@@ -72,7 +61,7 @@ use nw_messages::war_states::{
 use nw_messages::{
     AssetId, BundleMember, CapturePointState, ClaimOwner, DYNAMIC_SLICE_SUB_ID,
     GdeMetadataReplicatedState, LevelSpec, MemberState, OwnershipState, ServerMessage,
-    SiegeWarfareDataState, put_respawn_cooldown,
+    SiegeWarfareDataState,
 };
 use nw_sim_core::Position;
 use std::collections::HashMap;
@@ -80,6 +69,7 @@ use uuid::Uuid;
 
 use super::attack::Vitals;
 use super::crafting::Station;
+use super::placed_weapons::PlacedWeapon;
 use super::siege_areas::SiegeUses;
 use super::siege_structures::{PendingBuild, StructureRun};
 use super::turrets::TurretRun;
@@ -89,6 +79,9 @@ use crate::combat::RespawnRefusal;
 /// The capture progress at which a point is taken (Observed: the last hot value of a capture is
 /// 97 to 99, then the point is locked with hot 0).
 pub(super) const CAPTURE_DONE: u8 = 100;
+/// The team limits of the buildable counts (`playerbaseattributes`): `SmallDeployables` and
+/// `AttackerTurrets`, by the lowercase CRC-32 of their names.
+const TEAM_LIMITS: [u32; 2] = [1_478_985_693, 3_278_957_618];
 /// Most rise of an outer point's progress per capture tick (Observed: steps of 1 and 2 in
 /// `everfall_war_2`, median 1.94 a second).
 pub(super) const OUTER_STEP_MAX: u8 = 2;
@@ -105,19 +98,8 @@ pub(super) const CONTEST_STEP: u8 = 1;
 pub(super) const CAPTURE_TICK_MS: u64 = 1_000;
 /// How near a capture point a player holds it, metres (Inferred: the point's radius is Unknown).
 pub const CAPTURE_RADIUS_M: f32 = 10.0;
-/// The respawn wave period at the start (Observed: the first waves of `CK_offensive_war` and of
-/// the ES war ended 40.0 and 80.1 s after their 3454).
-pub(super) const FIRST_WAVE_MS: u64 = 20_000;
-/// The wave period [`WAVE_GROWTH_MS`] after the start and later; it grows evenly up to then
-/// (Inferred: the retail waits grew with the war, up to 20 s in its first 80 s, 32.4 s at
-/// 908 s, 41.2 s at 1112 s, 52.1 s at 1517 s; the retail rule is Unknown).
-pub(super) const LAST_WAVE_MS: u64 = 60_000;
-/// How long after the start the wave period grows (Inferred, [`LAST_WAVE_MS`]).
-pub(super) const WAVE_GROWTH_MS: u64 = 1_800_000;
-/// How often the 3454 goes again while the war runs (Observed, module doc).
-pub(super) const STARTED_RESEND_MS: u64 = 155_000;
-/// Milliseconds per second of a respawn cooldown.
-const MS_PER_S: f32 = 1_000.0;
+/// The respawn wave period (Inferred: the retail 1635 pairs came about every 155 s).
+pub(super) const RESPAWN_WAVE_MS: u64 = 155_000;
 /// The 3455 value of a player that leaves the war (Observed: 0).
 const COMPLETED_VALUE: u32 = 0;
 /// The first byte of the 245 for a player whose side won, and for one whose side lost
@@ -202,12 +184,13 @@ pub(crate) struct WarFight {
     ended_ms: Option<u64>,
     /// Unix ms of the next capture tick.
     next_capture_ms: u64,
-    /// Unix ms of the next 3454 resend (module doc).
-    next_started_ms: u64,
     /// The fort's turrets, once they spawned ([`super::turrets`]).
     pub(super) turrets: Vec<TurretRun>,
     /// The fort's other siege structures, once they spawned ([`super::siege_structures`]).
     pub(super) structures: Vec<StructureRun>,
+    /// The weapons players placed ([`super::placed_weapons`]), and whether one ever was.
+    pub(super) placed_weapons: Vec<PlacedWeapon>,
+    pub(super) weapon_was_placed: bool,
     /// The builds that wait for their time, and how many structures were built.
     pub(super) builds: Vec<PendingBuild>,
     pub(super) built: usize,
@@ -231,6 +214,7 @@ impl WarFight {
     }
 
     /// The slot key of its siege data entity, once it spawned.
+    #[cfg(test)]
     pub(super) const fn siege_entity(&self) -> Option<u64> {
         self.siege
     }
@@ -256,9 +240,10 @@ impl WarFight {
             claim_opened: false,
             ended_ms: None,
             next_capture_ms: 0,
-            next_started_ms: 0,
             turrets: Vec::new(),
             structures: Vec::new(),
+            placed_weapons: Vec::new(),
+            weapon_was_placed: false,
             builds: Vec::new(),
             built: 0,
             uses: SiegeUses::default(),
@@ -330,15 +315,15 @@ impl WarFight {
     }
 
     /// The fort's major structures as they are now: each gate of
-    /// [`nw_content::war_forts::WarFort::major_structures`] by its facet entity, with its place,
+    /// [`nw_content::war_forts::FortStructure::major`] by its facet entity, with its place,
     /// its kind, its health in percent and its buildable state (Observed, `RS_offensive_war`;
-    /// [`nw_content::war_forts::MajorStructure`]).
+    /// the same field).
     fn majors(&self) -> Vec<(u64, MajorState)> {
         self.structures
             .iter()
             .filter_map(|run| {
                 let body = &run.body;
-                let kind = self.fort.major_kind(&body.structure.gde_ref)?;
+                let kind = body.structure.major?;
                 Some((
                     body.structure.facet_entity(),
                     MajorState {
@@ -393,7 +378,8 @@ impl WarFight {
     }
 
     /// The siege warfare data, its lists at `version`: the points' cold and hot data, the major
-    /// structures and the weapons (Inferred: the buildable counts are left out).
+    /// structures and the weapons, and from the first placed weapon on both sides' counts of the
+    /// team limits, which no shop weapon raises (Observed: `RS_offensive_war` 853.074 s).
     fn siege_state(&self, value: u64, version: u64) -> SiegeWarfareDataState {
         let cold = (0..self.points.len())
             .filter_map(|index| Some((self.fort.points[index].key(), self.cold(index, value)?)))
@@ -406,12 +392,16 @@ impl WarFight {
             .map(|(point, run)| (point.key(), run.progress))
             .collect();
         let SiegeEntries { majors, weapons } = self.entries();
+        let limits = self
+            .weapon_was_placed
+            .then(|| KeyedList::full(version, TEAM_LIMITS.map(|limit| (limit, 0)).to_vec()));
         SiegeWarfareDataState {
             points_cold: Some(KeyedList::full(version, cold)),
             points_hot: Some(KeyedList::full(version, hot)),
             structures: (!majors.is_empty()).then(|| KeyedList::full(version, majors)),
             weapons: (!weapons.is_empty()).then(|| KeyedList::full(version, weapons)),
-            ..SiegeWarfareDataState::default()
+            attacker_buildables: limits.clone(),
+            defender_buildables: limits,
         }
     }
 
@@ -422,7 +412,7 @@ impl WarFight {
             .iter()
             .map(|point| {
                 let header = FacetHeader {
-                    target: point.facet,
+                    target: point.facet.target(point.key()),
                     entity: point.key(),
                 };
                 ServerMessage::War(if began {
@@ -497,37 +487,14 @@ pub(super) fn capture_step(
     (CAPTURE_POINT_CAPTURING, progress, false)
 }
 
-/// The respawn wave period `elapsed_ms` after the start: [`FIRST_WAVE_MS`], growing evenly to
-/// [`LAST_WAVE_MS`] at [`WAVE_GROWTH_MS`] (Inferred, module doc).
-pub(super) const fn wave_period_ms(elapsed_ms: u64) -> u64 {
-    let grown = if elapsed_ms < WAVE_GROWTH_MS {
-        elapsed_ms
-    } else {
-        WAVE_GROWTH_MS
-    };
-    FIRST_WAVE_MS + (LAST_WAVE_MS - FIRST_WAVE_MS) * grown / WAVE_GROWTH_MS
-}
-
-/// Unix ms of the first respawn wave at or after `now_ms` of a war that started at `starts_ms`,
-/// each wave one [`wave_period_ms`] after the one before (module doc); before the start a dead
-/// player respawns at once.
+/// Unix ms of the first respawn wave at or after `now_ms` of a war that started at `starts_ms`
+/// (Inferred, module doc); before the start a dead player respawns at once.
 pub(super) const fn next_wave_ms(starts_ms: u64, now_ms: u64) -> u64 {
     if now_ms <= starts_ms {
         return now_ms;
     }
-    let mut wave = starts_ms;
-    while wave < now_ms && wave - starts_ms < WAVE_GROWTH_MS {
-        wave += wave_period_ms(wave - starts_ms);
-    }
-    if wave >= now_ms {
-        return wave;
-    }
-    wave + (now_ms - wave).div_ceil(LAST_WAVE_MS) * LAST_WAVE_MS
-}
-
-/// The seconds of a respawn wait of `ms` (a wait is at most [`LAST_WAVE_MS`]).
-fn seconds_of(ms: u64) -> f32 {
-    u16::try_from(ms).map_or(f32::from(u16::MAX), f32::from) / MS_PER_S
+    let waves = (now_ms - starts_ms).div_ceil(RESPAWN_WAVE_MS);
+    starts_ms + waves * RESPAWN_WAVE_MS
 }
 
 /// The side of `war` whose company is `winner`; `None` for the nil id (a lost invasion).
@@ -637,6 +604,14 @@ impl SimWorld {
         self.side_in(self.war_fight()?, entity)
     }
 
+    /// Whether `entity`'s player takes part in the war this sim runs, and whether that war is
+    /// an invasion; `None` when it takes part in none.
+    pub(super) fn war_kind_of(&self, entity: Entity) -> Option<bool> {
+        let fight = self.war_fight()?;
+        self.side_in(fight, entity)?;
+        Some(self.wars.war(fight.war.war)?.is_invasion())
+    }
+
     /// The roster side of `entity`'s player in the war of `fight` (for a fight taken out of
     /// the instance, as [`SimWorld::with_turrets`] does).
     pub(super) fn side_in(&self, fight: &WarFight, entity: Entity) -> Option<u8> {
@@ -677,57 +652,40 @@ impl SimWorld {
     ///
     /// [`RespawnRefusal::TooSoon`] before the next wave.
     pub(super) fn war_respawn(
-        &self,
+        &mut self,
         entity: Entity,
         now_ms: u64,
     ) -> Result<Option<Position>, RespawnRefusal> {
         let Some(fight) = self.war_fight() else {
             return Ok(None);
         };
-        if self.wars.war(fight.war.war).is_none() {
+        let Some(war) = self.wars.war(fight.war.war) else {
             return Ok(None);
-        }
-        self.world
+        };
+        let dead_since = self
+            .world
             .get::<Vitals>(entity)
             .and_then(|vitals| vitals.dead_since_ms)
             .ok_or(RespawnRefusal::NotDead)?;
-        if self
-            .war_wave_wait_ms(entity, now_ms)
-            .is_some_and(|wait_ms| wait_ms > 0)
+        let unix_now_ms = self.unix_ms();
+        let died_unix_ms = unix_now_ms.saturating_sub(now_ms.saturating_sub(dead_since));
+        if fight.started
+            && fight.ended_ms.is_none()
+            && unix_now_ms < next_wave_ms(war.starts_ms, died_unix_ms)
         {
             return Err(RespawnRefusal::TooSoon);
         }
         let side = self.war_side(entity).unwrap_or(SIDE_DEFENDER);
-        Ok(fight
-            .fort
-            .arrival(side)
-            .map(|[x, y, z]| Position { x, y, z }))
+        let fort = fight.fort.clone();
+        Ok(self.war_arrival(&fort, side))
     }
 
-    /// Ms the dead player `entity` still waits for its respawn wave in the war this sim runs, at
-    /// sim ms `now_ms` (0 once it may respawn); `None` when no war runs here or it is not dead.
-    pub(super) fn war_wave_wait_ms(&self, entity: Entity, now_ms: u64) -> Option<u64> {
-        let fight = self.war_fight()?;
-        if !fight.running() {
-            return None;
-        }
-        let war = self.wars.war(fight.war.war)?;
-        let dead_since = self.world.get::<Vitals>(entity)?.dead_since_ms?;
-        let unix_now_ms = self.unix_ms();
-        let died_unix_ms = unix_now_ms.saturating_sub(now_ms.saturating_sub(dead_since));
-        Some(next_wave_ms(war.starts_ms, died_unix_ms).saturating_sub(unix_now_ms))
-    }
-
-    /// The client of the dead player `entity` gets the seconds to its respawn wave as its respawn
-    /// cooldown, which its death screen counts down (module doc): at its death in a running war,
-    /// and again on a refused 1938. Nothing when no war runs here.
-    pub(super) fn send_war_wave_wait(&mut self, entity: Entity, now_ms: u64) {
-        let Some(wait_ms) = self.war_wave_wait_ms(entity, now_ms) else {
-            return;
-        };
-        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
-            put_respawn_cooldown(&mut player.extra_members, seconds_of(wait_ms));
-        }
+    /// One of the arrival places of `side` in `fort` (Inferred: any of them, as the client's
+    /// `RespawnPoint` slices name no order).
+    pub(super) fn war_arrival(&mut self, fort: &WarFort, side: u8) -> Option<Position> {
+        let roll = self.dice.below(u32::MAX) as usize;
+        fort.arrival(side, roll)
+            .map(|[x, y, z]| Position { x, y, z })
     }
 
     /// The 2252 of the client of `connection`: a player in a war instance leaves the war (module
@@ -756,21 +714,7 @@ impl SimWorld {
         else {
             return;
         };
-        self.send_group_push(
-            entity,
-            number,
-            GroupPush::SiegeWarfareCompleted {
-                value: COMPLETED_VALUE,
-            },
-        );
-        self.send_group_push(
-            entity,
-            number,
-            GroupPush::MemberRemoved {
-                character: CharacterRef(Some(*character.as_bytes())),
-                reason: REMOVED_LEFT,
-            },
-        );
+        self.send_mode_completed(entity, number, *character.as_bytes(), COMPLETED_VALUE);
     }
 
     /// A player arrived in the war instance: after the start it gets the 3454 and the 4062s
@@ -788,20 +732,11 @@ impl SimWorld {
     }
 
     fn send_war_start(&mut self, entity: Entity, war: Uuid, messages: &[ServerMessage]) {
-        let Some(connection) = self
+        let Some((number, connection)) = self
             .world
             .get::<Player>(entity)
-            .map(|player| player.connection.clone())
+            .map(|player| (player.number, player.connection.clone()))
         else {
-            return;
-        };
-        self.send_war_started(entity, war);
-        send_now(&mut self.combat_messages, &connection, messages);
-    }
-
-    /// The 3454 of `war` to `entity`.
-    fn send_war_started(&mut self, entity: Entity, war: Uuid) {
-        let Some(number) = self.world.get::<Player>(entity).map(|player| player.number) else {
             return;
         };
         // Observed: the raid id of the 3454 is the raid invite's activity, the war's id
@@ -813,6 +748,7 @@ impl SimWorld {
                 raid: *war.as_bytes(),
             },
         );
+        send_now(&mut self.combat_messages, &connection, messages);
     }
 
     /// One tick of the war this instance sim runs (module doc): the siege entity, the start, the
@@ -846,7 +782,6 @@ impl SimWorld {
         if !fight.started && now_ms >= war.starts_ms && war.result.is_none() {
             self.start_war(fight, war, (attacker_number, defender_number));
             fight.next_capture_ms = now_ms.saturating_add(CAPTURE_TICK_MS);
-            fight.next_started_ms = now_ms.saturating_add(STARTED_RESEND_MS);
         }
         if !fight.started || fight.ended_ms.is_some() {
             return;
@@ -859,13 +794,6 @@ impl SimWorld {
             // The defender's result comes from the wars' own end rule ([`super::wars`]).
             self.end_war(fight, war.ends_ms(), war.defender.0);
             return;
-        }
-        if now_ms >= fight.next_started_ms {
-            fight.next_started_ms = now_ms.saturating_add(STARTED_RESEND_MS);
-            let players: Vec<Entity> = self.by_connection.values().copied().collect();
-            for entity in players {
-                self.send_war_started(entity, fight.war.war);
-            }
         }
         if now_ms < fight.next_capture_ms {
             return;
@@ -881,7 +809,7 @@ impl SimWorld {
     /// (Inferred: the retail group has no place state).
     fn spawn_siege(&mut self, fight: &mut WarFight, value: u64) {
         let fort = &fight.fort;
-        // An invasion fort has no claim point: its entity stands at its invasion's place.
+        // An invasion has no claim point: its entity stands at its invasion's place.
         let place = fort
             .points
             .iter()
@@ -1101,14 +1029,6 @@ impl SimWorld {
         }
         let messages = fight.siege_messages(false);
         let players: Vec<Entity> = self.by_connection.values().copied().collect();
-        // Undying earn store: each player of a side still in the war earns.
-        let fighters: Vec<Entity> = players
-            .iter()
-            .copied()
-            .filter(|entity| self.war_side(*entity).is_some())
-            .collect();
-        let marks = self.content.shop.earn.war_marks;
-        self.earn_event(&fighters, "war", marks, "fighting the war to its end");
         for entity in players {
             let Some((number, connection)) = self
                 .world
@@ -1194,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn the_respawn_waves_grow_from_twenty_to_sixty_seconds() {
+    fn the_respawn_waves_follow_the_start() {
         const STARTS_MS: u64 = 1_783_537_200_000;
         assert_eq!(
             next_wave_ms(STARTS_MS, STARTS_MS - 5),
@@ -1203,174 +1123,16 @@ mod tests {
         );
         assert_eq!(
             next_wave_ms(STARTS_MS, STARTS_MS + 1),
-            STARTS_MS + FIRST_WAVE_MS
+            STARTS_MS + RESPAWN_WAVE_MS
         );
         assert_eq!(
-            next_wave_ms(STARTS_MS, STARTS_MS + FIRST_WAVE_MS),
-            STARTS_MS + FIRST_WAVE_MS
+            next_wave_ms(STARTS_MS, STARTS_MS + RESPAWN_WAVE_MS),
+            STARTS_MS + RESPAWN_WAVE_MS
         );
         assert_eq!(
-            next_wave_ms(STARTS_MS, STARTS_MS + FIRST_WAVE_MS + 1),
-            STARTS_MS + FIRST_WAVE_MS + wave_period_ms(FIRST_WAVE_MS)
+            next_wave_ms(STARTS_MS, STARTS_MS + RESPAWN_WAVE_MS + 1),
+            STARTS_MS + 2 * RESPAWN_WAVE_MS
         );
-        assert_eq!(wave_period_ms(0), FIRST_WAVE_MS);
-        assert_eq!(
-            wave_period_ms(WAVE_GROWTH_MS / 2),
-            (FIRST_WAVE_MS + LAST_WAVE_MS) / 2
-        );
-        assert_eq!(wave_period_ms(WAVE_GROWTH_MS), LAST_WAVE_MS);
-        assert_eq!(wave_period_ms(3 * WAVE_GROWTH_MS), LAST_WAVE_MS);
-        let after = STARTS_MS + 2 * WAVE_GROWTH_MS;
-        let late = next_wave_ms(STARTS_MS, after);
-        assert!(late >= after && late - after < LAST_WAVE_MS);
-        assert_eq!(
-            next_wave_ms(STARTS_MS, late),
-            late,
-            "a wave is its own next"
-        );
-        assert_eq!(
-            next_wave_ms(STARTS_MS, late + 1),
-            late + LAST_WAVE_MS,
-            "a minute apart after the growth"
-        );
-    }
-
-    /// Each retail war wait (ms from the war's 3454 to the death's 3935, and the cooldown it
-    /// carried) fits in the wave period there (`arvaysa_ES_attacker_war_45vs45` and
-    /// `CK_won_offensive_war`, from the 3454 with the 4062s).
-    #[test]
-    fn no_retail_war_wait_is_longer_than_the_wave_period() {
-        const RETAIL: [(u64, f32); 11] = [
-            (63_923, 16.14),
-            (503_022, 21.42),
-            (1_015_154, 13.49),
-            (1_111_529, 41.15),
-            (20_787, 19.21),
-            (799_078, 25.42),
-            (908_167, 32.36),
-            (1_058_282, 6.29),
-            (1_175_069, 21.58),
-            (1_349_908, 46.77),
-            (1_516_618, 52.14),
-        ];
-        for (elapsed_ms, wait_s) in RETAIL {
-            assert!(
-                wait_s <= seconds_of(wave_period_ms(elapsed_ms)),
-                "{elapsed_ms}"
-            );
-        }
-    }
-
-    /// A war instance sim whose war started `ago_ms` before its clock, with one defender.
-    fn started_war(ago_ms: u64) -> (SimWorld, Entity) {
-        use crate::world::turrets::tests::war_world_of;
-        let (mut world, entity) = war_world_of(SIDE_DEFENDER);
-        let mut war = world
-            .wars
-            .war(Uuid::from_u128(0x77))
-            .cloned()
-            .expect("the war");
-        war.starts_ms = world.unix_ms() - ago_ms;
-        world.wars.read(Ok(vec![war]));
-        world.tick_war_fight();
-        world.take_messages();
-        assert!(world.war_fight().expect("fight").running());
-        (world, entity)
-    }
-
-    /// The respawn cooldowns that wait for the own group of `entity`; takes them.
-    fn cooldowns(world: &mut SimWorld, entity: Entity) -> Vec<f32> {
-        let mut player = world.world.get_mut::<Player>(entity).expect("player");
-        std::mem::take(&mut player.extra_members)
-            .into_iter()
-            .filter_map(|member| match member.state {
-                MemberState::PlayerComponent(state) => state.on_death_respawn_cooldown,
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Undying (T477): the death screen counts down to the wave, a 1938 before it gets the
-    /// seconds left again, and the respawn at the wave ends the countdown (-1, as retail).
-    #[test]
-    fn a_war_death_gets_the_wait_to_its_wave_and_a_refused_respawn_gets_it_again() {
-        use crate::world::tests::{NOW, connection};
-        use crate::world::turrets::tests::DEFENDER;
-        const AGO_MS: u64 = 5_000;
-        const LATER_MS: u64 = 4_000;
-        const LETHAL: u32 = 1_000_000;
-        let (mut world, entity) = started_war(AGO_MS);
-        world.apply_hit(DEFENDER, crate::mobs::mob_entity(0), LETHAL, 0, NOW);
-        assert!(
-            world
-                .world
-                .get::<Vitals>(entity)
-                .is_some_and(|vitals| vitals.dead_since_ms.is_some()),
-            "dead"
-        );
-        assert_eq!(
-            cooldowns(&mut world, entity),
-            vec![seconds_of(FIRST_WAVE_MS - AGO_MS)],
-            "the wait to the first wave"
-        );
-        world.server_ms += LATER_MS;
-        let refused = world.request_respawn(&connection(DEFENDER), None, NOW + LATER_MS);
-        assert!(matches!(refused, Err(RespawnRefusal::TooSoon)));
-        assert_eq!(
-            cooldowns(&mut world, entity),
-            vec![seconds_of(FIRST_WAVE_MS - AGO_MS - LATER_MS)],
-            "the seconds left"
-        );
-        let left_ms = FIRST_WAVE_MS - AGO_MS - LATER_MS;
-        world.server_ms += left_ms;
-        let respawned =
-            world.request_respawn(&connection(DEFENDER), None, NOW + LATER_MS + left_ms);
-        assert!(respawned.is_ok(), "{respawned:?}");
-        assert_eq!(
-            cooldowns(&mut world, entity),
-            vec![nw_messages::RESPAWNED_COOLDOWN_S],
-            "the countdown ends"
-        );
-    }
-
-    /// The 3454s that the test defender got since the last call.
-    fn started_sent(world: &mut SimWorld) -> usize {
-        use crate::world::turrets::tests::DEFENDER;
-        use nw_messages::social::SocialPush;
-        use nw_reflect::Envelope;
-        std::mem::take(&mut world.combat_messages)
-            .into_iter()
-            .filter(|out| out.connection == crate::world::tests::connection(DEFENDER))
-            .flat_map(|out| out.envelopes)
-            .filter(|bytes| {
-                let Ok(envelope) = Envelope::decode(bytes) else {
-                    return false;
-                };
-                let Some(type_index) = envelope.type_index() else {
-                    return false;
-                };
-                matches!(
-                    SocialPush::decode(type_index, &envelope.body),
-                    Some(Ok((
-                        _,
-                        SocialPush::Group(GroupPush::SiegeWarfareStarted { .. })
-                    )))
-                )
-            })
-            .count()
-    }
-
-    /// Undying (T477): retail sent the 3454 again about every 155 s while the war ran.
-    #[test]
-    fn the_3454_goes_again_every_resend_period_while_the_war_runs() {
-        let (mut world, _) = started_war(0);
-        world.tick_war_fight();
-        assert_eq!(started_sent(&mut world), 0, "not before the period");
-        world.server_ms += STARTED_RESEND_MS;
-        world.tick_war_fight();
-        assert_eq!(started_sent(&mut world), 1, "the resend");
-        world.tick_war_fight();
-        assert_eq!(started_sent(&mut world), 0, "once a period");
     }
 
     fn fight() -> WarFight {
@@ -1398,11 +1160,11 @@ mod tests {
                   "card_component": 0, "state_component": 2},
         "points": [
           {"number": 1, "asset": "33333333333333333333333333333333",
-           "gde_ref": "aabbccddeeff00112222222222222222", "facet": "0a0b0c0d0e0f0002",
+           "gde_ref": "aabbccddeeff00112222222222222222", "facet": {"xor": "0000000000000000", "component": "f90a0c1e30424458"},
            "place": [5972.198, 5363.1045, 56.932175], "kind": 4, "position": "020d010345baa19645a798d6132103b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 3},
           {"number": 4, "asset": "33333333333333333333333333333333",
-           "gde_ref": "08070605040302011111111111111111", "facet": "0a0b0c0d0e0f0001",
+           "gde_ref": "08070605040302011111111111111111", "facet": {"xor": "0000000000000000", "component": "090909090908f8f9"},
            "place": [5902.4795, 5428.118, 57.691372], "kind": 6, "position": "020d010345b873d645a9a0f2133903b309",
            "card_component": 0, "position_component": 2, "ownership_component": 1, "point_component": 4}]}]}"#
     }

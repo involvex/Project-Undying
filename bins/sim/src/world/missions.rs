@@ -7,8 +7,9 @@
 //! projects that data names. The same interaction on a faction representative (an NPC) opens the
 //! faction board, whose state lists the missions it offers ([`super::faction_board`]). The client takes a town mission by its id and its project (3819); the
 //! mission runs its objective template with its own values ([`crate::player_content::MissionRow`])
-//! and counts against the missions journal limit. The client turns a mission in at the board by
-//! its instance (2461): that is the interact of its `ReturnToGiver` task.
+//! and counts against the missions journal limit; it goes on the player's town board state of
+//! the board's territory ([`super::community_goals`]). The client turns a mission in at the board
+//! by its instance (2461): that is the interact of its `ReturnToGiver` task.
 
 use bevy_ecs::entity::Entity;
 use nw_bus::{ConnectionRef, MISSION_BOARD_ID_LEN, MissionTake};
@@ -34,6 +35,15 @@ pub(super) const TURN_IN_TAGS: [&str; 2] = ["ReturnToGiver", "ReturnToAnyGiver"]
 /// The expiration a town project board's state names (Observed: 0 at the Monarch's Bluffs board
 /// use, `SQ-Monarchs-Bluffs` 39.013 s).
 const TOWN_BOARD_EXPIRATION_NS: u64 = 0;
+
+/// The mission board a player opened last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpenBoard {
+    /// The provider its objective interactor names (a zone capital plot).
+    provider: [u8; MISSION_BOARD_ID_LEN],
+    /// The claim it stands in: the origin territory of the town missions taken there.
+    claim: Option<u16>,
+}
 
 impl SimWorld {
     /// Player `number` (`entity`) opens the board of `request` (its name `name`) at `now_ms`:
@@ -89,7 +99,7 @@ impl SimWorld {
                 level_number,
             );
         }
-        player.open_board = Some(provider);
+        player.open_board = Some(OpenBoard { provider, claim });
         player.board_version += 1;
         let state = ObjectiveInteractorState {
             provider: Some(provider),
@@ -104,8 +114,6 @@ impl SimWorld {
             component: OBJECTIVE_INTERACTOR_COMPONENT,
             state: MemberState::ObjectiveInteractor(state),
         });
-        let play = self.interaction_play(request.kind);
-        self.play_interaction(entity, play);
     }
 
     /// The raw id of the zone capital plot nearest to `at`: the provider retail names for a
@@ -152,7 +160,12 @@ impl SimWorld {
     }
 
     /// Player `number` takes the mission whose lowercase id has the CRC-32 `mission` at its open
-    /// board, at `now_ms`.
+    /// board, at `now_ms`. The record's origin territory is the claim of that board, not the
+    /// row's `AvailableTerritoryID` (retail `Hivetownboardmissions` 24.142 to 27.593 s: six
+    /// takes at the board of territory 6, rows with no `AvailableTerritoryID` and one with `6`,
+    /// all named origin 6; the 2024 records name one origin per board). A take at a board in no
+    /// claim is refused: retail's handler (`FUN_144959770`) refuses a territory id of 0
+    /// ("Attempting to select community goal mission for territoryId == 0").
     fn take_mission(&mut self, number: u64, mission: u32, now_ms: u64) {
         let Some(row) = self
             .content
@@ -164,20 +177,25 @@ impl SimWorld {
             tracing::debug!(player = number, mission, "take of an unknown mission");
             return;
         };
-        let board = self
+        let Some((provider, territory)) = self
             .player_by_number(number)
             .and_then(|entity| self.world.get::<Player>(entity))
             .and_then(|player| player.open_board)
-            .unwrap_or([0; MISSION_BOARD_ID_LEN]);
+            .and_then(|board| Some((board.provider, board.claim?)))
+        else {
+            tracing::debug!(player = number, mission = %row.id, "take in no territory refused");
+            return;
+        };
         let take = MissionTake {
-            board,
+            board: provider,
             accepted_ns: unix_ns(self.server_ms),
-            territory: row.territory,
+            territory,
+            community_goal: true,
         };
         match self.accept_quest(number, &row.id, Some(take), now_ms) {
             Ok(()) => {
                 tracing::info!(player = number, mission = %row.id, "mission taken");
-                self.note_community_goal(number, row.territory, mission);
+                self.note_community_goal(number, territory, mission);
             }
             Err(refusal) => {
                 tracing::debug!(player = number, mission = %row.id, %refusal, "mission refused");

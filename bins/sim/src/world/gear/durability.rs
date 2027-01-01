@@ -57,6 +57,11 @@ impl Stack {
         self.item.max_durability > 0 && self.item.durability < self.item.max_durability
     }
 
+    /// Whether it has durability and none is left.
+    const fn is_broken(&self) -> bool {
+        self.max_durability_known() && self.item.durability == 0
+    }
+
     /// Takes `amount` of its durability, down to 0 (a broken item stays usable: the client
     /// switch `javelin.disable-broken-equipment` is 0); whether it changed.
     fn wear(&mut self, amount: u32) -> bool {
@@ -68,6 +73,13 @@ impl Stack {
 }
 
 impl Gear {
+    /// Whether the item that `slot_id` shows ([`Self::shown_items`]) is broken: it has durability
+    /// and none is left.
+    pub(in crate::world) fn shown_broken(&self, slot_id: u32) -> bool {
+        self.shown_stacks()
+            .any(|(shown, stack)| shown == slot_id && stack.is_some_and(Stack::is_broken))
+    }
+
     /// Marks a change of an item's own values: the client and the next save get it.
     fn item_changed(&mut self) {
         self.changed = true;
@@ -224,7 +236,7 @@ mod tests {
     use nw_messages::item_calls::LOCATION_BAG;
     use nw_messages::paperdoll::slot;
 
-    use super::super::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
+    use super::super::tests::{FLINT, SWORD, kits, starter_gear};
     use super::*;
     use crate::world::gear::ItemReason;
 
@@ -245,7 +257,7 @@ mod tests {
     }
 
     fn gear() -> Gear {
-        Gear::starter(&kits(), CHARACTER, Some(BACKSTORY)).expect("gear")
+        starter_gear().expect("gear")
     }
 
     fn sword(gear: &Gear) -> &Stack {

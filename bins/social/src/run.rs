@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use metrics_exporter_prometheus::PrometheusBuilder;
 use nw_bus::{
-    Bus, BusError, BusId, CoinReply, GroupAnswer, GroupQuery, Publisher, ReportProofAnswer,
-    ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries, heartbeat_silence, subject,
+    Bus, BusError, BusId, CoinReply, CompanionsQuery, GroupAnswer, GroupQuery, Incoming, Publisher,
+    ReportProofAnswer, ReportProofQuery, SimHeartbeat, SocialBatch, SocialDeliveries,
+    StartBeachQuery, heartbeat_silence, subject,
 };
 use nw_common::logging::{LoggingError, init_logging};
 use nw_common::time::unix_ms;
@@ -28,11 +29,13 @@ use nw_social::{
     CompanyRules, Effect, Loaded, PendingReport, SocialRules, SocialWorld, StoreOp,
     TreasuryOutcome, VoiceService,
 };
+use serde::Serialize;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::config::{SocialConfig, SocialConfigError, load_social_config};
 use crate::lists::{profanity_filter, saved_icons};
+use crate::steam_friends::{SteamFriendsApi, SteamFriendsError};
 
 /// Deliveries that may wait for NATS.
 const OUTPUT_QUEUE: usize = 1024;
@@ -95,12 +98,24 @@ pub enum RunError {
     /// The profanity lists cannot be read.
     #[error("profanity lists: {0}")]
     Lists(#[from] PakError),
+    /// The pinned client build cannot be read.
+    #[error("client build: {0}")]
+    ClientBuild(#[source] nw_common::config::ConfigError),
+    /// The content folder does not open (its manifest names another build).
+    #[error(transparent)]
+    Content(#[from] nw_content::layout::LayoutError),
+    /// The territory names cannot be read (`content-tool territory-names` writes them).
+    #[error(transparent)]
+    TerritoryNames(#[from] nw_content::service_table::ServiceTableError),
     /// NATS cannot be reached.
     #[error(transparent)]
     Bus(#[from] BusError),
     /// The Prometheus listener could not start.
     #[error("metrics listener failed: {0}")]
     Metrics(String),
+    /// The Steam web API client could not start.
+    #[error(transparent)]
+    SteamFriends(#[from] SteamFriendsError),
 }
 
 /// The answer of a coin move, a treasury change or a refused company, back to the loop.
@@ -125,6 +140,8 @@ enum Outcome {
     ProjectStarted(u64, Option<nw_db::ProjectStarted>),
     /// Whether the database cancelled a town project; `None` when it failed.
     ProjectCancelled(u64, Option<bool>),
+    /// The Steam friend list of a Steam account.
+    SteamFriends(u64, std::collections::BTreeSet<u64>),
 }
 
 /// One job of the store task.
@@ -189,9 +206,16 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             })
         })
         .transpose()?;
+    let steam = config
+        .steam_web_key_env
+        .as_deref()
+        .map(|name| SteamFriendsApi::new(secret(name)?).map_err(RunError::from))
+        .transpose()?;
     let _log_flush = init_logging(&config.log_filter)?;
     let filter = profanity_filter(&config.game_dir)?;
     tracing::info!(words = filter.len(), "profanity lists read");
+    let territory_names = territory_names(&config.client_build_config)?;
+    tracing::info!(territories = territory_names.len(), "territory names read");
     let rules = SocialRules {
         world_id: config.world_id,
         voice,
@@ -203,12 +227,13 @@ pub fn serve(config_path: &Path) -> Result<(), RunError> {
             join_required_level: config.companies.join_required_level,
             treasury_max: config.companies.treasury_max,
         },
+        territory_names,
     };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(RunError::Runtime)?
-        .block_on(serve_async(config, password, rules, filter))
+        .block_on(serve_async(config, password, rules, filter, steam))
 }
 
 async fn serve_async(
@@ -216,6 +241,7 @@ async fn serve_async(
     password: String,
     rules: SocialRules,
     filter: nw_social::ProfanityFilter,
+    steam: Option<SteamFriendsApi>,
 ) -> Result<(), RunError> {
     let db = nw_db::connect(&config.world_database, &password)
         .await
@@ -241,7 +267,10 @@ async fn serve_async(
     };
     tracing::info!(world = %config.world_id, "serving");
     let privacy = privacy_database(&config)?;
-    serve_loop(&config, world, bus, db, privacy, shutdown).await
+    if steam.is_none() {
+        tracing::info!("no Steam web key: the start beach pick counts in-game friends only");
+    }
+    serve_loop(&config, world, bus, db, privacy, steam, shutdown).await
 }
 
 /// The global database of the privacy settings, when configured. Lazy: a global database that is
@@ -275,8 +304,8 @@ async fn claim_count_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) 
 }
 
 /// Moves the territory races, conflicts and war lotteries on every [`CONFLICT_STEP`]
-/// ([`nw_db::advance_conflicts`]) and sends the drawn lotteries and the race lines due
-/// ([`nw_social::RaceNews`]) to the loop; a failed step is done again at the next.
+/// ([`nw_db::advance_conflicts`]) and sends the drawn lotteries to the loop; a failed step is
+/// done again at the next.
 async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
     let mut tick = tokio::time::interval(CONFLICT_STEP);
     let mut news = nw_social::RaceNews::default();
@@ -313,6 +342,21 @@ async fn conflict_task(db: PgPool, outcomes: mpsc::UnboundedSender<Outcome>) {
             }
         }
     }
+}
+
+/// The name key of each territory, from the content folder of the pinned client build in
+/// `client_build_config`.
+fn territory_names(client_build_config: &Path) -> Result<BTreeMap<u16, String>, RunError> {
+    let build = nw_content::client_build::load_client_build(client_build_config)
+        .map_err(RunError::ClientBuild)?;
+    let layout =
+        nw_content::layout::ContentLayout::open(nw_content::layout::content_dir(), &build)?;
+    let names = nw_content::territory_names::TerritoryNames::load(&layout)?;
+    Ok(names
+        .names
+        .into_iter()
+        .map(|name| (name.territory, name.key))
+        .collect())
 }
 
 /// Reads the privacy settings that changed since the last read, every `interval`, and sends them
@@ -353,6 +397,8 @@ struct Loop {
     outcomes: mpsc::UnboundedSender<Outcome>,
     coin_timeout: Duration,
     sims: HashMap<BusId, Instant>,
+    /// Steam's web API, when the community gave a key.
+    steam: Option<SteamFriendsApi>,
 }
 
 async fn serve_loop(
@@ -361,6 +407,7 @@ async fn serve_loop(
     bus: Bus,
     db: PgPool,
     privacy: Option<PgPool>,
+    steam: Option<SteamFriendsApi>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), RunError> {
     let mut inputs = bus
@@ -372,8 +419,11 @@ async fn serve_loop(
     let mut group_queries = bus
         .subscribe::<GroupQuery>(subject::social_group(config.world_id))
         .await?;
-    let mut group_sims = bus
-        .subscribe::<nw_bus::GroupSimsQuery>(subject::social_group_sims(config.world_id))
+    let mut companion_queries = bus
+        .subscribe::<CompanionsQuery>(subject::social_companions(config.world_id))
+        .await?;
+    let mut start_beach_queries = bus
+        .subscribe::<StartBeachQuery>(subject::social_start_beaches(config.world_id))
         .await?;
     bus.flush().await?;
     let (stores, store_jobs) = mpsc::channel(STORE_QUEUE);
@@ -400,6 +450,7 @@ async fn serve_loop(
         outcomes,
         coin_timeout: Duration::from_millis(config.coin_timeout_ms),
         sims: HashMap::new(),
+        steam,
     };
     let mut flush = tokio::time::interval(FLUSH);
     let mut check = tokio::time::interval(interval);
@@ -422,37 +473,31 @@ async fn serve_loop(
             Some(query) = group_queries.next() => match query {
                 Ok(query) => {
                     let answer = group_answer(&state.world, &query.message);
-                    let bus = state.bus.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = bus.reply(&query, &answer).await {
-                            tracing::warn!(%error, "group query not answered");
-                        }
-                    });
+                    state.answer(query, answer);
                 }
                 Err(error) => tracing::warn!(%error, "bad group query"),
             },
-            Some(query) = group_sims.next() => match query {
+            Some(query) = companion_queries.next() => match query {
                 Ok(query) => {
-                    // Undying (T060): where a joining character's group is, for its layer.
-                    let answer = state.world.group_sims(query.message.character);
-                    let bus = state.bus.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = bus.reply(&query, &answer).await {
-                            tracing::warn!(%error, "group sims query not answered");
-                        }
-                    });
+                    let answer = state.world.companions_of(query.message.character);
+                    state.answer(query, answer);
                 }
-                Err(error) => tracing::warn!(%error, "bad group sims query"),
+                Err(error) => tracing::warn!(%error, "bad companions query"),
+            },
+            Some(query) = start_beach_queries.next() => match query {
+                Ok(query) => {
+                    let answer = state.world.start_beach_loads(&query.message);
+                    state.answer(query, answer);
+                }
+                Err(error) => tracing::warn!(%error, "bad start beach query"),
             },
             Some(beat) = beats.next() => match beat {
                 Ok(beat) => {
-                    let SimHeartbeat { id, instance, layer, .. } = beat.message;
+                    let SimHeartbeat { id, instance, .. } = beat.message;
                     let phase = instance
                         .and_then(|instance| instance.running)
                         .map(|running| running.phase);
                     state.world.set_sim_phase(&id, phase);
-                    // Undying (T060, slice 4): area chat stays in the layer.
-                    state.world.set_sim_layer(&id, layer);
                     state.sims.insert(id, Instant::now());
                 }
                 Err(error) => tracing::warn!(%error, "bad sim heartbeat"),
@@ -494,6 +539,10 @@ async fn serve_loop(
                     Outcome::ProjectCancelled(ticket, cancelled) => {
                         state.world.town_project_cancelled(ticket, cancelled, unix_ms())
                     }
+                    Outcome::SteamFriends(steam_id, friends) => {
+                        state.world.steam_friends_found(steam_id, friends);
+                        Vec::new()
+                    }
                 };
                 state.apply(effects).await;
             }
@@ -501,7 +550,7 @@ async fn serve_loop(
             _ = check.tick() => state.check_sims(silence).await,
             _ = raid_votes.tick() => {
                 let now_ms = unix_ms();
-                let mut effects = state.world.end_due_raid_votes(now_ms);
+                let mut effects = state.world.end_due_votes(now_ms);
                 effects.extend(state.world.demote_afk_raid_leaders(now_ms));
                 effects.extend(state.world.end_due_raid_group_leads(now_ms));
                 state.apply(effects).await;
@@ -532,6 +581,38 @@ fn group_answer(world: &SocialWorld, query: &GroupQuery) -> GroupAnswer {
 }
 
 impl Loop {
+    /// Reads the Steam friend list of `steam_id` in its own task, when the community gave a
+    /// Steam web key; a list Steam does not give keeps the last one.
+    fn find_steam_friends(&self, steam_id: u64) {
+        let Some(steam) = self.steam.clone() else {
+            return;
+        };
+        let outcomes = self.outcomes.clone();
+        tokio::spawn(async move {
+            match steam.friends_of(steam_id).await {
+                Ok(friends) => {
+                    // The loop may have stopped; then nobody needs the list.
+                    let _ = outcomes.send(Outcome::SteamFriends(steam_id, friends));
+                }
+                Err(error) => tracing::warn!(%error, "steam friend list not read"),
+            }
+        });
+    }
+
+    /// Answers the director's `query` without holding the loop.
+    fn answer<Q, A>(&self, query: Incoming<Q>, answer: A)
+    where
+        Q: Send + Sync + 'static,
+        A: Serialize + Send + Sync + 'static,
+    {
+        let bus = self.bus.clone();
+        tokio::spawn(async move {
+            if let Err(error) = bus.reply(&query, &answer).await {
+                tracing::warn!(%error, "query not answered");
+            }
+        });
+    }
+
     async fn apply(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
@@ -584,6 +665,13 @@ impl Loop {
                         .raid_invite_answers
                         .push(answer);
                 }
+                Effect::RunAbandoned { sim, raid } => {
+                    self.pending
+                        .entry(sim)
+                        .or_default()
+                        .abandoned_runs
+                        .push(raid);
+                }
                 Effect::Store(op) => self.queue_store(StoreJob::Op(op)).await,
                 Effect::Report(pending) => {
                     let bus = self.bus.clone();
@@ -604,6 +692,7 @@ impl Loop {
                 Effect::FindAccount { character } => {
                     self.queue_store(StoreJob::FindAccount(character)).await;
                 }
+                Effect::FindSteamFriends { steam_id } => self.find_steam_friends(steam_id),
                 Effect::DeclareWar { ticket, request } => {
                     self.queue_store(StoreJob::Declare { ticket, request })
                         .await;
@@ -634,13 +723,6 @@ impl Loop {
                         .or_default()
                         .project_answers
                         .push(answer);
-                }
-                Effect::GroupFinderStarted { sim, start } => {
-                    self.pending
-                        .entry(sim)
-                        .or_default()
-                        .group_finder_starts
-                        .push(start);
                 }
                 Effect::CompanyAnswered { sim, answer } => {
                     self.pending
@@ -1002,6 +1084,7 @@ mod tests {
                     join_required_level: 0,
                     treasury_max: 0,
                 },
+                territory_names: BTreeMap::new(),
             },
             ProfanityFilter::of_lists(std::iter::empty::<&[u8]>()),
             Loaded {

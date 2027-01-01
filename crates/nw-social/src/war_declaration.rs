@@ -336,6 +336,7 @@ mod tests {
     use crate::world::tests::{NOW_MS, call, pushes};
 
     const TERRITORY: u16 = 6;
+    const TERRITORY_KEY: &str = "@Windsward";
     const SIEGE_HOUR: f32 = 18.0;
     const ENEMY_FACTION: u8 = 3;
     const TREASURY: u64 = 1_000_000;
@@ -461,6 +462,10 @@ mod tests {
     #[test]
     fn a_drawn_lottery_tells_the_winner_and_refunds_the_others() {
         let (mut world, company, defender) = world_with_defender();
+        world
+            .rules
+            .territory_names
+            .insert(TERRITORY, TERRITORY_KEY.to_owned());
         let winner = LotteryEntry {
             company,
             character: crate::world::tests::character(1),
@@ -484,7 +489,7 @@ mod tests {
         };
         let effects = world.lotteries_drawn(vec![draw], NOW_MS);
         assert_eq!(pushes(&effects, REQUEST_SUCCESSFUL_TYPE_INDEX).len(), 1);
-        // Retail: every player hears the war line, attacker, territory, defender.
+        // Every online player hears the war line: attacker, territory, defender.
         let line = pushes(&effects, RECEIVE_LOCALIZED_SYSTEM_MESSAGE_TYPE_INDEX);
         assert_eq!(line.len(), 1);
         assert_eq!(line[0].0.len(), 2, "both online players");
@@ -497,11 +502,12 @@ mod tests {
         };
         assert_eq!(message.channel, ChatChannel::War.wire());
         assert_eq!(message.body, "@ui_war_declared_chat_notification");
+        let attacker = world.companies[&company].record.name.clone();
         assert_eq!(
             parameters,
             &[
-                (0xc2ad_d5aa, "Alpha".to_owned()),
-                (0xf951_eee8, "@Windsward".to_owned()),
+                (0xc2ad_d5aa, attacker),
+                (0xf951_eee8, TERRITORY_KEY.to_owned()),
                 (0x5ba4_8410, "Made Up Defender".to_owned()),
             ]
         );

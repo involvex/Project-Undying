@@ -6,22 +6,28 @@
 //!
 //! The landing rules are the server's own where retail proved them:
 //!
-//! - a door pass lands [`sim::world::door_frames::DOOR_PASS_M`] past the door plane, at the same
-//!   place along the door and the same height ([`sim::world::door_frames::DoorFrame::other_side`];
+//! - a door pass lands [`nw_world::door_frames::DOOR_PASS_M`] past the door plane, at the same
+//!   place along the door and the same height ([`nw_world::door_frames::DoorFrame::other_side`];
 //!   Observed: 11 retail uses of 7 door slices, each within 0.01 m);
 //! - an unstuck lands on the player's own earlier place, 0.00 to 0.17 m over the floor there
 //!   (Observed: 13 retail landings, the sim's `travel` module text), and the body does not fall
 //!   through the floor after it ([`FindingKind::UnderGround`] catches a fall);
 //! - a teleport lands at the place it names (Inferred: within [`TELEPORT_NEAR_M`], a few states of
-//!   latency). The landing is the first own state that moved the body: the states that come
-//!   between the request and the move still hold the place before it (runs8 2026-11-30: each
-//!   "landing" 10 to 131 m off was the place of the teleport before, the named place of the
-//!   finding before it).
+//!   latency).
+//!
+//! The landing is the first own state that moved the body ([`is_server_put`]): the states that
+//! come between the request and the move still hold the place before it (runs8 2026-11-30: each
+//! teleport "landing" 10 to 131 m off was the place of the teleport before; live 2026-12-09: an
+//! unstuck "landing" 1.29 m over the floor was the stuck place, 1.8 s after the request, while
+//! retail moves the body 10 s after the accept).
 
 use std::fmt::Write as _;
 use std::time::Duration;
 
 use nw_sim_core::{Ground, Position};
+
+use crate::record_walk::is_server_put;
+use crate::retail_compare::{ActionKind, answer_window};
 
 /// How near a door pass must land to the door rule's place, m: the place steps of the own state
 /// (Observed: the retail landings were within 0.01 m of the rule).
@@ -34,7 +40,8 @@ pub const UNSTUCK_TRACK_M: f32 = 1.0;
 /// How high over the floor an unstuck may land, m: the sim's lift of 0.2 m (retail 0.00 to 0.17)
 /// and the place steps of the own state.
 pub const UNSTUCK_OVER_FLOOR_M: f32 = 0.25;
-/// How long the bot waits for the server's move after it asked for one.
+/// How long the bot waits for the server's move after it asked for one (an unstuck: its retail
+/// wait, [`Landing::wait`]).
 pub const LANDING_WAIT: Duration = Duration::from_secs(10);
 /// A body this far below the terrain with no floor of the level under its feet is under the
 /// ground, m (Inferred: more than a step down, so a slope between two own states does not count).
@@ -146,6 +153,29 @@ impl Landing {
         }
     }
 
+    /// How long the bot waits for the move: an unstuck moves the body after the retail wait of
+    /// 10 s (the retail answers of [`ActionKind::Unstuck`]), every other move within
+    /// [`LANDING_WAIT`].
+    fn wait(&self) -> Duration {
+        match self {
+            Self::Unstuck(_) => answer_window(ActionKind::Unstuck),
+            Self::Door(_) | Self::Gate(_) | Self::Teleport(_) => LANDING_WAIT,
+        }
+    }
+
+    /// Whether the move puts the body away from `from`, its place at the request: then a state
+    /// near `from` still holds the place before the move. An unstuck always does (Observed: the
+    /// 31 retail landings of the sim's `travel_rules` module text were 39 to 264 m back on the
+    /// trail); a door, a gate or a teleport when its rule's place is a put away.
+    fn moves_from(&self, from: Position) -> bool {
+        match self {
+            Self::Door(rule) | Self::Gate(rule) | Self::Teleport(rule) => {
+                is_server_put(from, *rule)
+            }
+            Self::Unstuck(_) => true,
+        }
+    }
+
     /// What is wrong with a landing at `at` over `ground`; `None` for a good one.
     fn fault(&self, at: Position, ground: &dyn Ground) -> Option<String> {
         let off = |rule: Position, near_m: f32| {
@@ -197,9 +227,9 @@ pub struct Watch {
     last: Vec<(FindingKind, Duration)>,
     /// Its walk was stuck at its last look (one finding per stuck walk).
     was_stuck: bool,
-    /// The server's newest place of the body, and the one when it asked for a teleport.
+    /// The server's newest place of the body, and the one when it asked for a move.
     last_place: Option<Position>,
-    teleport_from: Option<Position>,
+    asked_from: Option<Position>,
 }
 
 impl Watch {
@@ -264,14 +294,12 @@ impl Watch {
         ground: &dyn Ground,
         sea_level_m: f32,
     ) {
-        // A teleport to a place near the body moves it no farther than the landing rule.
-        let before_move = match &self.landing {
-            Some((Landing::Teleport(named), _)) => self.teleport_from.is_some_and(|from| {
-                from.horizontal_distance(at) <= TELEPORT_NEAR_M
-                    && from.horizontal_distance(*named) > TELEPORT_NEAR_M
-            }),
-            _ => false,
-        };
+        // A state that did not move the body away from its place at the request is from before
+        // the move; a move to a place near the body is judged at once.
+        let before_move = self.landing.as_ref().is_some_and(|(landing, _)| {
+            self.asked_from
+                .is_some_and(|from| landing.moves_from(from) && !is_server_put(from, at))
+        });
         self.last_place = Some(at);
         if before_move {
             return;
@@ -314,7 +342,7 @@ impl Watch {
     /// The bot asked the server for a move `since` the registration: its next own state must
     /// land by `landing`.
     pub fn expect(&mut self, landing: Landing, since: Duration) {
-        self.teleport_from = self.last_place;
+        self.asked_from = self.last_place;
         self.landing = Some((landing, since));
     }
 
@@ -323,15 +351,15 @@ impl Watch {
         self.landing.is_some()
     }
 
-    /// `since` the registration, with the body at `at`: a move it waited for longer than
-    /// [`LANDING_WAIT`] is a finding.
+    /// `since` the registration, with the body at `at`: a move it waited for longer than its
+    /// wait ([`Landing::wait`]) is a finding.
     pub fn tick(&mut self, at: Position, since: Duration) {
         if let Some((landing, asked)) = &self.landing
-            && since.saturating_sub(*asked) > LANDING_WAIT
+            && since.saturating_sub(*asked) > landing.wait()
         {
             let detail = format!(
-                "no move of the server within {} s of the request ({})",
-                LANDING_WAIT.as_secs(),
+                "no move of the server within {:.1} s of the request ({})",
+                landing.wait().as_secs_f32(),
                 landing.kind().name()
             );
             self.landing = None;
@@ -492,6 +520,39 @@ mod tests {
             SEA_M,
         );
         assert_eq!(watch.findings()[0].kind, FindingKind::TeleportLanding);
+    }
+
+    /// Live 2026-12-09: the states of the stuck place in the 10 s before an unstuck's move were
+    /// judged as its landing. The landing is the state that moved the body, and no move is a
+    /// finding only after the retail wait.
+    #[test]
+    fn an_unstuck_lands_with_the_state_that_moved_the_body_after_the_retail_wait() {
+        let ground = FlatGround(GROUND_M);
+        let mut watch = Watch::default();
+        let stuck = at(100.0, 0.0, GROUND_M + 1.29);
+        let track = vec![at(0.0, 0.0, GROUND_M), at(50.0, 0.0, GROUND_M), stuck];
+        watch.server_place(stuck, Duration::ZERO, &ground, SEA_M);
+        watch.expect(Landing::Unstuck(track), Duration::ZERO);
+        watch.server_place(stuck, Duration::from_millis(1_800), &ground, SEA_M);
+        watch.tick(stuck, LANDING_WAIT + Duration::from_millis(100));
+        assert!(watch.waiting(), "the stuck place is from before the move");
+        assert!(watch.findings().is_empty(), "{:?}", watch.findings());
+        watch.server_place(
+            at(50.0, 0.0, GROUND_M + 0.1),
+            Duration::from_millis(10_100),
+            &ground,
+            SEA_M,
+        );
+        assert!(!watch.waiting());
+        assert!(watch.findings().is_empty(), "{:?}", watch.findings());
+        watch.expect(Landing::Unstuck(vec![stuck]), Duration::from_secs(20));
+        watch.tick(stuck, Duration::from_secs(20) + LANDING_WAIT);
+        assert!(watch.findings().is_empty(), "within the retail wait");
+        watch.tick(
+            stuck,
+            Duration::from_secs(20) + answer_window(ActionKind::Unstuck) + Duration::from_millis(1),
+        );
+        assert_eq!(watch.findings()[0].kind, FindingKind::NoMove);
     }
 
     #[test]

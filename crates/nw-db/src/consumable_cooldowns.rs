@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! The running consumable cooldowns of a character (world migration 0029). They are part of the
+//! The running consumable cooldowns of a character (world migrations 0029 and 0070: one row per
+//! consumable, each naming the consumable whose use started it). They are part of the
 //! progression ([`crate::SavedProgression`]): they load and save with it, in the same
 //! transaction.
 
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::batch::insert_rows;
 use crate::error::DbError;
 use crate::progression::{from_column, to_column};
 
@@ -15,7 +15,7 @@ use crate::progression::{from_column, to_column};
 pub struct SavedConsumableCooldown {
     /// The CRC-32 of the lowercase `CooldownId`: the consumables that share it.
     pub group: u32,
-    /// The CRC-32 of the lowercase `ConsumableID` that started it.
+    /// The CRC-32 of the lowercase `ConsumableID` it holds back.
     pub consumable: u32,
     /// When it ends, microseconds since 2000-01-01.
     pub end_us: u64,
@@ -23,7 +23,7 @@ pub struct SavedConsumableCooldown {
     pub started_by: u32,
 }
 
-/// The running consumable cooldowns of a character, by group.
+/// The running consumable cooldowns of a character, by group and consumable.
 pub(crate) async fn character_consumable_cooldowns(
     world: &PgPool,
     character_id: Uuid,
@@ -58,30 +58,19 @@ pub(crate) async fn save_character_consumable_cooldowns(
         .bind(character_id)
         .execute(&mut **transaction)
         .await?;
-    let rows = cooldowns
-        .iter()
-        .map(|cooldown| {
-            Ok((
-                i64::from(cooldown.group),
-                i64::from(cooldown.consumable),
-                to_column(cooldown.end_us, "consumable cooldown end")?,
-                i64::from(cooldown.started_by),
-            ))
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    insert_rows(
-        transaction,
-        "INSERT INTO character_consumable_cooldown \
-         (character_id, cooldown_group, consumable, end_us, started_by) ",
-        &rows,
-        |row, (group, consumable, end_us, started_by)| {
-            row.push_bind(character_id)
-                .push_bind(*group)
-                .push_bind(*consumable)
-                .push_bind(*end_us)
-                .push_bind(*started_by);
-        },
-    )
-    .await?;
+    for cooldown in cooldowns {
+        sqlx::query(
+            "INSERT INTO character_consumable_cooldown \
+             (character_id, cooldown_group, consumable, end_us, started_by) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(character_id)
+        .bind(i64::from(cooldown.group))
+        .bind(i64::from(cooldown.consumable))
+        .bind(to_column(cooldown.end_us, "consumable cooldown end")?)
+        .bind(i64::from(cooldown.started_by))
+        .execute(&mut **transaction)
+        .await?;
+    }
     Ok(())
 }

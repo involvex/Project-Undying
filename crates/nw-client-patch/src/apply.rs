@@ -17,7 +17,9 @@ use crate::{PATCH_PAK_NAME, canvas, loc, lua, sha256_hex};
 
 /// What the launcher keeps next to the override pak: the serial applied and how to tell that
 /// nothing changed since.
-pub const STATE_FILE_NAME: &str = "undying-patch.state.json";
+pub const STATE_FILE_NAME: &str = "cursed-mists-patch.state.json";
+/// Older state file, migrated on read.
+pub const LEGACY_STATE_FILE_NAME: &str = "undying-patch.state.json";
 const TEMP_SUFFIX: &str = ".tmp";
 
 /// Why a manifest cannot be applied at all. (A single file that cannot be patched is not an
@@ -126,8 +128,22 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> ApplyError + '_ {
 }
 
 fn read_state(assets_dir: &Path) -> Option<State> {
+    migrate_legacy_patch_files(assets_dir);
     let bytes = fs::read(assets_dir.join(STATE_FILE_NAME)).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+fn migrate_legacy_patch_files(assets_dir: &Path) {
+    let new_pak = assets_dir.join(crate::PATCH_PAK_NAME);
+    let old_pak = assets_dir.join(crate::LEGACY_PATCH_PAK_NAMES[0]);
+    if !new_pak.exists() && old_pak.exists() {
+        let _ = fs::rename(&old_pak, &new_pak);
+    }
+    let new_state = assets_dir.join(STATE_FILE_NAME);
+    let old_state = assets_dir.join(LEGACY_STATE_FILE_NAME);
+    if !new_state.exists() && old_state.exists() {
+        let _ = fs::rename(&old_state, &new_state);
+    }
 }
 
 fn stamp(assets_dir: &Path, pak: &str) -> Option<SourceStamp> {

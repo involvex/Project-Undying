@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Starting New World (M2 spec section 6): the game executable runs directly under Proton,
-//! inside `bwrap` with the private network files of [`crate::mirror`]. Steam must run with a user logged
-//! in (online or offline), because the game starts the Steam API. The launcher never starts the game through Steam's own
+//! inside `bwrap` with the private network files of [`crate::mirror`]. Steam must run online with a user
+//! logged in: the game starts the Steam API and asks Steam for the login ticket. The launcher never starts the game through Steam's own
 //! launcher: that path runs the retail executable in Steam's retail prefix, and there the game
 //! would call Amazon's remote-config, analytics and STS hosts.
 
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 use crate::mirror::{BWRAP_PROGRAM, NetworkFiles, bwrap_arguments};
+use crate::patch_check::{PATCHED_EXE_NAME, is_patched_copy};
 
 use nw_protocol::launcher_api::{SESSION_PLACEHOLDER, is_forbidden_host};
 use reqwest::Url;
@@ -114,7 +115,7 @@ pub enum GameError {
 pub struct DirectLaunch {
     /// The Proton program.
     pub proton: PathBuf,
-    /// The game executable to run (for example the patched `BlightedNewWorld.exe`).
+    /// The game executable to run (for example the patched `CursedMistsNewWorld.exe`).
     pub exe: PathBuf,
     /// `STEAM_COMPAT_DATA_PATH`: the launcher's own Proton prefix folder.
     pub compat_data: PathBuf,
@@ -350,47 +351,17 @@ pub fn append_override_config(mut arguments: Vec<String>, path: Option<&str>) ->
     arguments
 }
 
-/// The direct launch from the options, refused when it is missing or uses the retail prefix.
+/// The direct launch from the options, refused when it is missing, is not the patched copy or
+/// uses the retail prefix.
 pub fn checked_direct_launch(launch: Option<DirectLaunch>) -> Result<DirectLaunch, GameError> {
     let launch = launch.ok_or(GameError::NoDirectLaunch)?;
+    if !is_patched_copy(&launch.exe) {
+        return Err(GameError::NotPatchedExe(launch.exe));
+    }
     if is_retail_prefix(&launch.compat_data) {
         return Err(GameError::RetailPrefix(launch.compat_data));
     }
     Ok(launch)
-}
-
-/// The patched client copy (`resources/Undying-Patch.ps1`). The Windows launcher starts only
-/// this, never the retail `NewWorld.exe`.
-pub const PATCHED_EXE_NAME: &str = "UndyingNewWorld.exe";
-/// The patched copy's name before 0.2.0 (upstream scripts and older kits still write it); still
-/// accepted, and renamed at start ([`migrate_legacy_patched_exe`]).
-pub const LEGACY_PATCHED_EXE_NAME: &str = "BlightedNewWorld.exe";
-/// The patch marker name before 0.2.0, removed when the copy is renamed.
-const LEGACY_PATCH_MARKER_NAME: &str = ".blighted.shadow.patched";
-
-/// Whether `path` names a patched copy (the current or the pre-0.2.0 name).
-pub fn is_patched_exe(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        name == std::ffi::OsStr::new(PATCHED_EXE_NAME)
-            || name == std::ffi::OsStr::new(LEGACY_PATCHED_EXE_NAME)
-    })
-}
-
-/// Renames a pre-0.2.0 patched copy at `game_exe` to [`PATCHED_EXE_NAME`] when no copy of
-/// that name is there yet. Returns the new path, or `None` when nothing was renamed (the game
-/// then starts the old file).
-pub fn migrate_legacy_patched_exe(game_exe: &str) -> Option<PathBuf> {
-    let old = Path::new(game_exe);
-    if old.file_name() != Some(std::ffi::OsStr::new(LEGACY_PATCHED_EXE_NAME)) || !old.is_file() {
-        return None;
-    }
-    let new = old.with_file_name(PATCHED_EXE_NAME);
-    if new.exists() || std::fs::rename(old, &new).is_err() {
-        return None;
-    }
-    // Only a cache; the next play scans again.
-    let _ = std::fs::remove_file(old.with_file_name(LEGACY_PATCH_MARKER_NAME));
-    Some(new)
 }
 
 /// A native Windows launch: the patched game executable started directly, with no `bwrap`, no
@@ -400,7 +371,7 @@ pub fn migrate_legacy_patched_exe(game_exe: &str) -> Option<PathBuf> {
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowsLaunch {
-    /// The patched game executable to run (`...\Bin64\UndyingNewWorld.exe`).
+    /// The patched game executable to run (`...\Bin64\CursedMistsNewWorld.exe`).
     pub exe: PathBuf,
 }
 
@@ -408,13 +379,13 @@ pub struct WindowsLaunch {
 #[cfg(any(windows, test))]
 pub fn checked_windows_launch(launch: Option<WindowsLaunch>) -> Result<WindowsLaunch, GameError> {
     let launch = launch.ok_or(GameError::NoWindowsLaunch)?;
-    if !is_patched_exe(&launch.exe) {
+    if !is_patched_copy(&launch.exe) {
         return Err(GameError::NotPatchedExe(launch.exe));
     }
     Ok(launch)
 }
 
-/// `UndyingNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
+/// `CursedMistsNewWorld.exe <arguments>` with the player's `environment` and the Steam context, so
 /// the patched game runs directly without Steam's own launcher and without Easy Anti-Cheat. Steam
 /// must run with a user logged in, as on Linux.
 #[cfg(any(windows, test))]
@@ -714,6 +685,14 @@ mod tests {
             checked_direct_launch(None),
             Err(GameError::NoDirectLaunch)
         ));
+        let retail_exe = DirectLaunch {
+            exe: PathBuf::from("/games/New World/Bin64/NewWorld.exe"),
+            ..launch(OWN_PREFIX)
+        };
+        assert!(matches!(
+            checked_direct_launch(Some(retail_exe)),
+            Err(GameError::NotPatchedExe(path)) if path == Path::new("/games/New World/Bin64/NewWorld.exe")
+        ));
     }
 
     fn windows_launch(exe: &str) -> WindowsLaunch {
@@ -797,7 +776,7 @@ mod tests {
     fn appimage_paths_are_removed_from_lists() {
         let variables = pairs(&[
             ("APPDIR", "/tmp/.mount_Bl1"),
-            ("APPIMAGE", "/home/a/UndyingLauncher.AppImage"),
+            ("APPIMAGE", "/home/a/BlightedLauncher.AppImage"),
             ("LD_LIBRARY_PATH", "/tmp/.mount_Bl1/usr/lib:/usr/lib"),
             ("GTK_PATH", "/tmp/.mount_Bl1/usr/lib/gtk-3.0"),
             ("XDG_DATA_DIRS", "/tmp/.mount_Bl1/usr/share:/usr/share"),
@@ -855,31 +834,5 @@ mod tests {
                     .any(|(name, value)| name == OsStr::new("GTK_PATH") && value.is_none())
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod rename_tests {
-    use super::*;
-
-    #[test]
-    fn a_legacy_patched_copy_is_renamed_once() {
-        let dir = tempfile::tempdir().expect("dir");
-        let old = dir.path().join(LEGACY_PATCHED_EXE_NAME);
-        std::fs::write(&old, b"patched").expect("old");
-        std::fs::write(dir.path().join(LEGACY_PATCH_MARKER_NAME), b"1").expect("marker");
-        let new = migrate_legacy_patched_exe(&old.display().to_string()).expect("renamed");
-        assert_eq!(new, dir.path().join(PATCHED_EXE_NAME));
-        assert!(new.is_file() && !old.exists());
-        assert!(!dir.path().join(LEGACY_PATCH_MARKER_NAME).exists());
-        assert!(is_patched_exe(&new) && is_patched_exe(&old));
-        assert!(!is_patched_exe(Path::new("NewWorld.exe")));
-        assert_eq!(migrate_legacy_patched_exe(&new.display().to_string()), None);
-        std::fs::write(&old, b"other").expect("old again");
-        assert_eq!(
-            migrate_legacy_patched_exe(&old.display().to_string()),
-            None,
-            "an existing new copy is kept"
-        );
     }
 }

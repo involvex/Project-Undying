@@ -1,32 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Login server logic (M2 spec): configuration, secrets, keys, entry ticket signatures, name
-//! rules, password hashing, the stores behind them, the launcher API, the game routes, and the
-//! stats and analytics services, the remote config sets and the news the client reaches.
+//! rules, password hashing, the contact key and authenticator codes, the stores behind them,
+//! the launcher API, the game routes, and the stats and analytics services, the remote config
+//! sets and the news the client reaches.
 //! `edge-http` runs it.
 
 pub mod analytics;
 pub mod certificate;
 pub mod cms;
 pub mod config;
+pub mod contact_keys;
 pub mod discord;
 pub mod error;
 pub mod experience;
-pub mod expeditions;
 pub mod fast_travel;
 pub mod game;
-pub mod gateways;
 pub mod host;
 pub mod keys;
 pub mod launcher;
-pub mod layer_counts;
-pub mod layer_memory;
+pub mod layers;
 pub mod look;
 #[cfg(test)]
 mod memory;
 pub mod motd_pull;
-pub mod names;
 pub mod password;
-pub mod pii;
 pub mod pg;
 pub mod privacy;
 pub mod queue;
@@ -38,7 +35,9 @@ mod scripted_client;
 pub mod secrets;
 pub mod shop;
 pub mod signature;
+pub mod solo_dungeons;
 pub mod stats;
+pub mod steam_ticket;
 pub mod store;
 #[cfg(test)]
 mod test_http;
@@ -49,9 +48,5 @@ pub mod totp;
 pub mod valkey;
 pub mod voice;
 
-/// Installs the `ring` TLS crypto provider for this process. HTTPS serving and the Discord client
-/// both use it. A second call has no effect.
-pub fn install_crypto_provider() {
-    // Err only means a provider is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-}
+pub use nw_common::tls::install_crypto_provider;
+pub use nw_protocol::names;

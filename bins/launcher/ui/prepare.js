@@ -25,6 +25,7 @@ const errorLine = element("prepare-error");
 const help = element("prepare-help");
 const retry = element("prepare-retry");
 const prepareGame = element("prepare-game");
+const unpatchGame = element("unpatch-game");
 const playHint = element("play-hint");
 
 let prepare = { state: "idle" };
@@ -57,8 +58,10 @@ function render() {
   retry.disabled = game.preparing || game.busy || game.gameRunning;
 
   prepareGame.hidden = !game.canPrepare;
+  unpatchGame.hidden = !game.canPrepare;
   element("prepare-game-hint").hidden = !game.canPrepare;
   prepareGame.disabled = game.preparing || game.busy || game.gameRunning;
+  unpatchGame.disabled = game.preparing || game.busy || game.gameRunning || !game.gameReady;
 
   playHint.hidden = game.gameReady && !game.preparing;
   if (game.preparing) playHint.textContent = PREPARING_TEXT;
@@ -85,3 +88,8 @@ function start() {
 
 retry.addEventListener("click", start);
 prepareGame.addEventListener("click", start);
+unpatchGame.addEventListener("click", () => {
+  invoke("unpatch_game")
+    .then(() => setPrepare({ state: "idle" }))
+    .catch((message) => setPrepare({ state: "failed", error: String(message) }));
+});

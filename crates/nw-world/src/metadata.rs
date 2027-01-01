@@ -44,6 +44,16 @@ pub const FIELD_IS_ENCOUNTER: u32 = 0xd2bb_1aae;
 pub const FIELD_GATHERABLE_ID: u32 = 0xacf6_af9e;
 /// Field `landmarkType`: a `u8`.
 pub const FIELD_LANDMARK_TYPE: u32 = 0x6acb_daed;
+/// The landmark type of a spirit shrine (`eTerritoryLandmarkType`, the retail shrine type of
+/// 3713; the 133 shrine landmarks of `newworld_vitaeeterna`).
+pub const SHRINE_LANDMARK_TYPE: u8 = 27;
+/// The landmark type of a settlement (`eTerritoryLandmarkType`).
+pub const SETTLEMENT_LANDMARK_TYPE: u8 = 1;
+/// The landmark type of a settlement's respawn place (`SettlementRespawn`, client
+/// `FUN_14465e8e0`).
+pub const SETTLEMENT_RESPAWN_LANDMARK_TYPE: u8 = 19;
+/// The landmark type of an outpost (`eTerritoryLandmarkType`).
+pub const OUTPOST_LANDMARK_TYPE: u8 = 22;
 /// Field `landmarkData`: a string.
 pub const FIELD_LANDMARK_DATA: u32 = 0x4be6_7ea7;
 /// Field `Radius`: an `f32`.
@@ -233,8 +243,11 @@ fn read_vitals(fields: &Fields<'_>) -> Result<VitalsSpawn, MetadataError> {
         category_id: fields.crc(FIELD_VITALS_CATEGORY_ID)?,
         level: fields.value(FIELD_VITALS_LEVEL, Element::as_u32)?,
         position: fields.position()?,
+        yaw_rad: 0.0,
         is_encounter: fields.value(FIELD_IS_ENCOUNTER, Element::as_bool)?,
         territory_ids: fields.territory_ids()?,
+        respawn: None,
+        luck: None,
     })
 }
 
@@ -244,6 +257,7 @@ fn read_gatherable(fields: &Fields<'_>) -> Result<GatherablePoint, MetadataError
         position: fields.position()?,
         is_encounter: fields.value(FIELD_IS_ENCOUNTER, Element::as_bool)?,
         territory_ids: fields.territory_ids()?,
+        radius_m: None,
     })
 }
 
@@ -467,8 +481,11 @@ mod tests {
                 category_id: CATEGORY_ID,
                 level: LEVEL,
                 position: POSITION,
+                yaw_rad: 0.0,
                 is_encounter: false,
                 territory_ids: vec![TERRITORY],
+                respawn: None,
+                luck: None,
             }]
         );
         assert_eq!(skipped.fields[&(SECTION_VITALS, UNKNOWN_FIELD)], 1);

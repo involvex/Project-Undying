@@ -4,9 +4,16 @@
 
 use serde::Deserialize;
 
-use crate::height::TerrainCookie;
+use crate::height::{
+    CLIENT_DEFAULT_EDGE_NOISE, CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE,
+    CLIENT_DEFAULT_GROUND_NOISE_SCALE, TerrainCookie,
+};
 use crate::records::Capital;
+use crate::slice_data::GUID_LEN;
 
+/// The slice name of a capital that is a plot, not a slice (`<PLOT>`). Observed: a plot often
+/// stands on the point of an object's own capital (497 of 576 open world chest points).
+pub const PLOT_SLICE: &str = "<PLOT>";
 /// The tag of a capital's entity id: its low 3 bits (GDE id note, section 3).
 const CAPITAL_TAG: u64 = 3;
 /// The bit a capital's id clears before its tag.
@@ -17,6 +24,8 @@ const GUID_HALF_DIGITS: usize = 16;
 const HEX_RADIX: u32 = 16;
 /// The GUID separator.
 const GUID_SEPARATOR: char = '-';
+/// The hex digits of one byte.
+const BYTE_DIGITS: usize = 2;
 
 /// The capitals of one file and the terrain cookies among them.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,7 +55,8 @@ struct CapitalJson {
     cookie: Option<CookieJson>,
 }
 
-/// A capital's `cookie`. A missing key reads as the client's default (`FUN_1469b55c0`): 0.
+/// A capital's `cookie`. A missing key reads as the client's default (`FUN_1469b55c0`): 0 for the
+/// radii and the blend, the `CLIENT_DEFAULT_*` values for the noise.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CookieJson {
@@ -56,6 +66,24 @@ struct CookieJson {
     outer_radius: f32,
     #[serde(default)]
     max_height_blend: f32,
+    #[serde(default = "default_edge_noise")]
+    edge_noise: f32,
+    #[serde(default = "default_edge_noise_feature_size")]
+    edge_noise_feature_size: f32,
+    #[serde(default = "default_ground_noise_scale")]
+    ground_noise_scale: f32,
+}
+
+fn default_edge_noise() -> f32 {
+    CLIENT_DEFAULT_EDGE_NOISE
+}
+
+fn default_edge_noise_feature_size() -> f32 {
+    CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE
+}
+
+fn default_ground_noise_scale() -> f32 {
+    CLIENT_DEFAULT_GROUND_NOISE_SCALE
 }
 
 #[derive(Deserialize)]
@@ -94,6 +122,9 @@ pub fn parse_capitals_and_cookies(bytes: &[u8]) -> Result<CapitalsRead, serde_js
                 inner_radius: cookie.inner_radius,
                 outer_radius: cookie.outer_radius,
                 max_height_blend: cookie.max_height_blend,
+                edge_noise: cookie.edge_noise,
+                edge_noise_feature_size: cookie.edge_noise_feature_size,
+                ground_noise_scale: cookie.ground_noise_scale,
             });
         }
         read.capitals.push(Capital {
@@ -112,6 +143,21 @@ pub fn parse_capitals_and_cookies(bytes: &[u8]) -> Result<CapitalsRead, serde_js
         });
     }
     Ok(read)
+}
+
+/// The asset id of a capitals `sliceAssetId` text `{GUID}:subIdHex`: the GUID's bytes and the
+/// sub id; `None` for the null GUID.
+pub fn capital_asset(text: &str) -> Option<([u8; GUID_LEN], u32)> {
+    let (guid, sub) = text.strip_prefix('{')?.split_once("}:")?;
+    let hex: String = guid.chars().filter(|c| *c != GUID_SEPARATOR).collect();
+    let bytes = (0..GUID_LEN)
+        .map(|index| {
+            let at = index * BYTE_DIGITS;
+            u8::from_str_radix(hex.get(at..at + BYTE_DIGITS)?, HEX_RADIX).ok()
+        })
+        .collect::<Option<Vec<u8>>>()?;
+    let guid: [u8; GUID_LEN] = bytes.try_into().ok()?;
+    (guid != [0; GUID_LEN]).then_some((guid, u32::from_str_radix(sub, HEX_RADIX).ok()?))
 }
 
 /// The entity id of the capital of GUID text `guid`: `(hi ^ lo) & !4 | 3`, the halves read
@@ -139,6 +185,18 @@ pub const fn capital_of_facet(facet: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capital_asset_text_is_a_guid_and_a_hex_sub_id() {
+        let key = capital_asset("{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:709924").expect("asset id");
+        assert_eq!(key.0[0], 0x3d);
+        assert_eq!(key.0[15], 0x4b);
+        assert_eq!(key.1, 0x0070_9924);
+        assert_eq!(
+            capital_asset("{00000000-0000-0000-0000-000000000000}:0"),
+            None
+        );
+    }
 
     #[test]
     fn a_capital_id_is_the_xor_of_its_guid_halves_tagged_3() {
@@ -228,6 +286,9 @@ mod tests {
                 inner_radius: 0.0,
                 outer_radius: 27.0,
                 max_height_blend: 1.0,
+                edge_noise: 0.1,
+                edge_noise_feature_size: CLIENT_DEFAULT_EDGE_NOISE_FEATURE_SIZE,
+                ground_noise_scale: CLIENT_DEFAULT_GROUND_NOISE_SCALE,
             }]
         );
         assert!(

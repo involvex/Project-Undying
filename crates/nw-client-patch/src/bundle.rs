@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 
-use crate::PATCH_PAK_NAME;
+use crate::{LEGACY_PATCH_PAK_NAMES, PATCH_PAK_NAME};
 
 /// The envelope format name.
 pub const BUNDLE_FORMAT: &str = "undying-client-patch/1";
@@ -412,6 +412,9 @@ pub(crate) fn valid_pak_name(name: &str) -> bool {
     name.len() <= MAX_NAME_CHARS
         && name.to_ascii_lowercase().ends_with(".pak")
         && !name.eq_ignore_ascii_case(PATCH_PAK_NAME)
+        && !LEGACY_PATCH_PAK_NAMES
+            .iter()
+            .any(|legacy| name.eq_ignore_ascii_case(legacy))
         && !name.starts_with('.')
         && name
             .bytes()
@@ -558,6 +561,7 @@ pub(crate) mod tests {
             "../x.pak",
             "a/b.pak",
             "x.exe",
+            "cursed-mists-patch.pak",
             "undying-patch.pak",
             ".pak",
             "C:x.pak",

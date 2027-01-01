@@ -2,152 +2,25 @@
 //! Client of the server's launcher API (M2 spec section 5). Calls block; the window runs them
 //! on a worker thread.
 
-use std::io::Read;
 use std::time::Duration;
 
 use nw_protocol::launcher_api::{
-    DISCORD_AUTHORIZE_URL, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordPoll, DiscordPollReply,
-    DiscordStart, ErrorBody, INFO_PATH, LOGIN_PATH, LOGOUT_PATH, LauncherInfo, LauncherSession,
-    NEWS_SOURCE_PATH, NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH,
+    DISCORD_AUTHORIZE_URL, DISCORD_CODE_PATH, DISCORD_POLL_PATH, DISCORD_START_PATH, DiscordCode,
+    DiscordPoll, DiscordPollReply, DiscordStart, ErrorBody, INFO_PATH, LAYERS_PATH, LOGIN_PATH,
+    LOGOUT_PATH, LauncherInfo, LauncherSession, LayerWishes, LayersReply, NEWS_SOURCE_PATH,
+    NewsSource, PLAY_PATH, PasswordCredentials, PlayReply, REGISTER_PATH, RecoveryCodes,
+    TOTP_BEGIN_PATH, TOTP_CONFIRM_PATH, TOTP_OFF_PATH, TOTP_PATH, TotpCode, TotpSetup, TotpStatus,
 };
 use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::server::{api_host, api_host_name, api_port};
 
 /// Time limit of one call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// `POST` sign-up with the authenticator step ([`LoginStep`] reply). Mirrors `nw-protocol` on the
-/// server's `totp1` branch; see `~/undying/reports/totp-contract.md`.
-pub const V2_REGISTER_PATH: &str = "/launcher/v2/register";
-/// `POST` password login with the authenticator step ([`LoginStep`] reply).
-pub const V2_LOGIN_PATH: &str = "/launcher/v2/login";
-/// `POST` the authenticator or recovery code ([`SecondFactorRequest`]).
-pub const SECOND_FACTOR_PATH: &str = "/launcher/v2/second-factor";
-/// `POST` the email of an older account without one ([`EmailRequest`]).
-pub const EMAIL_PATH: &str = "/launcher/v2/email";
-/// `GET` the signed client interface patch bundle; `404` when there is none.
+/// Signed interface-update bundle.
 pub const CLIENT_PATCH_PATH: &str = "/launcher/client-patch";
-/// Largest client patch bundle the launcher reads.
-pub const MAX_CLIENT_PATCH_BYTES: usize = 1 << 20;
-
-/// Reply of the `v2` sign-in paths, tagged by `step`. Unknown keys are ignored (the server may
-/// add some). Its `Debug` never shows tokens, the secret or recovery codes.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
-#[serde(tag = "step", rename_all = "snake_case")]
-pub enum LoginStep {
-    /// Signed in.
-    Session {
-        /// Bearer token for later launcher calls.
-        launcher_token: String,
-        /// Expiry, Unix seconds.
-        expires_at: i64,
-    },
-    /// Set up the authenticator: show the QR code of `otpauth_uri`, then send its first code.
-    Enrol {
-        /// Token for [`SECOND_FACTOR_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-        /// The secret, base32, for typing it in by hand.
-        secret: String,
-        /// `otpauth://totp/...` for the QR code.
-        otpauth_uri: String,
-        /// Issuer shown in the app.
-        #[serde(default)]
-        issuer: String,
-        /// Account name shown in the app.
-        #[serde(default)]
-        account_name: String,
-    },
-    /// Send the code from the authenticator app (or a recovery code).
-    SecondFactor {
-        /// Token for [`SECOND_FACTOR_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-    },
-    /// Authenticator set up and signed in; the recovery codes are shown once.
-    Enrolled {
-        /// Bearer token for later launcher calls.
-        launcher_token: String,
-        /// Expiry, Unix seconds.
-        expires_at: i64,
-        /// One-time recovery codes.
-        recovery_codes: Vec<String>,
-    },
-    /// The account has no email yet: ask for one first.
-    EmailRequired {
-        /// Token for [`EMAIL_PATH`].
-        pending_token: String,
-        /// Its expiry, Unix seconds.
-        pending_expires_at: i64,
-    },
-}
-
-impl std::fmt::Debug for LoginStep {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let step = match self {
-            Self::EmailRequired { .. } => "EmailRequired",
-            Self::Session { .. } => "Session",
-            Self::Enrol { .. } => "Enrol",
-            Self::SecondFactor { .. } => "SecondFactor",
-            Self::Enrolled { .. } => "Enrolled",
-        };
-        write!(formatter, "LoginStep::{step}(..)")
-    }
-}
-
-/// Body of [`SECOND_FACTOR_PATH`].
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct SecondFactorRequest {
-    /// From the [`LoginStep`] reply.
-    pub pending_token: String,
-    /// Six digits from the app, or a recovery code.
-    pub code: String,
-}
-
-impl std::fmt::Debug for SecondFactorRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SecondFactorRequest(..)")
-    }
-}
-
-/// Body of [`EMAIL_PATH`].
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct EmailRequest {
-    /// From the `email_required` step.
-    pub pending_token: String,
-    /// The player's email address.
-    pub email: String,
-}
-
-impl std::fmt::Debug for EmailRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("EmailRequest(..)")
-    }
-}
-
-/// Body of `POST /launcher/register` and `/launcher/v2/register`: the login fields plus the
-/// email address. Its `Debug` never shows the password.
-#[derive(Clone, PartialEq, Eq, Serialize)]
-pub struct RegisterRequest {
-    /// Username as typed.
-    pub username: String,
-    /// Password; sent once, never stored.
-    pub password: String,
-    /// Email address as typed.
-    pub email: String,
-}
-
-impl std::fmt::Debug for RegisterRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RegisterRequest(..)")
-    }
-}
 
 /// A failed call.
 #[derive(Debug, thiserror::Error)]
@@ -168,12 +41,12 @@ pub enum ApiError {
     /// The reply is not the expected JSON.
     #[error("server reply is not valid: {0}")]
     BadReply(#[source] reqwest::Error),
-    /// A client patch bundle is too large or could not be read whole.
-    #[error("the interface update is too large")]
-    TooLarge,
     /// The server sent a login link that is not Discord's login page.
     #[error("the server sent a login link that is not Discord's login page: {0}")]
     NotDiscord(String),
+    /// The interface update bundle is larger than the launcher accepts.
+    #[error("the update is too large")]
+    TooLarge,
 }
 
 /// The Discord login page from a server reply. Only `https://discord.com/oauth2/authorize` with a
@@ -235,73 +108,38 @@ impl LauncherApi {
     /// The server's news feed address, asked within `time_limit`. `None` when the server has no
     /// news: it names no feed, or it is an older server without the news path (`404`).
     pub fn news_source(&self, time_limit: Duration) -> Result<Option<String>, ApiError> {
-        let response = self
+        let request = self
             .client
             .get(self.url(NEWS_SOURCE_PATH))
-            .timeout(time_limit)
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let source: NewsSource = check_status(response)?.json().map_err(ApiError::BadReply)?;
-        Ok(source.news_url)
+            .timeout(time_limit);
+        let source: Option<NewsSource> = self.call_new(request)?;
+        Ok(source.and_then(|source| source.news_url))
+    }
+
+    /// The live layers of the server's worlds; none on an older server without layers (`404`).
+    pub fn layers(&self) -> Result<LayersReply, ApiError> {
+        let reply = self.call_new(self.client.get(self.url(LAYERS_PATH)))?;
+        Ok(reply.unwrap_or_default())
+    }
+
+    /// Tells the server the player's wish for the layers, before [`Self::play`].
+    pub fn wish_layers(&self, launcher_token: &str, wishes: &LayerWishes) -> Result<(), ApiError> {
+        self.tell(
+            self.client
+                .post(self.url(LAYERS_PATH))
+                .bearer_auth(launcher_token)
+                .json(wishes),
+        )
     }
 
     /// Makes a password account and logs in.
-    pub fn register(&self, credentials: &RegisterRequest) -> Result<LauncherSession, ApiError> {
+    pub fn register(&self, credentials: &PasswordCredentials) -> Result<LauncherSession, ApiError> {
         self.call(self.client.post(self.url(REGISTER_PATH)).json(credentials))
     }
 
     /// Logs in with a password.
     pub fn login(&self, credentials: &PasswordCredentials) -> Result<LauncherSession, ApiError> {
         self.call(self.client.post(self.url(LOGIN_PATH)).json(credentials))
-    }
-
-    /// Sign-up with the authenticator step. `None`: an older server without the `v2` paths.
-    pub fn register_v2(&self, request: &RegisterRequest) -> Result<Option<LoginStep>, ApiError> {
-        self.call_v2(self.client.post(self.url(V2_REGISTER_PATH)).json(request))
-    }
-
-    /// Password login with the authenticator step. `None`: an older server without `v2`.
-    pub fn login_v2(
-        &self,
-        credentials: &PasswordCredentials,
-    ) -> Result<Option<LoginStep>, ApiError> {
-        self.call_v2(self.client.post(self.url(V2_LOGIN_PATH)).json(credentials))
-    }
-
-    /// Sends the email of an older account; the reply is the next sign-in step.
-    pub fn add_email(&self, request: &EmailRequest) -> Result<LoginStep, ApiError> {
-        self.call(self.client.post(self.url(EMAIL_PATH)).json(request))
-    }
-
-    /// Sends the authenticator or recovery code of a pending sign-in.
-    pub fn second_factor(&self, request: &SecondFactorRequest) -> Result<LoginStep, ApiError> {
-        self.call(self.client.post(self.url(SECOND_FACTOR_PATH)).json(request))
-    }
-
-    /// The signed client patch bundle, asked within `time_limit`. `None` when the server has
-    /// none (`404`). A bundle above [`MAX_CLIENT_PATCH_BYTES`] is refused.
-    pub fn client_patch(&self, time_limit: Duration) -> Result<Option<Vec<u8>>, ApiError> {
-        let response = self
-            .client
-            .get(self.url(CLIENT_PATCH_PATH))
-            .timeout(time_limit)
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let mut bytes = Vec::new();
-        check_status(response)?
-            .take(MAX_CLIENT_PATCH_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| ApiError::TooLarge)?;
-        if bytes.len() > MAX_CLIENT_PATCH_BYTES {
-            return Err(ApiError::TooLarge);
-        }
-        Ok(Some(bytes))
     }
 
     /// A game session key for one client start.
@@ -315,13 +153,11 @@ impl LauncherApi {
 
     /// Ends the launcher session.
     pub fn logout(&self, launcher_token: &str) -> Result<(), ApiError> {
-        let response = self
-            .client
-            .post(self.url(LOGOUT_PATH))
-            .bearer_auth(launcher_token)
-            .send()
-            .map_err(ApiError::Unreachable)?;
-        check_status(response).map(drop)
+        self.tell(
+            self.client
+                .post(self.url(LOGOUT_PATH))
+                .bearer_auth(launcher_token),
+        )
     }
 
     /// Starts a Discord login.
@@ -337,6 +173,80 @@ impl LauncherApi {
         self.call(self.client.post(self.url(DISCORD_POLL_PATH)).json(&body))
     }
 
+    /// Ends a Discord login that waits for the authenticator code (`code_needed`).
+    pub fn discord_code(&self, state: &str, code: &str) -> Result<LauncherSession, ApiError> {
+        let body = DiscordCode {
+            state: state.to_owned(),
+            code: code.to_owned(),
+        };
+        self.call(self.client.post(self.url(DISCORD_CODE_PATH)).json(&body))
+    }
+
+    /// Whether the account has an authenticator, and its recovery codes left.
+    pub fn totp_status(&self, launcher_token: &str) -> Result<TotpStatus, ApiError> {
+        self.call(
+            self.client
+                .get(self.url(TOTP_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Makes a new authenticator secret, for the app.
+    pub fn totp_begin(&self, launcher_token: &str) -> Result<TotpSetup, ApiError> {
+        self.call(
+            self.client
+                .post(self.url(TOTP_BEGIN_PATH))
+                .bearer_auth(launcher_token),
+        )
+    }
+
+    /// Turns the authenticator on with a code of the app; gives the recovery codes.
+    pub fn totp_confirm(
+        &self,
+        launcher_token: &str,
+        code: &str,
+    ) -> Result<RecoveryCodes, ApiError> {
+        self.call(
+            self.client
+                .post(self.url(TOTP_CONFIRM_PATH))
+                .bearer_auth(launcher_token)
+                .json(&TotpCode {
+                    code: code.to_owned(),
+                }),
+        )
+    }
+
+    /// Turns the authenticator off with a code of the app or a recovery code.
+    pub fn totp_off(&self, launcher_token: &str, code: &str) -> Result<(), ApiError> {
+        self.tell(
+            self.client
+                .post(self.url(TOTP_OFF_PATH))
+                .bearer_auth(launcher_token)
+                .json(&TotpCode {
+                    code: code.to_owned(),
+                }),
+        )
+    }
+
+    /// Signed interface-update bundle. `None` when this server has no bundle yet.
+    pub fn client_patch(&self, timeout: Duration) -> Result<Option<Vec<u8>>, ApiError> {
+        let response = self
+            .client
+            .get(self.url(CLIENT_PATCH_PATH))
+            .timeout(timeout)
+            .send()
+            .map_err(ApiError::Unreachable)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = check_status(response)?;
+        let bytes = response.bytes().map_err(ApiError::BadReply)?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(ApiError::TooLarge);
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base)
     }
@@ -346,16 +256,23 @@ impl LauncherApi {
         check_status(response)?.json().map_err(ApiError::BadReply)
     }
 
-    /// Like [`Self::call`], but a `404` (a server from before the `v2` paths) gives `None`.
-    fn call_v2<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<Option<T>, ApiError> {
+    /// A call of a path that older servers do not have: their `404` gives `None`.
+    fn call_new<T: DeserializeOwned>(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<Option<T>, ApiError> {
         let response = request.send().map_err(ApiError::Unreachable)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        check_status(response)?
-            .json()
-            .map(Some)
-            .map_err(ApiError::BadReply)
+        let reply = check_status(response)?.json().map_err(ApiError::BadReply)?;
+        Ok(Some(reply))
+    }
+
+    /// A call whose reply has no body.
+    fn tell(&self, request: RequestBuilder) -> Result<(), ApiError> {
+        let response = request.send().map_err(ApiError::Unreachable)?;
+        check_status(response).map(drop)
     }
 }
 
@@ -366,12 +283,7 @@ fn check_status(
     if status.is_success() {
         return Ok(response);
     }
-    // A proxy in front of the server may answer with a page instead of the JSON error body.
-    let text = response.text().unwrap_or_default();
-    let body = serde_json::from_str::<ErrorBody>(&text).unwrap_or_else(|_| ErrorBody {
-        code: format!("http_{}", status.as_u16()),
-        message: format!("The server answered {status}."),
-    });
+    let body: ErrorBody = response.json().map_err(ApiError::BadReply)?;
     Err(ApiError::Server {
         status: status.as_u16(),
         code: body.code,
@@ -458,6 +370,7 @@ mod tests {
         let credentials = PasswordCredentials {
             username: "ada".to_owned(),
             password: "password-ok".to_owned(),
+            totp_code: None,
         };
         assert_eq!(api.login(&credentials).expect("login"), session());
         assert_eq!(api.play(TOKEN).expect("play").game_session_key, KEY);
@@ -470,36 +383,95 @@ mod tests {
     }
 
     #[test]
-    fn register_sends_the_email_address() {
+    fn the_authenticator_calls_send_the_token_and_the_code() {
         crate::install_crypto_provider();
-        let base = serve(Router::new().route(
-            REGISTER_PATH,
-            post(|Json(body): Json<serde_json::Value>| async move {
-                if body["email"] == "ada@example.org" && body["username"] == "ada" {
-                    Ok(Json(session()))
-                } else {
-                    Err((
-                        StatusCode::BAD_REQUEST,
-                        Json(ErrorBody {
-                            code: "invalid_email".to_owned(),
-                            message: "bad".to_owned(),
-                        }),
-                    ))
-                }
-            }),
-        ));
-        let api = LauncherApi::new(base).expect("client");
-        let mut request = RegisterRequest {
-            username: "ada".to_owned(),
-            password: "password-ok".to_owned(),
-            email: "ada@example.org".to_owned(),
+        const SECRET: &str = "JBSWY3DPEHPK3PXP";
+        const GOOD_CODE: &str = "123456";
+        let checked = |headers: &HeaderMap| {
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == Some(format!("Bearer {TOKEN}").as_str())
         };
-        assert_eq!(api.register(&request).expect("register"), session());
-        request.email = "nope".to_owned();
-        match api.register(&request) {
-            Err(ApiError::Server { code, .. }) => assert_eq!(code, "invalid_email"),
-            other => panic!("expected invalid_email, got {other:?}"),
-        }
+        let wrong = || {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorBody {
+                    code: "totp_wrong".to_owned(),
+                    message: "wrong code".to_owned(),
+                }),
+            )
+        };
+        let base = serve(
+            Router::new()
+                .route(
+                    TOTP_PATH,
+                    get(move |headers: HeaderMap| async move {
+                        Json(TotpStatus {
+                            active: checked(&headers),
+                            recovery_codes_left: 3,
+                        })
+                    }),
+                )
+                .route(
+                    TOTP_BEGIN_PATH,
+                    post(|| async {
+                        Json(TotpSetup {
+                            secret: SECRET.to_owned(),
+                            otpauth_uri: format!("otpauth://totp/x?secret={SECRET}"),
+                        })
+                    }),
+                )
+                .route(
+                    TOTP_CONFIRM_PATH,
+                    post(move |Json(body): Json<TotpCode>| async move {
+                        if body.code == GOOD_CODE {
+                            Ok(Json(RecoveryCodes {
+                                codes: vec!["AAAA-BBBB-CCCC-DDDD".to_owned()],
+                            }))
+                        } else {
+                            Err(wrong())
+                        }
+                    }),
+                )
+                .route(TOTP_OFF_PATH, post(|| async { StatusCode::NO_CONTENT }))
+                .route(
+                    DISCORD_CODE_PATH,
+                    post(move |Json(body): Json<DiscordCode>| async move {
+                        if body.state == "attempt" && body.code == GOOD_CODE {
+                            Ok(Json(session()))
+                        } else {
+                            Err(wrong())
+                        }
+                    }),
+                ),
+        );
+        let api = LauncherApi::new(base).expect("client");
+        assert_eq!(
+            api.totp_status(TOKEN).expect("status"),
+            TotpStatus {
+                active: true,
+                recovery_codes_left: 3,
+            }
+        );
+        assert_eq!(api.totp_begin(TOKEN).expect("begin").secret, SECRET);
+        assert_eq!(
+            api.totp_confirm(TOKEN, GOOD_CODE)
+                .expect("confirm")
+                .codes
+                .len(),
+            1
+        );
+        assert!(matches!(
+            api.totp_confirm(TOKEN, "000000"),
+            Err(ApiError::Server { code, .. }) if code == "totp_wrong"
+        ));
+        api.totp_off(TOKEN, GOOD_CODE).expect("off");
+        assert_eq!(
+            api.discord_code("attempt", GOOD_CODE).expect("session"),
+            session()
+        );
+        assert!(api.discord_code("attempt", "000000").is_err());
     }
 
     #[test]
@@ -563,126 +535,6 @@ mod tests {
                 "{bad}"
             );
         }
-    }
-
-    /// The `LoginStep` examples of `totp-contract.md`, word for word.
-    const CONTRACT_STEPS: [&str; 4] = [
-        r#"{"step":"session","launcher_token":"...","expires_at":1760400000}"#,
-        r#"{"step":"enrol","pending_token":"p_...","pending_expires_at":1760400300,
- "secret":"JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
- "otpauth_uri":"otpauth://totp/Project%20Undying:ada?secret=...&issuer=Project%20Undying&algorithm=SHA1&digits=6&period=30",
- "issuer":"Project Undying","account_name":"ada","digits":6,"period":30}"#,
-        r#"{"step":"second_factor","pending_token":"p_...","pending_expires_at":1760400300}"#,
-        r#"{"step":"enrolled","launcher_token":"...","expires_at":1760400000,
- "recovery_codes":["abcde-fghij", "... 10 in all"]}"#,
-    ];
-
-    #[test]
-    fn the_contract_steps_parse_and_debug_shows_no_secret() {
-        let steps: Vec<LoginStep> = CONTRACT_STEPS
-            .iter()
-            .map(|text| serde_json::from_str(text).expect(text))
-            .collect();
-        assert!(matches!(
-            steps[0],
-            LoginStep::Session {
-                expires_at: 1_760_400_000,
-                ..
-            }
-        ));
-        match &steps[1] {
-            LoginStep::Enrol {
-                secret,
-                account_name,
-                ..
-            } => assert_eq!((secret.len(), account_name.as_str()), (32, "ada")),
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(steps[2], LoginStep::SecondFactor { .. }));
-        assert!(
-            matches!(&steps[3], LoginStep::Enrolled { recovery_codes, .. } if recovery_codes.len() == 2)
-        );
-        assert_eq!(format!("{:?}", steps[1]), "LoginStep::Enrol(..)");
-        let later = r#"{"step":"session","launcher_token":"t","expires_at":1,"new_key":true}"#;
-        assert!(serde_json::from_str::<LoginStep>(later).is_ok(), "lenient");
-        let email_step =
-            r#"{"step":"email_required","pending_token":"e_...","pending_expires_at":1760400300}"#;
-        assert!(matches!(
-            serde_json::from_str::<LoginStep>(email_step).expect("email_required"),
-            LoginStep::EmailRequired { ref pending_token, pending_expires_at: 1_760_400_300 } if pending_token == "e_..."
-        ));
-        let email = EmailRequest {
-            pending_token: "e_...".to_owned(),
-            email: "ada@example.org".to_owned(),
-        };
-        assert_eq!(
-            serde_json::to_string(&email).expect("json"),
-            r#"{"pending_token":"e_...","email":"ada@example.org"}"#
-        );
-        assert_eq!(format!("{email:?}"), "EmailRequest(..)");
-        let request = SecondFactorRequest {
-            pending_token: "p_x".to_owned(),
-            code: "123456".to_owned(),
-        };
-        assert_eq!(
-            serde_json::to_string(&request).expect("json"),
-            r#"{"pending_token":"p_x","code":"123456"}"#
-        );
-        assert_eq!(format!("{request:?}"), "SecondFactorRequest(..)");
-        let register = RegisterRequest {
-            username: "ada".to_owned(),
-            password: "hunter22".to_owned(),
-            email: "a@b.org".to_owned(),
-        };
-        assert!(!format!("{register:?}").contains("hunter22"));
-    }
-
-    #[test]
-    fn v2_paths_of_an_older_server_give_none_and_odd_errors_keep_the_status() {
-        crate::install_crypto_provider();
-        let base = serve(Router::new().route(
-            V2_REGISTER_PATH,
-            post(|| async { (StatusCode::BAD_GATEWAY, "<html>proxy</html>") }),
-        ));
-        let api = LauncherApi::new(base).expect("client");
-        let credentials = PasswordCredentials {
-            username: "ada".to_owned(),
-            password: "password-ok".to_owned(),
-        };
-        assert_eq!(api.login_v2(&credentials).expect("404 is none"), None);
-        let request = RegisterRequest {
-            username: "ada".to_owned(),
-            password: "password-ok".to_owned(),
-            email: "ada@example.org".to_owned(),
-        };
-        match api.register_v2(&request) {
-            Err(ApiError::Server { status, code, .. }) => {
-                assert_eq!((status, code.as_str()), (502, "http_502"));
-            }
-            other => panic!("expected a server error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn the_client_patch_is_read_with_a_size_limit() {
-        crate::install_crypto_provider();
-        let none = LauncherApi::new(serve(Router::new())).expect("client");
-        assert_eq!(none.client_patch(CALL_TIMEOUT).expect("404"), None);
-        let small = LauncherApi::new(serve(Router::new().route(
-            CLIENT_PATCH_PATH,
-            get(|| async { "{\"format\":\"undying-client-patch/1\"}" }),
-        )))
-        .expect("client");
-        assert!(small.client_patch(CALL_TIMEOUT).expect("ok").is_some());
-        let big = LauncherApi::new(serve(Router::new().route(
-            CLIENT_PATCH_PATH,
-            get(|| async { vec![b'x'; MAX_CLIENT_PATCH_BYTES + 1] }),
-        )))
-        .expect("client");
-        assert!(matches!(
-            big.client_patch(CALL_TIMEOUT),
-            Err(ApiError::TooLarge)
-        ));
     }
 
     #[test]

@@ -64,12 +64,12 @@ use nw_messages::{
     QueueActivity, TERRITORY_FACET_READY_TYPE_INDEX, TERRITORY_INTERACTOR_COMPONENT,
     WarSignupClientMsg,
 };
+/// A game master line the sim carried out.
+use nw_protocol::gm_text::DONE;
 use nw_world::WorldFile;
 use nw_world::capitals::capital_id;
+use nw_world::door_frames::{DoorFrame, DoorFrames};
 use nw_world::quick_courses::QuickCoursePaths;
-/// A game master line the sim carried out.
-use sim::world::GM_DONE as DONE;
-use sim::world::door_frames::{DoorFrame, DoorFrames};
 
 use crate::findings::LANDING_WAIT;
 
@@ -224,6 +224,16 @@ pub enum ActivityKind {
     Unstuck,
 }
 
+impl ActivityKind {
+    /// The quest the activity needs done first: the mount's [`MOUNT_QUEST`] unlocks the horse.
+    pub const fn needed_quest(self) -> Option<&'static str> {
+        match self {
+            Self::Mount => Some(MOUNT_QUEST),
+            _ => None,
+        }
+    }
+}
+
 /// One call of a step, written once the bot knows its own entity number.
 pub type Call = Box<dyn Fn(u64) -> Result<(u64, Vec<u8>), MessageError>>;
 
@@ -341,7 +351,7 @@ pub enum Act {
     /// the play waits until it is there.
     WalkBy([f32; 2]),
     /// The bot passes the teleport door whose level card names `door` (interaction
-    /// [`sim::world::door_frames::DOOR_PASS_KIND`]); its landing must be `frame`'s door rule
+    /// [`nw_world::door_frames::DOOR_PASS_KIND`]); its landing must be `frame`'s door rule
     /// from where it stands.
     DoorPass {
         /// The `GdeRef` of the door's level card.
@@ -578,6 +588,15 @@ fn state_shows(what: &str, wanted: impl Fn(&str) -> bool + 'static, described: &
 /// A teleport to `at`.
 pub(crate) const fn teleport(at: [f32; 3]) -> Act {
     Act::Teleport(at)
+}
+
+/// A setup step of `what`: a teleport to `at`, proved by its landing. It is a step of its own,
+/// so it counts as setup ([`crate::play::setup_steps`]) and goes as a game master line in retail
+/// mode too (plan rule 5); a teleport in the step of the first call is a walk in retail mode
+/// (live 2026-12-09: the harvest walked 5.4 km toward the level's first flint node and the inn
+/// walked until the hold ended).
+fn setup_teleport(what: String, at: [f32; 3]) -> Step {
+    step(what, vec![teleport(at)], Proof::Landed, LANDING_WAIT)
 }
 
 /// A facet call `call` of component `component` for the bot's entity.
@@ -990,14 +1009,19 @@ fn harvest(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
         .enumerate()
         .find(|(_, point)| point.gatherable_id == gatherable)
         .ok_or("the level has no node of the retail flint gather")?;
-    Ok(gather_steps(
-        HARVESTED_GATHERABLE,
-        GatherNode {
-            gatherable,
-            at: point.position,
-        },
-        node,
-    ))
+    let (target, target_entity) = node_id(node);
+    let mut steps = vec![setup_teleport(
+        format!("go to a {HARVESTED_GATHERABLE} node"),
+        point.position,
+    )];
+    steps.extend(gather_of(
+        format!("gather the {HARVESTED_GATHERABLE} node"),
+        Vec::new(),
+        target,
+        target_entity,
+        gatherable,
+    ));
+    Ok(steps)
 }
 
 /// Goes to `node` (its index in the level's gatherables, which names it to the server as a
@@ -1469,15 +1493,13 @@ fn inn(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
     };
     let position = capital.position;
     Ok(vec![
+        setup_teleport("go to an inn".to_owned(), position),
         step(
-            "go to an inn and open it",
-            vec![
-                teleport(position),
-                Act::Interact {
-                    request: request(OPEN_INN_KIND),
-                    name: Vec::new(),
-                },
-            ],
+            "open the inn",
+            vec![Act::Interact {
+                request: request(OPEN_INN_KIND),
+                name: Vec::new(),
+            }],
             Proof::Accepted,
             STEP_WAIT,
         ),
@@ -1524,8 +1546,20 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
                 .map(|territory| (landmark, *territory))
         })
         .ok_or("the level has no landmark in a fast travel territory")?;
-    let (landmark_type, position) = (landmark.landmark_type, landmark.position);
-    Ok(vec![
+    Ok(shrine_steps(
+        territory,
+        landmark.landmark_type,
+        landmark.position,
+    ))
+}
+
+/// The steps of a fast travel to the shrine of territory `territory`, a landmark of type
+/// `landmark_type` at `position`: azoth for the trip, the shrine's discovery and the travel.
+pub fn shrine_steps(territory: u16, landmark_type: u8, position: [f32; 3]) -> Vec<Step> {
+    vec![
+        // The azoth goes first: a game master line after the first call is help, which retail
+        // mode does not send (live 2026-12-09: the shrine stopped as not played).
+        gm_done(format!("!masteryxp {AZOTH} {AZOTH_GIVEN}")),
         step(
             "enter the shrine's territory (its discovery)",
             vec![facet(
@@ -1542,7 +1576,6 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             Proof::Sent,
             Duration::ZERO,
         ),
-        gm_done(format!("!masteryxp {AZOTH} {AZOTH_GIVEN}")),
         step(
             format!("fast travel to the shrine of territory {territory}"),
             vec![fast_travel(LandmarkRef {
@@ -1553,11 +1586,11 @@ fn shrine(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
             Proof::Message(TELEPORT_WITH_LOADING_SCREEN_TYPE_INDEX),
             LONG_WAIT,
         ),
-    ])
+    ]
 }
 
 /// The door whose card names the lowest `GdeRef` of the level (one door for every run): the bot
-/// goes to its one side, [`sim::world::door_frames::DOOR_PASS_M`] from its plane, passes it and
+/// goes to its one side, [`nw_world::door_frames::DOOR_PASS_M`] from its plane, passes it and
 /// passes it back; each landing is checked ([`Proof::Landed`]).
 fn door_pass(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
     let (door, frame) = data
@@ -1660,7 +1693,8 @@ fn ask_remote_entry(what: String, game_mode: u32) -> Step {
 }
 
 /// Whether the arena answer `body` of type `type_index` says yes: a 5038 that allows the game
-/// mode, a 6776 with `Success`. `Err` names the answer that says no, or why it does not read.
+/// mode, a 6776 with `Success`, a 2392 of a started fight. `Err` names the answer
+/// that says no, or why it does not read.
 ///
 /// # Errors
 ///
@@ -1672,6 +1706,9 @@ pub fn arena_verdict(type_index: u64, body: &[u8]) -> Result<(), String> {
             | ArenaServerMsg::ActivateResult {
                 response: ActivateResponse::Success,
                 ..
+            }
+            | ArenaServerMsg::KeyArenaActivateResult {
+                activated: true, ..
             },
         ) => Ok(()),
         Ok(ArenaServerMsg::RemoteInteractResult { .. }) => {
@@ -1679,6 +1716,9 @@ pub fn arena_verdict(type_index: u64, body: &[u8]) -> Result<(), String> {
         }
         Ok(ArenaServerMsg::ActivateResult { response, .. }) => {
             Err(format!("the activation answered {response:?}"))
+        }
+        Ok(ArenaServerMsg::KeyArenaActivateResult { .. }) => {
+            Err("the key arena did not start".to_owned())
         }
         Err(error) => Err(format!("the arena answer does not read: {error}")),
     }
@@ -1794,15 +1834,15 @@ const MONARCHS_BLUFFS_TOWN_BOARD: [u8; 8] = [0x17, 0x28, 0xe7, 0xba, 0x8e, 0xf6,
 /// A game master's company owns Monarch's Bluffs and the bot opens the town's war board
 /// ([`ActivityKind::Company`]).
 fn company(data: &ActivityData<'_>) -> Result<Vec<Step>, String> {
-    let boards = |slice| sim::player_content::sign_boards(data.world, slice);
-    let town_board = boards(sim::player_content::TOWN_BOARD_SLICE)
+    let boards = |slice| nw_world::sign_boards::sign_boards(data.world, slice);
+    let town_board = boards(nw_world::sign_boards::TOWN_BOARD_SLICE)
         .into_iter()
         .find(|board| board.id == u64::from_le_bytes(MONARCHS_BLUFFS_TOWN_BOARD))
         .ok_or("the level has no Monarch's Bluffs town board")?;
-    let war_board = boards(sim::player_content::WAR_BOARD_SLICE)
+    let war_board = boards(nw_world::sign_boards::WAR_BOARD_SLICE)
         .into_iter()
         .min_by(|a, b| {
-            let distance = |board: &sim::player_content::SignBoard| {
+            let distance = |board: &nw_world::sign_boards::SignBoard| {
                 board.position.horizontal_distance(town_board.position)
             };
             distance(a).total_cmp(&distance(b))
@@ -1949,7 +1989,7 @@ pub(crate) fn faction_step(faction: &str) -> Step {
         format!("!faction {faction}"),
         vec![Act::Gm(format!("!faction {faction}"))],
         Proof::Line(
-            Box::new(|line| line == DONE || line == sim::world::FACTION_UNCHANGED),
+            Box::new(|line| line == DONE || line == nw_protocol::gm_text::FACTION_UNCHANGED),
             "a faction".to_owned(),
         ),
         STEP_WAIT,
@@ -2016,7 +2056,7 @@ fn pvp_foe() -> Vec<Step> {
 /// The bot joins `faction` and makes the company `company` (or is in it already, or the name
 /// is taken).
 pub(crate) fn faction_and_company(faction: &str, company: &str) -> Vec<Step> {
-    let made = sim::world::company_made(company);
+    let made = nw_protocol::gm_text::company_made(company);
     vec![
         faction_step(faction),
         step(
@@ -2025,8 +2065,8 @@ pub(crate) fn faction_and_company(faction: &str, company: &str) -> Vec<Step> {
             Proof::Line(
                 Box::new(move |line| {
                     line == made
-                        || line == sim::world::COMPANY_IN_COMPANY
-                        || line == sim::world::COMPANY_NAME_TAKEN
+                        || line == nw_protocol::gm_text::COMPANY_IN_COMPANY
+                        || line == nw_protocol::gm_text::COMPANY_NAME_TAKEN
                 }),
                 "the company".to_owned(),
             ),
@@ -2586,7 +2626,6 @@ pub(crate) fn siege_points(
     let fort = data
         .war_forts
         .fort(territory)
-        .filter(|fort| !fort.is_invasion_fort())
         .ok_or_else(|| format!("no war fort with capture points in territory {territory}"))?;
     let mut points: Vec<_> = fort.points.iter().collect();
     points.sort_by_key(|point| (point.number == CLAIM_POINT_NUMBER, point.number));
@@ -2896,6 +2935,11 @@ mod tests {
                 .all(|target| Some(*target) == capital_id(INNKEEPER)),
             "{targets:?}"
         );
+        assert_eq!(
+            crate::play::setup_steps(&steps),
+            1,
+            "the teleport to the inn is setup, so retail mode does not walk there"
+        );
     }
 
     #[test]
@@ -3021,17 +3065,43 @@ mod tests {
             .steps
             .expect("a node");
         let (target, entity) = node_id(1);
+        assert!(matches!(
+            steps[0].acts.as_slice(),
+            [Act::Teleport([5.0, 6.0, 7.0])]
+        ));
         assert!(
             matches!(
-                steps[0].acts.as_slice(),
-                [
-                    Act::Teleport([5.0, 6.0, 7.0]),
-                    Act::Interact { request, .. }
-                ] if request.target == target
+                steps[1].acts.as_slice(),
+                [Act::Interact { request, .. }] if request.target == target
                     && request.target_entity == entity
                     && request.gatherable == Some(lowercase_crc32(HARVESTED_GATHERABLE))
             ),
             "an empty node id names the first node anyone gathered with it"
+        );
+        assert_eq!(
+            crate::play::setup_steps(&steps),
+            1,
+            "the teleport is setup, so retail mode does not walk to the node"
+        );
+    }
+
+    #[test]
+    fn the_shrine_gets_its_azoth_in_the_setup() {
+        /// A made-up shrine territory and landmark type.
+        const TERRITORY: u16 = 7;
+        const LANDMARK_TYPE: u8 = 3;
+        let steps = shrine_steps(TERRITORY, LANDMARK_TYPE, [1.0, 2.0, 3.0]);
+        assert_eq!(crate::play::setup_steps(&steps), 1);
+        assert!(matches!(
+            steps[0].acts.as_slice(),
+            [Act::Gm(line)] if line.starts_with("!masteryxp")
+        ));
+        assert!(
+            steps[1..]
+                .iter()
+                .flat_map(|step| &step.acts)
+                .all(|act| !matches!(act, Act::Gm(_))),
+            "no help line after the setup"
         );
     }
 

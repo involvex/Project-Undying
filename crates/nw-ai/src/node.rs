@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::value::{ConditionGroup, KeyId, NameId, Param};
+use crate::targeting::{LimitsOverride, NO_LIMIT};
+use crate::value::{ConditionGroup, KeyId, NameId, Param, Value};
 
 /// Index of a node in [`crate::data::AiData::nodes`].
 pub type NodeId = u32;
@@ -294,6 +295,8 @@ pub struct Motion {
     pub nav_config: Option<NameId>,
     /// `MaxSpeed`.
     pub max_speed: Param,
+    /// Whether the tree sets `MaxSpeed` on this node (its `IsDefaultValue` is 0).
+    pub sets_max_speed: bool,
     /// `MinSpeed`.
     pub min_speed: Param,
     /// `LinearAcceleration`.
@@ -878,7 +881,77 @@ pub enum NodeKind {
     },
 }
 
+/// Whom a node acts on by a targeting profile of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Targeting {
+    /// The asset GUID of the profile.
+    pub profile: [u8; 16],
+    /// `TargetTagFilter`; an empty name: any candidate.
+    pub tag_filter: NameId,
+    /// The node's limits over the profile's own.
+    pub limits: LimitsOverride,
+    /// `ActionTargetEvaluationFrequencyMS`; the client's default, 250 ms, in every node that has
+    /// it (Observed).
+    pub evaluation_ms: Option<Param>,
+}
+
+/// A limit of a node: a whole number, or -1 for one that is not set (Observed: a literal in
+/// every node).
+fn limit(param: &Param) -> Option<usize> {
+    match param.value {
+        Some(Value::Int(count)) => usize::try_from(count).ok(),
+        _ => None,
+    }
+}
+
+impl ActionTarget {
+    /// Its targeting; `None` when it names no profile: the enclosing tracker's targets, else the
+    /// mob's own target.
+    fn targeting(&self, evaluation_ms: Option<Param>) -> Option<Targeting> {
+        Some(Targeting {
+            profile: self.profile?.guid,
+            tag_filter: self.tag_filter,
+            limits: LimitsOverride {
+                min: limit(&self.limits.min_targets),
+                max: limit(&self.limits.max_targets),
+                top_exclude: limit(&self.limits.top_exclude),
+            },
+            evaluation_ms,
+        })
+    }
+}
+
 impl NodeKind {
+    /// Whom it acts on by a targeting profile of its own. A tracker's `ActionTarget` names no
+    /// profile and no limits, and its tag is the tracker's own, in every node (Observed).
+    pub fn targeting(&self) -> Option<Targeting> {
+        let cage = |cage: &CageParams| cage.target.targeting(Some(cage.target_evaluation_ms));
+        match self {
+            Self::Cage(params) => cage(params),
+            Self::Navigation(params) => cage(&params.cage),
+            Self::Strafe(params) => cage(&params.cage),
+            Self::SpawnProjectile(params) => params.target.targeting(None),
+            Self::SetRemoteFact { target, .. } | Self::TriggerRemoteEntity { target, .. } => {
+                target.targeting(None)
+            }
+            Self::ActionTargetTracker { params, .. } => Some(Targeting {
+                profile: params.profile?.guid,
+                tag_filter: params.tag_filter,
+                limits: LimitsOverride {
+                    min: limit(&params.min_targets),
+                    max: if params.all_valid_targets {
+                        Some(NO_LIMIT)
+                    } else {
+                        limit(&params.max_targets)
+                    },
+                    top_exclude: limit(&params.top_exclude),
+                },
+                evaluation_ms: Some(params.evaluation_ms),
+            }),
+            _ => None,
+        }
+    }
+
     /// The child of a decorator; `None` for other classes and a decorator without a child.
     pub fn child(&self) -> Option<NodeId> {
         match self {
@@ -936,6 +1009,17 @@ impl NodeKind {
         )
     }
 
+    /// The conditions of a condition decorator.
+    pub fn gates(&self) -> Option<&Gates> {
+        match self {
+            Self::BlackboardCondition { gates, .. } | Self::DistanceCondition { gates, .. } => {
+                Some(gates)
+            }
+            Self::EntityQuery { params, .. } => Some(&params.gates),
+            _ => None,
+        }
+    }
+
     /// The children of a composite.
     pub fn children(&self) -> Option<Children> {
         match self {
@@ -945,48 +1029,6 @@ impl NodeKind {
             | Self::UtilitySelector { children, .. }
             | Self::Parallel { children, .. }
             | Self::ForEachTarget { children, .. } => Some(*children),
-            _ => None,
-        }
-    }
-
-    /// The child slot of a decorator or sub-tree reference, to change.
-    pub fn child_mut(&mut self) -> Option<&mut Option<NodeId>> {
-        match self {
-            Self::SubTree { root: child, .. }
-            | Self::BlackboardCondition { child, .. }
-            | Self::DistanceCondition { child, .. }
-            | Self::Cooldown { child, .. }
-            | Self::IsCooldownActive { child, .. }
-            | Self::MannequinTag { child, .. }
-            | Self::SetMannequinTag { child, .. }
-            | Self::ActionTargetTracker { child, .. }
-            | Self::Timer { child, .. }
-            | Self::FrequencyLimiter { child, .. }
-            | Self::VariableExists { child, .. }
-            | Self::CountLimiter { child, .. }
-            | Self::LockTargetSelection { child }
-            | Self::RandomChance { child, .. }
-            | Self::StatusEffect { child, .. }
-            | Self::EncounterEvent { child, .. }
-            | Self::AlwaysSucceed { child, .. }
-            | Self::VariableMonitor { child, .. }
-            | Self::VisibilityRaycast { child, .. }
-            | Self::EntityQuery { child, .. }
-            | Self::Repeater { child, .. }
-            | Self::ManualTargeting { child, .. } => Some(child),
-            _ => None,
-        }
-    }
-
-    /// The children of a composite, to change.
-    pub fn children_mut(&mut self) -> Option<&mut Children> {
-        match self {
-            Self::Sequencer(children)
-            | Self::PermissiveSequencer(children)
-            | Self::Selector(children)
-            | Self::UtilitySelector { children, .. }
-            | Self::Parallel { children, .. }
-            | Self::ForEachTarget { children, .. } => Some(children),
             _ => None,
         }
     }

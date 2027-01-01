@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use nw_bus::{QuestRun, QuestTask};
 use nw_content::Tables;
+pub use nw_content::kill_types::{KillTypes, categories_of, kills_count};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_sim_core::Position;
 
@@ -433,11 +434,6 @@ const LOCATION_SEPARATOR: char = ' ';
 const CONDITION_SET: &str = "1";
 /// Milliseconds per second of a `TaskTimer` duration.
 const MS_PER_SECOND: f64 = 1000.0;
-/// Separates the categories of a `VitalsCategories` cell.
-const CATEGORY_SEPARATOR: char = ',';
-/// Joins a kill type to the rest of a longer vitals id (`Legion_Legionnaire` names
-/// `Legion_Legionnaire_FTUE`).
-const ID_PART_SEPARATOR: char = '_';
 /// The chance of a quest drop when its task names none, in percent.
 const ALWAYS_PERCENT: u32 = 100;
 /// The lowercase `StayActive` cells of a task that runs on when done (the sheets write `1` or
@@ -678,10 +674,14 @@ pub(crate) enum TaskKind {
     /// (`TASKQUICKCOURSECHECKPOINT`: hidden, its `MinGearScore` the section, Inferred: 8 and 7
     /// on `17ZQ_QuickCourse_Silkfoot_Aster` of 9 sections, 9 on `MarAmar_Werewolf` of 10).
     QuickCourseSection { course: String, section: u32 },
-    /// Done while the player owns `count` houses (`TaskHouseScore`: `1225_0201_d_01_PurchaseHouse`,
-    /// "purchase a house", target 1; a new house's score is 0, retail 3692, so the target counts
-    /// houses: Inferred, no captured character had the quest).
-    OwnHouses(u32),
+    /// Done while the decoration score of the player's best house is at least `target`
+    /// (`TaskHouseScore`: `1225_0201_d_01_PurchaseHouse`, target 1, client text
+    /// `1225_0201_majorpurchase_purchase_house` "Buy a house and raise your decoration score
+    /// above 1"; the decoration score is the housing state's (2768), the `RankingPoints` of the
+    /// placed furniture, 1.68 to 3.36 in the retail housing ledgers, 0 for a new or overdue
+    /// house). Inferred: the target is met at the score itself, as every other `TargetQty` is;
+    /// no captured character had the quest.
+    HouseScore(u32),
     /// Done when the player picks a faction (`TaskChooseFaction`: its `ItemName` is the faction
     /// representative, `9814_Beyza`, whose `Faction_Selection` service sends the pick; retail
     /// `Hive_join_yellow_faction_quest` completed the objective in the bundle after the 3161).
@@ -710,6 +710,22 @@ pub(crate) enum TaskKind {
 }
 
 impl TaskKind {
+    /// Whether a task of the kind is done at its start ([`ObjectiveRun::activate`]): it sets or
+    /// clears an achievement, removes or gives an item, fires a game event, or waits for
+    /// nothing.
+    pub(crate) fn ends_at_start(&self) -> bool {
+        matches!(
+            self,
+            Self::UnlockAchievement(_)
+                | Self::LockAchievement(_)
+                | Self::TemporaryUnlock(_)
+                | Self::RemoveItem { .. }
+                | Self::GiveItem { .. }
+                | Self::TriggerGameEvent(_)
+                | Self::Empty
+        )
+    }
+
     /// The name of the kind (`KillContribution`), without what it waits for.
     pub(crate) fn name(&self) -> String {
         format!("{self:?}")
@@ -880,6 +896,8 @@ pub struct ObjectiveTree {
     /// Each task's number on the wire: its place when the tree is walked children first
     /// (objectives-state note, section 4: the root is last).
     wire_index: Vec<u8>,
+    /// Cyclic stones and their parallel interact tags, sent while waiting for the first turn.
+    puzzle_controls: Vec<usize>,
 }
 
 /// The `ObjectiveTasks` fields one task needs.
@@ -955,6 +973,15 @@ pub struct TaskBook {
 
 /// The lowercase `Type` of a task that starts and tracks another objective (`TaskObjective`).
 const OBJECTIVE_TASK_KIND: &str = "taskobjective";
+/// The map pins of the stone puzzles that a walk to the pin must not solve: Mirador and Sirius
+/// (a tester played Sirius live). The same shape (a `_impossible_task` trigger area beside the
+/// stones of a partial container) is in four more quests of the game data
+/// (`1624_0303_d_03_02`, `99D_MSQ_07_PortalFight`, `09A_S7_Puzzle`,
+/// `99C_MSQ_03_AncientBridge`); not checked, so their pins work as before.
+const PUZZLE_PIN_TASKS: [&str; 2] = [
+    "06A_MSQ_13_ReturnMiradorJewel_impossible_task",
+    "06A_MSQ_18_ReturnSiriusJewel_impossible_task",
+];
 
 impl TaskBook {
     /// Whether a `TaskObjective` row names objective `objective` (any case): such a task
@@ -1434,17 +1461,14 @@ fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
             (None, Some(tag)) => TaskKind::Interact { tag, count },
             (None, None) => TaskKind::Empty,
         },
-        // A carried item that a container or a mob drops is waited for as an item task; one
-        // without a drop is given at the start. Both go back when the quest ends.
+        // The carried item is given at the task's start, also for a row with a
+        // `ChestDropProbability`, and goes back when the quest ends. Observed in 21 retail
+        // captures of such rows (`factionintro_marauders_vector`, `c91_fq_03_vector`,
+        // `04a_side04_03_tohuntsman`, `1605_0501_miraclesmadness` and others): the task never
+        // showed as active; it was complete in the same record as its start (the accept, or
+        // the end of the sibling before it), with no container opened.
         "taskgiveandtakeitem" => match filled(&row.item_name) {
             None => TaskKind::Empty,
-            Some(item) if chest().is_some() || drop().is_some() => TaskKind::HaveItems {
-                item,
-                count,
-                returned: true,
-                drop: drop(),
-                chest: chest(),
-            },
             Some(item) => TaskKind::GiveItem {
                 item,
                 count,
@@ -1521,7 +1545,7 @@ fn kind_of(row: &TaskRow, volume_tags: &HashSet<String>) -> TaskKind {
             (Some(course), Some(section)) => TaskKind::QuickCourseSection { course, section },
             _ => TaskKind::Empty,
         },
-        "taskhousescore" => TaskKind::OwnHouses(count),
+        "taskhousescore" => TaskKind::HouseScore(count),
         "taskdie" => TaskKind::Die { count },
         "taskcontrolpoint" => TaskKind::ControlPoint {
             territory: row.territory_id,
@@ -1627,6 +1651,7 @@ impl ObjectiveTree {
         let mut tree = Self {
             tasks: Vec::new(),
             wire_index: Vec::new(),
+            puzzle_controls: Vec::new(),
         };
         let mut path = Vec::new();
         tree.add(find, root, None, &mut path, volume_tags)?;
@@ -1676,6 +1701,39 @@ impl ObjectiveTree {
             .filter_map(|child| self.add(find, child, Some(index), path, volume_tags))
             .collect();
         path.pop();
+        if matches!(self.tasks[index].kind, TaskKind::CyclicState { .. }) {
+            self.puzzle_controls.push(index);
+        }
+        // A partial container accepts either branch. Mirador and Sirius put the interact
+        // tag for all stones on a parallel TaskTriggerArea with no trigger
+        // ([`PUZZLE_PIN_TASKS`]). Its optional OverrideLocation is the map pin: walking to it
+        // must not solve the puzzle.
+        if matches!(self.tasks[index].kind, TaskKind::Partial)
+            && self.tasks[index + 1..]
+                .iter()
+                .any(|task| matches!(task.kind, TaskKind::CyclicState { .. }))
+        {
+            for &child in &children {
+                let task = &mut self.tasks[child];
+                if matches!(
+                    task.kind,
+                    TaskKind::TriggerArea {
+                        leave: false,
+                        place: None,
+                        ..
+                    }
+                ) && task.interact_tag.is_some()
+                    && PUZZLE_PIN_TASKS
+                        .iter()
+                        .any(|pin| pin.eq_ignore_ascii_case(&task.id))
+                    && find(&task.id.to_lowercase())
+                        .is_some_and(|row| row.target_tag.as_deref().is_none_or(str::is_empty))
+                {
+                    task.kind = TaskKind::Never;
+                    self.puzzle_controls.push(child);
+                }
+            }
+        }
         self.tasks[index].children = children;
         Some(index)
     }
@@ -1696,6 +1754,14 @@ impl ObjectiveTree {
             TaskKind::UnlockAchievement(achievement) | TaskKind::TemporaryUnlock(achievement) => {
                 Some(achievement.as_str())
             }
+            _ => None,
+        })
+    }
+
+    /// The achievements its lock tasks clear (`TaskLockAchievement`).
+    pub(crate) fn locks(&self) -> impl Iterator<Item = &str> {
+        self.tasks.iter().filter_map(|task| match &task.kind {
+            TaskKind::LockAchievement(achievement) => Some(achievement.as_str()),
             _ => None,
         })
     }
@@ -1880,9 +1946,9 @@ pub struct Facts<'a> {
     /// Whether an item (its id) is of a family (an `ItemClass` tag or a weapon mastery); `None`
     /// when the server does not know, so no family task is judged.
     pub of_family: Option<&'a OfFamily<'a>>,
-    /// How many houses it owns; `None` when the server does not know, so no house task is
-    /// judged.
-    pub houses: Option<u32>,
+    /// The decoration score of its best house (0 without a house); `None` when the server does
+    /// not know, so no house task is judged.
+    pub house_score: Option<f32>,
 }
 
 /// Where a task the quest tracker shows stands.
@@ -1984,149 +2050,6 @@ pub struct RunOwner {
     pub quest: String,
 }
 
-/// Whether `enemy` names a mob of `vitals_id`, `categories` and spawn categories
-/// `spawn_categories` (CRC-32s of the lowercase ids, [`KillTypes::spawn_categories`]): one of
-/// its categories or its vitals id, or the start of its vitals id (live-tutorial note:
-/// `Legion_Legionnaire` counts `Legion_Legionnaire_FTUE`), or its spawner's category or that
-/// category's group (`Barbary_Lion_16BS12`, `Periville`). Case does not matter.
-pub(crate) fn kills_count(
-    enemy: &str,
-    vitals_id: &str,
-    categories: &[String],
-    spawn_categories: &[u32],
-) -> bool {
-    let names = |name: &str| {
-        name.eq_ignore_ascii_case(enemy)
-            || name.len() > enemy.len()
-                && name.is_char_boundary(enemy.len())
-                && name[..enemy.len()].eq_ignore_ascii_case(enemy)
-                && name[enemy.len()..].starts_with(ID_PART_SEPARATOR)
-    };
-    names(vitals_id)
-        || categories.iter().any(|category| names(category))
-        || spawn_categories.contains(&lowercase_crc32(enemy))
-}
-
-/// The categories of a `VitalsCategories` cell (also the recipe list of a multiple recipe task).
-pub fn categories_of(cell: &str) -> Vec<String> {
-    cell.split(CATEGORY_SEPARATOR)
-        .map(str::trim)
-        .filter(|category| !category.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The vitals id and categories of every mob type, by the CRC-32 of its lowercase vitals id: what
-/// a kill task matches.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KillTypes {
-    by_vitals: HashMap<u32, (String, Vec<String>)>,
-    /// The group of each vitals category (`GroupVitalsCategoryID`), by CRC-32 of the lowercase
-    /// ids.
-    groups: HashMap<u32, u32>,
-}
-
-impl KillTypes {
-    /// The kill types of `VitalsBaseData` in `tables` and of their level variants
-    /// (`VitalsLevelVariantData`), with the category groups of `VitalsCategoryData`.
-    pub fn from_tables(tables: &Tables) -> Self {
-        Self::build(
-            tables
-                .vitals_base_data
-                .iter()
-                .flat_map(|table| &table.rows)
-                .map(|row| {
-                    let categories = row.vitals_categories.clone().unwrap_or_default();
-                    (row.vitals_id.clone(), categories)
-                }),
-        )
-        .with_variants(
-            tables
-                .vitals_level_variant_data
-                .iter()
-                .flat_map(|table| &table.rows)
-                .map(|row| (row.vitals_id.clone(), row.base_vitals_id.clone())),
-        )
-        .with_groups(
-            tables
-                .vitals_category_data
-                .iter()
-                .flat_map(|table| &table.rows)
-                .filter_map(|row| {
-                    let group = row
-                        .group_vitals_category_id
-                        .clone()
-                        .filter(|group| !group.is_empty())?;
-                    Some((row.vitals_category_id.clone(), group))
-                }),
-        )
-    }
-
-    /// These kill types with the level variants `variants` (variant vitals id, base vitals id):
-    /// a variant is a kill type of its own id with its base type's categories. A variant id that
-    /// is a base type too keeps its base row, and a variant of an unknown base is left out.
-    /// Observed (data, build 25810808): 7,304 open-world spawns name a variant id only, among
-    /// them the `Elk_Strange_48` of `Elk_Stag_Strange_03GC04`'s spawners that the retail capture
-    /// `0332_0102_fabulousfurs` killed at 191.9 s and 209.7 s for its two pelts.
-    pub fn with_variants(mut self, variants: impl IntoIterator<Item = (String, String)>) -> Self {
-        let found: Vec<_> = variants
-            .into_iter()
-            .filter_map(|(variant, base)| {
-                let key = lowercase_crc32(&variant);
-                if self.by_vitals.contains_key(&key) {
-                    return None;
-                }
-                let (_, categories) = self.by_vitals.get(&lowercase_crc32(&base))?;
-                Some((key, (variant, categories.clone())))
-            })
-            .collect();
-        self.by_vitals.extend(found);
-        self
-    }
-
-    /// These kill types with the category groups `groups` (category id, group id).
-    pub fn with_groups(mut self, groups: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.groups = groups
-            .into_iter()
-            .map(|(category, group)| (lowercase_crc32(&category), lowercase_crc32(&group)))
-            .collect();
-        self
-    }
-
-    /// The CRC-32s of spawn category `spawn_category` and of its groups, the group's group and
-    /// on; empty without one.
-    pub fn spawn_categories(&self, spawn_category: Option<u32>) -> Vec<u32> {
-        let mut found = Vec::new();
-        let mut next = spawn_category;
-        while let Some(category) = next.filter(|category| !found.contains(category)) {
-            found.push(category);
-            next = self.groups.get(&category).copied();
-        }
-        found
-    }
-
-    /// The kill types of `rows`: (vitals id, `VitalsCategories` cell).
-    pub fn build(rows: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self {
-            by_vitals: rows
-                .into_iter()
-                .map(|(vitals_id, cell)| {
-                    let categories = categories_of(&cell);
-                    (lowercase_crc32(&vitals_id), (vitals_id, categories))
-                })
-                .collect(),
-            groups: HashMap::new(),
-        }
-    }
-
-    /// The vitals id and categories of vitals id `vitals_id`.
-    pub fn of(&self, vitals_id: u32) -> Option<(&str, &[String])> {
-        self.by_vitals
-            .get(&vitals_id)
-            .map(|(id, categories)| (id.as_str(), categories.as_slice()))
-    }
-}
-
 impl ObjectiveRun {
     /// A run of `tree`, started at `now_ms`; the effects of its first tasks.
     pub fn start(tree: Arc<ObjectiveTree>, now_ms: u64) -> (Self, Vec<Effect>) {
@@ -2187,6 +2110,7 @@ impl ObjectiveRun {
                 .filter_map(|index| u32::try_from(*index).ok())
                 .collect(),
             mission: None,
+            instance: None,
         }
     }
 
@@ -2233,6 +2157,33 @@ impl ObjectiveRun {
         })
     }
 
+    /// Starts again each waiting task of the run whose kind is done at its start
+    /// ([`TaskKind::ends_at_start`]) at `now_ms`, and gives what that does. Only a run saved
+    /// while such a task waited holds one: a `TaskGiveAndTakeItem` with a container chance
+    /// waited for a container before it gave its item at its start (the vector note of
+    /// `FactionIntro_Syndicate_Vector`, live 2026-12-16).
+    pub fn start_waiting_starts(&mut self, now_ms: u64) -> Vec<Effect> {
+        let waiting: Vec<usize> = self
+            .tree
+            .tasks
+            .iter()
+            .zip(&self.states)
+            .enumerate()
+            .filter(|(_, (task, state))| {
+                matches!(state, TaskState::Active { .. }) && task.kind.ends_at_start()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut effects = Vec::new();
+        for index in waiting {
+            // An earlier start may have ended this task's container and the task with it.
+            if matches!(self.states[index], TaskState::Active { .. }) {
+                self.activate(index, now_ms, &mut effects);
+            }
+        }
+        effects
+    }
+
     /// The run of the open-world quest of `owner`: its progress log lines name it
     /// ([`ObjectiveRun::start_owned`]).
     #[must_use]
@@ -2264,6 +2215,7 @@ impl ObjectiveRun {
     }
 
     /// Whether task `id` is done.
+    #[cfg(test)]
     pub fn is_done(&self, id: &str) -> bool {
         self.tree
             .tasks
@@ -2336,6 +2288,27 @@ impl ObjectiveRun {
             })
     }
 
+    /// A StayActive stone in a parallel puzzle records its current alignment.
+    /// Once the group finishes, later steps must never reopen it. Sequential
+    /// rituals and tasks counting multiple gathers keep their earned progress.
+    fn can_realign(&self, index: usize) -> bool {
+        let task = &self.tree.tasks[index];
+        self.states[index] == TaskState::Done
+            && task.stay_active
+            && matches!(task.kind, TaskKind::CyclicState { count: 1, .. })
+            && task.parent.is_some_and(|parent| {
+                self.tree.tasks[parent].kind == TaskKind::Simple
+                    && matches!(self.states[parent], TaskState::Active { .. })
+            })
+    }
+
+    pub(crate) fn waits_for_turn(&self, name: &str) -> bool {
+        self.tree.puzzle_controls.iter().any(|&index| {
+            (matches!(self.states[index], TaskState::Active { .. }) || self.can_realign(index))
+                && matches!(&self.tree.tasks[index].kind, TaskKind::CyclicState { cyclic, .. } if cyclic.eq_ignore_ascii_case(name))
+        })
+    }
+
     /// The interact tag of the last done task (a container too) whose fight the player still
     /// owes: the task is done, so its object is closed to the player
     /// ([`Self::enables_interact`]), while a task of the same objective still waits for a kill,
@@ -2400,10 +2373,18 @@ impl ObjectiveRun {
             })
     }
 
-    /// The tasks the quest tracker shows, in the order they first had progress.
+    /// The tasks the quest tracker shows, in the order they first had progress. A cyclic
+    /// puzzle also needs its controls before the first successful turn. In ReturnSiriusJewel
+    /// both stones use the tag of a parallel trigger with no volume. That trigger never
+    /// earns progress of its own. Include the active controls on login and on stage changes,
+    /// without crediting a turn or changing the saved order.
     pub fn progress(&self) -> Vec<TaskProgress> {
+        let controls = self.tree.puzzle_controls.iter().filter(|&&index| {
+            matches!(self.states[index], TaskState::Active { .. }) && !self.listed.contains(&index)
+        });
         self.listed
             .iter()
+            .chain(controls)
             .map(|index| {
                 let task = &self.tree.tasks[*index];
                 // A listed task that is idle had progress, then its partial container stopped it.
@@ -2434,6 +2415,8 @@ impl ObjectiveRun {
                         | TaskKind::RequireGather { count, .. }
                         | TaskKind::CyclicState { count, .. }
                         | TaskKind::CraftAnyRecipe { count, .. }
+                        | TaskKind::Fishing { count, .. }
+                        | TaskKind::CatchFish { count, .. }
                         | TaskKind::UseItems { count, .. }
                         | TaskKind::Die { count }
                         | TaskKind::ControlPoint { count, .. },
@@ -2470,7 +2453,7 @@ impl ObjectiveRun {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             },
             now_ms,
         )
@@ -2542,7 +2525,9 @@ impl ObjectiveRun {
                 TaskKind::HasAchievement(expression) => facts
                     .achieved
                     .is_some_and(|achieved| requirement_met(expression, achieved)),
-                TaskKind::OwnHouses(count) => facts.houses.is_some_and(|houses| houses >= *count),
+                TaskKind::HouseScore(target) => facts
+                    .house_score
+                    .is_some_and(|score| f64::from(score) >= f64::from(*target)),
                 TaskKind::HaveLevel {
                     progression,
                     target,
@@ -2761,9 +2746,9 @@ impl ObjectiveRun {
     }
 
     /// Whether a task of the run, waiting or not, drops item `item` (any case) from the
-    /// containers the player opens. Client rows of `1605_0501_miraclesmadness`:
-    /// `HaveAndReturn_3_CharmionsJournal` drops nothing; each of its sibling tasks
-    /// `GiveAndTake_CharmionJournalA..C` drops one journal from a container after its lore note.
+    /// containers the player opens. Client rows of `16_Side_29_BathSalts`:
+    /// `16_Side_29_BathSalts_2a_collectsalts_kill` drops its sand from the ghosts only; its
+    /// sibling `16_Side_29_BathSalts_2b_collectsalts_loot` drops the same sand from containers.
     pub(crate) fn drops_from_containers(&self, item: &str) -> bool {
         self.tree.tasks.iter().any(|task| match &task.kind {
             TaskKind::HaveItems {
@@ -2872,6 +2857,26 @@ impl ObjectiveRun {
         let mut effects = Vec::new();
         if let Event::GameModeEntered(mode) = event {
             self.game_mode = Some(mode.to_owned());
+        }
+        // Turning an aligned stone away must revoke its credit before a
+        // sibling can finish the group. A turn of another stone changes nothing.
+        if let Event::CyclicGathered { cyclic, state } = event {
+            for &index in &self.tree.puzzle_controls {
+                if self.can_realign(index)
+                    && let TaskKind::CyclicState {
+                        cyclic: own,
+                        state: target,
+                        ..
+                    } = &self.tree.tasks[index].kind
+                    && own.eq_ignore_ascii_case(cyclic)
+                    && *target != state
+                {
+                    self.states[index] = TaskState::Active {
+                        progress: 0,
+                        due_ms: None,
+                    };
+                }
+            }
         }
         // Only tasks waiting before the event take it: a task it starts does not.
         let waiting: Vec<usize> = (0..self.states.len())
@@ -3158,11 +3163,12 @@ impl ObjectiveRun {
         effects
     }
 
-    /// The debug line of an owned run's task `index` that `change` ("active", "done").
+    /// The play log line of an owned run's task `index` that `change` ("active", "done").
     fn log_task(&self, index: usize, change: &str) {
         if let Some(owner) = &self.owner {
             let task = &self.tree.tasks[index];
-            tracing::debug!(
+            tracing::info!(
+                target: nw_common::logging::PLAY_TARGET,
                 player = owner.player,
                 quest = %owner.quest,
                 task = %task.id,
@@ -3573,7 +3579,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -3605,7 +3611,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -3663,34 +3669,69 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_carried_item_is_given_or_dropped_and_goes_back_at_the_end() {
+    fn a_carried_item_is_given_at_its_start_and_goes_back_at_the_end() {
+        // Retail rows of `FactionIntro_Syndicate_Vector`; the note task's
+        // `ChestDropProbability` 100 does not make it wait for a container (retail
+        // `factionintro_marauders_vector`: the same rows were complete at the accept).
+        const NOTE: &str = "MI_SummonsNote";
         let rows = vec![
-            container("Root", "SimpleTaskContainer", &["Letter", "Relic"]),
-            with_item("Letter", "TaskGiveAndTakeItem", "1612_0201_MalatestaLetter"),
+            container(
+                "Root",
+                "SimpleTaskContainer",
+                &["TransportNote", "HaveNote"],
+            ),
             TaskRow {
-                item_drop_vc: Some("Bandit".to_owned()),
-                item_drop_probability: Some(100),
-                ..with_item("Relic", "TaskGiveAndTakeItem", "1605_0301_BlessedRelic")
+                chest_drop_probability: Some(100),
+                enforce_location: true,
+                ..with_item("TransportNote", "TaskGiveAndTakeItem", NOTE)
             },
+            with_item("HaveNote", "TaskHaveAndReturnItems", NOTE),
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
-        let (run, effects) = ObjectiveRun::start(Arc::clone(&tree), 0);
-        assert!(effects.contains(&Effect::GiveItem("1612_0201_MalatestaLetter".to_owned(), 1)));
-        assert_eq!(
-            run.kill_drops("Bandit_Thug", &[], &[]),
-            [("1605_0301_BlessedRelic".to_owned(), 100)],
-            "into the loot bag of the kill"
-        );
+        let (mut run, effects) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        assert!(effects.contains(&Effect::GiveItem(NOTE.to_owned(), 1)));
+        assert!(run.is_done("TransportNote"), "done at its start");
+        assert!(run.chest_drops().is_empty(), "no container drop");
+        assert!(!run.finished(), "the note is not in the bag yet");
+        run.sync_held(&[(NOTE, 1, false)], 0);
+        assert!(run.finished(), "the given note is held");
+        assert!(tree.returned_items().contains(&(NOTE.to_owned(), 1)));
+    }
+
+    #[test]
+    fn a_resumed_run_gives_the_item_of_a_give_task_a_save_left_waiting() {
+        // A save from before the give-at-start fix holds the vector note task as waiting.
+        const NOTE: &str = "MI_SummonsNote";
+        /// The root and its two tasks.
+        const ROOT_AND_TWO_TASKS: usize = 3;
+        let rows = vec![
+            container(
+                "Root",
+                "SimpleTaskContainer",
+                &["TransportNote", "HaveNote"],
+            ),
+            with_item("TransportNote", "TaskGiveAndTakeItem", NOTE),
+            with_item("HaveNote", "TaskHaveAndReturnItems", NOTE),
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
+        let waiting = QuestTask::Active {
+            progress: 0,
+            due_in_ms: None,
+        };
+        let saved = QuestRun {
+            tasks: vec![waiting; ROOT_AND_TWO_TASKS],
+            listed: Vec::new(),
+            mission: None,
+            instance: None,
+        };
+        let mut run = ObjectiveRun::resume(Arc::clone(&tree), &saved, 0).expect("fits");
+        let effects = run.start_waiting_starts(0);
+        assert!(effects.contains(&Effect::GiveItem(NOTE.to_owned(), 1)));
+        assert!(run.is_done("TransportNote"));
+        assert!(!run.is_done("HaveNote"), "a waiting item task still waits");
         assert!(
-            run.quest_drops("Bandit_Thug", &[], &[]).is_empty(),
-            "not at a skinning"
-        );
-        assert_eq!(
-            tree.returned_items(),
-            [
-                ("1612_0201_MalatestaLetter".to_owned(), 1),
-                ("1605_0301_BlessedRelic".to_owned(), 1)
-            ]
+            run.start_waiting_starts(0).is_empty(),
+            "a done give task gives nothing again"
         );
     }
 
@@ -3713,7 +3754,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&inside), 0);
         run.sync(&facts(&outside), STAY_MS / 2);
@@ -3749,7 +3790,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&["12a_leavelochnir"]), 0);
         assert!(!run.is_done("Enter"), "not in the causeway volume");
@@ -3792,7 +3833,7 @@ pub(crate) mod tests {
             level: Some(&low),
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts, 0);
         assert!(!run.is_done("Level") && run.is_done("Fishing"));
@@ -3801,7 +3842,7 @@ pub(crate) mod tests {
             level: Some(&high),
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
             ..facts
         };
         run.sync(&facts, 0);
@@ -3957,7 +3998,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: Some(territories),
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 0,
             );
@@ -3996,7 +4037,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
-        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.is_active("Equip"), "a cast before the pole is out");
         run.event(Event::Fishing(FishingStep::Equip), 0);
@@ -4008,6 +4049,41 @@ pub(crate) mod tests {
         assert!(!run.finished(), "two casts and a hook");
         run.event(Event::Fishing(FishingStep::Cast), 0);
         assert!(run.finished(), "three casts");
+        assert_eq!(status_of(&run, "Cast"), Some((3, TaskStatus::Done)));
+        let resumed = ObjectiveRun::resume(tree, &run.export(0), 1).expect("resume");
+        assert_eq!(resumed.progress(), run.progress());
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn undreamed_shores_keeps_three_casts_hooks_and_reels_at_turn_in() {
+        // Observed in the sim log on 2026-12-28 at 19:29:54 UTC: the last hook
+        // finished C91_FQ_02_UndreamedShores. Its saved run has all seven tasks
+        // done in this listing order. The three client rows set TargetQty to 3
+        // and StayActive to 1. The journal should keep those counts on login.
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let book = TaskBook::new(task_rows(&bundle.tables));
+        let tree = book.tree("C91_container_00_FQ_02").expect("fishing quest");
+        let save = QuestRun {
+            tasks: vec![QuestTask::Done; 7],
+            listed: vec![2, 1, 3, 4, 5, 0, 6],
+            mission: None,
+            instance: None,
+        };
+        let run = ObjectiveRun::resume(Arc::new(tree), &save, 1).expect("resume");
+        assert!(run.finished());
+        for id in [
+            "C91_FQ_02_02_TaskFishingCast",
+            "C91_FQ_02_03_TaskFishingHook",
+            "C91_FQ_02_04_TaskFishingReel",
+        ] {
+            assert_eq!(
+                status_of(&run, id),
+                Some((3, TaskStatus::DoneActive)),
+                "{id}"
+            );
+        }
     }
 
     #[test]
@@ -4052,6 +4128,7 @@ pub(crate) mod tests {
             run.finished(),
             "long, heavy, at a hotspot and the second fish"
         );
+        assert_eq!(status_of(&run, "Any"), Some((2, TaskStatus::Done)));
     }
 
     #[test]
@@ -4155,7 +4232,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: Some(&of_family),
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&[("IronIngotT2", 4, false)]), 0);
         assert!(run.is_active("Have"), "no sword held");
@@ -4164,9 +4241,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_house_task_waits_for_an_owned_house_and_a_faction_task_for_a_pick() {
+    fn a_house_task_waits_for_its_decoration_score_and_a_faction_task_for_a_pick() {
         // Client rows `1225_0201_d_01_PurchaseHouse` and
-        // `FactionIntro_Covenant_Recruitment_JoinFaction`.
+        // `FactionIntro_Covenant_Recruitment_JoinFaction`; decoration scores of the retail
+        // housing ledgers (a new house 0, a decorated one 1.68).
         let rows = vec![
             container("Root", "SimpleTaskContainer", &["House", "Join"]),
             TaskRow {
@@ -4177,20 +4255,25 @@ pub(crate) mod tests {
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
-        let facts = |houses| Facts {
+        const NEW_HOUSE_SCORE: f32 = 0.0;
+        const UNDER_TARGET_SCORE: f32 = 0.96;
+        const DECORATED_SCORE: f32 = 1.68;
+        let facts = |house_score| Facts {
             held: &[],
             places: None,
             achieved: None,
             level: None,
             territories: None,
             of_family: None,
-            houses,
+            house_score,
         };
         run.sync(&facts(None), 0);
-        run.sync(&facts(Some(0)), 0);
-        assert!(run.is_active("House"), "no house yet");
-        run.sync(&facts(Some(1)), 0);
-        assert!(!run.is_active("House"), "a house bought");
+        run.sync(&facts(Some(NEW_HOUSE_SCORE)), 0);
+        assert!(run.is_active("House"), "a house bought, not decorated");
+        run.sync(&facts(Some(UNDER_TARGET_SCORE)), 0);
+        assert!(run.is_active("House"), "under the target");
+        run.sync(&facts(Some(DECORATED_SCORE)), 0);
+        assert!(!run.is_active("House"), "decorated over the target");
         assert!(run.is_active("Join"));
         run.event(Event::FactionChosen(3), 0);
         assert!(run.finished());
@@ -4311,6 +4394,171 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn walking_to_a_puzzle_pin_does_not_solve_the_stones() {
+        let pin = PUZZLE_PIN_TASKS[0];
+        let rows = vec![
+            container("Puzzle", "PartialTaskContainer", &[pin, "Turn"]),
+            TaskRow {
+                override_location: Some("8559.10 2197.47 132.0".into()),
+                interact_tag: Some("TurnStone".into()),
+                ..row(pin, "TaskTriggerArea")
+            },
+            TaskRow {
+                item_drop_probability: Some(0),
+                ..with_item("Turn", "TaskGatherCyclicState", "Stone")
+            },
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Puzzle").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        run.event(
+            Event::Moved(Position {
+                x: 8559.1,
+                y: 2197.47,
+                z: 132.0,
+            }),
+            0,
+        );
+        assert!(!run.finished());
+        assert!(run.enables_interact("TurnStone"));
+        assert_eq!(status_of(&run, pin), Some((0, TaskStatus::Running)));
+        assert_eq!(status_of(&run, "Turn"), Some((0, TaskStatus::Running)));
+        run.event(
+            Event::CyclicGathered {
+                cyclic: "Stone",
+                state: 0,
+            },
+            0,
+        );
+        assert!(run.finished());
+        assert!(!run.enables_interact("TurnStone"));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_mirador_pin_keeps_the_three_stones_active_until_their_turns() {
+        const ROOT: &str = "06A_MSQ_13_ReturnMiradorJewel_partial_container";
+        const TAG: &str = "IO_06A_MSQ_puzzle1_stone1";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tree =
+            Arc::new(ObjectiveTree::build(&task_rows(&bundle.tables), ROOT).expect("Mirador"));
+        let (mut run, _) = ObjectiveRun::start(tree, 0);
+        // The player is already inside the map marker when the jewel unlocks this branch.
+        run.event(
+            Event::Moved(Position {
+                x: 8559.1,
+                y: 2197.47,
+                z: 132.0,
+            }),
+            0,
+        );
+        for (cyclic, target) in [
+            ("Cyclic_06A_MSQ_puzzle1_stone1", 0),
+            ("Cyclic_06A_MSQ_puzzle1_stone2", 2),
+            ("Cyclic_06A_MSQ_puzzle1_stone3", 1),
+        ] {
+            for state in 0..=target {
+                assert!(!run.finished());
+                assert!(run.enables_interact(TAG));
+                run.event(Event::CyclicGathered { cyclic, state }, 0);
+            }
+        }
+        assert!(run.finished());
+        assert!(!run.enables_interact(TAG));
+    }
+
+    #[test]
+    #[ignore = "needs the build 25810808 content bundle in NW_CONTENT_DIR"]
+    fn the_sirius_puzzle_exposes_both_stones_before_the_first_turn_and_on_rejoin() {
+        const TAG: &str = "IO_06A_MSQ_puzzle2_stone1";
+        const ROOT: &str = "06A_MSQ_18_ReturnSiriusJewel_container";
+        const STONE1: &str = "Cyclic_06A_MSQ_puzzle2_stone1";
+        const STONE2: &str = "Cyclic_06A_MSQ_puzzle2_stone2";
+        let bundle =
+            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
+        let tree =
+            Arc::new(ObjectiveTree::build(&task_rows(&bundle.tables), ROOT).expect("Sirius"));
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        run.sync(
+            &Facts {
+                held: &[],
+                places: Some(&["ancient_ruins_40123"]),
+                achieved: None,
+                level: None,
+                territories: None,
+                of_family: None,
+                house_score: None,
+            },
+            0,
+        );
+        assert!(run.is_active("06A_MSQ_18_ReturnSiriusJewel_interact_jewel"));
+        assert!(!run.enables_interact(TAG));
+        let before = run.export(0);
+        let mut run = ObjectiveRun::resume(Arc::clone(&tree), &before, 0).expect("before jewel");
+        run.event(Event::GameEvent("IO_06A_MSQ_18_siriusJewel_interact"), 0);
+        assert!(run.enables_interact(TAG));
+        let saved = run.export(0);
+        let mut resumed = ObjectiveRun::resume(tree, &saved, 0).expect("before first turn");
+        for id in [
+            "06A_MSQ_18_ReturnSiriusJewel_impossible_task",
+            "06A_MSQ_18_ReturnSiriusJewel_interact_puzzle2_stone1",
+            "06A_MSQ_18_ReturnSiriusJewel_interact_puzzle2_stone2",
+        ] {
+            assert_eq!(status_of(&run, id), Some((0, TaskStatus::Running)), "{id}");
+            assert_eq!(status_of(&resumed, id), status_of(&run, id));
+        }
+        for (cyclic, state) in [(STONE1, 0), (STONE1, 1)] {
+            resumed.event(Event::CyclicGathered { cyclic, state }, 0);
+            assert!(resumed.enables_interact(TAG));
+        }
+        let effects = resumed.event(
+            Event::CyclicGathered {
+                cyclic: STONE2,
+                state: 0,
+            },
+            0,
+        );
+        assert!(effects.contains(&Effect::Achievement("SiriusPuzzleActivated".to_owned())));
+        assert!(!resumed.enables_interact(TAG));
+    }
+
+    #[test]
+    fn a_stay_active_stone_must_still_be_aligned_when_the_group_finishes() {
+        let stone = |id, stay_active| TaskRow {
+            item_drop_probability: Some(0),
+            stay_active,
+            ..with_item(id, "TaskGatherCyclicState", id)
+        };
+        let rows = vec![
+            container("Puzzle", "SimpleTaskContainer", &["Left", "Right", "Latch"]),
+            stone("Left", true),
+            stone("Right", true),
+            stone("Latch", false),
+        ];
+        let tree = Arc::new(TaskBook::new(rows).tree("Puzzle").expect("tree"));
+        let (mut run, _) = ObjectiveRun::start(Arc::clone(&tree), 0);
+        let turn = |cyclic, state| Event::CyclicGathered { cyclic, state };
+        run.event(turn("Latch", 0), 0);
+        assert!(!run.waits_for_turn("Latch"));
+        run.event(turn("Left", 0), 0);
+        assert_eq!(status_of(&run, "Left"), Some((1, TaskStatus::DoneActive)));
+        let mut run = ObjectiveRun::resume(tree, &run.export(0), 0).expect("partly aligned");
+        assert!(run.waits_for_turn("left"));
+        run.event(turn("LEFT", 1), 0);
+        assert_eq!(status_of(&run, "Left"), Some((0, TaskStatus::Running)));
+        run.event(turn("Right", 0), 0);
+        assert!(!run.finished());
+        assert!(run.waits_for_turn("Right"));
+        assert_eq!(status_of(&run, "Puzzle"), Some((2, TaskStatus::Running)));
+        run.event(turn("Left", 0), 0);
+        assert!(run.finished());
+        assert!(!run.waits_for_turn("Left"));
+        assert!(!run.waits_for_turn("Right"));
+        run.event(turn("Left", 1), 0);
+        assert_eq!(status_of(&run, "Left"), Some((1, TaskStatus::DoneActive)));
+    }
+
+    #[test]
     fn a_cyclic_state_task_counts_a_gather_in_its_state_and_stays_active() {
         // Client row `99C_MSQ_03_AncientBridge_interact_puzzle1_stone2`: state 2, StayActive.
         const STONE: &str = "Cyclic_99C_MSQ_puzzle1_stone2";
@@ -4372,9 +4620,10 @@ pub(crate) mod tests {
         let book = TaskBook::new(placed_rows());
         let tree = Arc::new(book.tree("Root").expect("tree"));
         let (mut run, _) = ObjectiveRun::start(tree, 0);
+        let categories = ["Wolf".to_owned()];
         let wolf = Event::Killed {
             vitals_id: "Wolf_Grey",
-            categories: &[],
+            categories: &categories,
             spawn_categories: &[],
         };
         let outside: [&str; 0] = [];
@@ -4385,7 +4634,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&outside), 0);
         run.event(wolf, 0);
@@ -4459,31 +4708,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_item_that_a_later_sibling_drops_from_containers_comes_from_containers() {
-        // Client rows of `1605_0501_miraclesmadness`: the journal count drops nothing; the
-        // journal task after the lore note drops one from a container.
-        const JOURNAL: &str = "1651_0101_CharmionsJournal";
+    fn an_item_that_a_sibling_drops_from_containers_comes_from_containers() {
+        // Client rows of `16_Side_29_BathSalts`: the kill row drops its sand from the ghosts
+        // only; its hidden sibling drops the same sand from containers in the same place.
+        const SAND: &str = "16_Side_29_EmbalmingSand";
+        const COUNT: i64 = 5;
+        const PLACE: &str = "phantomtree_30310";
         let rows = vec![
-            container("Root", "SimpleTaskContainer", &["Count", "JournalA"]),
+            container("Root", "SimpleTaskContainer", &["Kill", "Loot"]),
             TaskRow {
-                target_qty: Some(3),
-                ..with_item("Count", "TaskHaveAndReturnItems", JOURNAL)
+                target_qty: Some(COUNT),
+                item_drop_vc: Some("Ghost_Charred_16BS03b_Minion".to_owned()),
+                item_drop_probability: Some(100),
+                poi_tag: Some(PLACE.to_owned()),
+                enforce_location: true,
+                ..with_item("Kill", "TaskHaveAndReturnItems", SAND)
             },
-            container("JournalA", "ConsecutiveTaskContainer", &["Lore", "Take"]),
-            with_item("Lore", "TaskAchievement", "Lore_unlock_Title_15_01"),
             TaskRow {
-                chest_drop_probability: Some(100),
-                ..with_item("Take", "TaskGiveAndTakeItem", JOURNAL)
+                target_qty: Some(COUNT),
+                chest_drop_probability: Some(20),
+                poi_tag: Some(PLACE.to_owned()),
+                enforce_location: true,
+                ..with_item("Loot", "TaskHaveAndReturnItems", SAND)
             },
         ];
         let tree = Arc::new(TaskBook::new(rows).tree("Root").expect("tree"));
         let (run, _) = ObjectiveRun::start(tree, 0);
-        assert!(
-            run.chest_drops().is_empty(),
-            "the journal task waits for its lore note"
-        );
-        assert!(run.drops_from_containers(&JOURNAL.to_lowercase()));
-        assert!(!run.drops_from_containers("Lore_unlock_Title_15_01"));
+        assert!(run.drops_from_containers(&SAND.to_lowercase()));
+        assert!(!run.drops_from_containers("16_Side_29_BathSalts_2a_collectsalts_kill"));
     }
 
     #[test]
@@ -4512,7 +4764,7 @@ pub(crate) mod tests {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             }
         }
         run.sync(&at(&[]), 0);
@@ -5103,7 +5355,7 @@ pub(crate) mod tests {
         let kill = Event::Killed {
             vitals_id: "Legion_Legionnaire_FTUE",
             categories: &categories,
-            spawn_categories: &[],
+            spawn_categories: &[lowercase_crc32("Legion_Legionnaire")],
         };
         run.event(kill, NOW);
         assert!(!run.is_done("Kills"));
@@ -5528,7 +5780,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&["drowned_cavern_30122"]), NOW);
         assert!(!run.is_done("Area"), "elsewhere");
@@ -5558,7 +5810,7 @@ pub(crate) mod tests {
                 level: None,
                 territories: None,
                 of_family: None,
-                houses: None,
+                house_score: None,
             },
             NOW,
         );
@@ -5680,7 +5932,7 @@ pub(crate) mod tests {
             level: None,
             territories: None,
             of_family: None,
-            houses: None,
+            house_score: None,
         };
         run.sync(&facts(&[]), NOW);
         assert!(!run.is_done("Door"), "in no volume");
@@ -5710,133 +5962,6 @@ pub(crate) mod tests {
         assert!(holds(&scene, 7900.76, 2749.72, 92.56), "scene end");
     }
 
-    #[test]
-    fn kill_types_name_categories_and_id_starts() {
-        let categories = categories_of("Corrupted_Sailor_1H_Club_FTUE, Hostile,Corrupted");
-        assert!(kills_count(
-            "corrupted",
-            "Corrupted_Sailor_1H_Club_FTUE",
-            &categories,
-            &[]
-        ));
-        assert!(kills_count(
-            "Legion_Legionnaire",
-            "Legion_Legionnaire_FTUE",
-            &[],
-            &[]
-        ));
-        assert!(!kills_count(
-            "Legion_Legion",
-            "Legion_Legionnaire_FTUE",
-            &[],
-            &[]
-        ));
-        assert!(!kills_count(
-            "Damned_Commander_FTUE",
-            "Corruption_Entity",
-            &categories,
-            &[]
-        ));
-    }
-
-    #[test]
-    fn a_kill_counts_by_its_spawners_category_and_its_group() {
-        // Client row `16_Side_20_d_03_gather_heart` drops from `Barbary_Lion_16BS12`, the
-        // category 9 of the level's point spawners give their `Barbary_Lion` mobs.
-        let spawner = [lowercase_crc32("barbary_lion_16bs12")];
-        assert!(kills_count(
-            "Barbary_Lion_16BS12",
-            "Barbary_Lion",
-            &[],
-            &spawner
-        ));
-        assert!(!kills_count(
-            "Barbary_Lion_16BS12",
-            "Barbary_Lion",
-            &[],
-            &[]
-        ));
-        assert!(!kills_count(
-            "Barbary_Lion_16BS12",
-            "Barbary_Lion",
-            &[],
-            &[lowercase_crc32("barbary_lion_16bs05")]
-        ));
-        // `VitalsCategoryData`: `Bloated_Corpse_13WF08a` is in the group `Periville`.
-        let types = KillTypes::default()
-            .with_groups([("Bloated_Corpse_13WF08a".to_owned(), "Periville".to_owned())]);
-        let corpse = types.spawn_categories(Some(lowercase_crc32("bloated_corpse_13wf08a")));
-        assert!(kills_count("Periville", "Bloated_Corpse", &[], &corpse));
-        assert!(types.spawn_categories(None).is_empty());
-    }
-
-    #[test]
-    fn kill_types_are_found_by_vitals_crc() {
-        let types = KillTypes::build([(
-            "Corruption_Entity".to_owned(),
-            "Corruption_Entity,Hostile,Corrupted".to_owned(),
-        )]);
-        let (id, categories) = types
-            .of(lowercase_crc32("corruption_entity"))
-            .expect("type");
-        assert_eq!(id, "Corruption_Entity");
-        assert_eq!(categories, ["Corruption_Entity", "Hostile", "Corrupted"]);
-        assert_eq!(types.of(0), None);
-    }
-
-    #[test]
-    fn a_level_variant_is_a_kill_type_with_its_base_categories() {
-        // Client rows: `Elk_Strange_48` is a level variant of `Elk_Strange_40`; the spawners of
-        // `0332_0102_fabulousfurs` give it the category `Elk_Stag_Strange_03GC04`.
-        let types = KillTypes::build([
-            ("Elk_Strange_40".to_owned(), "Elk,Beast,Prey".to_owned()),
-            (
-                "Barbary_Lion_62".to_owned(),
-                "Barbary_Lion_62,Hostile".to_owned(),
-            ),
-        ])
-        .with_variants([
-            ("Elk_Strange_48".to_owned(), "Elk_Strange_40".to_owned()),
-            ("Barbary_Lion_62".to_owned(), "Barbary_Lion_62".to_owned()),
-            ("Ghost_Unknown_60".to_owned(), "Ghost_Unknown".to_owned()),
-        ]);
-        let (id, categories) = types
-            .of(lowercase_crc32("elk_strange_48"))
-            .expect("variant");
-        assert_eq!(id, "Elk_Strange_48");
-        assert_eq!(categories, ["Elk", "Beast", "Prey"]);
-        let spawner = [lowercase_crc32("elk_stag_strange_03gc04")];
-        assert!(kills_count(
-            "Elk_Stag_Strange_03GC04",
-            id,
-            categories,
-            &spawner
-        ));
-        assert!(kills_count("Elk", id, categories, &[]));
-        let (lion, lion_categories) = types.of(lowercase_crc32("barbary_lion_62")).expect("base");
-        assert_eq!(lion, "Barbary_Lion_62");
-        assert_eq!(lion_categories, ["Barbary_Lion_62", "Hostile"]);
-        assert_eq!(types.of(lowercase_crc32("ghost_unknown_60")), None);
-    }
-
-    #[test]
-    fn the_content_level_variants_are_kill_types() {
-        let bundle =
-            nw_content::ContentBundle::load(&nw_content::layout::repo_layout()).expect("bundle");
-        let types = KillTypes::from_tables(&bundle.tables);
-        for (variant, category) in [
-            ("Elk_Strange_48", "Elk"),
-            ("Pig_Domestic_49", "Pig"),
-            ("Legion_Sagittarii_61", "Legion_Sagittarii"),
-            ("Elk_Stag_38", "Elk"),
-        ] {
-            let (id, categories) = types
-                .of(lowercase_crc32(variant))
-                .unwrap_or_else(|| panic!("{variant}"));
-            assert!(kills_count(category, id, categories, &[]), "{variant}");
-        }
-    }
-
     /// The retail events of the live tutorial run (live-tutorial note, step table), in order.
     fn retail_tutorial_events() -> Vec<RetailStep> {
         use RetailStep::{Cinematic, Cutscene, Equip, Gain, Kill, Loot, Move, Start, Wait};
@@ -5846,9 +5971,9 @@ pub(crate) mod tests {
             Wait(2_000),
             Cinematic("ftue_intro2"),
             Cutscene("FTUE_01_SoleSurvivor_ConfrontingCrewmember_IGC"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
-            Kill("Corrupted_Sailor_1H_Club_FTUE"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
+            Kill("Corrupted_Sailor_1H_Club_FTUE", "Corrupted_Sailor_1H_Club"),
             Wait(2_000),
             Cinematic("ftue_intro3"),
             Cutscene("FTUE_01_SoleSurvivor_WaterIntro_IGC"),
@@ -5866,21 +5991,21 @@ pub(crate) mod tests {
             at(717.65, 371.04, 23.06),
             at(714.25, 379.70, 24.05),
             at(692.46, 381.35, 26.47),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(661.06, 394.73, 26.07),
             at(663.24, 407.64, 26.47),
             Gain("PotionHealthT1"),
             Equip("PotionHealthT1"),
             at(637.04, 420.13, 23.50),
             at(629.98, 423.27, 22.13),
-            Kill("Legion_Legionnaire_FTUE"),
+            Kill("Legion_Legionnaire_FTUE", "Legion_Legionnaire"),
             at(599.54, 401.25, 21.76),
             at(591.2, 392.56, 22.36),
             at(591.2, 392.56, 22.36),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity_Crawler_FTUE"),
-            Kill("Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity_Crawler_FTUE", "Corruption_Entity"),
+            Kill("Corruption_Entity", "Corruption_Entity"),
             at(569.30, 373.32, 26.30),
             at(564.84, 371.00, 26.86),
             at(542.47, 367.10, 31.98),
@@ -5904,7 +6029,8 @@ pub(crate) mod tests {
         Start(&'static str),
         Cinematic(&'static str),
         Cutscene(&'static str),
-        Kill(&'static str),
+        /// The vitals id and the category of the mob's card (tutorial-quest note, section 4).
+        Kill(&'static str, &'static str),
         Move(Position),
         Loot(&'static [&'static str]),
         Gain(&'static str),
@@ -6029,14 +6155,14 @@ pub(crate) mod tests {
                 RetailStep::Cutscene(cutscene) => {
                     run.event(Event::CutsceneEnded(lowercase_crc32(cutscene)), now)
                 }
-                RetailStep::Kill(vitals) => {
+                RetailStep::Kill(vitals, category) => {
                     let (vitals_id, categories) =
                         kill_types.of(lowercase_crc32(vitals)).expect("kill type");
                     run.event(
                         Event::Killed {
                             vitals_id,
                             categories,
-                            spawn_categories: &[],
+                            spawn_categories: &[lowercase_crc32(category)],
                         },
                         now,
                     )
@@ -6075,40 +6201,6 @@ pub(crate) mod tests {
         assert!(effects.contains(&Effect::RemoveItem("1hSwordT2_FTUE".to_owned(), 1)));
     }
 
-    /// The messages and fields of the debug lines written while a test runs.
-    #[derive(Default)]
-    struct Lines(std::sync::Mutex<Vec<String>>);
-
-    impl tracing::Subscriber for Lines {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Text(String);
-            impl tracing::field::Visit for Text {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    self.0.push_str(&format!(" {}={value:?}", field.name()));
-                }
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            if let Ok(mut lines) = self.0.lock() {
-                lines.push(text.0);
-            }
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
     #[test]
     fn an_owned_run_logs_each_task_change_once_and_an_uncounted_event() {
         const PLAYER: u64 = 9;
@@ -6125,7 +6217,7 @@ pub(crate) mod tests {
             },
         ];
         let tree = Arc::new(ObjectiveTree::build(&rows, "Root").expect("tree"));
-        let lines = Arc::new(Lines::default());
+        let lines = Arc::new(crate::log_lines::Lines::default());
         let kill = |vitals_id| Event::Killed {
             vitals_id,
             categories: &[],
@@ -6145,7 +6237,7 @@ pub(crate) mod tests {
             run.event(kill("Wolf"), NOW);
             assert!(run.finished());
         });
-        let lines = lines.0.lock().expect("lines").clone();
+        let lines = lines.taken();
         let of = |task: &str, change: &str| {
             lines
                 .iter()
@@ -6206,13 +6298,12 @@ pub(crate) mod tests {
             &nw_content::gathering::DetectionSpheres::from_tables(&bundle.tables),
             &counted_game_events(&rows),
             &quest_drop_sources(&rows),
-            &nw_content::interact_tags::damageable_quest_tags(&bundle.tables),
+            &HashMap::new(),
             &world.capitals,
         );
         let (_, tablet) = objects
-            .nearest(TABLET_AT, TABLET_REACH_M, |_, object| {
-                object.gatherable == TABLET
-            })
+            .within(TABLET_AT, TABLET_REACH_M)
+            .find(|(_, object)| object.gatherable == TABLET)
             .expect("the tablet is a quest object");
         assert!(tablet.drops, "a weapon hit breaks it for its drops");
         assert_eq!(tablet.id, Some(TABLET_ID));
@@ -6366,7 +6457,7 @@ pub(crate) mod tests {
                         level: None,
                         territories: None,
                         of_family: None,
-                        houses: None,
+                        house_score: None,
                     },
                     now,
                 ));
@@ -6775,7 +6866,7 @@ pub(crate) mod tests {
                     level: None,
                     territories: None,
                     of_family: None,
-                    houses: None,
+                    house_score: None,
                 },
                 NOW,
             )

@@ -31,6 +31,8 @@ const SCALE_UNIFORM: u8 = 1;
 /// Scale tag: three binary16 values (Observed: tag 2 with three equal values on both baroness
 /// barriers of Outpost Rush, `OPR---ISLAND-2` 651.006 s and 655.342 s).
 const SCALE_PER_AXIS: u8 = 2;
+/// The factor of an axis that the scale leaves as it is.
+const UNIT_FACTOR: f32 = 1.0;
 
 /// The `position` child: big-endian `f32` x and y, and a big-endian `u16` height.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +56,18 @@ impl WorldPosition {
             x,
             y,
             z_raw: height_to_raw(z, POSITION_Z_MIN, POSITION_Z_MAX),
+        })
+    }
+
+    /// The position of a slice the server spawns, from metres: as [`Self::from_metres`], but the
+    /// height is cut to its step, not rounded (Observed: the spawn cards of the settlement props
+    /// carry the slice's own height cut, as [`Rotation::of_quaternion`] cuts the turn).
+    pub fn of_spawn(x: f32, y: f32, z: f32) -> Option<Self> {
+        let rounded = Self::from_metres(x, y, z)?;
+        let above = rounded.z() > z && rounded.z_raw > 0;
+        Some(Self {
+            z_raw: rounded.z_raw - u16::from(above),
+            ..rounded
         })
     }
 
@@ -121,6 +135,18 @@ impl Rotation {
             w_negative: w < 0.0,
         }
     }
+
+    /// The unit quaternion (x, y, z, w) of the wire form: each `u16` back over `[-1, 1]`, and
+    /// `w` the rest of the unit length, negated when [`Rotation::w_negative`] says so.
+    pub fn quaternion(&self) -> [f32; 4] {
+        let [x, y, z] = self.components.map(|component| match component {
+            RotationComponent::Zero => 0.0,
+            RotationComponent::One => 1.0,
+            RotationComponent::Value(value) => f32::from(value) / ROTATION_STEPS * 2.0 - 1.0,
+        });
+        let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
+        [x, y, z, if self.w_negative { -w } else { w }]
+    }
 }
 
 /// The `scale` child.
@@ -145,6 +171,15 @@ impl Scale {
         Self::PerAxis {
             tag: SCALE_PER_AXIS,
             values: factors.map(crate::alc::half_bits),
+        }
+    }
+
+    /// The factors (x, y, z) of the scale: 1 on every axis for [`Scale::One`].
+    pub fn factors(&self) -> [f32; 3] {
+        match self {
+            Self::One => [UNIT_FACTOR; 3],
+            Self::Uniform(bits) => [crate::alc::half_value(*bits); 3],
+            Self::PerAxis { values, .. } => values.map(crate::alc::half_value),
         }
     }
 }
@@ -394,6 +429,32 @@ mod tests {
         assert!(!other.w_negative);
     }
 
+    /// The wire form reads back as the quaternion it came from, to the `u16` step.
+    #[test]
+    fn a_rotation_reads_back_as_its_quaternion() {
+        /// One `u16` step over `[-1, 1]`, and a little more for the root of `w`.
+        const STEP: f32 = 2.0 / ROTATION_STEPS * 4.0;
+        let camp = [
+            0.0,
+            0.0,
+            f32::from_bits(0x3f5f_dd61),
+            f32::from_bits(0xbef8_5bf1),
+        ];
+        let read = Rotation::of_quaternion(camp).quaternion();
+        for (read, asked) in read.iter().zip(camp) {
+            assert!((read - asked).abs() < STEP, "{read} against {asked}");
+        }
+        let turned = Rotation {
+            components: [
+                RotationComponent::Zero,
+                RotationComponent::One,
+                RotationComponent::Zero,
+            ],
+            w_negative: false,
+        };
+        assert_eq!(turned.quaternion(), [0.0, 1.0, 0.0, 0.0]);
+    }
+
     fn encode(state: &PositionInTheWorldReplicatedState) -> Vec<u8> {
         let mut writer = Writer::new();
         state.write(&mut writer).expect("write");
@@ -526,5 +587,16 @@ mod tests {
                 values: [0x3ea1; 3],
             }
         );
+    }
+
+    /// A scale's factors: 1 for the form without values, the binary16 values otherwise
+    /// (0x3d85 is 1.3799 on a retail settlement lantern's place state, `struc_ltrn_or_settlement`).
+    #[test]
+    fn a_scale_gives_its_factors_per_axis() {
+        const LANTERN_BITS: u16 = 0x3d85;
+        const LANTERN_SCALE: f32 = 1.379_882_8;
+        assert_eq!(Scale::One.factors(), [1.0; 3]);
+        assert_eq!(Scale::Uniform(LANTERN_BITS).factors(), [LANTERN_SCALE; 3]);
+        assert_eq!(Scale::per_axis([2.0, 0.5, 1.0]).factors(), [2.0, 0.5, 1.0]);
     }
 }

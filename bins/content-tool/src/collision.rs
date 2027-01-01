@@ -47,8 +47,10 @@
 //! those in its [`HEALTHY_GROUP`] and [`DEPLETED_GROUP`] apart from those of every state. A
 //! solid that one of the slice's timelines binds (`LayerEntityAssignments`), or whose parent one
 //! binds, stands where it is stored only while the slice is healthy ([`deferred_state`]): the
-//! timeline that plays when it is depleted moves it, and the server does not play timelines
-//! (the level-collision note, section 5.2).
+//! timeline that plays when it is depleted moves it or turns it off (the level-collision note,
+//! section 5.2). When its layer turns it off with a `DeactivateEntity` clip, the level's
+//! [`StateTimeline`] holds when its clips turn it from the harvest ([`solid_turns`]), and when
+//! the slice's teleport volumes are on ([`slice_teleports_on`]).
 //!
 //! Each body that a capital's slice places carries the capital's GDE id, and each body of a slice
 //! that a spawner places as the level loads that slice's own id ([`BodyEntity`]: what a shot that
@@ -56,46 +58,101 @@
 //! distribution rows' bodies carry none.
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use nw_content::layout::{COLLISION, ContentLayout};
+use nw_content::layout::{
+    COLLISION, ContentLayout, ENCOUNTER_OBJECTS, OPEN_WORLD_LEVEL, TOWN_PROPS,
+};
+use nw_content::loot_locks::{LootLocks, LootLocksError};
+use nw_content::town_props::{TownProp, TownProps, TownPropsError};
+use nw_content::town_stations::{TownStations, TownStationsError};
 use nw_formats::asset_catalog::{
-    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, paths_of,
-    slice_assets_in,
+    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, GUID_LEN, SLICE_SUB_ID,
+    paths_of, slice_assets_in,
 };
 use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::cgf::has_physics_geometry;
 use nw_formats::chunk_file::ChunkFileError;
 use nw_formats::datasheet::{DATASHEET_EXTENSION, Datasheet, DatasheetError};
+use nw_formats::objectstream::UUID_SIZE;
 use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
 use nw_formats::pak::{PakArchive, PakEntry, PakError, find_paks};
+use nw_formats::quest_guide::AreaSwitch;
 use nw_formats::rnr::{RNR_EXTENSION, RnrError, Shape, ShapeKind, parse_rnr};
 use nw_oodle::KrakenDecompressor;
-use nw_world::capitals::{capital_id, parse_capitals};
+use nw_world::capitals::{capital_asset, capital_id, parse_capitals};
 use nw_world::collision::{
-    Affine, Body, BodyEntity, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision, NavMark,
-    NavMarkKind, QuestVolume, SliceState, SolidFor, compose, hull_planes, invert, place_of,
+    Affine, Body, BodyEntity, BodySource, DeferredSlice, Geometry, IDENTITY_AFFINE, LevelCollision,
+    NavMark, NavMarkKind, QuestVolume, SliceState, SolidFor, Stands, StatedBody, compose,
+    hull_planes, invert, place_of,
 };
+use nw_world::collision::{GapTeleport, SolidsTurn, StateTimeline, TimedSolids};
 use nw_world::collision_index::CollisionIndex;
-use nw_world::level_script::{LAYER_ASSIGNMENTS_NAME, TIMELINE_TYPE};
+use nw_world::dungeon_scripts::{DungeonScripts, DungeonScriptsError};
+use nw_world::effect_areas::{POLYGON_PRISM_TYPE, PrismOutline, prism_outline, prism_walls};
+use nw_world::level_script::{
+    ClipAction, DETECTION_OFFSET_NAME, LAYER_ASSIGNMENTS_NAME, LAYER_ID_NAME, LevelScriptError,
+    TIMELINE_ASSET_NAME, TIMELINE_TYPE, TimelineLayer, asset, timeline_asset_layers,
+};
 use nw_world::records::WorldFile;
-use nw_world::slice_data::spawned_gde_id;
+use nw_world::settlements::TRADING_POST_BUILDING;
+use nw_world::slice_data::{distribution_gde_id, spawned_gde_id};
+use nw_world::station_buildings::{StationBuildings, StationBuildingsError};
 use nw_world::water::WaterMap;
 
 use crate::distribution::{
-    DISTRIBUTION_FILE, DistributionError, parse_distribution, region_origin,
+    DISTRIBUTION_FILE, DistributionError, parse_distribution, region_cell, region_origin,
 };
 use crate::slice_meta::{SliceMeta, SliceMetaError, SliceVariant, parse_slice_meta};
+use nw_world::level_script::SLAYER_SCRIPT_TYPE;
 
 use crate::world::{LEVELS_PREFIX, in_parallel};
 
+/// The members of an `AchievementEvents` script (`FUN_14620ecd0`), by the CRC-32 of their names.
+mod achievement_events {
+    /// `events`.
+    pub const EVENTS: u32 = 0x5387_574a;
+    /// `requiredAchievementConditional`.
+    pub const NEEDED: u32 = 0xe029_a434;
+    /// `RunEventsOnEnterAOI`.
+    pub const AT_LOAD: u32 = 0x7afe_9f51;
+    /// `reverseEventsOnConditionalUnsatisfied`.
+    pub const REVERSED: u32 = 0xc37c_0671;
+    /// `entityEvents`.
+    pub const ENTITY_EVENTS: u32 = 0x754b_8e2f;
+    /// `EventType`.
+    pub const EVENT_TYPE: u32 = 0xd07a_8b00;
+    /// `EntityNames`.
+    pub const ENTITY_NAMES: u32 = 0xe7da_8070;
+    /// The text of one of the entity names.
+    pub const ENTITY_NAME: u32 = 0xd42d_e057;
+    /// The `EventType` that turns the entities on (the temple door's).
+    pub const TURN_ON: u32 = 0;
+    /// The `EventType` that turns them off (`Disable if already watched`).
+    pub const TURN_OFF: u32 = 1;
+}
+
+/// The members of a [`types::REPORTED_AREA`] component's `m_entitiesToTrigger`.
+mod area_actions {
+    /// `m_entitiesToTrigger`.
+    pub const ACTIONS: u32 = 0x0415_f0f3;
+    /// The action.
+    pub const ACTION: u32 = 0x1271_6d08;
+    /// The action that turns the entity off (`FUN_145c30670`).
+    pub const TURN_OFF: u32 = 3;
+}
+
 /// The collision filter file.
-const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
+pub(crate) const COLLISION_FILTERS_ENTRY: &str = "sharedassets/physics/default.collisionfilters";
+/// The collision category of the structures of a fort.
+const STRUCTURE_CATEGORY: &str = "Structure";
 /// The filter of the player's character (`slices/player.dynamicslice`: the capsule shape
 /// component's `m_strFilter`).
-const PLAYER_FILTER: &str = "Player";
+pub(crate) const PLAYER_FILTER: &str = "Player";
 /// The filter of a mob (`default.collisionfilters`: `AI`, the filter of the creature slices'
 /// character shapes).
 const AI_FILTER: &str = "AI";
@@ -148,15 +205,24 @@ const DEPLETED_GROUP: &str = "Depleted";
 const HEALTHY_GROUP: &str = "Healthy";
 /// The id of an entity reference that names no entity.
 const NO_ENTITY: u64 = 0xffff_ffff;
-/// The field of a `VariationDataComponent` that names its variation table (field name Unknown;
-/// `Gatherable_Trees`, `Gatherable_Bushes`).
-pub(crate) const VARIATION_TABLE_FIELD: u32 = 0x095a_1d04;
+/// The entity reference of a [`types::TELEPORT`] component that names where a player goes (name
+/// Unknown, CRC `0c30a7e9`; the component's one entity reference).
+const TELEPORT_DESTINATION_NAME: u32 = 0x0c30_a7e9;
 /// The datasheet type of the variation tables.
 const VARIATION_DATA_TYPE: &str = "VariationData";
 /// The variation tables' column of the variant id (a capital's `variantName`).
 const VARIANT_ID_COLUMN: &str = "VariantID";
 /// Variation actions that change a solid entity (the names the build's slices bind).
 const CHANGE_MESH: &str = "Change Mesh";
+const CHANGE_SPAWN: &str = "Change Prefab Spawner Slice";
+const CHANGE_SPAWN_VARIANT: &str = "Change Prefab Spawner Variant";
+/// The variants that a spawner passes to its slice (its `m_sliceVariant` or a
+/// [`CHANGE_SPAWN_VARIANT`] binding) and whose spawner bindings ([`CHANGE_SPAWN`]) the
+/// collision follows: only the settlement well is proven (a tester's live check, 2026-12-29).
+/// Followed for every variant, the bindings changed the bodies of 20 of the 34 levels (open
+/// world: 5,894 more bodies, 1,659 fewer deferred slices; `collision` of dev 5a8f6fc1 and of
+/// the first build of this change, 2026-12-29), none of it checked in the game.
+const PROVEN_SPAWN_VARIANTS: [&str; 1] = ["Settlement_Water"];
 const SET_COLLISION_ASSET: &str = "Set Collision Asset Override";
 const SET_STATIC_COLLISION: &str = "Set Should Have Static Collision";
 /// `Change Transform Scale Multiplier X` and the translation actions, by axis letter.
@@ -196,14 +262,26 @@ pub(crate) mod types {
     /// `FUN_1439f8530`): `m_targetTag`, the `TargetTag` of a `TaskTriggerArea`.
     pub const OBJECTIVE_DETECTION_VOLUME: [u8; 16] =
         *b"\x54\x4d\x49\x93\x2e\xc6\x4e\x33\xaa\x92\x7b\x37\x01\x98\x1a\xcd";
+    /// The teleport component (`{0F941C00-6487-4CA7-83F6-FBF40947B318}`, its type id function
+    /// `FUN_14406c770`; class name Unknown): its server part names the entity a player goes to
+    /// ([`super::TELEPORT_DESTINATION_NAME`]). Observed on the Fire Cannon's `Teleporter_Volume`,
+    /// beside a players' detection cylinder, naming `Player_Teleporter_Point`.
+    pub const TELEPORT: [u8; 16] =
+        *b"\x0f\x94\x1c\x00\x64\x87\x4c\xa7\x83\xf6\xfb\xf4\x09\x47\xb3\x18";
     /// `DetectionVolumeComponent` (`{41BC3BB3-EF30-41E4-B751-12C4EAB97C0E}`,
     /// `FUN_141581680`): its query shapes (`m_shape`).
     pub const DETECTION_VOLUME: [u8; 16] =
         *b"\x41\xbc\x3b\xb3\xef\x30\x41\xe4\xb7\x51\x12\xc4\xea\xb9\x7c\x0e";
-    /// `Javelin::VariationDataComponent` (`{4A2D9C0A-B147-4186-A9E0-5805B610D3CC}` in the
-    /// client's reflection, `FUN_1442dbfb0`).
-    pub const VARIATION_DATA: [u8; 16] =
-        *b"\x4a\x2d\x9c\x0a\xb1\x47\x41\x86\xa9\xe0\x58\x05\xb6\x10\xd3\xcc";
+    /// `Javelin::VariationDataComponent` ([`nw_world::level_script::VARIATION_DATA_TYPE`]).
+    pub const VARIATION_DATA: [u8; 16] = nw_world::level_script::VARIATION_DATA_TYPE;
+    /// `Javelin::TriggerAreaEntityComponent` (`{25FE653B-F9E1-493A-B760-4DBF3ADE560F}`): the
+    /// client tells the server (560) that the player entered the trigger area of its entity.
+    pub const REPORTED_AREA: [u8; 16] =
+        *b"\x25\xfe\x65\x3b\xf9\xe1\x49\x3a\xb7\x60\x4d\xbf\x3a\xde\x56\x0f";
+    /// `TriggerAreaComponent` (`{E3DF5790-F0AD-43AE-9FB2-0A37F873DECB}`, `FUN_140d39cd0`):
+    /// `TriggerOnce`.
+    pub const TRIGGER_AREA: [u8; 16] =
+        *b"\xe3\xdf\x57\x90\xf0\xad\x43\xae\x9f\xb2\x0a\x37\xf8\x73\xde\xcb";
     /// The engine's static physics component (`95d89791-6397-41bc-aac5-95282c8ad9d4`:
     /// `EnabledInitially`, `CollisionFilter`).
     pub const STATIC_PHYSICS: [u8; 16] =
@@ -322,12 +400,67 @@ pub enum CollisionError {
     /// The collision file cannot be written or read back.
     #[error("collision file: {0}")]
     File(#[from] nw_content::ContainerError),
+    /// The town props table cannot be read.
+    #[error(transparent)]
+    TownProps(#[from] TownPropsError),
+    /// The town stations table cannot be read.
+    #[error(transparent)]
+    TownStations(#[from] TownStationsError),
+    /// The dungeon scripts cannot be read.
+    #[error(transparent)]
+    DungeonScripts(#[from] DungeonScriptsError),
+    /// The station buildings table cannot be read.
+    #[error(transparent)]
+    StationBuildings(#[from] StationBuildingsError),
+    /// The loot locks of the open world cannot be read.
+    #[error(transparent)]
+    LootLocks(#[from] LootLocksError),
+    /// A timeline asset cannot be read.
+    #[error("{path}: {source}")]
+    Timeline {
+        /// The entry.
+        path: String,
+        /// Why.
+        source: LevelScriptError,
+    },
+    /// A teleport volume of a gatherable slice's timeline is turned on and never off again
+    /// ([`slice_teleports_on`]).
+    #[error("{timeline}: a teleport volume stays on after its timeline")]
+    TimelineTeleport {
+        /// The timeline asset.
+        timeline: String,
+    },
 }
 
 /// Every pak entry by path.
 pub struct PakIndex {
-    paks: Vec<PathBuf>,
+    paks: Vec<IndexedPak>,
     entries: HashMap<String, (usize, PakEntry)>,
+}
+
+/// One pak of a [`PakIndex`].
+struct IndexedPak {
+    path: PathBuf,
+    /// The open pak that no worker reads now: an open reads the pak's whole entry list, so a
+    /// read of one entry after the other keeps it.
+    idle: Mutex<Option<PakArchive<File>>>,
+}
+
+impl IndexedPak {
+    /// Its idle open pak, else a new one.
+    fn take(&self) -> Result<PakArchive<File>, PakError> {
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        idle.map_or_else(|| PakArchive::open(&self.path), Ok)
+    }
+
+    /// Keeps `archive` for the next read.
+    fn give_back(&self, archive: PakArchive<File>) {
+        *self.idle.lock().unwrap_or_else(PoisonError::into_inner) = Some(archive);
+    }
 }
 
 /// Entries read by one worker from one pak (our choice: few central-directory reads, many
@@ -350,7 +483,19 @@ impl PakIndex {
                 entries.entry(entry.path.clone()).or_insert((index, entry));
             }
         }
+        let paks = paks
+            .into_iter()
+            .map(|path| IndexedPak {
+                path,
+                idle: Mutex::default(),
+            })
+            .collect();
         Ok(Self { paks, entries })
+    }
+
+    /// Whether `path` is an entry.
+    pub fn has(&self, path: &str) -> bool {
+        self.entries.contains_key(path)
     }
 
     /// The paths of the entries that pass `select`.
@@ -388,17 +533,21 @@ impl PakIndex {
             })
             .collect();
         in_parallel(&work, |(pak, entries)| {
-            let archive = PakArchive::open(&self.paks[*pak]);
-            match archive {
-                Ok(mut archive) => entries
-                    .iter()
-                    .map(|entry| {
-                        let read = archive
-                            .read(entry, &KrakenDecompressor)
-                            .map(|bytes| visit(&entry.path, bytes));
-                        (entry.path.clone(), read)
-                    })
-                    .collect::<Vec<_>>(),
+            let pak = &self.paks[*pak];
+            match pak.take() {
+                Ok(mut archive) => {
+                    let read = entries
+                        .iter()
+                        .map(|entry| {
+                            let read = archive
+                                .read(entry, &KrakenDecompressor)
+                                .map(|bytes| visit(&entry.path, bytes));
+                            (entry.path.clone(), read)
+                        })
+                        .collect::<Vec<_>>();
+                    pak.give_back(archive);
+                    read
+                }
                 Err(error) => {
                     let message = error.to_string();
                     entries
@@ -407,7 +556,7 @@ impl PakIndex {
                             (
                                 entry.path.clone(),
                                 Err(PakError::Io {
-                                    path: self.paks[*pak].clone(),
+                                    path: pak.path.clone(),
                                     source: std::io::Error::other(message.clone()),
                                 }),
                             )
@@ -421,13 +570,27 @@ impl PakIndex {
         .collect()
     }
 
+    /// The asset ids of the dynamic slices in folder `folder` and below, by path
+    /// ([`slice_assets_in`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the asset catalog cannot be read.
+    pub fn slice_assets(&self, folder: &str) -> Result<HashMap<String, AssetKey>, CollisionError> {
+        Ok(slice_assets_in(&self.read(ASSET_CATALOG_ENTRY)?, folder)?)
+    }
+
     /// Reads one entry.
-    fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
+    pub(crate) fn read(&self, path: &str) -> Result<Vec<u8>, CollisionError> {
         let (pak, entry) = self
             .entries
             .get(path)
             .ok_or_else(|| CollisionError::Missing(path.to_owned()))?;
-        Ok(PakArchive::open(&self.paks[*pak])?.read(entry, &KrakenDecompressor)?)
+        let pak = &self.paks[*pak];
+        let mut archive = pak.take()?;
+        let read = archive.read(entry, &KrakenDecompressor);
+        pak.give_back(archive);
+        Ok(read?)
     }
 }
 
@@ -442,17 +605,72 @@ enum ShapeSource {
     MeshPath(String),
     /// The rigid body's own query shape, placed in the entity's space.
     Own(Geometry, Affine),
-    /// An engine primitive collider's shape, in the entity's space at the entity's scale.
+    /// An engine shape component's shape, in the entity's space at the entity's scale: a
+    /// primitive collider's, or the polygon prism that a rigid body takes ([`BY_POLYGON_PRISM`]).
     Engine(Geometry),
 }
 
 /// One spawner of a slice: where it places the slice, the slice, and whether it spawns when the
 /// level loads (else later: an encounter, an event).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Spawn {
+    entity: Option<u64>,
     place: Affine,
     slice: AssetKey,
+    variant: Option<Arc<str>>,
     on_initialize: bool,
+}
+
+impl SliceSolids {
+    /// The spawns of variant row `row` when it is one of [`PROVEN_SPAWN_VARIANTS`]: the row
+    /// applied to the spawner it names before the spawned entity's id is computed, each spawn
+    /// with its variant; `None` for any other row, whose slice spawns stay as read.
+    /// Observed in 25810808: Master_LootContainer binds both Visual_Chest
+    /// and Visual_Loot to Settlement_Water.dynamicslice for Settlement_Water.
+    /// The two initial placements coincide. Keep one copy of the solid.
+    fn spawns_for(
+        &self,
+        row: Option<&HashMap<String, String>>,
+        slices: &HashMap<String, AssetKey>,
+    ) -> Option<Vec<Spawn>> {
+        let variation = self.variation.as_ref()?;
+        let row = row.filter(|row| {
+            row.get(VARIANT_ID_COLUMN)
+                .is_some_and(|id| PROVEN_SPAWN_VARIANTS.contains(&id.as_str()))
+        })?;
+        let mut resolved: Vec<Spawn> = Vec::with_capacity(self.spawns.len());
+        for mut spawn in self.spawns.iter().cloned() {
+            for binding in &variation.bindings {
+                if spawn.entity != Some(binding.entity) {
+                    continue;
+                }
+                let Some(value) = row.get(&binding.column).filter(|value| !value.is_empty()) else {
+                    continue;
+                };
+                match binding.action.as_str() {
+                    CHANGE_SPAWN => {
+                        if let Some(slice) = slice_key_of(slices, value) {
+                            spawn.slice = slice;
+                        }
+                    }
+                    CHANGE_SPAWN_VARIANT => spawn.variant = Some(Arc::from(value.as_str())),
+                    _ => {}
+                }
+            }
+            if spawn.on_initialize
+                && resolved.iter().any(|other| {
+                    other.on_initialize
+                        && other.slice == spawn.slice
+                        && other.place == spawn.place
+                        && other.variant == spawn.variant
+                })
+            {
+                continue;
+            }
+            resolved.push(spawn);
+        }
+        Some(resolved)
+    }
 }
 
 /// One solid entity of a slice.
@@ -462,28 +680,58 @@ struct SolidEntity {
     place: Affine,
     /// Its shape; `None` when it names none (a variant may give it a mesh).
     source: Option<ShapeSource>,
+    /// its shape is a leftover query shape: its kind takes its mesh ([`BY_ASSET`])
+    leftover_shape: bool,
+    /// the mesh that loads with it
+    mesh: Option<AssetKey>,
     /// Its entity id, which a variation binding names.
     entity: Option<u64>,
+    /// Its entity's name ([`SolidOrigin::entity`]).
+    name: Arc<str>,
     /// The gatherable state it stands in: its group ([`HEALTHY_GROUP`], [`DEPLETED_GROUP`]);
     /// `None` for every state.
     state: Option<SliceState>,
-    /// A timeline of its slice binds it or a parent of it: the timeline moves it.
-    moving: bool,
+    /// The timeline layer of its slice that binds it or its nearest parent: the timeline turns
+    /// it off or moves it.
+    layer: Option<LayerRef>,
     /// The filters it blocks (none for a mark's own volume).
     solid_for: SolidFor,
     /// The navigation mark it carries.
     mark: Option<NavMarkKind>,
+    /// [`SolidOrigin::filter`].
+    filter: Arc<str>,
+    /// [`SolidOrigin::nav_obstacle`].
+    nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+impl SolidEntity {
+    /// the body as the level has it. a slice that spawns later (`spawned`) drops a leftover shape
+    /// for its mesh, as the client does (`FUN_1416a0100`): the light bridges keep a box of 4,000 m.
+    /// the level as it loads keeps those shapes, no recording clears them all
+    fn standing(&self, spawned: bool) -> Cow<'_, Self> {
+        if spawned && self.leftover_shape {
+            Cow::Owned(Self {
+                source: self.mesh.map(ShapeSource::Mesh),
+                ..self.clone()
+            })
+        } else {
+            Cow::Borrowed(self)
+        }
+    }
 }
 
 /// What one slice holds that the collision needs.
 #[derive(Debug, Clone, Default)]
 struct SliceSolids {
+    /// The stored scale of its top entity, by axis; `None` without a single top entity.
+    top_scale: Option<[f32; AXES]>,
     /// Each solid entity.
     bodies: Vec<SolidEntity>,
     /// Each slice its spawners place.
     spawns: Vec<Spawn>,
     /// Solid entities whose query shape is of a kind no slice of the build uses with a rigid
-    /// body (`QueryShapePoint`, `QueryShapePolygonPrismTEMP`).
+    /// body (`QueryShapePoint`, `QueryShapePolygonPrismTEMP`), and rigid bodies of
+    /// [`BY_POLYGON_PRISM`] whose entity has no polygon prism that reads.
     unread: usize,
     /// Entities with a rigid body, or an engine collider with static physics, that do not
     /// activate as the level loads.
@@ -495,6 +743,38 @@ struct SliceSolids {
     unread_marks: usize,
     /// The slice's variation data component, when it has one.
     variation: Option<Variation>,
+    /// Its volumes that a timeline layer turns on to move the players in them.
+    teleports: Vec<TeleportRead>,
+}
+
+/// A timeline layer: the timeline asset's pak path and the layer's id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LayerRef {
+    timeline: Arc<str>,
+    layer: [u8; UUID_SIZE],
+}
+
+/// A volume of a slice that moves the players in it to a point while a timeline layer turns it
+/// on: an entity with a [`types::TELEPORT`] component and a detection volume.
+#[derive(Debug, Clone)]
+struct TeleportRead {
+    /// The detection volume's first query shape and its `m_center`.
+    shape: Element,
+    offset: [f32; AXES],
+    /// The volume entity's place in the slice.
+    place: Affine,
+    /// The place in the slice of the entity the teleport names.
+    to: Affine,
+    /// The layer that turns it on.
+    layer: LayerRef,
+}
+
+/// One timeline component of an entity: its timeline asset's pak path, and each layer's id with
+/// the entity it binds (`LayerEntityAssignments`).
+#[derive(Debug, Clone, Default)]
+struct TimelineRead {
+    asset: Option<Arc<str>>,
+    layers: Vec<([u8; UUID_SIZE], u64)>,
 }
 
 /// A slice's `VariationDataComponent`: its variation table and what each column changes.
@@ -528,18 +808,35 @@ struct SliceEntity {
     place: Option<Affine>,
     body: Option<RigidBody>,
     mesh: Option<AssetKey>,
+    /// Its mesh waits for a script: `Load Mesh On Activate` is off.
+    mesh_waits: bool,
     spawn: Option<(AssetKey, bool)>,
+    spawn_variant: Option<Arc<str>>,
     variation: Option<Variation>,
     /// Its `ObjectiveDetectionVolumeComponent`'s `m_targetTag`.
     volume_tag: Option<String>,
     /// Its `DetectionVolumeComponent`'s first query shape.
     detection: Option<Element>,
+    /// Its `DetectionVolumeComponent`'s `m_center`.
+    detection_offset: [f32; AXES],
+    /// The component id of its [`types::REPORTED_AREA`] component.
+    reported_area: Option<u64>,
+    /// Its trigger area works only once (`TriggerOnce`).
+    triggers_once: bool,
+    /// The entities that its [`types::REPORTED_AREA`] component turns off at the entry.
+    turned_off: Vec<u64>,
+    /// The entities that its `AchievementEvents` script turns on and off, by name.
+    switches: Vec<(String, AreaSwitch)>,
+    /// The entity its [`types::TELEPORT`] component names.
+    teleport_to: Option<u64>,
     /// Its engine collider parts.
     engine: EngineCollider,
     /// Its navigation obstacle component.
     nav_mark: Option<NavMarkRead>,
-    /// The entities its timeline components bind (`LayerEntityAssignments`).
-    timeline_bound: Vec<u64>,
+    /// Its timeline components.
+    timelines: Vec<TimelineRead>,
+    /// Its polygon prism shape component's outline.
+    prism: Option<PrismOutline>,
 }
 
 /// The engine collider components of an entity.
@@ -572,10 +869,26 @@ struct NavMarkRead {
     inline: Vec<Element>,
 }
 
+/// `m_collisionType` 0: a physics asset, the body's own or else its mesh's.
+const BY_ASSET: u64 = 0;
+/// `m_collisionType` 3: the walls of the polygon prism of the body's own entity
+/// ([`prism_walls`]), whatever physics asset the body names. Observed: the client's enum `CollisionType` (`{382C284B-70CB-4A5D-A5EC-
+/// BD753DBD1EAC}`, `data/client-tables/enums.jsonl`) names 0 `Asset`, 1 `Shape`, 2
+/// `ShapeProvider` and 3 `PolygonPrismCollision`. Observed (VM 2026-12-28, client trace): the
+/// client stood 0.41 m (its capsule radius) off an edge of the `Prism` entity of the house plots
+/// `cityb_house_address_003` and `_007` (filter `PlayerOnlyCollision`, `m_collisionType` 3,
+/// `m_rnrAsset` the shared `housingplotmaster.rnr`) and slid along it, where the server had no
+/// solid and walked onto the porch. Walls only, no cap or floor: Observed (the same trace), the
+/// client moved between the walls of `_007` and was never put out of them
+/// ([`nw_world::effect_areas::prism_walls`]).
+const BY_POLYGON_PRISM: u64 = 3;
+
 /// A `GameRigidBodyComponent`'s configuration.
 #[derive(Debug, Clone)]
 struct RigidBody {
     filter: String,
+    /// What gives its shape (`m_collisionType`).
+    shape_by: u64,
     rnr: Option<AssetKey>,
     shape: Option<Element>,
     centre: [f32; AXES],
@@ -587,6 +900,7 @@ struct Names {
     entities: u32,
     world_tm: u32,
     configuration: u32,
+    collision_type: u32,
     rnr_asset: u32,
     collision_shape: u32,
     filter: u32,
@@ -598,12 +912,15 @@ struct Names {
     axis: u32,
     render_node: u32,
     static_mesh: u32,
+    load_mesh: u32,
     slice_asset: u32,
+    slice_variant: u32,
     spawn_on_initialize: u32,
     is_runtime_active: u32,
     id: u32,
     entity_name: u32,
     parent_id: u32,
+    trigger_once: u32,
     entity_id: u32,
     binding_entity: u32,
     binding_action: u32,
@@ -624,6 +941,7 @@ impl Names {
             entities: lowercase_crc32("Entities"),
             world_tm: lowercase_crc32("m_worldTM"),
             configuration: lowercase_crc32("m_configuration"),
+            collision_type: lowercase_crc32("m_collisionType"),
             rnr_asset: lowercase_crc32("m_rnrAsset"),
             collision_shape: lowercase_crc32("m_collisionShape"),
             filter: lowercase_crc32("m_strFilter"),
@@ -635,12 +953,15 @@ impl Names {
             axis: lowercase_crc32("m_axis"),
             render_node: lowercase_crc32("Static Mesh Render Node"),
             static_mesh: lowercase_crc32("Static Mesh"),
+            load_mesh: lowercase_crc32("Load Mesh On Activate"),
             slice_asset: lowercase_crc32("m_sliceAsset"),
+            slice_variant: lowercase_crc32("m_sliceVariant"),
             spawn_on_initialize: lowercase_crc32("m_spawnOnInitialize"),
             is_runtime_active: lowercase_crc32("IsRuntimeActive"),
             id: lowercase_crc32("Id"),
             entity_name: lowercase_crc32("name"),
             parent_id: lowercase_crc32("m_parentId"),
+            trigger_once: lowercase_crc32("TriggerOnce"),
             entity_id: lowercase_crc32("EntityId"),
             binding_entity: lowercase_crc32("m_entity"),
             binding_action: lowercase_crc32("m_action"),
@@ -699,19 +1020,10 @@ pub(crate) fn transform_of(element: &Element) -> Option<Affine> {
 
 /// The entities of a slice root (`AZ::Entity` > `Components` > `SliceComponent` > `Entities`).
 fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
-    let mut entities = Vec::new();
-    let lists = root
-        .child(names.components)
-        .into_iter()
-        .flat_map(|components| &components.children)
-        .filter_map(|component| component.child(names.entities));
-    for list in lists {
-        for entity in &list.children {
+    entity_elements(root, names)
+        .map(|entity| {
             let mut read = SliceEntity {
-                id: entity
-                    .child(names.id)
-                    .and_then(|id| id.child(names.id))
-                    .and_then(|id| id.as_u64().ok()),
+                id: entity_id(entity, names),
                 name: entity
                     .child(names.entity_name)
                     .and_then(|name| name.as_string().ok())
@@ -723,24 +1035,113 @@ fn slice_entities(root: &Element, names: &Names) -> Vec<SliceEntity> {
                     == Some(false),
                 ..SliceEntity::default()
             };
-            let components = entity
-                .child(names.components)
-                .map_or(&[][..], |list| list.children.as_slice());
-            for component in components {
+            for component in components_of(entity, names) {
                 read_component(component, names, &mut read);
             }
-            entities.push(read);
+            read
+        })
+        .collect()
+}
+
+/// The entity elements of a slice root, in order.
+fn entity_elements<'a>(root: &'a Element, names: &Names) -> impl Iterator<Item = &'a Element> {
+    let entities = names.entities;
+    root.child(names.components)
+        .into_iter()
+        .flat_map(|components| &components.children)
+        .filter_map(move |component| component.child(entities))
+        .flat_map(|list| &list.children)
+}
+
+/// The id of the entity element `entity`.
+fn entity_id(entity: &Element, names: &Names) -> Option<u64> {
+    entity
+        .child(names.id)
+        .and_then(|id| id.child(names.id))
+        .and_then(|id| id.as_u64().ok())
+}
+
+/// The components of the entity element `entity`.
+fn components_of<'a>(entity: &'a Element, names: &Names) -> &'a [Element] {
+    entity
+        .child(names.components)
+        .map_or(&[][..], |list| list.children.as_slice())
+}
+
+/// The entities of one slice, for a reader of its components.
+pub(crate) struct SliceEntities {
+    root: Element,
+    names: Names,
+}
+
+impl SliceEntities {
+    /// The entities of the slice file `bytes` of `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CollisionError`] when the slice does not read.
+    pub(crate) fn read(path: &str, bytes: &[u8]) -> Result<Self, CollisionError> {
+        Ok(Self {
+            root: stream_of(path, bytes)?,
+            names: Names::new(),
+        })
+    }
+
+    /// The entities of the slice element `root`.
+    pub(crate) fn of(root: Element) -> Self {
+        Self {
+            root,
+            names: Names::new(),
         }
     }
-    entities
+
+    /// The id of the slice's top entity; `None` when it has no single one.
+    pub(crate) fn top(&self) -> Option<u64> {
+        top_entity(&slice_entities(&self.root, &self.names))?.id
+    }
+
+    /// Each component with the id of its entity, in order.
+    pub(crate) fn components(&self) -> impl Iterator<Item = (u64, &Element)> {
+        entity_elements(&self.root, &self.names)
+            .filter_map(|entity| Some((entity_id(entity, &self.names)?, entity)))
+            .flat_map(|(id, entity)| {
+                components_of(entity, &self.names)
+                    .iter()
+                    .map(move |component| (id, component))
+            })
+    }
+
+    /// The place of entity `id` in the slice.
+    pub(crate) fn place_of(&self, id: u64) -> Option<Affine> {
+        self.components()
+            .filter(|(entity, component)| {
+                *entity == id && component.type_id == types::GAME_TRANSFORM
+            })
+            .find_map(|(_, component)| transform_of(component.child(self.names.world_tm)?))
+    }
+
+    /// The id of `component`, as the slice stores it.
+    pub(crate) fn id_of(&self, component: &Element) -> Option<u64> {
+        component_id(component, &self.names)
+    }
+}
+
+/// The id of the component element `component`.
+fn component_id(component: &Element, names: &Names) -> Option<u64> {
+    descendant(component, names.id).and_then(|id| id.as_u64().ok())
 }
 
 /// Reads the parts of `component` this build uses into `entity`.
 fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) {
     if component.type_id == TIMELINE_TYPE {
-        entity
-            .timeline_bound
-            .extend(timeline_bindings(component, names));
+        entity.timelines.push(TimelineRead {
+            asset: asset(descendant(component, TIMELINE_ASSET_NAME))
+                .ok()
+                .flatten()
+                .map(|asset| Arc::from(asset.path.as_str()))
+                .filter(|path: &Arc<str>| !path.is_empty()),
+            layers: timeline_bindings(component, names).collect(),
+        });
     }
     match component.type_id {
         types::GAME_TRANSFORM => {
@@ -762,6 +1163,27 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.detection_shape)
                 .and_then(|shapes| shapes.children.first())
                 .cloned();
+            entity.detection_offset = component
+                .child(DETECTION_OFFSET_NAME)
+                .and_then(|offset| offset.as_vec3().ok())
+                .unwrap_or_default();
+        }
+        types::REPORTED_AREA => {
+            entity.reported_area = component_id(component, names);
+            entity.turned_off = entities_turned_off(component, names);
+        }
+        SLAYER_SCRIPT_TYPE => entity.switches = achievement_switches(component),
+        types::TRIGGER_AREA => {
+            entity.triggers_once = component
+                .child(names.trigger_once)
+                .and_then(|once| once.as_bool().ok())
+                .unwrap_or(false);
+        }
+        types::TELEPORT => {
+            entity.teleport_to = descendant(component, TELEPORT_DESTINATION_NAME)
+                .and_then(|reference| reference.child(names.id))
+                .and_then(|id| id.as_u64().ok())
+                .filter(|id| *id != NO_ENTITY);
         }
         types::GAME_RIGID_BODY => {
             let Some(config) = component.child(names.configuration) else {
@@ -773,6 +1195,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                     .and_then(|filter| filter.as_string().ok())
                     .unwrap_or_default()
                     .to_owned(),
+                shape_by: config
+                    .child(names.collision_type)
+                    .and_then(unsigned)
+                    .unwrap_or(BY_ASSET),
                 rnr: config.child(names.rnr_asset).and_then(asset_key),
                 shape: config
                     .child(names.collision_shape)
@@ -789,6 +1215,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.render_node)
                 .and_then(|node| node.child(names.static_mesh))
                 .and_then(asset_key);
+            entity.mesh_waits = component
+                .child(names.load_mesh)
+                .and_then(|loads| loads.as_bool().ok())
+                == Some(false);
         }
         types::PREFAB_SPAWNER => {
             let on_initialize = component
@@ -799,6 +1229,10 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 .child(names.slice_asset)
                 .and_then(asset_key)
                 .map(|slice| (slice, on_initialize));
+            entity.spawn_variant = descendant(component, names.slice_variant)
+                .and_then(|variant| variant.as_string().ok())
+                .filter(|variant| !variant.is_empty())
+                .map(Arc::from);
         }
         types::STATIC_PHYSICS => {
             let enabled = descendant(component, names.enabled_initially)
@@ -817,6 +1251,7 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
                 entity.engine.static_off = true;
             }
         }
+        POLYGON_PRISM_TYPE => entity.prism = prism_outline(component).ok().flatten(),
         types::MESH_COLLIDER => entity.engine.mesh_collider = true,
         types::PRIMITIVE_COLLIDER => entity.engine.primitive_collider = true,
         types::BOX_SHAPE | types::SPHERE_SHAPE | types::CYLINDER_SHAPE | types::CAPSULE_SHAPE => {
@@ -844,22 +1279,27 @@ fn read_component(component: &Element, names: &Names, entity: &mut SliceEntity) 
     }
 }
 
-/// The entities that timeline component `component` binds: each `LayerEntityAssignments`
-/// entry's `EntityId`.
+/// The layers that timeline component `component` binds, each with its entity: each
+/// `LayerEntityAssignments` entry's `layerId` and `EntityId`.
 fn timeline_bindings<'a>(
     component: &'a Element,
     names: &'a Names,
-) -> impl Iterator<Item = u64> + 'a {
+) -> impl Iterator<Item = ([u8; UUID_SIZE], u64)> + 'a {
     descendant(component, LAYER_ASSIGNMENTS_NAME)
         .into_iter()
         .flat_map(|list| &list.children)
         .filter_map(|entry| {
-            entry
+            let layer = entry
+                .child(LAYER_ID_NAME)
+                .and_then(|id| <[u8; UUID_SIZE]>::try_from(id.value.as_slice()).ok())
+                .unwrap_or_default();
+            let entity = entry
                 .child(names.entity_id)
                 .and_then(|holder| holder.child(names.id))
-                .and_then(|id| id.as_u64().ok())
+                .and_then(|id| id.as_u64().ok())?;
+            Some((layer, entity))
         })
-        .filter(|id| *id != NO_ENTITY)
+        .filter(|(_, entity)| *entity != NO_ENTITY)
 }
 
 /// The value of an unsigned integer element of 1, 2, 4 or 8 big-endian bytes.
@@ -894,6 +1334,68 @@ fn descendant(element: &Element, name: u32) -> Option<&Element> {
     })
 }
 
+/// The entities that the [`types::REPORTED_AREA`] component `component` turns off.
+fn entities_turned_off(component: &Element, names: &Names) -> Vec<u64> {
+    let turns_off = |entry: &&Element| {
+        descendant(entry, area_actions::ACTION)
+            .and_then(|action| action.as_u32().ok())
+            .is_some_and(|action| action == area_actions::TURN_OFF)
+    };
+    descendant(component, area_actions::ACTIONS)
+        .iter()
+        .flat_map(|actions| &actions.children)
+        .filter(turns_off)
+        .filter_map(|entry| descendant(entry, names.id)?.as_u64().ok())
+        .collect()
+}
+
+/// The entities that the script component `component` turns on and off for an achievement, by
+/// name; none when the script is not an `AchievementEvents`.
+fn achievement_switches(component: &Element) -> Vec<(String, AreaSwitch)> {
+    use achievement_events as member;
+    let flag = |event: &Element, name| {
+        descendant(event, name)
+            .and_then(|flag| flag.as_bool().ok())
+            .unwrap_or(false)
+    };
+    let mut switches = Vec::new();
+    let events = descendant(component, member::EVENTS);
+    for event in events.iter().flat_map(|events| &events.children) {
+        let Some(needed) =
+            descendant(event, member::NEEDED).and_then(|needed| needed.as_string().ok())
+        else {
+            continue;
+        };
+        let entity_events = descendant(event, member::ENTITY_EVENTS);
+        for entity_event in entity_events.iter().flat_map(|events| &events.children) {
+            let on = match descendant(entity_event, member::EVENT_TYPE)
+                .and_then(|kind| kind.as_u32().ok())
+            {
+                Some(member::TURN_ON) => true,
+                Some(member::TURN_OFF) => false,
+                _ => continue,
+            };
+            let named = descendant(entity_event, member::ENTITY_NAMES);
+            switches.extend(
+                named
+                    .iter()
+                    .flat_map(|named| &named.children)
+                    .filter_map(|name| descendant(name, member::ENTITY_NAME)?.as_string().ok())
+                    .map(|name| {
+                        let switch = AreaSwitch {
+                            needed: needed.to_owned(),
+                            on,
+                            at_load: flag(event, member::AT_LOAD),
+                            reversed: flag(event, member::REVERSED),
+                        };
+                        (name.to_owned(), switch)
+                    }),
+            );
+        }
+    }
+    switches
+}
+
 /// The first non-null `m_sliceAsset` under `element`.
 fn slice_asset_in(element: &Element, names: &Names) -> Option<AssetKey> {
     element.children.iter().find_map(|child| {
@@ -926,8 +1428,10 @@ impl SolidFilters {
 /// entity is active then.
 fn spawn_of(entity: &SliceEntity, place: Affine) -> Option<Spawn> {
     entity.spawn.map(|(slice, on_initialize)| Spawn {
+        entity: entity.id,
         place,
         slice,
+        variant: entity.spawn_variant.clone(),
         on_initialize: on_initialize && !entity.inactive,
     })
 }
@@ -940,16 +1444,27 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         .filter_map(|entity| Some((entity.id?, (entity.parent, entity.name.as_str()))))
         .collect();
     let origin = slice_origin(&entities);
-    let bound: HashSet<u64> = entities
-        .iter()
-        .flat_map(|entity| entity.timeline_bound.iter().copied())
-        .collect();
-    let mut solids = SliceSolids::default();
+    let mut layers: HashMap<u64, LayerRef> = HashMap::new();
+    for timeline in entities.iter().flat_map(|entity| &entity.timelines) {
+        for (layer, bound) in &timeline.layers {
+            layers.entry(*bound).or_insert_with(|| LayerRef {
+                timeline: timeline.asset.clone().unwrap_or_else(|| Arc::from("")),
+                layer: *layer,
+            });
+        }
+    }
+    let place_in_slice =
+        |entity: &SliceEntity| compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
+    let mut solids = SliceSolids {
+        top_scale: top_entity(&entities).and_then(|top| Some(scale_of(&top.place?))),
+        teleports: slice_teleports(&entities, &parents, &layers, place_in_slice),
+        ..SliceSolids::default()
+    };
     for entity in &entities {
         if solids.variation.is_none() {
             solids.variation.clone_from(&entity.variation);
         }
-        let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
+        let place = place_in_slice(entity);
         solids.spawns.extend(spawn_of(entity, place));
         let state = if in_group(entity, &parents, DEPLETED_GROUP) {
             Some(SliceState::Depleted)
@@ -958,15 +1473,25 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         } else {
             None
         };
-        let moving = is_bound(entity, &parents, &bound);
-        let solid = |source, solid_for, mark| SolidEntity {
+        let layer = bound_layer(entity, &parents, &layers);
+        let nav_obstacle = entity.nav_mark.as_ref().map(|mark| NavObstacleOrigin {
+            source: mark.source,
+            area: mark.area,
+            registered: mark.registered,
+        });
+        let solid = |source, solid_for, mark, filter: &str| SolidEntity {
             place,
             source,
+            leftover_shape: false,
+            mesh: entity.mesh.filter(|_| !entity.mesh_waits),
             entity: entity.id,
+            name: Arc::from(entity.name.as_str()),
             state,
-            moving,
+            layer: layer.clone(),
             solid_for,
             mark,
+            filter: Arc::from(filter),
+            nav_obstacle,
         };
         if entity.inactive {
             if entity.body.is_some() || entity.engine.has_collider() {
@@ -989,6 +1514,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                             Some(own),
                             SolidFor::default(),
                             Some(NavMarkKind::NoFloorVolume),
+                            "",
                         )),
                         None => solids.unread_marks += 1,
                     }
@@ -1011,6 +1537,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                                 entity.mesh.map(ShapeSource::Mesh),
                                 solid_for,
                                 None,
+                                filter,
                             ));
                         }
                         if entity.engine.primitive_collider {
@@ -1019,6 +1546,7 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
                                     Some(ShapeSource::Engine(shape.clone())),
                                     solid_for,
                                     None,
+                                    filter,
                                 )),
                                 None => solids.unread += 1,
                             }
@@ -1036,7 +1564,17 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         if !solid_for.any() {
             continue;
         }
-        let source = if let Some(rnr) = body.rnr {
+        let source = if body.shape_by == BY_POLYGON_PRISM {
+            let prism = entity
+                .prism
+                .as_ref()
+                .and_then(|outline| prism_walls(&outline.corners, outline.height));
+            if prism.is_none() {
+                solids.unread += 1;
+                continue;
+            }
+            prism.map(ShapeSource::Engine)
+        } else if let Some(rnr) = body.rnr {
             Some(ShapeSource::Rnr(rnr))
         } else if let Some(shape) = &body.shape {
             let own = query_shape(shape, body.centre, names);
@@ -1048,7 +1586,11 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
         } else {
             entity.mesh.map(ShapeSource::Mesh)
         };
-        solids.bodies.push(solid(source, solid_for, top_mark));
+        solids.bodies.push(SolidEntity {
+            leftover_shape: body.shape_by == BY_ASSET
+                && matches!(source, Some(ShapeSource::Own(..))),
+            ..solid(source, solid_for, top_mark, &body.filter)
+        });
     }
     solids
 }
@@ -1064,15 +1606,42 @@ fn slice_solids(root: &Element, names: &Names, filters: &SolidFilters) -> SliceS
 /// has an unmoved top entity, and its children hold the values of the groups between them and
 /// it, so adding the groups again put the arena floor 2 m too high).
 fn slice_origin(entities: &[SliceEntity]) -> Affine {
+    top_entity(entities)
+        .and_then(|top| invert(&top.place?))
+        .unwrap_or(IDENTITY_AFFINE)
+}
+
+/// The scale of `place` along each of its own axes.
+fn scale_of(place: &Affine) -> [f32; AXES] {
+    std::array::from_fn(|axis| place[0][axis].hypot(place[1][axis]).hypot(place[2][axis]))
+}
+
+/// Where a slice that a card shows has its own frame's origin: at `place`, with the stored scale
+/// `top_scale` of its top entity, which a card of scale 1 leaves as it is.
+///
+/// Observed (a retail capture of a Brimstone Sands hunt): the cards of the scorpion nest
+/// `totem_scorpion_nest_sm` send scale 1 and its top entity is stored at 0.4. Players stood 0.42 to
+/// 0.69 m high within 0.7 m of a nest and on the ground from 0.95 m on, as its mound at 0.4 has it (0.64 m
+/// high, 0.87 m to each side); at scale 1 it is 1.6 m high and 2.2 m to each side.
+fn card_origin(place: &Affine, top_scale: Option<[f32; AXES]>) -> Affine {
+    top_scale.map_or(*place, |scale| {
+        std::array::from_fn(|row| {
+            std::array::from_fn(|column| {
+                place[row][column] * scale.get(column).copied().unwrap_or(1.0)
+            })
+        })
+    })
+}
+
+/// The one entity of a slice with a place and no parent in the slice; `None` when there are
+/// more.
+fn top_entity(entities: &[SliceEntity]) -> Option<&SliceEntity> {
     let ids: HashSet<u64> = entities.iter().filter_map(|entity| entity.id).collect();
-    let mut tops = entities.iter().filter_map(|entity| {
+    let mut tops = entities.iter().filter(|entity| {
         let in_slice = entity.parent.is_some_and(|parent| ids.contains(&parent));
-        entity.place.filter(|_| !in_slice)
+        entity.place.is_some() && !in_slice
     });
-    match (tops.next(), tops.next()) {
-        (Some(top), None) => invert(&top).unwrap_or(IDENTITY_AFFINE),
-        _ => IDENTITY_AFFINE,
-    }
+    tops.next().filter(|_| tops.next().is_none())
 }
 
 /// The ids of `entity`'s parents in its slice, nearest first (`parents`: each entity's parent
@@ -1101,14 +1670,46 @@ fn in_group(
     entity.name == group || ancestors(entity, parents).any(|(_, name)| name == group)
 }
 
-/// Whether a timeline of the slice binds `entity` or a parent of it (`bound`).
-fn is_bound(
+/// The timeline layer of the slice that binds `entity` or its nearest parent (`layers`: the
+/// layer of each bound entity).
+fn bound_layer(
     entity: &SliceEntity,
     parents: &HashMap<u64, (Option<u64>, &str)>,
-    bound: &HashSet<u64>,
-) -> bool {
-    entity.id.is_some_and(|id| bound.contains(&id))
-        || ancestors(entity, parents).any(|(id, _)| bound.contains(&id))
+    layers: &HashMap<u64, LayerRef>,
+) -> Option<LayerRef> {
+    entity
+        .id
+        .and_then(|id| layers.get(&id))
+        .or_else(|| ancestors(entity, parents).find_map(|(id, _)| layers.get(&id)))
+        .cloned()
+}
+
+/// The slice's volumes that a timeline layer turns on to move the players in them
+/// ([`TeleportRead`]): each entity inactive as the level loads with a teleport, a detection
+/// volume and a layer that binds it, whose teleport names an entity of the slice.
+/// `place_in_slice` gives an entity's place.
+fn slice_teleports(
+    entities: &[SliceEntity],
+    parents: &HashMap<u64, (Option<u64>, &str)>,
+    layers: &HashMap<u64, LayerRef>,
+    place_in_slice: impl Fn(&SliceEntity) -> Affine,
+) -> Vec<TeleportRead> {
+    entities
+        .iter()
+        .filter(|entity| entity.inactive)
+        .filter_map(|entity| {
+            let to = entities
+                .iter()
+                .find(|other| other.id.is_some() && other.id == entity.teleport_to)?;
+            Some(TeleportRead {
+                shape: entity.detection.clone()?,
+                offset: entity.detection_offset,
+                place: place_in_slice(entity),
+                to: place_in_slice(to),
+                layer: bound_layer(entity, parents, layers)?,
+            })
+        })
+        .collect()
 }
 
 /// A `VariationDataComponent`'s table and bindings (field names Unknown, meaning from the
@@ -1143,7 +1744,7 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
         })
         .collect();
     Variation {
-        table: text(component.child(VARIATION_TABLE_FIELD)),
+        table: text(component.child(nw_world::level_script::VARIATION_TABLE_NAME)),
         bindings,
     }
 }
@@ -1157,7 +1758,8 @@ fn variation_of(component: &Element, names: &Names) -> Variation {
 ///   `(max - min) * 0.5`, `FUN_143534110` with the constant 0.5 at `0x147f41308`, and makes the
 ///   physics box of the half sizes as they are);
 /// - axis-aligned box: `m_aabb`, its half size (the same physics box method);
-/// - cylinder: radius `m_radius` from the origin up `m_height`;
+/// - cylinder: radius `m_radius` from the origin up `m_height` (`FUN_14169ea40` gives
+///   `FUN_1410a1bf0` the points (0, 0, 0) and (0, 0, `m_height`), both times its own scale);
 /// - capsule: radius `m_radius` around a segment `m_height` long along `m_axis` (up when it is
 ///   zero); a capsule along x or y lies on the origin (its middle a radius up), any other stands
 ///   on it (its middle half the length and a radius up).
@@ -1197,8 +1799,6 @@ fn query_shape(shape: &Element, centre: [f32; AXES], names: &Names) -> Option<Sh
 /// The world volume of a `DetectionVolumeComponent`'s first query shape `shape` with the
 /// volume's offset `offset`, on an entity at world place `place`: a box, a sphere, a cylinder or
 /// a capsule, without the entity's scale ([`without_scale`]); `None` for another kind.
-///
-/// A detection cylinder has its middle at the volume's place ([`about_its_middle`]).
 pub(crate) fn detector_volume(
     shape: &Element,
     offset: [f32; AXES],
@@ -1208,34 +1808,9 @@ pub(crate) fn detector_volume(
         return None;
     };
     Some(nw_world::dungeon_scripts::Detector {
-        shape: about_its_middle(geometry),
+        shape: geometry,
         place: compose(&without_scale(place), &local),
     })
-}
-
-/// A cylinder `geometry` moved along its axis so that its middle is at its origin; another
-/// kind as it is.
-///
-/// Observed (retail `99a_msq_03_climbarcturus`): the one detection cylinder of the build
-/// (`99A_Enc_MSQ_09_Torment`: 10 m high, 40 m round, offset 5 m up, on a tower top at z 153.84)
-/// started its encounter 169.4 s into the run, as the player stepped from the stair (z 152.48
-/// at 168.9 s) up on the floor (z 154.06 at 169.4 s; the stage states changed 6 s later, after
-/// two stages of 3 s). The player was within 40 m of the axis for a minute before, 151.5 m high
-/// for 4 s before, and never above z 155.35. So the cylinder's bottom is at the floor: it
-/// reaches half its height to each side of its offset. Whether a rigid body's own cylinder
-/// ([`query_shape`]) does the same is Unknown.
-fn about_its_middle(geometry: Geometry) -> Geometry {
-    match geometry {
-        Geometry::Cylinder { from, to, radius } => {
-            let half: [f32; AXES] = std::array::from_fn(|axis| (to[axis] - from[axis]) * HALF);
-            Geometry::Cylinder {
-                from: std::array::from_fn(|axis| from[axis] - half[axis]),
-                to: std::array::from_fn(|axis| to[axis] - half[axis]),
-                radius,
-            }
-        }
-        other => other,
-    }
 }
 
 /// `place` with each axis column brought to unit length: its rotation and translation, no scale.
@@ -1265,15 +1840,9 @@ fn without_scale(place: &Affine) -> Affine {
 
 /// The physics capsule of a `QueryShapeCapsule` (see [`query_shape`]).
 fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
-    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
     const X: [f32; AXES] = [1.0, 0.0, 0.0];
     const Y: [f32; AXES] = [0.0, 1.0, 0.0];
-    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let axis = if length > 0.0 {
-        axis.map(|value| value / length)
-    } else {
-        UP
-    };
+    let axis = unit_axis(axis);
     let half = height * HALF;
     let lying = axis == X || axis == Y;
     let middle = if lying { radius } else { half + radius };
@@ -1284,78 +1853,193 @@ fn capsule(height: f32, radius: f32, axis: [f32; AXES]) -> Geometry {
     }
 }
 
-/// The filters that block the filter `mover` (`default.collisionfilters`: `Player` or `AI`): a
-/// filter blocks it when the categories it is in meet the categories the mover collides with,
-/// each with its base filters' (Inferred from the file's content: per filter its name, its
-/// description, its base filters, the categories it is in and the categories it collides with;
-/// `Structure` is in `Static` by its base and `Player` collides with `Static` by its base
-/// `Character`).
-///
-/// # Errors
-///
-/// [`CollisionError::NoFilter`] when the file has no filter `mover`.
-fn blocking_filters(root: &Element, mover: &str) -> Result<HashSet<String>, CollisionError> {
-    /// Name CRCs of the filter fields (no name in the install; meaning from the content).
-    const FILTERS: u32 = 0x7877_678d;
-    const BASES: u32 = 0xa1ef_e138;
-    const CATEGORIES: u32 = 0x7097_8a1a;
-    const COLLIDES: u32 = 0xe6a3_571c;
-    let name_crc = lowercase_crc32("name");
-    let strings = |element: Option<&Element>| -> Vec<String> {
-        element
+/// The category that the placed floors have as their filter: pavilion bases, wall platforms and
+/// rock slabs. Retail players stood on them at 120 places where the level had no floor of theirs
+/// and at 0 places on the floor more than 1 m lower (2026-12-26).
+const FLOOR_CATEGORY: &str = "Terrain";
+
+/// The `m_axis` of a capsule at length 1, up when it is zero, as the client takes it for a body
+/// (`FUN_1416987a0`) and for a hit volume (`FUN_14169e890`)
+pub(crate) fn unit_axis(axis: [f32; AXES]) -> [f32; AXES] {
+    const UP: [f32; AXES] = [0.0, 0.0, 1.0];
+    let length = axis.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if length > 0.0 {
+        axis.map(|value| value / length)
+    } else {
+        UP
+    }
+}
+
+/// The collision filters of [`COLLISION_FILTERS_ENTRY`]. Per filter it holds its name, its
+/// description, its base filters, the categories it is in and the categories it collides with
+/// (`EditableCollisionFilter`, the client's class table).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CollisionFilters {
+    /// The filters by name.
+    filters: HashMap<String, FilterLists>,
+    /// The categories that no filter is named after.
+    categories: HashSet<String>,
+}
+
+impl CollisionFilters {
+    /// The filters of the file whose root is `root`.
+    pub(crate) fn of(root: &Element) -> Self {
+        let filters: HashMap<String, FilterLists> = root
+            .child(lowercase_crc32(filter_field::FILTERS))
             .into_iter()
             .flat_map(|list| &list.children)
-            .filter_map(|item| item.as_string().ok().map(str::to_owned))
-            .collect()
-    };
-    let mut filters: HashMap<String, FilterLists> = HashMap::new();
-    for filter in root
-        .child(FILTERS)
-        .into_iter()
-        .flat_map(|list| &list.children)
-    {
-        let Some(name) = filter
-            .child(name_crc)
-            .and_then(|name| name.as_string().ok())
-        else {
-            continue;
-        };
-        filters.insert(
-            name.to_owned(),
-            FilterLists {
-                bases: strings(filter.child(BASES)),
-                categories: strings(filter.child(CATEGORIES)),
-                collides: strings(filter.child(COLLIDES)),
-            },
-        );
+            .filter_map(|filter| {
+                let name = filter.child(lowercase_crc32(filter_field::NAME))?;
+                let lists = FilterLists {
+                    bases: strings(filter, filter_field::BASES),
+                    categories: strings(filter, filter_field::CATEGORIES),
+                    collides: strings(filter, filter_field::COLLIDES),
+                };
+                Some((name.as_string().ok()?.to_owned(), lists))
+            })
+            .collect();
+        let categories = strings(root, filter_field::ALL_CATEGORIES)
+            .into_iter()
+            .filter(|category| !filters.contains_key(category))
+            .collect();
+        Self {
+            filters,
+            categories,
+        }
     }
-    let resolved = |name: &str, pick: fn(&FilterLists) -> &Vec<String>| {
-        let mut out = HashSet::new();
+
+    /// The categories that filter `name` is in, with its base filters'. The name of a category
+    /// that no filter has is a filter in that category that collides with nothing (Observed:
+    /// the client makes it, `FUN_140ce31f0`, and finds it by name, `FUN_140c98530`).
+    pub(crate) fn categories(&self, name: &str) -> BTreeSet<String> {
+        if let Some(category) = self.categories.get(name) {
+            return BTreeSet::from([category.clone()]);
+        }
+        self.resolved(name, |filter| &filter.categories)
+    }
+
+    /// The categories that filter `name` collides with, with its base filters'.
+    pub(crate) fn collides(&self, name: &str) -> BTreeSet<String> {
+        self.resolved(name, |filter| &filter.collides)
+    }
+
+    /// filter `name` meets the structures of a fort
+    pub(crate) fn meets_structures(&self, name: &str) -> bool {
+        self.collides(name).contains(STRUCTURE_CATEGORY)
+    }
+
+    /// The list `pick` of filter `name` with those of its base filters.
+    fn resolved(&self, name: &str, pick: fn(&FilterLists) -> &Vec<String>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
         let mut todo = vec![name.to_owned()];
         let mut seen = HashSet::new();
         while let Some(next) = todo.pop() {
             if !seen.insert(next.clone()) {
                 continue;
             }
-            if let Some(filter) = filters.get(&next) {
+            if let Some(filter) = self.filters.get(&next) {
                 out.extend(pick(filter).iter().cloned());
                 todo.extend(filter.bases.iter().cloned());
             }
         }
         out
-    };
-    if !filters.contains_key(mover) {
-        return Err(CollisionError::NoFilter(mover.to_owned()));
     }
-    let collides = resolved(mover, |filter| &filter.collides);
-    Ok(filters
-        .keys()
-        .filter(|name| !resolved(name, |filter| &filter.categories).is_disjoint(&collides))
-        .cloned()
-        .collect())
+
+    /// The filters that block the filter `mover` (`Player` or `AI`): a filter blocks it when the
+    /// categories it is in meet the categories the mover collides with (`Structure` is in
+    /// `Static` by its base and `Player` collides with `Static` by its base `Character`). The
+    /// category [`FLOOR_CATEGORY`] is a filter of its own here too ([`Self::categories`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CollisionError::NoFilter`] when the file has no filter `mover`.
+    fn blocking(&self, mover: &str) -> Result<HashSet<String>, CollisionError> {
+        if !self.filters.contains_key(mover) {
+            return Err(CollisionError::NoFilter(mover.to_owned()));
+        }
+        Ok(self
+            .filters
+            .keys()
+            .chain(self.categories.get(FLOOR_CATEGORY))
+            .filter(|name| self.blocks(name, mover))
+            .cloned()
+            .collect())
+    }
+
+    /// whether filter `name` blocks the filter `mover` ([`Self::blocking`])
+    pub(crate) fn blocks(&self, name: &str, mover: &str) -> bool {
+        !self.categories(name).is_disjoint(&self.collides(mover))
+    }
+}
+
+/// The fields of [`COLLISION_FILTERS_ENTRY`] (`CollisionFiltersAsset` and
+/// `EditableCollisionFilter`, the client's class table).
+mod filter_field {
+    pub const ALL_CATEGORIES: &str = "Categories";
+    pub const FILTERS: &str = "Filters";
+    pub const NAME: &str = "Name";
+    pub const BASES: &str = "InheritsFilters";
+    pub const CATEGORIES: &str = "IsCategories";
+    pub const COLLIDES: &str = "CollideWithCategories";
+}
+
+/// The texts of the list `field` of `element`.
+fn strings(element: &Element, field: &str) -> Vec<String> {
+    element
+        .child(lowercase_crc32(field))
+        .into_iter()
+        .flat_map(|list| &list.children)
+        .filter_map(|item| item.as_string().ok().map(str::to_owned))
+        .collect()
+}
+
+/// A collision filter of a test: its name, its base filters, its categories and the categories it
+/// collides with.
+#[cfg(test)]
+pub(crate) type TestFilter<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str]);
+
+/// A collision filter file of `categories` and `filters`.
+#[cfg(test)]
+pub(crate) fn filter_file(categories: &[&str], filters: &[TestFilter<'_>]) -> Element {
+    let named = |field: &str, element: Element| Element {
+        name_crc: Some(lowercase_crc32(field)),
+        ..element
+    };
+    let text = |text: &str| Element {
+        value: text.as_bytes().to_vec(),
+        ..Element::default()
+    };
+    let list = |field: &str, children: Vec<Element>| {
+        named(
+            field,
+            Element {
+                children,
+                ..Element::default()
+            },
+        )
+    };
+    let texts =
+        |field: &str, items: &[&str]| list(field, items.iter().map(|item| text(item)).collect());
+    let filter = |(name, bases, own, collides): &TestFilter<'_>| Element {
+        children: vec![
+            named(filter_field::NAME, text(name)),
+            texts(filter_field::BASES, bases),
+            texts(filter_field::CATEGORIES, own),
+            texts(filter_field::COLLIDES, collides),
+        ],
+        ..Element::default()
+    };
+    Element {
+        children: vec![
+            texts(filter_field::ALL_CATEGORIES, categories),
+            list(filter_field::FILTERS, filters.iter().map(filter).collect()),
+        ],
+        ..Element::default()
+    }
 }
 
 /// One collision filter's lists, each without its base filters' entries.
+#[derive(Debug, Clone)]
 struct FilterLists {
     /// The filters it extends.
     bases: Vec<String>,
@@ -1379,17 +2063,6 @@ fn stream_of(path: &str, bytes: &[u8]) -> Result<Element, CollisionError> {
         path: path.to_owned(),
         source,
     })
-}
-
-/// The asset id of a capitals `sliceAssetId` text `{GUID}:subIdHex`.
-pub(crate) fn capital_asset(text: &str) -> Option<AssetKey> {
-    let (guid, sub) = text.strip_prefix('{')?.split_once("}:")?;
-    let hex: String = guid.chars().filter(|c| *c != '-').collect();
-    let bytes = (0..GUID_LEN)
-        .map(|index| u8::from_str_radix(hex.get(index * 2..index * 2 + 2)?, 16).ok())
-        .collect::<Option<Vec<u8>>>()?;
-    let guid: [u8; GUID_LEN] = bytes.try_into().ok()?;
-    (guid != [0; GUID_LEN]).then_some((guid, u32::from_str_radix(sub, 16).ok()?))
 }
 
 /// The chunk lists of a level among the paths `files`: each region's `region.chunks` (the union
@@ -1587,12 +2260,22 @@ struct Pending {
     /// the level loads ([`BodyEntity`]); `None` for a chunk, a distribution row and a slice
     /// placed later.
     entity: Option<u64>,
+    /// How it comes into the level.
+    kind: PlacementKind,
+    /// [`PlacementOrigin::distribution_row`].
+    distribution_row: Option<DistributionRow>,
 }
 
-/// The slices placed so far and those still to read.
-struct Placements {
-    pending: Vec<Pending>,
-    total: usize,
+impl Pending {
+    /// The GDE id of the level entity whose gatherable state its solids follow: its own
+    /// ([`Self::entity`]), or a distribution row's ([`distribution_gde_id`]); `None` for a chunk
+    /// and a slice placed later.
+    fn state_entity(&self) -> Option<u64> {
+        self.entity.or_else(|| {
+            self.distribution_row
+                .map(|row| distribution_gde_id(row.region, row.row))
+        })
+    }
 }
 
 /// A solid entity placed in the world.
@@ -1604,12 +2287,137 @@ struct PlacedSolid {
     deferred: Option<usize>,
     /// [`SolidEntity::state`].
     state: Option<SliceState>,
-    /// [`SolidEntity::moving`].
+    /// A timeline layer binds it ([`SolidEntity::layer`]).
     moving: bool,
+    /// When that layer's clips turn it ([`solid_turns`]); `None` when they do not turn it.
+    turns: Option<Arc<[SolidsTurn]>>,
     solid_for: SolidFor,
     mark: Option<NavMarkKind>,
     /// [`Pending::entity`] of the slice that places it.
     entity: Option<u64>,
+    /// [`Pending::state_entity`] of the slice that places it.
+    state_entity: Option<u64>,
+    /// [`SolidOrigin::placement`].
+    placement: u32,
+    /// [`SolidOrigin::entity`].
+    name: Arc<str>,
+    /// [`SolidOrigin::filter`].
+    filter: Arc<str>,
+    /// [`SolidOrigin::nav_obstacle`].
+    nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+/// Where each placed shape of a level as it loads comes from ([`level_collision_with_origins`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BodyOrigins {
+    /// Each slice placement, in the order the build reads them.
+    pub placements: Vec<PlacementOrigin>,
+    /// The pak path of each placed slice that the asset catalog names.
+    pub slice_paths: HashMap<AssetKey, String>,
+    /// Where each body of [`LevelCollision::bodies`] comes from, by the same index.
+    pub bodies: Vec<SolidOrigin>,
+    /// Where each body of [`LevelCollision::ai_bodies`] comes from, by the same index.
+    pub ai_bodies: Vec<SolidOrigin>,
+}
+
+/// One slice placement of a collision build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementOrigin {
+    /// The slice.
+    pub slice: AssetKey,
+    /// How it comes into the level.
+    pub kind: PlacementKind,
+    /// The variant it places (a capital's or a distribution row's `variantName`).
+    pub variant: Option<Arc<str>>,
+    /// The GDE id of the level entity it is ([`BodyEntity`]).
+    pub entity: Option<u64>,
+    /// The row of a distribution row placement.
+    pub distribution_row: Option<DistributionRow>,
+}
+
+/// Where a distribution row placement is in the level's distribution files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DistributionRow {
+    /// The cell of its region (`r_+XX_+YY`: XX and YY).
+    pub region: [i16; 2],
+    /// Its index among the rows of the region's file.
+    pub row: u32,
+}
+
+/// How a slice placement comes into a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementKind {
+    /// A capital of the level's regions.
+    Capital,
+    /// A slice of a region's chunk list.
+    Chunk,
+    /// A row of a region's `region.distribution`.
+    Distribution,
+    /// A slice that a spawner of another placement's slice places.
+    Spawned {
+        /// The placement of the spawner's slice, by index into [`BodyOrigins::placements`].
+        by: u32,
+    },
+    /// A slice the server places itself: a piece of a generated level
+    /// ([`build_slices_collision`]), or a building the open world's sim spawns
+    /// ([`server_placed_slices`]).
+    Generated,
+}
+
+/// Where one placed shape comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolidOrigin {
+    /// The placement whose slice holds its solid, by index into [`BodyOrigins::placements`].
+    pub placement: u32,
+    /// The name of its solid's entity in that slice; empty for a mesh of the region's slice
+    /// data.
+    pub entity: Arc<str>,
+    /// What gives its shape.
+    pub shape: ShapeOrigin,
+    /// The collision filter of its rigid body or engine collider (`m_strFilter`,
+    /// `CollisionFilter`).
+    pub filter: Arc<str>,
+    /// The navigation obstacle component of its entity, of any source and area.
+    pub nav_obstacle: Option<NavObstacleOrigin>,
+}
+
+/// A navigation obstacle component as read ([`SolidOrigin::nav_obstacle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavObstacleOrigin {
+    /// Its `m_meshSource` (`u64::MAX`: the field is missing).
+    pub source: u64,
+    /// Its `m_navArea` (`u64::MAX`: the field is missing).
+    pub area: u64,
+    /// Its `m_registerWithNavMesh` (true when the field is missing).
+    pub registered: bool,
+}
+
+/// What gives the shape of a solid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeOrigin {
+    /// Its rigid body's physics asset (`m_rnrAsset`).
+    Rnr,
+    /// The physics asset of its entity's mesh, or of a mesh of the region's slice data.
+    Mesh,
+    /// The physics asset of the mesh that its variant names (`Change Mesh`, `Set Collision
+    /// Asset Override`).
+    VariantMesh,
+    /// Its rigid body's own query shape.
+    Own,
+    /// Its entity's engine shape: a primitive collider's, or a rigid body's polygon prism.
+    Engine,
+}
+
+impl ShapeOrigin {
+    const fn of(source: &ShapeSource) -> Self {
+        match source {
+            ShapeSource::Rnr(_) => Self::Rnr,
+            ShapeSource::Mesh(_) => Self::Mesh,
+            ShapeSource::MeshPath(_) => Self::VariantMesh,
+            ShapeSource::Own(..) => Self::Own,
+            ShapeSource::Engine(_) => Self::Engine,
+        }
+    }
 }
 
 /// The GDE id of slice `slice` that a spawner places at `place` (world from the slice's space)
@@ -1633,6 +2441,33 @@ pub fn build_level_collision(
     level: &str,
     layout: &ContentLayout,
 ) -> Result<CollisionReport, CollisionError> {
+    let (collision, _, report) = level_collision(index, level, layout)?;
+    save_collision(&collision, layout, report)
+}
+
+/// The collision of `level` as [`build_level_collision`] builds it, without writing it, and
+/// where each of its bodies comes from (for a census of the bodies).
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when a needed file is missing or cannot be read.
+pub fn level_collision_with_origins(
+    index: &PakIndex,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<(LevelCollision, BodyOrigins), CollisionError> {
+    let (collision, origins, _) = level_collision(index, level, layout)?;
+    Ok((collision, origins))
+}
+
+/// The collision of `level`'s capitals, chunks and distribution rows and of the slices they
+/// spawn, where each of its bodies comes from, and the report of the build without the file
+/// ([`save_collision`] completes it).
+fn level_collision(
+    index: &PakIndex,
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<(LevelCollision, BodyOrigins, CollisionReport), CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let mut placements = level_placements(index, level)?;
     let mut report = CollisionReport {
@@ -1640,10 +2475,157 @@ pub fn build_level_collision(
         ..CollisionReport::default()
     };
     let rows = distribution_placements(index, level, &catalog, layout, &mut report)?;
-    placements.total += rows.len();
-    placements.pending.extend(rows);
-    let collision = collide(index, &catalog, level, placements, Vec::new(), &mut report)?;
-    save_collision(&collision, layout, report)
+    placements.extend(rows);
+    let server_placed = server_placed_slices(level, layout)?;
+    placements.extend(at_own_origins(&server_placed));
+    let (collision, origins) = collide(
+        index,
+        &catalog,
+        level,
+        placements,
+        own_origins(&server_placed),
+        &mut report,
+    )?;
+    Ok((collision, origins, report))
+}
+
+/// The slices the sim of `level` spawns itself by a card with a place state ([`card_slices`]),
+/// from the tables of `layout`: each is a deferred slice of the level's collision at the origin
+/// of its own frame, and the sim moves and turns its solids to the place its card sends, as the
+/// client places the slice it shows. Only the open world has settlements and world events;
+/// another level has the start objects of its own scripts ([`script_objects`]).
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when a table cannot be read.
+fn server_placed_slices(
+    level: &str,
+    layout: &ContentLayout,
+) -> Result<Vec<AssetKey>, CollisionError> {
+    let props = TownProps::load(layout, TOWN_PROPS)?.of_level(level);
+    let objects = TownProps::load(layout, ENCOUNTER_OBJECTS)?;
+    if level != OPEN_WORLD_LEVEL {
+        return Ok(card_slices(
+            &props,
+            &TownStations::default(),
+            &StationBuildings::default(),
+            script_objects(&objects, &DungeonScripts::load(layout)?, level),
+            &LootLocks::default(),
+        ));
+    }
+    Ok(card_slices(
+        &props,
+        &TownStations::load(layout)?,
+        &StationBuildings::load(layout)?,
+        objects.iter(),
+        &LootLocks::load(layout, level)?,
+    ))
+}
+
+/// The start objects of `objects` that a stage of a script of `level` in `scripts` spawns. A
+/// target that is a mob has its body from the mob, and one that no stage spawns gets no card
+/// from the script.
+///
+/// Observed (retail captures): players stood against the pillars of the Cutlass Keys raid's
+/// second boss (0.30 m), the platform of the `QuestDracula` fight (0.39 m) and the monolith of
+/// the Shattered Mountain expedition (0.39 m), and never came into one that stood.
+fn script_objects<'a>(
+    objects: &'a TownProps,
+    scripts: &DungeonScripts,
+    level: &str,
+) -> impl Iterator<Item = &'a TownProp> {
+    let spawned: HashSet<String> = scripts
+        .game_modes
+        .values()
+        .filter(|script| script.level.eq_ignore_ascii_case(level))
+        .flat_map(|script| &script.encounters)
+        .flat_map(|encounter| {
+            encounter
+                .stages
+                .iter()
+                .flat_map(|stage| &stage.spawns)
+                .filter_map(|spawn| encounter.targets.get(spawn.target))
+        })
+        .flat_map(|target| &target.slices)
+        .filter(|slice| slice.mob.is_none())
+        .map(|slice| slice.path.to_lowercase())
+        .collect();
+    objects.iter().filter(move |object| {
+        object
+            .slice
+            .as_ref()
+            .is_some_and(|slice| spawned.contains(&slice.to_lowercase()))
+    })
+}
+
+/// The slices of the cards whose solids the sim places at the card's place, once each, in
+/// order: every town prop of `props` (lights, fireplaces, armories, house plots), the trading
+/// post building ([`TRADING_POST_BUILDING`]) when `stations` has a trading post, every
+/// settlement station slice of `stations` (each tier), every building of `buildings`, every
+/// start object of `objects` and every kind of lid of `locks`.
+///
+/// Observed (live 2026-12-09, Monarch's Bluffs, patched client trace): the client stood on the
+/// trading post building's floors at the place and turn its card sent, not on the level's
+/// `settlement_trading_post_master` slice on that point. A town prop and a station slot come
+/// to the client the same way, as a card of their slice with a place state; the level places
+/// neither slice at their places. So does a start object: the client stood against an explosive
+/// barrel of a pirate camp where the server had no solid (Observed, VM 2026-12-24 03:38:13).
+/// And so does the lid of a locked chest.
+fn card_slices<'a>(
+    props: &TownProps,
+    stations: &TownStations,
+    buildings: &StationBuildings,
+    objects: impl Iterator<Item = &'a TownProp>,
+    locks: &LootLocks,
+) -> Vec<AssetKey> {
+    let trading_post = stations
+        .trading_posts()
+        .first()
+        .map(|_| TRADING_POST_BUILDING.id);
+    let cards = props
+        .iter()
+        .map(|prop| prop.asset)
+        .chain(trading_post)
+        .chain(
+            stations
+                .slots()
+                .iter()
+                .flat_map(|slot| stations.slices_of(slot.upgrade))
+                .map(|slice| slice.asset),
+        )
+        .chain(buildings.buildings.iter().map(|building| building.asset))
+        .chain(objects.map(|object| object.asset))
+        .chain(locks.kinds.iter().filter_map(|kind| {
+            let mut asset = [0; GUID_LEN];
+            hex::decode_to_slice(&kind.asset, &mut asset).ok()?;
+            Some(asset)
+        }));
+    let mut seen = HashSet::new();
+    cards
+        .filter(|asset| seen.insert(*asset))
+        .map(|asset| (asset, SLICE_SUB_ID))
+        .collect()
+}
+
+/// `slices` to place, each the deferred slice of its index at the origin of its own frame
+/// (with the slices it spawns).
+fn at_own_origins(slices: &[AssetKey]) -> impl Iterator<Item = Pending> + '_ {
+    slices.iter().enumerate().map(|(deferred, slice)| Pending {
+        slice: *slice,
+        place: IDENTITY_AFFINE,
+        depth: 0,
+        deferred: Some(deferred),
+        variant: None,
+        meta: None,
+        entity: None,
+        kind: PlacementKind::Generated,
+        distribution_row: None,
+    })
+}
+
+/// The deferred slices of `slices` ([`at_own_origins`]): each at the origin.
+fn own_origins(slices: &[AssetKey]) -> Vec<(AssetKey, [f32; AXES])> {
+    slices.iter().map(|slice| (*slice, [0.0; AXES])).collect()
 }
 
 /// Builds, writes and reloads the collision file of `level` whose solids are those of the
@@ -1662,29 +2644,18 @@ pub fn build_slices_collision(
     layout: &ContentLayout,
 ) -> Result<CollisionReport, CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
-    let pending: Vec<Pending> = slices
-        .iter()
-        .enumerate()
-        .map(|(deferred, slice)| Pending {
-            slice: *slice,
-            place: IDENTITY_AFFINE,
-            depth: 0,
-            deferred: Some(deferred),
-            variant: None,
-            meta: None,
-            entity: None,
-        })
-        .collect();
-    let placements = Placements {
-        total: pending.len(),
-        pending,
-    };
-    let origins = slices.iter().map(|slice| (*slice, [0.0; AXES])).collect();
     let mut report = CollisionReport {
         level: level.to_owned(),
         ..CollisionReport::default()
     };
-    let collision = collide(index, &catalog, level, placements, origins, &mut report)?;
+    let (collision, _) = collide(
+        index,
+        &catalog,
+        level,
+        at_own_origins(slices).collect(),
+        own_origins(slices),
+        &mut report,
+    )?;
     save_collision(&collision, layout, report)
 }
 
@@ -1722,7 +2693,93 @@ struct SliceVolumes {
     /// Each active entity with an `ObjectiveDetectionVolumeComponent` tag: the tag, the
     /// entity's place in the slice, and its detection shape when it is of a kind that is read.
     tagged: Vec<(String, Affine, Option<DetectionShape>)>,
+    /// Each entity whose trigger area the client reports, with its place in the slice.
+    areas: Vec<(Affine, AreaRead)>,
     spawns: Vec<Spawn>,
+}
+
+/// A trigger area that the client reports, as its slice holds it.
+#[derive(Debug, Clone, PartialEq)]
+struct AreaRead {
+    child: u64,
+    component: u64,
+    shape: Geometry,
+    asleep: bool,
+    switches: Vec<AreaSwitch>,
+    once: bool,
+}
+
+/// The entity of an area that the level gives no entity: that of a chunk, or of a slice that
+/// stands in no level.
+const NO_LEVEL_ENTITY: u64 = 0;
+
+impl AreaRead {
+    /// This area in the slice of the level entity `entity`, at `place`.
+    fn reported(self, entity: u64, place: Affine) -> ReportedArea {
+        ReportedArea {
+            entity,
+            child: self.child,
+            component: self.component,
+            place,
+            shape: self.shape,
+            asleep: self.asleep,
+            switches: self.switches,
+            once: self.once,
+        }
+    }
+}
+
+/// A trigger area of a level that the client reports to the server (560) when the player enters
+/// it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReportedArea {
+    /// The GDE id of the level entity whose slice holds the area; [`NO_LEVEL_ENTITY`] without one.
+    pub entity: u64,
+    /// The XOR of the id of the slice's top entity and of the entity that holds the area.
+    pub child: u64,
+    /// The id of the component that reports it, as the slice stores it.
+    pub component: u64,
+    /// World from the shape's space.
+    pub place: Affine,
+    /// Its shape.
+    pub shape: Geometry,
+    /// It is off as the level loads.
+    pub asleep: bool,
+    /// What turns it on and off, in the order of its script.
+    pub switches: Vec<AreaSwitch>,
+    /// It works only once: its `TriggerOnce`, or the entry turns its own entity off.
+    pub once: bool,
+}
+
+/// The reported trigger areas of every slice of the game that holds one, by the slice's asset,
+/// each in its slice's own space and with no level entity.
+///
+/// # Errors
+///
+/// Returns [`CollisionError`] when the asset catalog or a slice cannot be read.
+pub fn slice_areas(
+    index: &PakIndex,
+) -> Result<BTreeMap<AssetKey, Vec<ReportedArea>>, CollisionError> {
+    let assets = slice_assets_in(&index.read(ASSET_CATALOG_ENTRY)?, SLICES_FOLDER)?;
+    let assets: HashMap<String, AssetKey> = assets
+        .into_iter()
+        .map(|(path, asset)| (path.to_lowercase(), asset))
+        .collect();
+    let names = Names::new();
+    let paths = index.paths(|path| assets.contains_key(path));
+    let mut found = BTreeMap::new();
+    for (path, areas) in index.read_each(&paths, |path, bytes| {
+        stream_of(path, &bytes).map(|root| slice_volumes(&root, &names).areas)
+    }) {
+        let areas: Vec<ReportedArea> = areas??
+            .into_iter()
+            .map(|(place, area)| area.reported(NO_LEVEL_ENTITY, place))
+            .collect();
+        if !areas.is_empty() {
+            found.insert(assets[&path], areas);
+        }
+    }
+    Ok(found)
 }
 
 /// The first query shape of a `DetectionVolumeComponent`.
@@ -1737,10 +2794,29 @@ struct DetectionShape {
 fn slice_volumes(root: &Element, names: &Names) -> SliceVolumes {
     let entities = slice_entities(root, names);
     let origin = slice_origin(&entities);
+    let top = top_entity(&entities).and_then(|top| top.id);
     let mut volumes = SliceVolumes::default();
     for entity in &entities {
         let place = compose(&origin, &entity.place.unwrap_or(IDENTITY_AFFINE));
         volumes.spawns.extend(spawn_of(entity, place));
+        if let (Some(component), Some(shape), Some(top), Some(id)) =
+            (entity.reported_area, &entity.engine.shape, top, entity.id)
+        {
+            let read = AreaRead {
+                child: top ^ id,
+                component,
+                shape: shape.clone(),
+                asleep: entity.inactive,
+                switches: entities
+                    .iter()
+                    .flat_map(|scripted| &scripted.switches)
+                    .filter(|(name, _)| *name == entity.name)
+                    .map(|(_, switch)| switch.clone())
+                    .collect(),
+                once: entity.triggers_once || entity.turned_off.contains(&id),
+            };
+            volumes.areas.push((place, read));
+        }
         if let Some(tag) = entity.volume_tag.as_ref().filter(|_| !entity.inactive) {
             let shape = entity.detection.as_ref().and_then(|shape| {
                 let ShapeSource::Own(geometry, _) = query_shape(shape, [0.0; AXES], names)? else {
@@ -1807,6 +2883,8 @@ pub struct LevelVolumes {
     pub volumes: Vec<QuestVolume>,
     /// The tag of each tagged entity with no detection shape of a kind that is read.
     pub unread: Vec<String>,
+    /// The trigger areas that the client reports, of the slices with a GDE id.
+    pub areas: Vec<ReportedArea>,
     /// Slice placements read (capitals, chunks and the slices they spawn as the level loads).
     pub placements: usize,
     /// Distinct slices read.
@@ -1823,10 +2901,9 @@ pub struct LevelVolumes {
 pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes, CollisionError> {
     let catalog = index.read(ASSET_CATALOG_ENTRY)?;
     let names = Names::new();
-    let mut pending: Vec<(AssetKey, Affine, usize)> = level_placements(index, level)?
-        .pending
+    let mut pending: Vec<(AssetKey, Affine, usize, Option<u64>)> = level_placements(index, level)?
         .into_iter()
-        .map(|placed| (placed.slice, placed.place, 0))
+        .map(|placed| (placed.slice, placed.place, 0, placed.entity))
         .collect();
     let mut read_by_slice: HashMap<AssetKey, SliceVolumes> = HashMap::new();
     let mut found = LevelVolumes::default();
@@ -1834,12 +2911,12 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
         read_new_slices(
             index,
             &catalog,
-            pending.iter().map(|(slice, _, _)| *slice),
+            pending.iter().map(|(slice, ..)| *slice),
             &mut read_by_slice,
             |root| slice_volumes(root, &names),
         )?;
         found.placements += pending.len();
-        for (slice, place, depth) in std::mem::take(&mut pending) {
+        for (slice, place, depth, entity) in std::mem::take(&mut pending) {
             let read = &read_by_slice[&slice];
             for (tag, in_slice, shape) in &read.tagged {
                 match shape {
@@ -1850,6 +2927,12 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
                     None => found.unread.push(tag.clone()),
                 }
             }
+            let entity = entity.unwrap_or(NO_LEVEL_ENTITY);
+            found.areas.extend(
+                read.areas.iter().map(|(in_slice, area)| {
+                    area.clone().reported(entity, compose(&place, in_slice))
+                }),
+            );
             if depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
@@ -1857,7 +2940,11 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
                 read.spawns
                     .iter()
                     .filter(|spawn| spawn.on_initialize)
-                    .map(|spawn| (spawn.slice, compose(&place, &spawn.place), depth + 1)),
+                    .map(|spawn| {
+                        let at = compose(&place, &spawn.place);
+                        let entity = spawned_entity(&at, &spawn.slice);
+                        (spawn.slice, at, depth + 1, Some(entity))
+                    }),
             );
         }
     }
@@ -1865,39 +2952,76 @@ pub fn level_quest_volumes(index: &PakIndex, level: &str) -> Result<LevelVolumes
     Ok(found)
 }
 
-/// The solids of `placements` and of the slices they spawn, with the deferred slices
+/// The solids of the placements `to_read` and of the slices they spawn, with the deferred slices
 /// `deferred_slices` that some of them belong to (more are added for the slices spawners place
-/// later).
+/// later), and where each body of the level as it loads comes from.
 fn collide(
     index: &PakIndex,
     catalog: &[u8],
     level: &str,
-    mut placements: Placements,
+    mut to_read: Vec<Pending>,
     mut deferred_slices: Vec<(AssetKey, [f32; AXES])>,
     report: &mut CollisionReport,
-) -> Result<LevelCollision, CollisionError> {
+) -> Result<(LevelCollision, BodyOrigins), CollisionError> {
     let names = Names::new();
     let filters_root = stream_of(
         COLLISION_FILTERS_ENTRY,
         &index.read(COLLISION_FILTERS_ENTRY)?,
     )?;
+    let collision_filters = CollisionFilters::of(&filters_root);
     let filters = SolidFilters {
-        player: blocking_filters(&filters_root, PLAYER_FILTER)?,
-        ai: blocking_filters(&filters_root, AI_FILTER)?,
+        player: collision_filters.blocking(PLAYER_FILTER)?,
+        ai: collision_filters.blocking(AI_FILTER)?,
     };
     let variation_tables = variation_tables(index)?;
+    let slice_assets = slice_assets_in(catalog, SLICES_FOLDER)?;
     let mut solids_by_slice: HashMap<AssetKey, SliceSolids> = HashMap::new();
+    let mut layers_by_timeline: HashMap<Arc<str>, Vec<TimelineLayer>> = HashMap::new();
+    let mut teleports_by_slice: HashMap<AssetKey, Vec<(TeleportRead, [f32; 2])>> = HashMap::new();
+    let mut teleports: BTreeMap<u64, Vec<GapTeleport>> = BTreeMap::new();
     let mut placed_solids: Vec<PlacedSolid> = Vec::new();
-    while !placements.pending.is_empty() {
+    let mut placement_origins: Vec<PlacementOrigin> = Vec::new();
+    let no_entity: Arc<str> = Arc::from("");
+    while !to_read.is_empty() {
         read_new_slices(
             index,
             catalog,
-            placements.pending.iter().map(|pending| pending.slice),
+            to_read.iter().map(|pending| pending.slice),
             &mut solids_by_slice,
             |root| slice_solids(root, &names, &filters),
         )?;
-        for pending in std::mem::take(&mut placements.pending) {
+        read_timelines(index, solids_by_slice.values(), &mut layers_by_timeline)?;
+        for mut pending in std::mem::take(&mut to_read) {
+            let placement = small_index(placement_origins.len());
+            placement_origins.push(PlacementOrigin {
+                slice: pending.slice,
+                kind: pending.kind,
+                variant: pending.variant.clone(),
+                entity: pending.entity,
+                distribution_row: pending.distribution_row,
+            });
             let solids = &solids_by_slice[&pending.slice];
+            // A slice at its own origin ([`at_own_origins`]): a card places it.
+            if pending.depth == 0 && pending.deferred.is_some() {
+                pending.place = card_origin(&pending.place, solids.top_scale);
+            }
+            if let (None, Some(entity)) = (pending.deferred, pending.state_entity()) {
+                let slice_teleports = match teleports_by_slice.entry(pending.slice) {
+                    Entry::Occupied(known) => known.into_mut(),
+                    Entry::Vacant(new) => {
+                        new.insert(slice_teleports_on(solids, &layers_by_timeline)?)
+                    }
+                };
+                let placed = placed_teleports(slice_teleports, &pending.place);
+                if !placed.is_empty() {
+                    teleports.entry(entity).or_default().extend(placed);
+                }
+            }
+            let turns_of = |body: &SolidEntity| {
+                body.layer
+                    .as_ref()
+                    .and_then(|layer| solid_turns(layer, &layers_by_timeline))
+            };
             report.unread_entities += solids.unread;
             report.inactive_entities += solids.inactive;
             report.triggers += solids.triggers;
@@ -1928,30 +3052,33 @@ fn collide(
                             None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
                         )
                 };
-                let blocks = solids
-                    .bodies
-                    .iter()
-                    .find(mesh_slot)
-                    .map(|body| body.solid_for);
+                let slot = solids.bodies.iter().find(mesh_slot);
                 for body in solids
                     .bodies
                     .iter()
                     .filter(|body| body.state != Some(SliceState::Depleted) && !mesh_slot(body))
                 {
+                    let body = body.standing(pending.deferred.is_some());
                     if let Some(source) = &body.source {
                         placed_solids.push(PlacedSolid {
                             place: compose(&pending.place, &body.place),
                             source: source.clone(),
                             deferred: pending.deferred,
                             state: body.state,
-                            moving: body.moving,
+                            moving: body.layer.is_some(),
+                            turns: turns_of(&body),
                             solid_for: body.solid_for,
                             mark: body.mark,
                             entity: pending.entity,
+                            state_entity: pending.state_entity(),
+                            placement,
+                            name: Arc::clone(&body.name),
+                            filter: Arc::clone(&body.filter),
+                            nav_obstacle: body.nav_obstacle,
                         });
                     }
                 }
-                if let Some(solid_for) = blocks.filter(|_| meta.has_collision) {
+                if let Some(slot) = slot.filter(|_| meta.has_collision) {
                     for mesh in &meta.meshes {
                         placed_solids.push(PlacedSolid {
                             place: compose(&pending.place, &mesh.place),
@@ -1959,32 +3086,46 @@ fn collide(
                             deferred: pending.deferred,
                             state: None,
                             moving: false,
-                            solid_for,
+                            turns: None,
+                            solid_for: slot.solid_for,
                             mark: None,
                             entity: pending.entity,
+                            state_entity: pending.state_entity(),
+                            placement,
+                            name: Arc::clone(&no_entity),
+                            filter: Arc::clone(&slot.filter),
+                            nav_obstacle: slot.nav_obstacle,
                         });
                     }
                 }
                 continue;
             }
             for body in &solids.bodies {
+                let body = body.standing(pending.deferred.is_some());
                 let body = match (row, &solids.variation) {
-                    (Some(Some(row)), Some(variation)) => varied(body, variation, row),
-                    _ => Some(body.clone()),
+                    (Some(Some(row)), Some(variation)) => varied(&body, variation, row),
+                    _ => Some(body.into_owned()),
                 };
                 let Some(body) = body else {
                     continue;
                 };
+                let turns = turns_of(&body);
                 match body.source {
                     Some(source) => placed_solids.push(PlacedSolid {
                         place: compose(&pending.place, &body.place),
                         source,
                         deferred: pending.deferred,
                         state: body.state,
-                        moving: body.moving,
+                        moving: body.layer.is_some(),
+                        turns,
                         solid_for: body.solid_for,
                         mark: body.mark,
                         entity: pending.entity,
+                        state_entity: pending.state_entity(),
+                        placement,
+                        name: body.name,
+                        filter: body.filter,
+                        nav_obstacle: body.nav_obstacle,
                     }),
                     None => report.shapeless_entities += 1,
                 }
@@ -1992,47 +3133,60 @@ fn collide(
             if pending.depth >= MAX_SPAWN_DEPTH {
                 continue;
             }
-            for spawn in &solids.spawns {
+            let resolved = solids.spawns_for(row.flatten(), &slice_assets);
+            for spawn in resolved.as_deref().unwrap_or(&solids.spawns) {
                 let place = compose(&pending.place, &spawn.place);
+                let slice = spawn.slice;
                 let deferred = if spawn.on_initialize {
                     pending.deferred
                 } else {
-                    deferred_slices.push((
-                        spawn.slice,
-                        [place[0][AXES], place[1][AXES], place[2][AXES]],
-                    ));
+                    deferred_slices.push((slice, [place[0][AXES], place[1][AXES], place[2][AXES]]));
                     Some(deferred_slices.len() - 1)
                 };
-                let entity = deferred
-                    .is_none()
-                    .then(|| spawned_entity(&place, &spawn.slice));
-                placements.pending.push(Pending {
-                    slice: spawn.slice,
+                let entity = deferred.is_none().then(|| spawned_entity(&place, &slice));
+                to_read.push(Pending {
+                    slice,
                     place,
                     depth: pending.depth + 1,
                     deferred,
-                    variant: None,
+                    variant: spawn
+                        .variant
+                        .clone()
+                        .filter(|variant| PROVEN_SPAWN_VARIANTS.contains(&&**variant)),
                     meta: None,
                     entity,
+                    kind: PlacementKind::Spawned { by: placement },
+                    distribution_row: None,
                 });
             }
         }
-        placements.total += placements.pending.len();
     }
-    report.placements = placements.total;
+    report.placements = placement_origins.len();
     report.slices = solids_by_slice.len();
     report.solid_entities = placed_solids
         .iter()
         .filter(|solid| solid.deferred.is_none() && solid.solid_for.any())
         .count();
-    place_solids(
+    let slices = placement_origins
+        .iter()
+        .map(|origin| origin.slice)
+        .collect();
+    let slice_paths = paths_of(catalog, &slices)?;
+    let (collision, body_origins, ai_body_origins) = place_solids(
         index,
         catalog,
         level,
-        &placed_solids,
+        (&placed_solids, teleports),
         &deferred_slices,
         report,
-    )
+    )?;
+    let origins = BodyOrigins {
+        placements: placement_origins,
+        slice_paths,
+        bodies: body_origins,
+        ai_bodies: ai_body_origins,
+    };
+    Ok((collision, origins))
 }
 
 /// Writes `collision` to its level's file, reloads it and completes `report` with what the
@@ -2110,18 +3264,25 @@ fn variation_tables(index: &PakIndex) -> Result<VariationTables, CollisionError>
     Ok(tables)
 }
 
-/// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (the
-/// depleted state, or no static collision); its mesh, collision asset, scale and translation as
-/// the variant's columns set them (`VariationDataComponent` bindings; an empty value keeps the
-/// slice's).
+/// `body` as variant `row` of `variation` shows it: `None` when the variant has it hidden (no
+/// static collision); its mesh, collision asset, scale and translation as the variant's columns
+/// set them (`VariationDataComponent` bindings; an empty value keeps the slice's, but an empty
+/// `Change Mesh` value leaves it no mesh). A body of the
+/// depleted state keeps it: it stands while its row is depleted ([`deferred_state`]). Observed
+/// (`slices/gatherables/master_tree.dynamicslice`): the tree's `Depleted` entity holds a mesh
+/// and a rigid body, and its `Change Mesh` binding takes the row's `DepletedMesh` (the stump);
+/// the `Depleted` mesh of `master_stones` has no rigid body.
+///
+/// Observed (client, `FUN_1442d6ed0`, `Change Mesh`): an empty value sets a null mesh. The slices'
+/// own mesh loads by itself only with `Load Mesh On Activate` (`FUN_140bb0160`), off on all 23
+/// static meshes with a `Change Mesh` binding in the unpacked slices (2026-12-27). So the foot
+/// of `master_alchemy` (`BaseMesh`, column `DepletedMesh`) stands under a magic plant, not at a
+/// herb; retail players stand inside it there.
 fn varied(
     body: &SolidEntity,
     variation: &Variation,
     row: &HashMap<String, String>,
 ) -> Option<SolidEntity> {
-    if body.state == Some(SliceState::Depleted) {
-        return None;
-    }
     let bindings = || {
         variation
             .bindings
@@ -2147,6 +3308,16 @@ fn varied(
         return None;
     }
     let mut varied = body.clone();
+    let has_mesh_shape = matches!(
+        body.source,
+        None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
+    );
+    // the mesh of the slice never loads for an empty mesh cell
+    if has_mesh_shape
+        && bindings().any(|binding| binding.action == CHANGE_MESH && value_of(binding).is_none())
+    {
+        varied.source = None;
+    }
     for binding in bindings() {
         let Some(value) = value_of(binding) else {
             continue;
@@ -2154,10 +3325,7 @@ fn varied(
         let action = binding.action.as_str();
         match action {
             CHANGE_MESH => {
-                if matches!(
-                    varied.source,
-                    None | Some(ShapeSource::Mesh(_) | ShapeSource::MeshPath(_))
-                ) {
+                if has_mesh_shape {
                     varied.source = Some(ShapeSource::MeshPath(pak_path(value)));
                 }
             }
@@ -2195,14 +3363,13 @@ pub(crate) fn level_slice_places(
     level: &str,
 ) -> Result<Vec<(AssetKey, Affine)>, CollisionError> {
     Ok(level_placements(index, level)?
-        .pending
         .into_iter()
         .map(|placed| (placed.slice, placed.place))
         .collect())
 }
 
 /// The slice placements of a level: its capitals and its chunks.
-fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, CollisionError> {
+fn level_placements(index: &PakIndex, level: &str) -> Result<Vec<Pending>, CollisionError> {
     let folder = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}{REGIONS_DIR}");
     let files = index.paths(|path| {
         path.starts_with(&folder)
@@ -2243,6 +3410,8 @@ fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, Collisi
                     variant: capital.variant_name.as_deref().map(Arc::from),
                     meta: None,
                     entity: capital_id(&capital.id),
+                    kind: PlacementKind::Capital,
+                    distribution_row: None,
                 });
             }
         }
@@ -2263,13 +3432,12 @@ fn level_placements(index: &PakIndex, level: &str) -> Result<Placements, Collisi
                 variant: None,
                 meta: None,
                 entity: None,
+                kind: PlacementKind::Chunk,
+                distribution_row: None,
             });
         }
     }
-    Ok(Placements {
-        total: pending.len(),
-        pending,
-    })
+    Ok(pending)
 }
 
 /// The placements of the trees and stones of `level`'s regions (their `region.distribution`
@@ -2331,7 +3499,7 @@ fn distribution_placements(
         let Some(region) = region_of(&path) else {
             continue;
         };
-        let Some(origin) = region_origin(&region) else {
+        let (Some(origin), Some(cell)) = (region_origin(&region), region_cell(&region)) else {
             continue;
         };
         let metas: Vec<Option<Arc<SliceMeta>>> = file
@@ -2358,7 +3526,7 @@ fn distribution_placements(
             .map(|variant| (!variant.is_empty()).then(|| Arc::from(variant.as_str())))
             .collect();
         report.distribution_rows += file.rows.len();
-        for row in &file.rows {
+        for (index, row) in file.rows.iter().enumerate() {
             let slice_index = usize::from(row.slice);
             let x = origin[0] + row.at[0];
             let y = origin[1] + row.at[1];
@@ -2378,6 +3546,11 @@ fn distribution_placements(
                 variant: variants[slice_index].clone(),
                 meta: metas[slice_index].clone(),
                 entity: None,
+                kind: PlacementKind::Distribution,
+                distribution_row: Some(DistributionRow {
+                    region: cell,
+                    row: small_index(index),
+                }),
             });
         }
     }
@@ -2402,14 +3575,16 @@ fn slice_key_of(slices: &HashMap<String, AssetKey>, name: &str) -> Option<AssetK
 /// The collision of the placed solids: their physics assets read, flattened and shared; the
 /// solids of each of `deferred` (a slice and its spawner's place) kept apart (those that block
 /// the players); each placed shape kept by the filters it blocks, and the navigation marks.
+/// With it, where each of its bodies and of its mob-only bodies comes from
+/// ([`BodyOrigins::bodies`], [`BodyOrigins::ai_bodies`]).
 fn place_solids(
     index: &PakIndex,
     catalog: &[u8],
     level: &str,
-    placed: &[PlacedSolid],
+    (placed, mut teleports): (&[PlacedSolid], BTreeMap<u64, Vec<GapTeleport>>),
     deferred: &[(AssetKey, [f32; AXES])],
     report: &mut CollisionReport,
-) -> Result<LevelCollision, CollisionError> {
+) -> Result<(LevelCollision, Vec<SolidOrigin>, Vec<SolidOrigin>), CollisionError> {
     let wanted: HashSet<AssetKey> = placed
         .iter()
         .filter_map(|solid| match &solid.source {
@@ -2474,6 +3649,7 @@ fn place_solids(
     let mut own_shapes: HashMap<String, u32> = HashMap::new();
     let mut sorted = SortedBodies::default();
     let mut deferred_bodies: Vec<StateBodies> = vec![StateBodies::default(); deferred.len()];
+    let mut timed: BTreeMap<u64, Vec<TimedSolids>> = BTreeMap::new();
     for solid in placed {
         let PlacedSolid {
             place,
@@ -2481,21 +3657,47 @@ fn place_solids(
             deferred: group,
             state,
             moving,
+            turns,
             solid_for,
             mark,
             entity,
+            state_entity,
+            placement,
+            name,
+            filter,
+            nav_obstacle,
         } = solid;
+        let Some(stands) = deferred_state(*state, *moving) else {
+            continue;
+        };
         let mut put = |bodies: &mut dyn Iterator<Item = Body>| match group {
             Some(group) => {
-                if solid_for.player
-                    && let Some(stands) = deferred_state(*state, *moving)
-                {
+                if solid_for.player {
+                    let bodies: Vec<Body> = bodies.collect();
+                    if !solid_for.ai {
+                        deferred_bodies[*group].passed_by_mobs.extend(&bodies);
+                    }
                     deferred_bodies[*group].of(stands).extend(bodies);
                 }
             }
             None => {
+                let stands = match (stands, *state_entity) {
+                    (None, _) | (Some(SliceState::Healthy), None) => None,
+                    (Some(SliceState::Depleted), None) => return,
+                    (Some(state), Some(entity)) => Some(Stands { entity, state }),
+                };
+                let origin = SolidOrigin {
+                    placement: *placement,
+                    entity: Arc::clone(name),
+                    shape: ShapeOrigin::of(source),
+                    filter: Arc::clone(filter),
+                    nav_obstacle: *nav_obstacle,
+                };
                 for body in bodies {
-                    sorted.put(body, *solid_for, *mark, *entity);
+                    let placed = sorted.put(body, *solid_for, (*mark, stands), *entity, &origin);
+                    if let (Some(placed), Some(stands), Some(turns)) = (placed, stands, turns) {
+                        timed_solids(&mut timed, stands.entity, turns).push(placed);
+                    }
                 }
             }
         };
@@ -2556,24 +3758,28 @@ fn place_solids(
             bodies: bodies.always,
             healthy: bodies.healthy,
             depleted: bodies.depleted,
+            passed_by_mobs: bodies.passed_by_mobs,
         })
         .collect();
-    Ok(LevelCollision {
+    let collision = LevelCollision {
         level: level.to_owned(),
         geometries,
         bodies: sorted.bodies,
         deferred,
-        volumes: Vec::new(),
         ai_bodies: sorted.ai_bodies,
         player_only: sorted.player_only,
         nav_marks: sorted.nav_marks,
         entities: sorted.entities,
-    })
+        stated: sorted.stated,
+        timelines: state_timelines(timed, &mut teleports),
+    };
+    Ok((collision, sorted.origins, sorted.ai_origins))
 }
 
-/// The gatherable state a solid of a deferred slice stands in (`Some(None)`: every state): its
-/// group's ([`SolidEntity::state`]); a solid that a timeline moves stands only while healthy,
-/// as stored, and not at all in the depleted group (`None`). Observed against the retail own
+/// The gatherable state a solid stands in (`Some(None)`: every state): its group's
+/// ([`SolidEntity::state`]); a solid that a timeline moves stands only while healthy, and not at
+/// all in the depleted group (`None`). The same for a deferred slice and for the level as it
+/// loads ([`StatedBody`]). Observed against the retail own
 /// places (level-collision note section 5.2): the Edengrove natural bridge's 118 timeline-bound
 /// solids held 488 own places, all while the bridge was healthy; the Great Cleave ice door's held
 /// none and stood over 63 own places of players who walked through it, all while it was depleted.
@@ -2585,12 +3791,200 @@ const fn deferred_state(state: Option<SliceState>, moving: bool) -> Option<Optio
     }
 }
 
+/// A cylinder `geometry` moved along its axis so that its middle is at its origin; another kind as
+/// it is.
+///
+/// Inferred: the one such volume (the Fire Cannon's `Teleporter_Volume`, 4.5 m high) stands 2.1 m
+/// over the floor of the gap that it empties, so its author meant its middle. The client's physics
+/// cylinder goes up from its place (`FUN_14169ea40`) and would start over the head of each player
+/// in the gap. No recording has a player there.
+fn about_its_middle(geometry: Geometry) -> Geometry {
+    match geometry {
+        Geometry::Cylinder { from, to, radius } => {
+            let half: [f32; AXES] = std::array::from_fn(|axis| (to[axis] - from[axis]) * HALF);
+            Geometry::Cylinder {
+                from: std::array::from_fn(|axis| from[axis] - half[axis]),
+                to: std::array::from_fn(|axis| to[axis] - half[axis]),
+                radius,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The teleports of `slice_teleports` (each with the seconds it is on) of a slice placed at
+/// `place`, in the world; a volume of a shape that is no detection shape is left out.
+fn placed_teleports(
+    slice_teleports: &[(TeleportRead, [f32; 2])],
+    place: &Affine,
+) -> Vec<GapTeleport> {
+    slice_teleports
+        .iter()
+        .filter_map(|(read, on_s)| {
+            let to = compose(place, &read.to);
+            let mut volume =
+                detector_volume(&read.shape, read.offset, &compose(place, &read.place))?;
+            volume.shape = about_its_middle(volume.shape);
+            Some(GapTeleport {
+                on_s: *on_s,
+                volume,
+                to: [to[0][AXES], to[1][AXES], to[2][AXES]],
+            })
+        })
+        .collect()
+}
+
+/// The group of `timed` of level entity `entity` whose bodies turn at `turns` (a new one when
+/// there is none).
+fn timed_solids<'a>(
+    timed: &'a mut BTreeMap<u64, Vec<TimedSolids>>,
+    entity: u64,
+    turns: &[SolidsTurn],
+) -> &'a mut Vec<BodySource> {
+    let groups = timed.entry(entity).or_default();
+    let at = match groups.iter().position(|group| group.turns == turns) {
+        Some(at) => at,
+        None => {
+            groups.push(TimedSolids {
+                bodies: Vec::new(),
+                turns: turns.to_vec(),
+            });
+            groups.len() - 1
+        }
+    };
+    &mut groups[at].bodies
+}
+
+/// The timelines of the level entities with `timed` solids or `teleports`, sorted by entity.
+fn state_timelines(
+    timed: BTreeMap<u64, Vec<TimedSolids>>,
+    teleports: &mut BTreeMap<u64, Vec<GapTeleport>>,
+) -> Vec<StateTimeline> {
+    let entities: BTreeSet<u64> = timed.keys().chain(teleports.keys()).copied().collect();
+    let mut timed = timed;
+    entities
+        .into_iter()
+        .map(|entity| StateTimeline {
+            entity,
+            solids: timed.remove(&entity).unwrap_or_default(),
+            teleports: teleports.remove(&entity).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// The clips of kind `ActivateEntity` or `DeactivateEntity` of layer `layer`, by start, from
+/// `layers_by_timeline`: each as its start and whether it turns its entity on.
+fn layer_turns(
+    layer: &LayerRef,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Vec<(f32, bool)> {
+    layers_by_timeline
+        .get(&layer.timeline)
+        .and_then(|layers| layers.iter().find(|known| known.id == layer.layer))
+        .map(|known| {
+            known
+                .clips
+                .iter()
+                .filter_map(|clip| match clip.action {
+                    ClipAction::Activate => Some((clip.start_s, true)),
+                    ClipAction::Deactivate => Some((clip.start_s, false)),
+                    ClipAction::Trigger { .. } | ClipAction::Other => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// When the clips of layer `layer` turn a solid that stands as the level loads
+/// ([`StateTimeline`]): each turn that changes it, from the first that turns it off; `None` when
+/// none turns it off (a solid the layer only moves goes at the harvest, [`deferred_state`]).
+fn solid_turns(
+    layer: &LayerRef,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Option<Arc<[SolidsTurn]>> {
+    let mut turns: Vec<SolidsTurn> = Vec::new();
+    for (at_s, on) in layer_turns(layer, layers_by_timeline) {
+        let stands = turns.last().is_none_or(|turn| turn.stands);
+        if on != stands {
+            turns.push(SolidsTurn { at_s, stands: on });
+        }
+    }
+    (!turns.is_empty()).then(|| Arc::from(turns))
+}
+
+/// Each teleport volume of the slice of `solids` with the seconds it is on, from the clips of
+/// its layer (`layers_by_timeline`): from a clip that turns it on to the next that turns it off.
+/// A volume is off as the level loads ([`slice_teleports`]).
+///
+/// # Errors
+///
+/// Returns [`CollisionError::TimelineTeleport`] for a volume that no clip turns off again.
+fn slice_teleports_on(
+    solids: &SliceSolids,
+    layers_by_timeline: &HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Result<Vec<(TeleportRead, [f32; 2])>, CollisionError> {
+    let mut teleports = Vec::new();
+    for read in &solids.teleports {
+        let mut on_since = None;
+        for (at_s, on) in layer_turns(&read.layer, layers_by_timeline) {
+            match (on, on_since) {
+                (true, None) => on_since = Some(at_s),
+                (false, Some(from_s)) => {
+                    teleports.push((read.clone(), [from_s, at_s]));
+                    on_since = None;
+                }
+                _ => {}
+            }
+        }
+        if on_since.is_some() {
+            return Err(CollisionError::TimelineTeleport {
+                timeline: read.layer.timeline.to_string(),
+            });
+        }
+    }
+    Ok(teleports)
+}
+
+/// Reads the layers of each timeline that a solid or a teleport of `slices` names and
+/// `layers_by_timeline` does not hold yet; a timeline that is not in the paks has no layers.
+fn read_timelines<'a>(
+    index: &PakIndex,
+    slices: impl Iterator<Item = &'a SliceSolids>,
+    layers_by_timeline: &mut HashMap<Arc<str>, Vec<TimelineLayer>>,
+) -> Result<(), CollisionError> {
+    let wanted: BTreeSet<Arc<str>> = slices
+        .flat_map(|solids| {
+            let bodies = solids.bodies.iter().filter_map(|body| body.layer.as_ref());
+            let teleports = solids.teleports.iter().map(|teleport| &teleport.layer);
+            bodies.chain(teleports)
+        })
+        .map(|layer| Arc::clone(&layer.timeline))
+        .filter(|timeline| !layers_by_timeline.contains_key(timeline))
+        .collect();
+    let paths: Vec<String> = wanted.iter().map(|path| path.to_string()).collect();
+    for (path, read) in index.read_each(&paths, |path, bytes| {
+        let root = stream_of(path, &bytes)?;
+        timeline_asset_layers(&root).map_err(|source| CollisionError::Timeline {
+            path: path.to_owned(),
+            source,
+        })
+    }) {
+        layers_by_timeline.insert(Arc::from(path.as_str()), read??);
+    }
+    for timeline in wanted {
+        layers_by_timeline.entry(timeline).or_default();
+    }
+    Ok(())
+}
+
 /// The placed shapes of one deferred slice, by the gatherable state they stand in.
 #[derive(Debug, Clone, Default)]
 struct StateBodies {
     always: Vec<Body>,
     healthy: Vec<Body>,
     depleted: Vec<Body>,
+    /// Those of them that block the players only.
+    passed_by_mobs: Vec<Body>,
 }
 
 impl StateBodies {
@@ -2608,7 +4002,8 @@ impl StateBodies {
     }
 }
 
-/// The placed shapes of the level as it loads, by the filters they block, and the marks.
+/// The placed shapes of the level as it loads, by the filters they block, where each comes
+/// from, and the marks.
 #[derive(Debug, Default)]
 struct SortedBodies {
     bodies: Vec<Body>,
@@ -2616,19 +4011,27 @@ struct SortedBodies {
     player_only: Vec<u32>,
     nav_marks: Vec<NavMark>,
     entities: Vec<BodyEntity>,
+    stated: Vec<StatedBody>,
+    /// The origin of each of [`Self::bodies`].
+    origins: Vec<SolidOrigin>,
+    /// The origin of each of [`Self::ai_bodies`].
+    ai_origins: Vec<SolidOrigin>,
 }
 
 impl SortedBodies {
-    /// Keeps `body` for the filters `solid_for` blocks, and as a mark of `mark`; a body that
-    /// blocks the players keeps the level entity `entity` that places it.
+    /// Keeps `body` for the filters `solid_for` blocks, with its origin `origin`, as a mark of
+    /// `mark`, and standing in the entity state `stands` (`None`: in every state); a body that
+    /// blocks the players keeps the level entity `entity` that places it. The kept body when it
+    /// stands in one state only.
     fn put(
         &mut self,
         body: Body,
         solid_for: SolidFor,
-        mark: Option<NavMarkKind>,
+        (mark, stands): (Option<NavMarkKind>, Option<Stands>),
         entity: Option<u64>,
-    ) {
-        if solid_for.player {
+        origin: &SolidOrigin,
+    ) -> Option<BodySource> {
+        let source = if solid_for.player {
             let index = small_index(self.bodies.len());
             if !solid_for.ai {
                 self.player_only.push(index);
@@ -2637,8 +4040,18 @@ impl SortedBodies {
                 self.entities.push(BodyEntity { body: index, id });
             }
             self.bodies.push(body);
+            self.origins.push(origin.clone());
+            Some(BodySource::Level(index))
         } else if solid_for.ai {
             self.ai_bodies.push(body);
+            self.ai_origins.push(origin.clone());
+            Some(BodySource::AiOnly(small_index(self.ai_bodies.len() - 1)))
+        } else {
+            None
+        };
+        if let (Some(body), Some(stands)) = (source, stands) {
+            let at = self.stated.partition_point(|stated| stated.body < body);
+            self.stated.insert(at, StatedBody { body, stands });
         }
         if let Some(kind) = mark {
             self.nav_marks.push(NavMark {
@@ -2647,6 +4060,7 @@ impl SortedBodies {
                 place: body.place,
             });
         }
+        source.filter(|_| stands.is_some())
     }
 }
 
@@ -2684,6 +4098,10 @@ const fn small_index(value: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use nw_world::dungeon_scripts::{
+        Encounter, LevelScript, Spawn, Stage, Target, TargetMob, TargetSlice,
+    };
+
     use super::*;
 
     fn element(name: &str, type_id: [u8; 16], value: Vec<u8>, children: Vec<Element>) -> Element {
@@ -2765,6 +4183,7 @@ mod tests {
             Vec::new(),
             vec![
                 asset("m_sliceAsset", 9, 2),
+                string("m_sliceVariant", "Settlement_Water"),
                 element("m_spawnOnInitialize", [0; 16], vec![1], Vec::new()),
             ],
         );
@@ -2839,6 +4258,150 @@ mod tests {
                 vec![list("Configuration", vec![vector("Dimensions", size)])],
             ),
         ])
+    }
+
+    /// A level's collision keeps the slice of every card the sim spawns (the trading post
+    /// building, each prop, each station slice of every tier, each station building, each world
+    /// event object, each lid of a locked chest) once, as a deferred slice at the origin of its own frame.
+    #[test]
+    fn a_level_keeps_each_card_slice_once_at_its_own_origin() {
+        use nw_content::loot_locks::LockKind;
+        use nw_world::station_buildings::StationBuilding;
+        /// Two props of one slice (two lanterns) and one of another.
+        const PROPS: &str = r#"{"props": [
+            {"asset": "11111111111111111111111111111111", "members": []},
+            {"asset": "11111111111111111111111111111111", "members": []},
+            {"asset": "22222222222222222222222222222222", "members": []}
+        ]}"#;
+        /// A trading post, and one smelter slot with its type-3 and type-4 slices.
+        const STATIONS: &str = r#"{"slots": [
+            {"territory": 6, "upgrade": 9, "place": "00", "alt": false}
+          ], "slices": [
+            {"upgrade": 9, "station_type": "Smelting3", "name": "@SmeltingT2_MasterName",
+             "alt": false, "asset": "33333333333333333333333333333333", "members": []},
+            {"upgrade": 9, "station_type": "Smelting4", "name": "@SmeltingT3_MasterName",
+             "alt": false, "asset": "44444444444444444444444444444444", "members": []}
+          ], "trading_posts": [{"territory": 6, "place": "00", "building": "00"}]}"#;
+        /// The barrel of a world event.
+        const OBJECTS: &str = r#"{"props": [
+            {"asset": "66666666666666666666666666666666", "members": []}
+        ]}"#;
+        let props = TownProps::parse(PROPS).expect("props");
+        let stations = TownStations::parse(STATIONS).expect("stations");
+        let buildings = StationBuildings::of([StationBuilding {
+            asset: [0x55; GUID_LEN],
+            ..StationBuilding::default()
+        }]);
+        let objects = TownProps::parse(OBJECTS).expect("objects");
+        let locks = LootLocks {
+            kinds: vec![LockKind {
+                asset: hex::encode([0x77; GUID_LEN]),
+                ..LockKind::default()
+            }],
+            ..LootLocks::default()
+        };
+        let slices = card_slices(&props, &stations, &buildings, objects.iter(), &locks);
+        let building = (TRADING_POST_BUILDING.id, TRADING_POST_BUILDING.sub_id);
+        assert_eq!(
+            slices,
+            [
+                ([0x11; GUID_LEN], SLICE_SUB_ID),
+                ([0x22; GUID_LEN], SLICE_SUB_ID),
+                building,
+                ([0x33; GUID_LEN], SLICE_SUB_ID),
+                ([0x44; GUID_LEN], SLICE_SUB_ID),
+                ([0x55; GUID_LEN], SLICE_SUB_ID),
+                ([0x66; GUID_LEN], SLICE_SUB_ID),
+                ([0x77; GUID_LEN], SLICE_SUB_ID),
+            ]
+        );
+        let pending: Vec<Pending> = at_own_origins(&slices).collect();
+        assert_eq!(pending.len(), slices.len());
+        assert_eq!(pending[2].slice, building);
+        assert_eq!(pending[2].place, IDENTITY_AFFINE);
+        assert_eq!(pending[4].deferred, Some(4));
+        assert_eq!(own_origins(&slices)[2], (building, [0.0; AXES]));
+        let none = TownStations::default();
+        assert_eq!(
+            card_slices(
+                &props,
+                &none,
+                &StationBuildings::default(),
+                TownProps::default().iter(),
+                &LootLocks::default(),
+            )
+            .len(),
+            2,
+            "a level without settlements: its props only"
+        );
+    }
+
+    /// A level keeps the start objects a stage of its own scripts spawns: not another level's,
+    /// not a target no stage spawns (retail: the Cutlass Keys raid's thorn wall) and not a mob.
+    #[test]
+    fn a_level_keeps_the_start_objects_of_its_own_scripts() {
+        const RAID: &str = "nw_raid_cutlasskeys_00";
+        const PILLAR: &str = "slices/raid/typhon_pillar.dynamicslice";
+        const THORNS: &str = "slices/raid/thornwall.dynamicslice";
+        const MOB: &str = "slices/raid/core.dynamicslice";
+        const BARREL: &str = "slices/event/barrel.dynamicslice";
+        let objects = TownProps::parse(&format!(
+            r#"{{"props": [
+                {{"asset": "11111111111111111111111111111111", "slice": "{PILLAR}", "members": []}},
+                {{"asset": "22222222222222222222222222222222", "slice": "{THORNS}", "members": []}},
+                {{"asset": "33333333333333333333333333333333", "slice": "{MOB}", "members": []}},
+                {{"asset": "44444444444444444444444444444444", "slice": "{BARREL}", "members": []}}
+            ]}}"#
+        ))
+        .expect("objects");
+        let target = |path: &str, mob: Option<TargetMob>| Target {
+            slices: vec![TargetSlice {
+                path: path.to_owned(),
+                mob,
+                ..TargetSlice::default()
+            }],
+            ..Target::default()
+        };
+        let script = |level: &str, targets: Vec<Target>, spawned: &[usize]| LevelScript {
+            level: level.to_owned(),
+            encounters: vec![Encounter {
+                targets,
+                stages: vec![Stage {
+                    spawns: spawned
+                        .iter()
+                        .map(|target| Spawn {
+                            target: *target,
+                            ..Spawn::default()
+                        })
+                        .collect(),
+                    ..Stage::default()
+                }],
+                ..Encounter::default()
+            }],
+            ..LevelScript::default()
+        };
+        let raid = vec![
+            target(PILLAR, None),
+            target(THORNS, None),
+            target(MOB, Some(TargetMob::default())),
+        ];
+        let scripts = DungeonScripts {
+            game_modes: [
+                ("RaidCutlassKeys00".to_owned(), script(RAID, raid, &[0, 2])),
+                (
+                    "OpenWorld".to_owned(),
+                    script(OPEN_WORLD_LEVEL, vec![target(BARREL, None)], &[0]),
+                ),
+            ]
+            .into(),
+        };
+        let kept = |level| -> Vec<[u8; GUID_LEN]> {
+            script_objects(&objects, &scripts, level)
+                .map(|object| object.asset)
+                .collect()
+        };
+        assert_eq!(kept(RAID), [[0x11; GUID_LEN]]);
+        assert!(kept("nw_trial_season_04").is_empty());
     }
 
     #[test]
@@ -2960,32 +4523,48 @@ mod tests {
         };
         /// The capital id of the start beach watchtower.
         const WATCHTOWER: u64 = 0x8c14_619c_4048_5243;
+        let origin = |placement| SolidOrigin {
+            placement,
+            entity: Arc::from("Collision"),
+            shape: ShapeOrigin::Mesh,
+            filter: Arc::from("Structure"),
+            nav_obstacle: None,
+        };
+        let healthy = Some(Stands {
+            entity: WATCHTOWER,
+            state: SliceState::Healthy,
+        });
         let mut sorted = SortedBodies::default();
-        sorted.put(body(0), both, None, None);
-        sorted.put(
-            body(1),
-            SolidFor { ai: false, ..both },
-            None,
-            Some(WATCHTOWER),
-        );
+        sorted.put(body(0), both, (None, None), None, &origin(0));
         sorted.put(
             body(2),
             SolidFor {
                 player: false,
                 ..both
             },
-            None,
+            (None, healthy),
             Some(WATCHTOWER),
+            &origin(2),
+        );
+        sorted.put(
+            body(1),
+            SolidFor { ai: false, ..both },
+            (None, healthy),
+            Some(WATCHTOWER),
+            &origin(1),
         );
         sorted.put(
             body(3),
             SolidFor::default(),
-            Some(NavMarkKind::NoFloorVolume),
+            (Some(NavMarkKind::NoFloorVolume), healthy),
             None,
+            &origin(3),
         );
         assert_eq!(sorted.bodies, [body(0), body(1)]);
+        assert_eq!(sorted.origins, [origin(0), origin(1)]);
         assert_eq!(sorted.player_only, [1]);
         assert_eq!(sorted.ai_bodies, [body(2)]);
+        assert_eq!(sorted.ai_origins, [origin(2)]);
         assert_eq!(sorted.nav_marks.len(), 1);
         assert_eq!(sorted.nav_marks[0].geometry, 3);
         assert_eq!(
@@ -2996,6 +4575,57 @@ mod tests {
             }],
             "only the players' bodies keep their entity"
         );
+        assert_eq!(
+            sorted
+                .stated
+                .iter()
+                .map(|stated| stated.body)
+                .collect::<Vec<_>>(),
+            [BodySource::Level(1), BodySource::AiOnly(0)],
+            "sorted by body; a body of no filter is none"
+        );
+    }
+
+    #[test]
+    fn a_solid_stands_in_its_group_s_state_and_a_moved_one_while_healthy() {
+        use SliceState::{Depleted, Healthy};
+        assert_eq!(deferred_state(None, false), Some(None));
+        assert_eq!(deferred_state(Some(Healthy), false), Some(Some(Healthy)));
+        assert_eq!(deferred_state(Some(Depleted), false), Some(Some(Depleted)));
+        assert_eq!(
+            deferred_state(None, true),
+            Some(Some(Healthy)),
+            "the Fire Cannon's wall debris"
+        );
+        assert_eq!(deferred_state(Some(Healthy), true), Some(Some(Healthy)));
+        assert_eq!(deferred_state(Some(Depleted), true), None);
+    }
+
+    #[test]
+    fn a_distribution_row_s_solids_follow_the_row_s_own_id() {
+        const REGION: [i16; 2] = [4, 2];
+        const ROW: u32 = 77;
+        let pending = |entity, distribution_row| Pending {
+            slice: ([0; GUID_LEN], 0),
+            place: IDENTITY_AFFINE,
+            depth: 0,
+            deferred: None,
+            variant: None,
+            meta: None,
+            entity,
+            kind: PlacementKind::Distribution,
+            distribution_row,
+        };
+        let row = Some(DistributionRow {
+            region: REGION,
+            row: ROW,
+        });
+        assert_eq!(
+            pending(None, row).state_entity(),
+            Some(distribution_gde_id(REGION, ROW))
+        );
+        assert_eq!(pending(Some(7), None).state_entity(), Some(7));
+        assert_eq!(pending(None, None).state_entity(), None, "a chunk");
     }
 
     #[test]
@@ -3047,10 +4677,96 @@ mod tests {
         assert_eq!([place[0][3], place[1][3], place[2][3]], [0.0, 0.0, 1.0]);
         assert_eq!(solids.spawns.len(), 1);
         assert_eq!(solids.spawns[0].slice, ([9; GUID_LEN], 2));
+        assert_eq!(
+            solids.spawns[0].variant.as_deref(),
+            Some("Settlement_Water")
+        );
         assert_eq!(solids.spawns[0].place[1][3], 5.0);
         assert!(solids.spawns[0].on_initialize);
         let none = slice_solids(&slice("Empty"), &names, &filters);
         assert!(none.bodies.is_empty(), "a filter that does not block");
+    }
+
+    #[test]
+    fn a_loot_container_spawns_its_variant_prefab_only_at_the_bound_spawner() {
+        let mut solids = slice_solids(
+            &slice("Structure"),
+            &Names::new(),
+            &player_filters("Structure"),
+        );
+        solids.spawns[0].entity = Some(11);
+        let mut other = solids.spawns[0].clone();
+        other.entity = Some(12);
+        solids.spawns.push(other);
+        solids.variation = Some(Variation {
+            table: "Gatherable_LootContainers".into(),
+            bindings: vec![VariationBinding {
+                entity: 11,
+                action: CHANGE_SPAWN.into(),
+                column: "Visual_Chest".into(),
+            }],
+        });
+        let well = ([3; GUID_LEN], 2);
+        let slices = HashMap::from([("slices/pois/settlement_water.dynamicslice".into(), well)]);
+        let mut row = HashMap::from([
+            (VARIANT_ID_COLUMN.into(), PROVEN_SPAWN_VARIANTS[0].into()),
+            (
+                "Visual_Chest".into(),
+                r"slices\POIs\Settlement_Water.dynamicslice".into(),
+            ),
+        ]);
+        let shown = solids
+            .spawns_for(Some(&row), &slices)
+            .expect("a proven variant");
+        assert_eq!(shown[0].slice, well);
+        assert_eq!(shown[1], solids.spawns[1]);
+        assert!(solids.spawns_for(None, &slices).is_none());
+        assert_eq!(
+            solids
+                .spawns_for(Some(&row), &HashMap::new())
+                .expect("a proven variant")[0]
+                .slice,
+            solids.spawns[0].slice
+        );
+        let mut other_variant = row.clone();
+        other_variant.insert(VARIANT_ID_COLUMN.into(), "Chest_Small".into());
+        assert!(
+            solids.spawns_for(Some(&other_variant), &slices).is_none(),
+            "only a proven variant follows its spawner bindings"
+        );
+        solids.spawns[1].slice = well;
+        assert_eq!(
+            solids
+                .spawns_for(Some(&row), &slices)
+                .expect("a proven variant")
+                .len(),
+            1
+        );
+        solids.spawns[1].on_initialize = false;
+        assert_eq!(
+            solids
+                .spawns_for(Some(&row), &slices)
+                .expect("a proven variant")
+                .len(),
+            2
+        );
+
+        // Distinct variants of the same slice may have different collision.
+        solids.spawns[1].on_initialize = true;
+        solids.spawns[1].variant = Some(Arc::from("default"));
+        let variation = solids.variation.as_mut().expect("variation");
+        variation.bindings.push(VariationBinding {
+            entity: 11,
+            action: CHANGE_SPAWN_VARIANT.into(),
+            column: "ChildVariant".into(),
+        });
+        row.insert("ChildVariant".into(), "well".into());
+        let shown = solids
+            .spawns_for(Some(&row), &slices)
+            .expect("a proven variant");
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].variant.as_deref(), Some("well"));
+        assert_eq!(shown[1].variant.as_deref(), Some("default"));
     }
 
     #[test]
@@ -3264,18 +4980,18 @@ mod tests {
             &Names::new(),
             &player_filters("Structure"),
         );
-        let read: Vec<(Option<u64>, Option<SliceState>, bool)> = solids
+        let read: Vec<(Option<u64>, &str, Option<SliceState>, bool)> = solids
             .bodies
             .iter()
-            .map(|body| (body.entity, body.state, body.moving))
+            .map(|body| (body.entity, &*body.name, body.state, body.layer.is_some()))
             .collect();
         assert_eq!(
             read,
             [
-                (Some(3), Some(SliceState::Healthy), false),
-                (Some(4), None, false),
-                (Some(7), None, true),
-                (Some(9), Some(SliceState::Depleted), false),
+                (Some(3), "Blocker", Some(SliceState::Healthy), false),
+                (Some(4), "BridgeCollision", None, false),
+                (Some(7), "Bridge_1_sectionA_mesh", None, true),
+                (Some(9), "Collision", Some(SliceState::Depleted), false),
             ]
         );
     }
@@ -3382,6 +5098,44 @@ mod tests {
         }
     }
 
+    /// The scorpion nest: a top entity stored at 0.4 (turned here too), shown by a card of scale 1.
+    #[test]
+    fn a_card_s_slice_keeps_the_stored_scale_of_its_top_entity() {
+        const SCALE: f32 = 0.4;
+        let entities = vec![tree_entity(
+            1,
+            "Totem_Scorpion_Nest_SM",
+            NO_PARENT,
+            QUARTER_TURN.map(|column| column.map(|value| value * SCALE)),
+            [0.0; 3],
+            structure_body(),
+        )];
+        let solids = slice_solids(
+            &slice_of(entities),
+            &Names::new(),
+            &player_filters("Structure"),
+        );
+        let place = compose(
+            &card_origin(&IDENTITY_AFFINE, solids.top_scale),
+            &solids.bodies[0].place,
+        );
+        for (row, values) in place.iter().enumerate() {
+            for (column, value) in values.iter().enumerate() {
+                let expected = SCALE * IDENTITY_AFFINE[row][column];
+                assert!((value - expected).abs() < 1e-5, "{place:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_s_slice_without_a_single_top_entity_stands_as_it_is_stored() {
+        assert_eq!(card_origin(&IDENTITY_AFFINE, None), IDENTITY_AFFINE);
+        assert_eq!(
+            card_origin(&IDENTITY_AFFINE, Some([1.0; AXES])),
+            IDENTITY_AFFINE
+        );
+    }
+
     #[test]
     fn a_slice_with_several_top_entities_keeps_their_stored_places() {
         let entities = vec![
@@ -3404,7 +5158,7 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_shows_its_own_start_mesh_and_not_its_depleted_state() {
+    fn a_variant_shows_its_own_start_mesh_and_its_own_stump() {
         let names = Names::new();
         let filters = player_filters("Tree");
         let solids = slice_solids(&gatherable(), &names, &filters);
@@ -3420,10 +5174,16 @@ mod tests {
             "{:?}",
             solids.bodies
         );
-        let row: HashMap<String, String> = [(
-            "StartMesh".to_owned(),
-            r"Objects\Trees\Oak\Oak_A.cgf".to_owned(),
-        )]
+        let row: HashMap<String, String> = [
+            (
+                "StartMesh".to_owned(),
+                r"Objects\Trees\Oak\Oak_A.cgf".to_owned(),
+            ),
+            (
+                "DepletedMesh".to_owned(),
+                r"Objects\Trees\Oak\Oak_Stump_A.cgf".to_owned(),
+            ),
+        ]
         .into();
         let shown = varied(start, &variation, &row).expect("the start mesh is shown");
         assert_eq!(
@@ -3432,13 +5192,48 @@ mod tests {
                 "objects/trees/oak/oak_a.cgf".to_owned()
             ))
         );
-        assert_eq!(varied(stump, &variation, &row), None, "depleted");
-        let empty = HashMap::new();
+        let stump = varied(stump, &variation, &row).expect("the stump is shown");
+        assert_eq!(stump.state, Some(SliceState::Depleted));
         assert_eq!(
-            varied(start, &variation, &empty).and_then(|body| body.source),
-            Some(ShapeSource::Mesh(([7; GUID_LEN], 0))),
-            "an empty column keeps the slice's mesh"
+            stump.source,
+            Some(ShapeSource::MeshPath(
+                "objects/trees/oak/oak_stump_a.cgf".to_owned()
+            ))
         );
+    }
+
+    #[test]
+    fn an_empty_mesh_cell_leaves_no_mesh() {
+        let solids = slice_solids(&gatherable(), &Names::new(), &player_filters("Tree"));
+        let variation = solids.variation.clone().expect("variation component");
+        let start = &solids.bodies[0];
+        // a foot like the one of `master_alchemy`: it stands from the start, its mesh is in the
+        // column of the depleted state
+        let foot = SolidEntity {
+            state: None,
+            ..solids.bodies[1].clone()
+        };
+        let row = |depleted: &str| -> HashMap<String, String> {
+            [
+                ("StartMesh".to_owned(), r"Objects\Herb_A.cgf".to_owned()),
+                ("DepletedMesh".to_owned(), depleted.to_owned()),
+            ]
+            .into()
+        };
+        let source = |body: &SolidEntity, row: &HashMap<String, String>| {
+            varied(body, &variation, row).expect("not hidden").source
+        };
+        let mesh = |path: &str| Some(ShapeSource::MeshPath(path.to_owned()));
+        let (herb, magic_plant) = (row(""), row(r"Objects\Foot_A.cgf"));
+        assert_eq!(source(start, &herb), mesh("objects/herb_a.cgf"));
+        assert_eq!(source(&foot, &herb), None, "an empty cell");
+        assert_eq!(source(&foot, &HashMap::new()), None, "no such column");
+        assert_eq!(source(&foot, &magic_plant), mesh("objects/foot_a.cgf"));
+        let own_asset = SolidEntity {
+            source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
+            ..foot.clone()
+        };
+        assert_eq!(source(&own_asset, &herb), own_asset.source, "no mesh shape");
     }
 
     #[test]
@@ -3446,14 +5241,19 @@ mod tests {
         let body = SolidEntity {
             place: IDENTITY_AFFINE,
             source: Some(ShapeSource::Rnr(([1; GUID_LEN], 100))),
+            leftover_shape: false,
+            mesh: None,
             entity: Some(9),
+            name: Arc::from("Collision"),
             state: None,
-            moving: false,
+            layer: None,
             solid_for: SolidFor {
                 player: true,
                 ai: true,
             },
             mark: None,
+            filter: Arc::from("Structure"),
+            nav_obstacle: None,
         };
         let flag = |action: &str, column: &str| VariationBinding {
             entity: 9,
@@ -3694,6 +5494,115 @@ mod tests {
         assert!(!volume.contains([7928.1, 2750.0, 92.304]));
     }
 
+    fn by_crc(name: u32, element: Element) -> Element {
+        Element {
+            name_crc: Some(name),
+            ..element
+        }
+    }
+
+    /// The `Trigger` of the tutorial's temple door: asleep, a sphere of 11 m, turned on by
+    /// `FTUE_AncientRuins_Door`; here it turns itself off, as a telescope's does.
+    #[test]
+    fn a_reported_trigger_area_is_read_with_its_switches_and_its_once() {
+        const COMPONENT: u64 = 0xa917_f2c4_0d3e_a2fa;
+        const REFERENCE: u64 = 5;
+        const TOP: u64 = 4;
+        const TRIGGER: u64 = 2;
+        let id = |value: u64| element("id", [0; 16], value.to_be_bytes().to_vec(), Vec::new());
+        let flag = |name, on| element(name, [0; 16], vec![u8::from(on)], Vec::new());
+        let number = |name, value: u32| {
+            by_crc(
+                name,
+                element("", [0; 16], value.to_be_bytes().to_vec(), Vec::new()),
+            )
+        };
+        let parts = |reported: bool| {
+            let turn_off = number(area_actions::ACTION, area_actions::TURN_OFF);
+            let mut parts = vec![
+                component(types::SPHERE_SHAPE, vec![float("Radius", 11.0)]),
+                component(types::TRIGGER_AREA, vec![flag("TriggerOnce", false)]),
+            ];
+            if reported {
+                parts.push(component(
+                    types::REPORTED_AREA,
+                    vec![
+                        list("BaseClass1", vec![id(COMPONENT)]),
+                        id(REFERENCE),
+                        by_crc(
+                            area_actions::ACTIONS,
+                            list("", vec![list("", vec![id(TRIGGER), turn_off])]),
+                        ),
+                    ],
+                ));
+            }
+            parts
+        };
+        let at = [-13.5, 8.5, 0.0];
+        let mut asleep = tree_entity(TRIGGER, "Trigger", TOP, UNTURNED, at, parts(true));
+        asleep.children.push(flag("IsRuntimeActive", false));
+        let silent = tree_entity(3, "Sound", TOP, UNTURNED, at, parts(false));
+        let name = |name| {
+            let text = by_crc(achievement_events::ENTITY_NAME, string("", name));
+            list("", vec![text])
+        };
+        let entity_event = |kind, names| {
+            let names = by_crc(achievement_events::ENTITY_NAMES, list("", names));
+            list(
+                "",
+                vec![number(achievement_events::EVENT_TYPE, kind), names],
+            )
+        };
+        let event = list(
+            "",
+            vec![
+                by_crc(
+                    achievement_events::NEEDED,
+                    string("", "FTUE_AncientRuins_Door"),
+                ),
+                by_crc(achievement_events::AT_LOAD, flag("", true)),
+                by_crc(achievement_events::REVERSED, flag("", true)),
+                by_crc(
+                    achievement_events::ENTITY_EVENTS,
+                    list(
+                        "",
+                        vec![
+                            entity_event(
+                                achievement_events::TURN_ON,
+                                vec![name("Sound"), name("Trigger")],
+                            ),
+                            entity_event(achievement_events::TURN_OFF, vec![name("Sound")]),
+                        ],
+                    ),
+                ),
+            ],
+        );
+        let events = component(
+            SLAYER_SCRIPT_TYPE,
+            vec![by_crc(achievement_events::EVENTS, list("", vec![event]))],
+        );
+        let top = tree_entity(TOP, "Top", CHUNK_TOP, UNTURNED, [0.0; 3], vec![events]);
+        let slice = slice_volumes(&slice_of(vec![top, asleep, silent]), &Names::new());
+        let [(place, area)] = slice.areas.as_slice() else {
+            panic!("one area: {:?}", slice.areas);
+        };
+        assert_eq!([place[0][AXES], place[1][AXES], place[2][AXES]], at);
+        let expected = AreaRead {
+            child: TOP ^ TRIGGER,
+            component: COMPONENT,
+            shape: Geometry::Sphere { radius: 11.0 },
+            asleep: true,
+            switches: vec![AreaSwitch {
+                needed: "FTUE_AncientRuins_Door".to_owned(),
+                on: true,
+                at_load: true,
+                reversed: true,
+            }],
+            once: true,
+        };
+        assert_eq!(*area, expected);
+    }
+
     /// A tagged entity with no detection shape, or one that is not active, gives no volume.
     #[test]
     fn a_tagged_entity_with_no_shape_is_kept_as_unread() {
@@ -3714,36 +5623,146 @@ mod tests {
         assert_eq!(slice.tagged[0].2, None);
     }
 
-    /// The Arcturus tower fight (`99A_Enc_MSQ_09_Torment`): a detection cylinder 10 m high with
-    /// an offset of 5 m up, on a floor at z 153.84. It holds a player on the floor.
+    /// The `Prism` entity of a house plot: its rigid body names the shared plot asset, and its
+    /// kind takes the walls of the polygon prism of its own entity (`cityb_house_address_003`:
+    /// 14 corners, 11.16 m high; here a square).
     #[test]
-    fn a_detection_cylinder_reaches_half_its_height_under_its_offset() {
-        const FLOOR: [f32; 3] = [9534.756, 4516.8745, 153.844];
-        const FEET_ON_FLOOR_M: f32 = 153.87;
-        const UNDER_FLOOR_M: f32 = 152.48;
-        const OVER_VOLUME_M: f32 = 164.0;
-        let mut place = IDENTITY_AFFINE;
-        for (axis, value) in FLOOR.iter().enumerate() {
-            place[axis][AXES] = *value;
-        }
-        let cylinder = query(
-            types::QUERY_SHAPE_CYLINDER,
-            &[("m_height", 10.0), ("m_radius", 40.0)],
-            &[],
+    fn a_rigid_body_of_the_polygon_prism_kind_takes_its_entity_s_prism_walls() {
+        const HEIGHT_M: f32 = 11.16;
+        const CORNERS: [[f32; 2]; 4] = [[-6.6, -4.8], [4.7, -4.8], [4.7, 4.7], [-6.6, 4.7]];
+        let names = Names::new();
+        let filters = player_filters("PlayerOnlyCollision");
+        let body = component(
+            types::GAME_RIGID_BODY,
+            vec![list(
+                "m_configuration",
+                vec![
+                    string("m_strFilter", "PlayerOnlyCollision"),
+                    element(
+                        "m_collisionType",
+                        [0; 16],
+                        u32::try_from(BY_POLYGON_PRISM)
+                            .expect("a kind")
+                            .to_be_bytes()
+                            .to_vec(),
+                        Vec::new(),
+                    ),
+                    asset("m_rnrAsset", 5, 0),
+                ],
+            )],
         );
-        let detector = detector_volume(&cylinder, [0.0, 0.0, 5.0], &place).expect("a volume");
+        let corners = CORNERS
+            .iter()
+            .map(|[x, y]| {
+                let bytes = [x.to_be_bytes(), y.to_be_bytes()].concat();
+                element(
+                    "element",
+                    nw_world::effect_areas::VECTOR2_TYPE,
+                    bytes,
+                    Vec::new(),
+                )
+            })
+            .collect();
+        let prism = component(
+            POLYGON_PRISM_TYPE,
+            vec![list(
+                "Configuration",
+                vec![list(
+                    "PolygonPrism",
+                    vec![list(
+                        "element",
+                        vec![
+                            float("Height", HEIGHT_M),
+                            list("VertexContainer", vec![list("Vertices", corners)]),
+                        ],
+                    )],
+                )],
+            )],
+        );
+        let with_prism = slice_solids(&one_entity(vec![body.clone(), prism]), &names, &filters);
+        assert_eq!(with_prism.bodies.len(), 1);
         assert_eq!(
-            detector.shape,
-            Geometry::Cylinder {
-                from: [0.0, 0.0, -5.0],
-                to: [0.0, 0.0, 5.0],
-                radius: 40.0
-            }
+            with_prism.bodies[0].source,
+            Some(ShapeSource::Engine(
+                prism_walls(&CORNERS, HEIGHT_M).expect("a prism")
+            )),
+            "the prism's walls, not the shared physics asset"
         );
-        let holds = |z: f32| detector.contains([FLOOR[0], FLOOR[1], z]);
-        assert!(holds(FEET_ON_FLOOR_M));
-        assert!(!holds(UNDER_FLOOR_M));
-        assert!(!holds(OVER_VOLUME_M));
+        let without_prism = slice_solids(&one_entity(vec![body]), &names, &filters);
+        assert!(without_prism.bodies.is_empty());
+        assert_eq!(without_prism.unread, 1);
+    }
+
+    /// the light bridge: its kind takes the mesh, and a box of 4,000 m still lies next to it
+    #[test]
+    fn a_slice_that_spawns_later_drops_a_leftover_box() {
+        const LEFTOVER_HALF_M: f32 = 2_000.0;
+        const BY_OWN_SHAPE: u32 = 1;
+        let names = Names::new();
+        let filters = player_filters("Structure");
+        let bridge = |shape_by: u32, loads: bool| {
+            let body = component(
+                types::GAME_RIGID_BODY,
+                vec![list(
+                    "m_configuration",
+                    vec![
+                        string("m_strFilter", "Structure"),
+                        element(
+                            "m_collisionType",
+                            [0; 16],
+                            shape_by.to_be_bytes().to_vec(),
+                            Vec::new(),
+                        ),
+                        list(
+                            "m_collisionShape",
+                            vec![query(
+                                types::QUERY_SHAPE_BOX,
+                                &[],
+                                &[("m_box", [LEFTOVER_HALF_M; 3])],
+                            )],
+                        ),
+                    ],
+                )],
+            );
+            let mesh = component(
+                types::MESH,
+                vec![
+                    element(
+                        "Load Mesh On Activate",
+                        [0; 16],
+                        vec![u8::from(loads)],
+                        Vec::new(),
+                    ),
+                    list("Static Mesh Render Node", vec![asset("Static Mesh", 7, 0)]),
+                ],
+            );
+            slice_solids(&one_entity(vec![body, mesh]), &names, &filters)
+                .bodies
+                .pop()
+                .expect("a body")
+        };
+        let leftover = Some(ShapeSource::Own(
+            Geometry::Box {
+                half_extents: [LEFTOVER_HALF_M; 3],
+            },
+            IDENTITY_AFFINE,
+        ));
+        let by_asset = bridge(0, true);
+        assert_eq!(
+            by_asset.standing(true).source,
+            Some(ShapeSource::Mesh(([7; GUID_LEN], 0)))
+        );
+        assert_eq!(by_asset.standing(false).source, leftover, "a loaded level");
+        assert_eq!(
+            bridge(0, false).standing(true).source,
+            None,
+            "a mesh that waits gives nothing yet"
+        );
+        assert_eq!(
+            bridge(BY_OWN_SHAPE, true).standing(true).source,
+            leftover,
+            "its kind takes the box"
+        );
     }
 
     #[test]
@@ -3854,53 +5873,49 @@ mod tests {
 
     #[test]
     fn the_player_is_blocked_by_filters_in_the_categories_it_collides_with() {
-        let filter = |name: &str, bases: &[&str], categories: &[&str], collides: &[&str]| {
-            let strings = |crc: u32, items: &[&str]| Element {
-                name_crc: Some(crc),
-                children: items.iter().map(|item| string("element", item)).collect(),
-                ..Element::default()
-            };
-            list(
-                "element",
-                vec![
-                    string("name", name),
-                    strings(0xa1ef_e138, bases),
-                    strings(0x7097_8a1a, categories),
-                    strings(0xe6a3_571c, collides),
-                ],
-            )
-        };
-        let root = Element {
-            children: vec![Element {
-                name_crc: Some(0x7877_678d),
-                children: vec![
-                    filter("Character", &[], &["Character"], &["Static", "Terrain"]),
-                    filter("Player", &["Character"], &["Player"], &["BossShield"]),
-                    filter("Static", &[], &["Static"], &[]),
-                    filter("Structure", &["Static"], &["Structure"], &[]),
-                    filter("Empty", &[], &[], &[]),
-                    filter("Water", &[], &["Water"], &[]),
-                ],
-                ..Element::default()
-            }],
-            ..Element::default()
-        };
-        let blocking = blocking_filters(&root, "Player").expect("a player filter");
+        let filters = CollisionFilters::of(&filter_file(
+            &[
+                "Character",
+                "Player",
+                "Static",
+                "Structure",
+                "Terrain",
+                "Water",
+            ],
+            &[
+                ("Character", &[], &["Character"], &["Static", "Terrain"]),
+                ("Player", &["Character"], &["Player"], &["BossShield"]),
+                ("Static", &[], &["Static"], &[]),
+                ("Structure", &["Static"], &["Structure"], &[]),
+                ("Empty", &[], &[], &[]),
+                ("Water", &[], &["Water"], &[]),
+            ],
+        ));
+        assert_eq!(
+            filters.categories("Terrain"),
+            BTreeSet::from(["Terrain".to_owned()]),
+            "a category without a filter of its name is one"
+        );
+        let blocking = filters.blocking("Player").expect("a player filter");
         let mut names: Vec<&str> = blocking.iter().map(String::as_str).collect();
         names.sort_unstable();
-        assert_eq!(names, ["Static", "Structure"]);
+        assert_eq!(names, ["Static", "Structure", "Terrain"]);
+        assert!(filters.blocks("Structure", "Player"));
+        assert!(!filters.blocks("Empty", "Player"));
     }
 
     #[test]
-    fn a_capital_asset_text_is_a_guid_and_a_hex_sub_id() {
-        let key = capital_asset("{3D51B368-7E53-5FF9-AF51-58FD8602F34B}:709924").expect("asset id");
-        assert_eq!(key.0[0], 0x3d);
-        assert_eq!(key.0[15], 0x4b);
-        assert_eq!(key.1, 0x0070_9924);
-        assert_eq!(
-            capital_asset("{00000000-0000-0000-0000-000000000000}:0"),
-            None
-        );
+    fn a_floor_with_a_category_as_its_filter_blocks_who_collides_with_it() {
+        let filters = CollisionFilters::of(&filter_file(
+            &["Player", "Projectile", "Static", "Terrain"],
+            &[
+                ("Player", &[], &["Player"], &["Terrain"]),
+                ("Projectile", &[], &["Projectile"], &["Static"]),
+            ],
+        ));
+        let blocking = |mover| filters.blocking(mover).expect("a filter");
+        assert_eq!(blocking("Player"), HashSet::from(["Terrain".to_owned()]));
+        assert!(blocking("Projectile").is_empty());
     }
 
     #[test]
@@ -3932,5 +5947,354 @@ mod tests {
         assert_eq!(flatten_shapes(&compound, &IDENTITY_AFFINE, &mut out), 1);
         assert_eq!(out.len(), 1);
         assert_eq!([out[0].0[0][3], out[0].0[2][3]], [4.0, 1.0]);
+    }
+
+    /// One stop of a live client at a wall of a house plot's prism.
+    #[cfg(feature = "local-data")]
+    struct PrismStop {
+        /// The plot's slice.
+        slice: &'static str,
+        /// Where the client's feet stood, from the client trace.
+        feet: [f32; 3],
+        /// The wall's normal there, away from the wall toward the feet.
+        away: [f32; 2],
+    }
+
+    /// The stops of the client trace (VM 2026-12-28): the client stood 0.41 to 0.43 m off a
+    /// wall of the `Prism` entities of two plots of South Windsward, from outside at
+    /// 20:21:56Z (`_003`), 20:24:08Z and 20:24:39Z (`_007`, lower prism) and from inside at
+    /// 20:25:00Z (`_007`, upper prism).
+    #[cfg(feature = "local-data")]
+    const PRISM_STOPS: [PrismStop; 4] = [
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_003.dynamicslice",
+            feet: [9359.12, 2742.16, 87.67],
+            away: [-0.9621, 0.2728],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9377.46, 2744.24, 88.18],
+            away: [-0.1067, 0.9943],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9377.94, 2744.28, 88.78],
+            away: [-0.1067, 0.9943],
+        },
+        PrismStop {
+            slice: "slices/housing/plots/southwindsward/cityb_house_address_007.dynamicslice",
+            feet: [9381.52, 2728.115, 94.34],
+            away: [0.9826, 0.1859],
+        },
+    ];
+
+    /// The installed prisms of the house plots, at the places their spawn cards give, stop a
+    /// player's capsule that walks into their walls where the live client stopped, from
+    /// outside and from inside, and put no player between their walls out of them.
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_installed_plot_prisms_stop_a_player_where_its_client_stopped() {
+        use nw_messages::{BundleMember, MemberState};
+        use nw_sim_core::character::{CapsuleShape, FreeSteps, slide_along_solids};
+        use nw_sim_core::{Ground, LevelGround, NoGround, Position};
+        /// How far the walk starts off the stop and ends past it, m.
+        const WALK_M: f32 = 0.3;
+        /// How far the capsule may stop off the client's stop, m (the trace's spread).
+        const STOP_SLACK_M: f32 = 0.02;
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let filters = CollisionFilters::of(
+            &stream_of(
+                COLLISION_FILTERS_ENTRY,
+                &index.read(COLLISION_FILTERS_ENTRY).expect("filters"),
+            )
+            .expect("filters"),
+        );
+        let filters = SolidFilters {
+            player: filters.blocking(PLAYER_FILTER).expect("player filters"),
+            ai: HashSet::new(),
+        };
+        let props = nw_content::town_props::TownProps::load(
+            &nw_content::layout::repo_layout(),
+            nw_content::layout::TOWN_PROPS,
+        )
+        .expect("town props");
+        for stop in &PRISM_STOPS {
+            let prop = props
+                .iter()
+                .find(|prop| prop.slice.as_deref() == Some(stop.slice))
+                .expect("the plot's prop");
+            let place = prop
+                .members
+                .iter()
+                .find_map(|bytes| match BundleMember::read_from(bytes).ok()?.0.state {
+                    MemberState::Position(place) => Some(place),
+                    _ => None,
+                })
+                .expect("a place state");
+            let at = place.position.expect("a position");
+            let card = place_of(
+                place.rotation.expect("a turn").quaternion(),
+                1.0,
+                [at.x, at.y, at.z()],
+            );
+            let root = crate::town_stations::entry_root(&index, stop.slice).expect("slice");
+            let prisms: Vec<(Geometry, Affine)> = slice_solids(&root, &Names::new(), &filters)
+                .bodies
+                .into_iter()
+                .filter_map(|body| match body.source {
+                    Some(ShapeSource::Engine(geometry)) => {
+                        Some((geometry, compose(&card, &body.place)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!prisms.is_empty(), "{}: its prisms", stop.slice);
+            let (geometries, places): (Vec<_>, Vec<_>) = prisms.into_iter().unzip();
+            let ground = LevelGround::new(
+                NoGround,
+                std::sync::Arc::new(CollisionIndex::new(LevelCollision {
+                    geometries,
+                    bodies: (0u32..)
+                        .zip(places)
+                        .map(|(geometry, place)| Body { geometry, place })
+                        .collect(),
+                    ..LevelCollision::default()
+                })),
+            );
+            let [x, y, z] = stop.feet;
+            let [ax, ay] = stop.away;
+            let off = |metres: f32| Position {
+                x: x + ax * metres,
+                y: y + ay * metres,
+                z,
+            };
+            let from = off(WALK_M);
+            assert!(!ground.inside_solid(from), "{}: no push out", stop.slice);
+            let end = slide_along_solids(
+                &ground,
+                from,
+                off(-WALK_M),
+                CapsuleShape::Default,
+                FreeSteps::Low,
+                None,
+                None,
+            )
+            .end;
+            let gap_m = (end.x - x) * ax + (end.y - y) * ay;
+            assert!(
+                gap_m.abs() <= STOP_SLACK_M,
+                "{}: stopped {gap_m} m off the client at {end:?}",
+                stop.slice
+            );
+        }
+    }
+
+    /// The level of the origins test: the tutorial, a small level without distribution rows.
+    #[cfg(feature = "local-data")]
+    const TUTORIAL_LEVEL: &str = "ftue_v2";
+
+    #[cfg(feature = "local-data")]
+    #[test]
+    fn the_tutorial_with_origins_is_its_installed_collision_with_an_origin_per_body() {
+        let index = PakIndex::open(&nw_formats::local_data::game_dir()).expect("paks");
+        let layout = nw_content::layout::repo_layout();
+        let (collision, origins) =
+            level_collision_with_origins(&index, TUTORIAL_LEVEL, &layout).expect("collision");
+        let installed =
+            std::fs::read(layout.level_file(COLLISION, TUTORIAL_LEVEL)).expect("installed file");
+        assert!(
+            collision.to_bytes(layout.client_build()).expect("bytes") == installed,
+            "the bytes of the installed file"
+        );
+        assert_eq!(origins.bodies.len(), collision.bodies.len());
+        assert_eq!(origins.ai_bodies.len(), collision.ai_bodies.len());
+        let spawned_after_their_spawner = (0u32..).zip(&origins.placements).all(
+            |(at, placement)| !matches!(placement.kind, PlacementKind::Spawned { by } if by >= at),
+        );
+        assert!(spawned_after_their_spawner);
+        let slice_of = |origin: &SolidOrigin| {
+            origins
+                .placements
+                .get(origin.placement as usize)
+                .map(|placement| placement.slice)
+        };
+        assert!(
+            origins
+                .bodies
+                .iter()
+                .chain(&origins.ai_bodies)
+                .all(|origin| slice_of(origin)
+                    .is_some_and(|slice| origins.slice_paths.contains_key(&slice))),
+            "each body names a placed slice of the catalog"
+        );
+        let has = |kind: fn(&PlacementKind) -> bool| {
+            origins
+                .placements
+                .iter()
+                .any(|placement| kind(&placement.kind))
+        };
+        assert!(has(|kind| *kind == PlacementKind::Capital), "capitals");
+        assert!(
+            has(|kind| matches!(kind, PlacementKind::Spawned { .. })),
+            "slices that a spawner places"
+        );
+    }
+
+    /// The test timeline's path.
+    const TEST_TIMELINE: &str = "timelines/gimmicks/test.timeline";
+
+    /// A layer of [`TEST_TIMELINE`] with id byte `id`, holding `clips` (start, kind), with its
+    /// reference.
+    fn test_layer(id: u8, clips: &[(f32, ClipAction)]) -> (TimelineLayer, LayerRef) {
+        const CLIP_S: f32 = 0.2;
+        let layer = TimelineLayer {
+            id: [id; UUID_SIZE],
+            name: String::new(),
+            clips: clips
+                .iter()
+                .map(|&(start_s, action)| nw_world::level_script::TimelineClip {
+                    start_s,
+                    end_s: start_s + CLIP_S,
+                    action,
+                })
+                .collect(),
+        };
+        let reference = LayerRef {
+            timeline: Arc::from(TEST_TIMELINE),
+            layer: [id; UUID_SIZE],
+        };
+        (layer, reference)
+    }
+
+    /// The Fire Cannon's `Debris_Collision` layer: off at 2.45 s, on at 29.8 s; a layer that only
+    /// moves its solid or turns on a standing one leaves it to the harvest; a layer that turns it
+    /// off for good holds one turn.
+    #[test]
+    fn a_solid_turns_at_the_starts_of_its_layer_s_clips() {
+        let (cannon, cannon_ref) = test_layer(
+            1,
+            &[(2.45, ClipAction::Deactivate), (29.8, ClipAction::Activate)],
+        );
+        let (moves, moves_ref) = test_layer(2, &[(0.0, ClipAction::Other)]);
+        let (on, on_ref) = test_layer(3, &[(1.0, ClipAction::Activate)]);
+        let (gate, gate_ref) = test_layer(
+            4,
+            &[(1.1, ClipAction::Deactivate), (3.0, ClipAction::Other)],
+        );
+        let layers = HashMap::from([(Arc::from(TEST_TIMELINE), vec![cannon, moves, on, gate])]);
+        let turns = |layer: &LayerRef| {
+            solid_turns(layer, &layers).map(|turns| {
+                turns
+                    .iter()
+                    .map(|turn| (turn.at_s, turn.stands))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(turns(&cannon_ref), Some(vec![(2.45, false), (29.8, true)]));
+        assert_eq!(turns(&moves_ref), None);
+        assert_eq!(turns(&on_ref), None, "on already");
+        assert_eq!(turns(&gate_ref), Some(vec![(1.1, false)]));
+        let unknown = LayerRef {
+            timeline: Arc::from("timelines/none.timeline"),
+            layer: [1; UUID_SIZE],
+        };
+        assert_eq!(turns(&unknown), None);
+    }
+
+    /// The Fire Cannon's `Debris_Reset_Player_Teleport` layer turns its volume on at 29.65 s and
+    /// off at 29.85 s; a volume no clip turns off again is refused.
+    #[test]
+    fn a_teleport_volume_is_on_from_its_on_clip_to_its_off_clip() {
+        let (reset, reset_ref) = test_layer(
+            1,
+            &[
+                (29.65, ClipAction::Activate),
+                (29.85, ClipAction::Deactivate),
+            ],
+        );
+        let (stays, stays_ref) = test_layer(2, &[(5.0, ClipAction::Activate)]);
+        let layers = HashMap::from([(Arc::from(TEST_TIMELINE), vec![reset, stays])]);
+        let read = |layer: LayerRef| TeleportRead {
+            shape: raw(0, Vec::new(), Vec::new()),
+            offset: [0.0; AXES],
+            place: IDENTITY_AFFINE,
+            to: IDENTITY_AFFINE,
+            layer,
+        };
+        let solids = SliceSolids {
+            teleports: vec![read(reset_ref)],
+            ..SliceSolids::default()
+        };
+        let on: Vec<[f32; 2]> = slice_teleports_on(&solids, &layers)
+            .expect("a volume turned off again")
+            .into_iter()
+            .map(|(_, on_s)| on_s)
+            .collect();
+        assert_eq!(on, [[29.65, 29.85]]);
+        let stays_on = SliceSolids {
+            teleports: vec![read(stays_ref)],
+            ..SliceSolids::default()
+        };
+        assert!(matches!(
+            slice_teleports_on(&stays_on, &layers),
+            Err(CollisionError::TimelineTeleport { .. })
+        ));
+    }
+
+    /// the Fire Cannon's volume: its place is 2.1 m over the feet of who stands in the gap
+    #[test]
+    fn a_teleport_cylinder_reaches_half_its_height_under_its_place() {
+        const HEIGHT_M: f32 = 4.5;
+        const FEET_M: f32 = -2.1;
+        let read = TeleportRead {
+            shape: query(
+                types::QUERY_SHAPE_CYLINDER,
+                &[("m_height", HEIGHT_M), ("m_radius", 1.95)],
+                &[],
+            ),
+            offset: [0.0; AXES],
+            place: IDENTITY_AFFINE,
+            to: IDENTITY_AFFINE,
+            layer: test_layer(1, &[]).1,
+        };
+        let placed = placed_teleports(&[(read, [29.65, 29.85])], &IDENTITY_AFFINE);
+        let [teleport] = placed.as_slice() else {
+            panic!("one volume: {placed:?}");
+        };
+        let holds = |z: f32| teleport.volume.contains([0.0, 0.0, z]);
+        assert!(holds(FEET_M) && holds(-FEET_M));
+        assert!(!holds(-HEIGHT_M) && !holds(HEIGHT_M));
+    }
+
+    /// Solids of one entity that turn at the same times share a group; others get their own.
+    #[test]
+    fn solids_that_turn_together_share_a_group_of_their_entity() {
+        const GATE: u64 = 7;
+        let off = |at_s| SolidsTurn {
+            at_s,
+            stands: false,
+        };
+        let mut timed = BTreeMap::new();
+        timed_solids(&mut timed, GATE, &[off(1.1)]).push(BodySource::Level(0));
+        timed_solids(&mut timed, GATE, &[off(1.1)]).push(BodySource::Level(1));
+        timed_solids(&mut timed, GATE, &[off(2.0)]).push(BodySource::AiOnly(0));
+        let mut teleports = BTreeMap::new();
+        let timelines = state_timelines(timed, &mut teleports);
+        let [timeline] = timelines.as_slice() else {
+            panic!("one entity: {timelines:?}");
+        };
+        assert_eq!(timeline.entity, GATE);
+        let groups: Vec<&[BodySource]> = timeline
+            .solids
+            .iter()
+            .map(|group| group.bodies.as_slice())
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                &[BodySource::Level(0), BodySource::Level(1)][..],
+                &[BodySource::AiOnly(0)][..],
+            ]
+        );
     }
 }

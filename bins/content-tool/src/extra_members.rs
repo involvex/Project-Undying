@@ -18,6 +18,7 @@ use nw_reflect::{TypeId, decode_type_id};
 /// `MB::DetectionVolumeEventReplicatedState`.
 pub const DETECTION_VOLUME_EVENT_TYPE_INDEX: u64 = 366;
 pub use nw_messages::BOSS_PHASE_TYPE_INDEX;
+pub use nw_messages::beam_attack::BEAM_ATTACK_TYPE_INDEX;
 /// `MB::TimelineComponentReplicatedState`.
 pub const TIMELINE_TYPE_INDEX: u64 = 1647;
 /// `MB::LootDropReplicatedState`.
@@ -28,8 +29,6 @@ pub const ENCOUNTER_TYPE_INDEX: u64 = 2133;
 pub const SPELL_TYPE_INDEX: u64 = 2912;
 /// `MB::InteractReplicatedState`.
 pub const INTERACT_TYPE_INDEX: u64 = 2930;
-/// `MB::BeamAttackComponentReplicatedState`.
-pub const BEAM_ATTACK_TYPE_INDEX: u64 = 2947;
 /// `MB::FtueIslandComponentReplicatedState`.
 pub const FTUE_ISLAND_TYPE_INDEX: u64 = 3194;
 /// `MB::OwnershipComponentReplicatedState`.
@@ -236,11 +235,6 @@ pub fn read_member_header(reader: &mut Reader<'_>) -> Option<(u64, u64)> {
     };
     reader.bytes(class_len).ok()?;
     Some((component, class))
-}
-
-/// Whether `class` has a reader here.
-pub fn has_reader(class: u64) -> bool {
-    LAYOUTS.iter().any(|layout| layout.class == class)
 }
 
 /// Reads one body of `class` from `reader`; `None` when the class has no reader here or the
@@ -466,8 +460,6 @@ mod tests {
         assert!(!reads(SLAYER_SCRIPT_TYPE_INDEX, "0104000103012a"));
         // Another slot.
         assert!(!reads(INTERACT_TYPE_INDEX, "02020000000a"));
-        assert!(!has_reader(1));
-        assert!(has_reader(OWNERSHIP_TYPE_INDEX));
     }
 
     /// A force-grab spell body with a short rotation and no attachment (ids replaced).

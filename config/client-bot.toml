@@ -1,0 +1,164 @@
+# Settings of client-bot, the light client bot. Each bot logs in like the game client, then
+# plays action recipes: the retail client's own message streams, read from retail captures
+# (bins/client-bot/recipes). The bot uses no server code. It is a test tool: a server for
+# players does not need it.
+#
+# This file holds no secret. The bot password comes from the environment variable
+# NW_SECRET_BOT_SWARM_PASSWORD. config/servers.env.example lists every variable the servers and
+# tools read.
+#
+# Any key here can also be set with an environment variable: NW_BOT_ and the key in capitals.
+# Join the keys of a section with "__", for example NW_BOT_FLEET__BOTS=100.
+
+# The login and game addresses of edge-http: https://login.<domain> and https://game.<domain>.
+login_url = "https://login.example.org"
+game_url = "https://game.example.org"
+# The IP address to send both hosts above to, in place of their DNS address. Left out, the bot
+# uses the DNS address.
+# connect_address = "127.0.0.1"
+# The gateway's certificate, the file that `rep-gateway generate-certificate` wrote. The bot
+# trusts only this certificate.
+certificate_file = "local-data/rep-gateway/cert.pem"
+# The largest encrypted packet, in bytes. Use the mtu of config/rep-gateway.toml.
+mtu = 1200
+# The longest wait, in seconds, for the gateway to answer the login.
+registration_timeout_seconds = 30
+# The action recipes.
+recipes_dir = "bins/client-bot/recipes"
+# The retail captures the recipes' proofs name. The bot sends their messages as recorded, so it
+# reads them here at start. NW_BOT_CAPTURES_DIR overrides it.
+captures_dir = "local-data/captures"
+
+# The bots of one process.
+[fleet]
+# How many bots run, at most 17576.
+bots = 10
+# The bot names: accounts light00000, light00001, ... and characters Lightaaa, Lightaab, ...
+# Character names may hold letters only. The bots make their accounts on the first run, one
+# login each, so raise login_fail_limit of config/edge.toml for that run.
+account_prefix = "light"
+character_prefix = "Light"
+# How many new bots start each second.
+bots_per_second = 10
+# The archetype that each new bot character picks. It gives the starter kit.
+backstory = "Archetype_Soldier"
+# How many seconds each bot stays in the world. 0: until the standard input closes (the admin
+# panel's stop).
+duration_seconds = 120
+# The receive and send buffer of each bot socket, in bytes. Linux caps it at net.core.rmem_max
+# and net.core.wmem_max.
+udp_buffer_bytes = 4194304
+# The metrics page of every sim, read before and after the run. Empty: no check of the sims.
+metrics_urls = ["http://127.0.0.1:9102/metrics"]
+# The leaderboards read after the run, as the leaderboard screen of the client reads one.
+# leaderboards = ["top-war-score.w1.m1"]
+# The recipes each bot plays in order once in the game (`client-bot recipes check` lists them).
+course = ["stand", "walk_forward", "stand"]
+# The course of the second bot of each pair (bots 1, 3, 5, ...), the answer to its partner's
+# invite; left out, every bot plays `course`. A duel pair: course = ["stand", "duel"] and
+# partner_course = ["stand", "duel_accept"].
+# partner_course = ["stand", "duel_accept"]
+# Bots in each group. The first bot of a group leads it and plays `course`; the others play
+# `partner_course`. The leader's first group invite names its first member, its second invite
+# the second member, and so on. A group of five: group_size = 5, course = ["stand",
+# "group_invite_and_accept", "group_invite_and_accept", "group_invite_and_accept",
+# "group_invite_and_accept"] and partner_course = ["stand", "group_accept"]. Left out: 2.
+# group_size = 2
+# A dungeon run: the game mode id of the client's game modes. After its course each bot waits
+# for its group, asks for the game mode from the expedition screen, enters, hunts the run's goals
+# and leaves after the run's end. It needs goals = "dungeon". Left out: no run.
+# dungeon = "DungeonShatteredObelisk"
+# The dungeon script file of the content folder (`content-tool dungeon-scripts` writes it from
+# the game paks): the encounter places of the run's level. Needed with dungeon.
+# dungeon_file = "local-data/content/25810808/instances/dungeon-scripts.json"
+# A retail capture ledger of a run through the same dungeon, in the captures folder. With no
+# enemy in view, a bot walks the retail player's way, past the encounters. Needed with dungeon.
+# dungeon_walk = "ow captures extracted/<run>/ledger.bin"
+# How many dungeon runs each bot plays; 0: again and again while it runs. Left out: 1.
+# dungeon_runs = 0
+# Whether the group leaves each run by a vote in place of playing it. It needs a group_size above
+# one and one dungeon run. Left out: false.
+# dungeon_vote = true
+# Whether each bot also does the tour of the systems no quest needs (storage, trading post,
+# loadouts and the others), one stop at a time between its quests. It needs quest_guides.
+# tour = true
+# Whether each bot leaves the tutorial at once, as a player does with the button of the menu. It
+# needs quest_guides. Left out: false, the bot plays the tutorial.
+# skip_tutorial = true
+# Matches: the game modes each bot queues for after its course, in order. The bots must meet the
+# level of the mode, and the queue needs as many players as [instances] of
+# config/world-director.toml says. With a partner_course each bot joins with its group.
+# matches = ["Arena3v3", "OutpostRush", "CaptureTheFlag"]
+# Expeditions and trials each bot visits after its matches with no quest for them, by GameModeID.
+# It needs quest_guides. With a partner_course the group goes in together.
+# visits = ["DungeonAmrine"]
+# Whether the two bots of each pair play with each other after their course: trades, a company, a
+# group, a raid, the Group Finder, a block, friends, chat lines and a duel, step by step. Both
+# need coins, an item that is not bound and the same faction. It needs group_size = 2.
+# together = true
+# How many events of the world map (corrupted breaches, world bosses and others) each bot goes to
+# after its visits. It takes the nearest one for its level. It needs quest_guides.
+# world_events = 2
+# How many large chests of elite areas each bot opens after that. It needs quest_guides.
+# elite_chests = 5
+# A war each bot signs up for after its visits: the leaders of the groups take side, the others
+# the other side. For an invasion: side = "defender" and one_side = true.
+# war = { territory = 8, side = "attacker" }
+# Quests: the levels folder of the content folder, with the quest guide of each level
+# (`content-tool quest-guide` writes them). With no quests and no quest_kind each bot picks its
+# quests itself. After
+# its course each bot plays the objectives of quests (ids, in order) or of quest_kind (a Type,
+# in the order their achievements unlock them: "MainStoryQuest" is the main story). It talks with the
+# givers, plays each task (kill, talk, go to a place), and hands in. It needs goals = "enemies"
+# (the fights of the kill tasks). Each objective it cannot play gets a report line with why.
+# quest_guides = "local-data/content/25810808/levels"
+# quest_kind = "MainStoryQuest"
+# quests = ["<objective id>"]
+# Where each bot walks after its course, metres east and north. Left out, the bot stands.
+# walk_to = [east, north]
+# Where each bot is set before its course, east, north and height in metres: a game master
+# teleport line before the measured part (the account needs the game master rank).
+# start_at = [east, north, height]
+# The character level each bot gets before its course: a game master line !level <level> after
+# the start teleport, left out for a character at that level or over it. Only with
+# build_source = "grown" (a given build sets the highest level); the bot grows on from it.
+# start_level = 17
+# Whether each bot with a given build gets the top gear before its course: a game master line
+# !gearup after the bot wears its build, which puts on the best item of each worn kind at its
+# highest gear score with its perks rolled. Only with builds_file and build_source = "given".
+# top_gear = true
+# The quest ids whose requirement each bot gets met before its course: a game master line
+# !unlock <quest id> each, before the open_quests lines. It ends each quest before it and sets
+# its achievements, with their rewards; a character that meets the requirement skips it.
+# unlock_quests = ["<quest id>"]
+# Or the goals each bot goes after once its course is played, again and again: quest_places,
+# gatherables (spawned gather nodes), opponent (the players of another team), enemies (mobs
+# and those players) or dungeon (the enemies, and with none the run's next objective place).
+# At each goal it plays a built recipe of the goal's action (interact or light_attack).
+# goals = "enemies"
+# How near the place of walk_to or a goal counts as there, in metres.
+arrive_m = 2.0
+# Whether a bot that the server closed, or whose connection failed after its first login, logs
+# in again while its time lasts (the client's own retry, through a restart or a maintenance):
+# 10 s after the first loss, then twice as long after each login that did not get in, at most
+# 60 s. Left out: true.
+# reconnect = false
+# How many minutes each bot stays before it logs out and in again; it then checks that its
+# items, coins, level, faction and quests are the same. It needs a run of a set length. Left
+# out: the bot stays.
+# relog_minutes = 5
+# The player build table of the content folder (`content-tool player-builds` writes it). Each
+# bot picks its two weapons, armor weight, tree nodes and three abilities per weapon from it by
+# the client's own tree rules. Before its course each bot then gets the top level, its two weapon
+# ranks and its items with game master lines in chat (!level, !mastery, !give), so every bot
+# account needs the game master rank: mists-admin grant-rank <account> game_master (the
+# global database of [access]). Left out, the bots have no build and say no game master line.
+# builds_file = "local-data/content/25810808/combat/player-builds.json"
+# The hit volumes of the creatures (`content-tool hit-volumes` writes them): a bot names by them
+# what its blunderbuss hits. Left out, it fires no pellets.
+# hit_volumes_file = "local-data/content/25810808/combat/hit-volumes.json"
+# The territories of the open world (`content-tool territory-plots` writes them): a bot reports each
+# one it goes into and out of, as the client does. Left out, it reports none.
+# territory_plots_file = "local-data/content/25810808/open-world/territory-plots.json"
+# The seed of the builds: bot n picks with this seed plus n. Another seed gives other builds.
+# build_seed = 0

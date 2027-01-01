@@ -17,6 +17,10 @@ use std::collections::HashMap;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, Event};
 
+use crate::mannequin_motion::{BODY_MOTION_ELEMENTS, BodyMotion, body_motion};
+
+mod compiled;
+
 /// Bytes of a tag state (the client's bit assignment, `FUN_146d88770`, fills 12 bytes).
 pub const TAG_STATE_LEN: usize = 12;
 /// Bits in one byte of the tag state.
@@ -29,7 +33,9 @@ const SCOPE_DEFS: &str = "ScopeDefs";
 const SCOPES_ATTRIBUTE: &str = "scopes";
 const OVERRIDE_ELEMENT: &str = "Override";
 const OVERRIDE_TAGS_ATTRIBUTE: &str = "tags";
-/// The separator of the scopes of a fragment and of the tags of an override (`UpperBody+Weapon`).
+const SCOPE_TAGS_ATTRIBUTE: &str = "Tags";
+/// The separator of the scopes of a fragment and of the tags of an override or a scope
+/// (`UpperBody+Weapon`).
 const DEF_SEPARATOR: char = '+';
 const FILENAME_ATTRIBUTE: &str = "filename";
 const TAG_DEFINITION: &str = "TagDefinition";
@@ -40,6 +46,9 @@ const ACTION_ELEMENT: &str = "Action";
 const ACTION_NAME_ATTRIBUTE: &str = "ActionName";
 const ALIAS_ATTRIBUTE: &str = "Alias";
 const ACTION_LISTS_ELEMENT: &str = "ActionLists";
+const IGNORED_BY_GRID_ATTRIBUTE: &str = "IsIgnoredByGrid";
+const INPUT_REQUIREMENTS_ATTRIBUTE: &str = "InputRequirements";
+const INPUT_BACK_TICKS_ATTRIBUTE: &str = "InputRequirementsBackTicks";
 const ACTION_LIST_ELEMENT: &str = "ActionList";
 const PATH_ATTRIBUTE: &str = "Path";
 const FRAGMENT_LIST: &str = "FragmentList";
@@ -62,13 +71,17 @@ const DEFAULT_SPEED: f64 = 1.0;
 const DEFAULT_WEIGHT: f64 = 1.0;
 const BLEND_ELEMENT: &str = "Blend";
 const EXIT_TIME_ATTRIBUTE: &str = "ExitTime";
-const DURATION_ATTRIBUTE: &str = "Duration";
 const PROCEDURAL_ELEMENT: &str = "Procedural";
 const TYPE_ATTRIBUTE: &str = "type";
+/// what parts the values of a parameter that is a list
+pub const PARAM_LIST_SEPARATOR: &str = ",";
 const PROCEDURAL_PARAMS: &str = "ProceduralParams";
 const VALUE_ATTRIBUTE: &str = "value";
 const ACTION_LIST_NAME_ATTRIBUTE: &str = "Name";
+/// A free text note on an element; no test reads it.
+const COMMENT_ATTRIBUTE: &str = "Comment";
 const FRAGMENT_NAME_ATTRIBUTE: &str = "FragmentName";
+const ACTION_PRIORITY_ATTRIBUTE: &str = "Priority";
 const CONDITIONS_ELEMENT: &str = "Conditions";
 const AND_ELEMENT: &str = "And";
 /// A `<Group>` of tests: every one of them holds (Observed: the reaction table's `r_R0` rows wrap
@@ -88,10 +101,27 @@ const THEN_ACTIVITY_ELEMENT: &str = "ThenActivity";
 const CAST_SPELL_ELEMENT: &str = "CastSpell";
 /// The activity that runs a `TriggerEntityComponent` of the character's slice.
 const TRIGGER_ENTITY_ELEMENT: &str = "TriggerEntity";
+/// The activity that kills its character (`DeathAction`, read by `FUN_142ad8240`).
+const DEATH_ELEMENT: &str = "Death";
+const TRIGGER_OPTION_ATTRIBUTE: &str = "TriggerOption";
+/// The `TriggerOption` that waits for the end of the action.
+const ON_EXIT_VALUE: &str = "OnExit";
+/// The activity that gives an order to those that its character called.
+const ASSIGN_ORDER_ELEMENT: &str = "AIAssignOrder";
+const ORDER_ATTRIBUTE: &str = "Order";
+const DEATH_DELAY_ATTRIBUTE: &str = "DelayTime";
+const CLEAR_CONTRIBUTORS_ATTRIBUTE: &str = "ClearContributors";
+/// The activity that stands its character up from death's door (`ReviveFromDeathsDoor`, read by
+/// `FUN_142b69c60`).
+const REVIVE_ELEMENT: &str = "ReviveFromDeathsDoor";
+/// The one delay the client reads: the `DelayTime` that 2 lists write is no field of it.
+const REVIVE_DELAY_ATTRIBUTE: &str = "DelayTimeSeconds";
+const REVIVE_HEALTH_ATTRIBUTE: &str = "HealthPercent";
 /// The trigger name of its `<Default>`.
 const TRIGGER_NAME_ATTRIBUTE: &str = "TriggerName";
 const CAST_RAYCAST_ELEMENT: &str = "CastSpellRaycast";
 const CAST_TARGETING_ELEMENT: &str = "CastSpellTargeting";
+const CAST_CHANNEL_ELEMENT: &str = "ChannelSpell";
 const ELSE_ACTIVITY_ELEMENT: &str = "ElseActivity";
 const WEAPON_REQUIREMENTS_ATTRIBUTE: &str = "WeaponRequirements";
 /// The separator of a grid list's weapon classes (`Musket+Blunderbuss`).
@@ -107,6 +137,12 @@ const FRAGMENT_PLAYING_TEST_ELEMENT: &str = "IfFragmentPlaying";
 const FRAGMENT_DONE_TEST_ELEMENT: &str = "IfFragmentDone";
 const USE_HOST_FRAGMENT_ATTRIBUTE: &str = "UseHostActionFragment";
 const EXIT_OFFSET_ATTRIBUTE: &str = "ExitOffsetSeconds";
+/// The offset of an `IfFragmentDone` that names no `ExitOffsetSeconds`, ms. Observed (client build
+/// 25810808): the test's maker `FUN_142c120c0` sets its offset (`+0x28`) to 0.2 s; its loader
+/// `FUN_142c19520` writes `ExitOffsetSeconds` over it only when the attribute is there; the test
+/// (`0x142c17e30`) gives `+0x28` to `FUN_142a63d40` as the offset. Retail: `Nav_Stop` (no
+/// attribute) goes on 200 ms before the end of its clip, `Unsheathe_UpperBody` (`"0"`) at it.
+pub const DEFAULT_EXIT_OFFSET_MS: u32 = 200;
 const ABILITY_ACTIVE_TEST_ELEMENT: &str = "IfAbilityActive";
 const ITEM_IN_SLOT_TEST_ELEMENT: &str = "IfItemInSlot";
 const SLOT_ALIAS_ATTRIBUTE: &str = "SlotToCheckAlias";
@@ -115,7 +151,60 @@ const CONFIG_VAR_TEST_ELEMENT: &str = "IfStackConfigVar";
 /// The equipment test and its children: `<ActionConditionHasRequiredEquipment>` holds
 /// `<RequiredItemClasses>` with one `<RequiredClass RequiredClass>` per item class (Observed:
 /// `playeractions_ability_flail.actionlist`, `Slam_Upgrade_KiteShield_Stagger`).
-const REQUIRED_EQUIPMENT_TEST_ELEMENT: &str = "ActionConditionHasRequiredEquipment";
+const REQUIRED_EQUIPMENT_TEST_ELEMENT: &str = "HasRequiredEquipment";
+/// The name [`Condition::test_element`] gives the compiled target lock test
+/// ([`Condition::TargetLock`]); no action list element has it.
+const TARGET_LOCK_TEST: &str = "TargetLock";
+/// The class-name prefix of a test. The client knows each test class by its name and by its
+/// name without this prefix, in any case (Observed: `FUN_142a543e0` keys each `ActionCondition`
+/// class under both names, and its key `FUN_1412f49b0` is a CRC-32 of the name with `A`-`Z` made
+/// lower case). So `ActionConditionIfTransmogOpen` is `IfTransmogOpen` and `ifInput` is
+/// `IfInput`; the player lists write both forms (Observed: `playeractions_inventory`,
+/// `playeractions_attack`).
+const TEST_CLASS_PREFIX: &str = "ActionCondition";
+/// The test elements the reader reads by kind ([`test_name`]).
+const KNOWN_TEST_ELEMENTS: [&str; 25] = [
+    AND_ELEMENT,
+    TEST_GROUP_ELEMENT,
+    OR_ELEMENT,
+    NOT_ELEMENT,
+    TRUE_ELEMENT,
+    TAG_TEST_ELEMENT,
+    MARKER_TEST_ELEMENT,
+    INPUT_TEST_ELEMENT,
+    EXTERNAL_TEST_ELEMENT,
+    ACTION_STATUS_TEST_ELEMENT,
+    FRAGMENT_PLAYING_TEST_ELEMENT,
+    FRAGMENT_DONE_TEST_ELEMENT,
+    ABILITY_MOVE_TEST_ELEMENT,
+    COOLDOWN_TEST_ELEMENT,
+    MOVE_SPEED_TEST_ELEMENT,
+    ANALOG_TEST_ELEMENT,
+    MANA_COST_TEST_ELEMENT,
+    CHARGE_TEST_ELEMENT,
+    STATUS_EFFECT_TEST_ELEMENT,
+    DAMAGED_BY_ANGLE_TEST_ELEMENT,
+    ABILITY_ACTIVE_TEST_ELEMENT,
+    ITEM_IN_SLOT_TEST_ELEMENT,
+    TAG_IN_SLOT_TEST_ELEMENT,
+    CONFIG_VAR_TEST_ELEMENT,
+    REQUIRED_EQUIPMENT_TEST_ELEMENT,
+];
+
+/// The name the client knows test element `name` by: without the class prefix
+/// ([`TEST_CLASS_PREFIX`]), and as the reader writes a known test in any other case. Another
+/// test keeps its own case: the player lists write each one in one case (Observed: a scan of
+/// every element name of the player and AI lists).
+fn test_name(name: &str) -> &str {
+    let short = name
+        .get(..TEST_CLASS_PREFIX.len())
+        .filter(|head| head.eq_ignore_ascii_case(TEST_CLASS_PREFIX))
+        .map_or(name, |_| &name[TEST_CLASS_PREFIX.len()..]);
+    KNOWN_TEST_ELEMENTS
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(short))
+        .unwrap_or(short)
+}
 const REQUIRED_CLASS_ELEMENT: &str = "RequiredClass";
 const REQUIRED_CLASS_ATTRIBUTE: &str = "RequiredClass";
 const STACK_VAR_ATTRIBUTE: &str = "StackVar";
@@ -125,6 +214,44 @@ const ABILITY_NAME_ATTRIBUTE: &str = "AbilityName";
 const BACK_TICKS_ATTRIBUTE: &str = "BackTicks";
 const MANA_COST_TEST_ELEMENT: &str = "IfManaCost";
 const COMPARISON_ATTRIBUTE: &str = "ComparisonType";
+/// `<MoveSpeed Value Comparison|ComparisonType UseOutputVelocity>`: the character's move speed
+/// test (`playeractions_nav`'s `Run_Speed` and `Sprint_Speed`).
+const MOVE_SPEED_TEST_ELEMENT: &str = "MoveSpeed";
+const SPEED_VALUE_ATTRIBUTE: &str = "Value";
+/// The other spelling of the comparison attribute (`MoveSpeed` writes both).
+const SHORT_COMPARISON_ATTRIBUTE: &str = "Comparison";
+const OUTPUT_VELOCITY_ATTRIBUTE: &str = "UseOutputVelocity";
+/// `<IfAnalogInput>`: the move stick test, or the four move keys read as one stick
+/// (`playeractions_nav.actionlist`: `Nav`, `Nav_Stop`, the move direction tags).
+const ANALOG_TEST_ELEMENT: &str = "IfAnalogInput";
+/// An activity's (or a branch's) `ResetWhenReinstalled`: a reinstall of the running action ends
+/// the activity and starts it again.
+const RESET_ON_REINSTALL_ATTRIBUTE: &str = "ResetWhenReinstalled";
+const ANALOG_INPUT_ATTRIBUTE: &str = "AnalogInput";
+/// `AnalogInput="None"`: the test reads its four digital inputs as the stick. The lists name
+/// only `None`, `LeftAnalog` and `Left Analog` (the fall list); Inferred: every value but `None`
+/// reads the left stick.
+const NO_ANALOG_VALUE: &str = "None";
+const DIGITAL_FORWARD_ATTRIBUTE: &str = "DigitalForwardInput";
+const DIGITAL_BACK_ATTRIBUTE: &str = "DigitalBackInput";
+const DIGITAL_LEFT_ATTRIBUTE: &str = "DigitalLeftInput";
+const DIGITAL_RIGHT_ATTRIBUTE: &str = "DigitalRightInput";
+const MIN_MAGNITUDE_ATTRIBUTE: &str = "MinInputMagnitude";
+const MAX_MAGNITUDE_ATTRIBUTE: &str = "MaxInputMagnitude";
+const ANGLE_MATCH_ATTRIBUTE: &str = "RequireTargetAngleMatch";
+const CHARACTER_RELATIVE_ATTRIBUTE: &str = "UseCharacterRelativeAngle";
+const TARGET_ANGLE_ATTRIBUTE: &str = "TargetAngle";
+const ANGLE_TOLERANCE_ATTRIBUTE: &str = "TargetAngleTolerance";
+/// Hundredths in one: an `IfAnalogInput` keeps its magnitudes in hundredths.
+const HUNDREDTHS_PER_UNIT: f64 = 100.0;
+/// `MaxInputMagnitude` when a test has none: the full stick, in hundredths.
+const FULL_MAGNITUDE_HUNDREDTHS: u32 = 100;
+/// Degrees in a full turn.
+const FULL_TURN_DEG: f32 = 360.0;
+const GREATER_THAN: &str = "GreaterThan";
+const GREATER_THAN_OR_EQUAL: &str = "GreaterThanOrEqual";
+/// Hundredths of a metre a second in one metre a second.
+const CENTI_PER_UNIT: f64 = 100.0;
 const LESS_THAN: &str = "LessThan";
 const LESS_THAN_OR_EQUAL: &str = "LessThanOrEqual";
 const EQUAL: &str = "Equal";
@@ -138,6 +265,11 @@ const TAKE_VALUE: &str = "Take";
 /// `<ClearActiveAbilityMoveInput><Default AbilityName OnEnter OnExit>`: the action clears an
 /// ability key press ([`MoveClear`]).
 const CLEAR_MOVE_ELEMENT: &str = "ClearActiveAbilityMoveInput";
+/// `<SetWeaponAccuracyBonus><Default StanceBonus MovementBonus>`: the weapon accuracy bonus of
+/// the stance and the movement while the action runs ([`AccuracyActivity`]).
+const WEAPON_ACCURACY_ELEMENT: &str = "SetWeaponAccuracyBonus";
+const STANCE_BONUS_ATTRIBUTE: &str = "StanceBonus";
+const MOVEMENT_BONUS_ATTRIBUTE: &str = "MovementBonus";
 /// `<ClearMannequinTagGroup><Default TagGroupName OnEnter OnExit>`: the action clears every tag
 /// of a Mannequin tag group ([`GroupClear`]).
 const CLEAR_TAG_GROUP_ELEMENT: &str = "ClearMannequinTagGroup";
@@ -148,7 +280,20 @@ const COOLDOWN_TEST_ELEMENT: &str = "IfCooldownTimer";
 const ABILITY_ID_ATTRIBUTE: &str = "AbilityID";
 const PERFORM_ABILITY_ELEMENT: &str = "PerformActiveAbility";
 const SET_COOLDOWN_ELEMENT: &str = "SetCooldownTimer";
+/// `SetCooldownTimer IndefiniteCooldown`: the cooldown it sets has no end.
+const INDEFINITE_COOLDOWN_ATTRIBUTE: &str = "IndefiniteCooldown";
+/// The `SetCooldownTimerOptions` name that sets no cooldown (`FUN_1400f6550`: `Enable` 0,
+/// `NoEffect` 2).
+const NO_EFFECT_VALUE: &str = "NoEffect";
+/// Milliseconds in a second: a `SetCooldownTimer` time is in seconds.
+const MS_PER_S: f32 = 1_000.0;
+const MODIFY_STATUS_EFFECTS_ELEMENT: &str = "ModifyStatusEffects";
 const APPLY_ON_ENTER_ELEMENT: &str = "EffectsToApplyOnEnter";
+const REMOVE_ON_ENTER_ELEMENT: &str = "EffectsToRemoveOnEnter";
+const APPLY_ON_EXIT_ELEMENT: &str = "EffectsToApplyOnExit";
+const REMOVE_ON_EXIT_ELEMENT: &str = "EffectsToRemoveOnExit";
+const ONLY_ONE_STACK_ATTRIBUTE: &str = "OnlyRemoveOneStack";
+const ONLY_OWNED_ATTRIBUTE: &str = "OnlyRemoveOwnedStatusEffects";
 const EFFECT_ID_ELEMENT: &str = "EffectId";
 const EFFECT_ID_ATTRIBUTE: &str = "EffectId";
 /// Milliseconds per second.
@@ -158,10 +303,22 @@ const MS_PER_SECOND: f64 = 1_000.0;
 const REACTION_ROW_ELEMENT: &str = "ReactionTableData";
 const POWER_LEVEL_ATTRIBUTE: &str = "PowerLevel";
 const REACTION_ATTRIBUTE: &str = "Reaction";
+const ALIGN_ATTRIBUTE: &str = "AlignToDirection";
+const ALIGN_OFFSET_ATTRIBUTE: &str = "AlignOffsetAngle";
 /// The power level of a row for every hit.
 const ANY_POWER_LEVEL: &str = "*";
 /// How deep named conditions may name others (a named condition that names itself stops there).
 const MAX_EXTERNAL_DEPTH: usize = 8;
+
+/// Whether the condition names `a` and `b` name one named condition: the engine keys the named
+/// conditions by the CRC-32 of the lowercased name, so the case does not count (Observed, client
+/// build 25810808: `FUN_1412f49b0` lowercases `A`-`Z` before the CRC; the table of named
+/// conditions, `FUN_144834680`, and the clips' lookups use it; the fire staff's
+/// `Passive_Firestaff_FireMage_DmgNoDmg_Inactive` names the list's `..._InActive`).
+#[must_use]
+pub fn same_condition_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
 const DEFAULT_ELEMENT: &str = "Default";
 const SPELL_NAME_ATTRIBUTE: &str = "SpellName";
 const STATUS_EFFECT_TEST_ELEMENT: &str = "IfHasStatusEffect";
@@ -175,9 +332,94 @@ const CHANGE_FRAGMENT_ELEMENT: &str = "ChangeActionFragment";
 const USE_DEFAULT_FRAGMENT_ATTRIBUTE: &str = "UseDefaultFragment";
 const FALSE_VALUE: &str = "false";
 const STATUS_EFFECT_ATTRIBUTE: &str = "StatusEffect";
+/// `IfHasStatusEffect StatusEffectCategory`: an effect of the category (72 tests of the player
+/// lists, build 25810808: `Stun`, `Frozen`, `Uninterruptible`, `Petrified`, `Sleep`, ...).
+const STATUS_CATEGORY_ATTRIBUTE: &str = "StatusEffectCategory";
+/// `IfHasStatusEffect StackSize ComparisonType`: the effect's stack count compares so.
+const STACK_SIZE_ATTRIBUTE: &str = "StackSize";
+/// `IfHasStatusEffect OnlyCheckOwnedStatusEffects`: only effects the character applied count.
+const OWNED_EFFECTS_ATTRIBUTE: &str = "OnlyCheckOwnedStatusEffects";
+/// `IfHasStatusEffect CheckForPredictedStatusEffects`.
+const PREDICTED_EFFECTS_ATTRIBUTE: &str = "CheckForPredictedStatusEffects";
+/// `IfInput BackTickCancelInput`: an input whose newer press cancels the back-tick search.
+const BACK_TICK_CANCEL_ATTRIBUTE: &str = "BackTickCancelInput";
+/// `IfInput IgnoreSlowdown`.
+const IGNORE_SLOWDOWN_ATTRIBUTE: &str = "IgnoreSlowdown";
+/// `IfActionStatus ActiveTime ActiveTimeComparisonType`, seconds (the lists write `0.1f`).
+const ACTIVE_TIME_ATTRIBUTE: &str = "ActiveTime";
+const ACTIVE_TIME_COMPARISON_ATTRIBUTE: &str = "ActiveTimeComparisonType";
+/// `IfFragmentPlaying FragmentTime FragmentTimeComparisonType`, seconds.
+const FRAGMENT_TIME_ATTRIBUTE: &str = "FragmentTime";
+const FRAGMENT_TIME_COMPARISON_ATTRIBUTE: &str = "FragmentTimeComparisonType";
+/// `IfItemInSlot RequireSlotValid RequireSlotActive`.
+const REQUIRE_SLOT_VALID_ATTRIBUTE: &str = "RequireSlotValid";
+const REQUIRE_SLOT_ACTIVE_ATTRIBUTE: &str = "RequireSlotActive";
+/// `IfCooldownTimer IsInfinite`.
+const INFINITE_COOLDOWN_ATTRIBUTE: &str = "IsInfinite";
+/// `IfActiveAbilityMoveName NumTicksToHoldFor`.
+const HOLD_TICKS_ATTRIBUTE: &str = "NumTicksToHoldFor";
+/// `IfDamagedByAngle Tolerance`, degrees.
+const ANGLE_TOLERANCE_TEST_ATTRIBUTE: &str = "Tolerance";
+/// The float suffix some list values carry (`ActiveTime="0.1f"`).
+const FLOAT_SUFFIX: char = 'f';
+/// The names of `IAction::EStatus` (Observed: the client registers the enum in `FUN_142be7b50`:
+/// value 0, whose name the dump shows only as a data reference and the lists write `None`, then
+/// `Pending` 1, `Installed` 2, `Exiting` 3 and `Finished` 4).
+const PENDING_STATUS: &str = "Pending";
+const EXITING_STATUS: &str = "Exiting";
+const FINISHED_STATUS: &str = "Finished";
 const ACTIVATION_CONDITION_ELEMENT: &str = "ActivationCondition";
 const DEACTIVATION_CONDITION_ELEMENT: &str = "DeactivationCondition";
 const SET_TAG_ELEMENT: &str = "SetMannequinTag";
+/// The state activities ([`StateCase`]) and their attributes.
+const SOURCE_TAGS_ELEMENT: &str = "SetMannequinTagFromSource";
+const TAG_SOURCE_ATTRIBUTE: &str = "TagSource";
+const SOURCE_SLOT_ATTRIBUTE: &str = "SourceSlot";
+const SHEATHE_ELEMENT: &str = "SheatheWeapon";
+const SHEATHE_OPTION_ATTRIBUTE: &str = "SheatheOption";
+const SHEATHE_VALUE: &str = "Sheathe";
+const SLOT_TO_SHEATHE_ATTRIBUTE: &str = "SlotToSheathe";
+const CLEAR_INPUT_ELEMENT: &str = "ClearInput";
+const TOGGLE_INPUT_ELEMENT: &str = "SetToggleInput";
+const TOGGLE_OFF_VALUE: &str = "ToggleOff";
+const ACTIVE_WEAPON_ELEMENT: &str = "SetActiveWeapon";
+const WEAPON_OPTION_ATTRIBUTE: &str = "WeaponOption";
+/// `SetReactionFragment ReactionTablePath`: the action plays the reaction table's row for the hit.
+const REACTION_FRAGMENT_ELEMENT: &str = "SetReactionFragment";
+const REACTION_TABLE_PATH_ATTRIBUTE: &str = "ReactionTablePath";
+/// `ClearDamaged`: an activity with no settings (no `<Default>`); the hit is gone.
+const CLEAR_DAMAGED_ELEMENT: &str = "ClearDamaged";
+/// `PlayerEmoteController`: an activity with no settings; its action plays the emote of the
+/// input record ([`StateCase::EmoteController`]).
+const EMOTE_CONTROLLER_ELEMENT: &str = "PlayerEmoteController";
+/// `BlockEmotes`: an activity with no settings; no emote plays while it is on
+/// ([`StateCase::BlockEmotes`]).
+const BLOCK_EMOTES_ELEMENT: &str = "BlockEmotes";
+/// The activities with no settings: each is its own single case.
+const ENTRYLESS_ELEMENTS: [&str; 3] = [
+    CLEAR_DAMAGED_ELEMENT,
+    EMOTE_CONTROLLER_ELEMENT,
+    BLOCK_EMOTES_ELEMENT,
+];
+/// `DisableInteractor` and `DisableInteractions`: both activities set the can-interact flag of
+/// the character's interactor component (Observed: `NewWorld.exe` build 25810808, both classes'
+/// enter and exit functions `FUN_142ae20c0` and `FUN_142ae2280` call its method 0x108,
+/// `FUN_144917c90`, which writes the flag at `+0xb0` that `CanInteract` reads).
+const INTERACTOR_ELEMENTS: [&str; 2] = ["DisableInteractor", "DisableInteractions"];
+/// The `DisableInteractorOptions` value that clears the flag (Observed: value 0 in its enum
+/// registration `FUN_142ada460`, at `0x142ada55a`).
+const INTERACTOR_DISABLE_VALUE: &str = "Disable";
+/// The `DisableInteractorOptions` value that sets the flag (value 1). `NoEffect` (value 2)
+/// leaves it.
+const INTERACTOR_ENABLE_VALUE: &str = "Enable";
+const UNSET_VALUE: &str = "Unset";
+/// `SetLoadedAmmo`: the shots loaded in the weapon in the hand are set
+/// ([`StateCase::LoadedAmmo`]).
+const LOADED_AMMO_ELEMENT: &str = "SetLoadedAmmo";
+/// `AmmoCount` of a `SetLoadedAmmo` case: the shots it loads.
+const AMMO_COUNT_ATTRIBUTE: &str = "AmmoCount";
+/// `FullReload="true"` of a `SetLoadedAmmo` case: it loads the weapon full.
+const FULL_RELOAD_ATTRIBUTE: &str = "FullReload";
 /// The `DelayTimer` of a tag case: seconds before its `OnEnter` change (Observed in the mob
 /// lists: `BlockBroken` unsets 8 s after its action starts, `damned_block.actionlist`).
 const DELAY_ATTRIBUTE: &str = "DelayTimer";
@@ -360,6 +602,10 @@ const ENTRY_NAME: &str = "name";
 const ENTRY_PATH: &str = "path";
 /// The entry name that makes the folder of the wildcard entries after it.
 const FOLDER_ENTRY: &str = "#filepath";
+/// The element of a `.chrparams` file with the character's directional poses, and the word of a
+/// pose's name in one of its entries.
+const DIRECTIONAL_BLENDS: &str = "DirectionalBlends";
+const POSE_TOKEN: &str = "AnimToken";
 /// The entry name that takes in another animation list.
 const INCLUDE_ENTRY: &str = "$Include";
 
@@ -382,6 +628,9 @@ pub struct AnimationList {
     /// Its `$Include` and `#filepath` entries, in file order; the other entries (wildcards,
     /// event databases) are left out.
     pub sources: Vec<AnimationSource>,
+    /// The words that make a clip of the character an aim or look pose when its name has one
+    /// (`<DirectionalBlends>`: `aim_poses` and `Look_Poses` for the player), in file order.
+    pub pose_tokens: Vec<String>,
 }
 
 impl AnimationList {
@@ -410,7 +659,23 @@ impl AnimationList {
                 }
             })
             .collect();
-        Ok(Self { sources })
+        let mut pose_tokens = Vec::new();
+        let mut nodes: Vec<&Node> = root.children.iter().rev().collect();
+        while let Some(node) = nodes.pop() {
+            if node.name == DIRECTIONAL_BLENDS {
+                pose_tokens.extend(
+                    node.children
+                        .iter()
+                        .filter_map(|entry| entry.attribute(POSE_TOKEN))
+                        .map(str::to_owned),
+                );
+            }
+            nodes.extend(node.children.iter().rev());
+        }
+        Ok(Self {
+            sources,
+            pose_tokens,
+        })
     }
 }
 
@@ -425,6 +690,8 @@ pub struct ControllerDef {
     pub scopes: Vec<String>,
     /// The scopes each fragment plays on, in `<FragmentDefs>` order.
     pub fragment_scopes: Vec<FragmentScopes>,
+    /// The own tags of each scope (`Tags`), in `<ScopeDefs>` order ([`ControllerDef::scope_tags`]).
+    scope_tags: Vec<Vec<String>>,
 }
 
 /// The scopes one fragment plays on (`<Name scopes="FullBody"><Override tags="MagicStaff+Heal"
@@ -507,12 +774,34 @@ impl ControllerDef {
                     .collect(),
             })
             .collect();
+        let scope_tags = root
+            .child(SCOPE_DEFS)?
+            .children
+            .iter()
+            .map(|scope| parts(scope, SCOPE_TAGS_ATTRIBUTE))
+            .collect();
         Ok(Self {
             tags_file,
             fragments: names(FRAGMENT_DEFS)?,
             scopes: names(SCOPE_DEFS)?,
             fragment_scopes,
+            scope_tags,
         })
+    }
+
+    /// The own tags of scope `scope` (`<ScopeDefs><Offhand layer="8" Tags="Offhand"/>`): the
+    /// scope adds them to the tag state when it looks up a fragment's entry, for itself only;
+    /// empty for a scope without tags or one the definitions do not name. Observed (research
+    /// notes `2026-12-01-server-led-movement-rules.md`, sections 21 and 22): with this rule the
+    /// player databases give the sequence the client played for 22 of 22 fragments in the
+    /// client traces of 2026-12-02; with `Offhand` in the state itself, every scope would take
+    /// the shield entry.
+    pub fn scope_tags(&self, scope: &str) -> &[String] {
+        self.scopes
+            .iter()
+            .position(|own| own == scope)
+            .and_then(|index| self.scope_tags.get(index))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The scopes fragment `fragment` (any case) plays on for the tag state `tags`; empty for a
@@ -536,21 +825,13 @@ pub struct TagBits {
     pub value: u8,
 }
 
-/// A group of a Mannequin tag definition (`<Group name>`): its tags share the bits of one value
-/// in the tag state, so at most one of them is on at a time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TagGroup {
-    /// `name`.
-    pub name: String,
-    /// The names of its tags, in file order.
-    pub tags: Vec<String>,
-}
-
-/// A Mannequin tag definition: the bits of each tag, and its groups.
+/// A Mannequin tag definition: the bits of each tag. The tags of a group (`<Group name>`) share
+/// the bits of one value in the tag state, so at most one of them is on at a time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TagDefinition {
     tags: HashMap<String, TagBits>,
-    groups: Vec<TagGroup>,
+    /// Every tag, in file order (a group's tags where the group stands).
+    file_order: Vec<String>,
 }
 
 impl TagDefinition {
@@ -570,22 +851,24 @@ impl TagDefinition {
         }
         let entries = &root.child(TAGS_ELEMENT)?.children;
         let name_of = |node: &Node| node.attribute(NAME_ATTRIBUTE).map(str::to_owned);
-        let named_groups: Vec<TagGroup> = entries
+        let groups: Vec<Vec<String>> = entries
             .iter()
             .filter(|node| node.name == GROUP_ELEMENT)
-            .map(|group| TagGroup {
-                name: name_of(group).unwrap_or_default(),
-                tags: group.children.iter().filter_map(name_of).collect(),
-            })
+            .map(|group| group.children.iter().filter_map(name_of).collect())
             .collect();
-        let groups: Vec<&Vec<String>> = named_groups.iter().map(|group| &group.tags).collect();
         let singles: Vec<String> = entries
             .iter()
             .filter(|node| node.name == TAG_ELEMENT)
             .filter_map(name_of)
             .collect();
+        let file_order: Vec<String> = entries
+            .iter()
+            .flat_map(|node| std::iter::once(node).chain(node.children.iter()))
+            .filter(|node| node.name == TAG_ELEMENT)
+            .filter_map(name_of)
+            .collect();
         let mut tags = HashMap::new();
-        let mut groups_left: Vec<&Vec<String>> = groups;
+        let mut groups_left = groups;
         let mut singles_left = singles.iter();
         let mut byte: u8 = 0;
         while !groups_left.is_empty() || singles_left.len() > 0 {
@@ -630,15 +913,12 @@ impl TagDefinition {
             }
             byte += 1;
         }
-        Ok(Self {
-            tags,
-            groups: named_groups,
-        })
+        Ok(Self { tags, file_order })
     }
 
-    /// Its groups, in file order.
-    pub fn groups(&self) -> &[TagGroup] {
-        &self.groups
+    /// Every tag, in file order: a group's tags where the group stands.
+    pub fn file_order(&self) -> &[String] {
+        &self.file_order
     }
 
     /// Every tag with its bits.
@@ -659,6 +939,27 @@ impl TagDefinition {
         }
         state
     }
+
+    /// whether tag `name` (any case) is on in `state`
+    pub fn is_on(&self, state: &[u8; TAG_STATE_LEN], name: &str) -> bool {
+        let Some(bits) = self
+            .tags
+            .iter()
+            .find(|(own, _)| own.eq_ignore_ascii_case(name))
+            .map(|(_, bits)| *bits)
+        else {
+            return false;
+        };
+        // the bits of its group: those of the greatest value there
+        let greatest = self
+            .tags
+            .values()
+            .filter(|own| (own.byte, own.shift) == (bits.byte, bits.shift))
+            .map(|own| own.value)
+            .fold(bits.value, u8::max);
+        let mask = u8::MAX >> greatest.leading_zeros();
+        (state[usize::from(bits.byte)] >> bits.shift) & mask == bits.value
+    }
 }
 
 impl FromIterator<(String, TagBits)> for TagDefinition {
@@ -666,7 +967,7 @@ impl FromIterator<(String, TagBits)> for TagDefinition {
     fn from_iter<T: IntoIterator<Item = (String, TagBits)>>(tags: T) -> Self {
         Self {
             tags: tags.into_iter().collect(),
-            groups: Vec::new(),
+            file_order: Vec::new(),
         }
     }
 }
@@ -679,12 +980,18 @@ pub struct CageGrid {
 }
 
 /// One action of a grid action list's `<AliasMap>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GridAction {
     /// `ActionName`: the name of an action of the list.
     pub name: String,
     /// `Alias`; `None` when the entry has none (retail: the swarmer's `Equip`).
     pub alias: Option<String>,
+    /// `IsIgnoredByGrid`: the grid's transition rules do not hold the action back.
+    pub ignored_by_grid: bool,
+    /// `InputRequirements`, split at `+`: the inputs that must be on for it to start.
+    pub input_requirements: Vec<String>,
+    /// `InputRequirementsBackTicks`: the frames back a required input may have come.
+    pub input_back_ticks: Option<u32>,
 }
 
 /// One `<ActionList>` of a grid's `<ActionLists>`.
@@ -706,13 +1013,32 @@ impl GridList {
         pak_path(&self.path)
     }
 
-    /// Whether its `<AliasMap>` names action `name` (the client compares the names without
-    /// case: `_stricmp` in `FUN_142a4f6c0`).
+    /// Whether its `<AliasMap>` names action `name`, in the same case. `FUN_142a4f6c0` compares
+    /// without case (`_stricmp`), but only to check the file. Inferred (retail captures): the
+    /// numbering compares with case, since `cryptkeeper.grid` writes 5 names `Gravedigger_*`
+    /// where its list has `GraveDigger_*`, and retail's numbers do not count them. No other grid
+    /// of build 25810808 writes a name in another case than its list.
     pub fn names(&self, name: &str) -> bool {
+        self.aliased.iter().any(|action| action.name == name)
+    }
+
+    /// Whether the creature may play action `name`: its `<AliasMap>` names it in any case, as
+    /// `FUN_142a4f6c0` compares. Observed (retail): the cryptkeepers played
+    /// `GraveDigger_WalkBackFar` 29 times, which their grid writes `Gravedigger_WalkBackFar`.
+    pub fn plays(&self, name: &str) -> bool {
         self.aliased
             .iter()
             .any(|action| action.name.eq_ignore_ascii_case(name))
     }
+}
+
+/// The names of `list`, split at `separator`, trimmed, the empty ones left out.
+fn split_names(list: &str, separator: char) -> Vec<String> {
+    list.split(separator)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `path` as the paks name it: lower case with forward slashes (some grids write backslashes,
@@ -723,7 +1049,8 @@ pub fn pak_path(path: &str) -> String {
 
 impl CageGrid {
     /// The action lists of `*.grid`, in file order: the `<ActionList>`s of its `<ActionLists>`
-    /// (the `<ReactionTables>` lists name no actions).
+    /// (the `<ReactionTables>` lists name no actions). `legionsignifer.grid` writes two of its
+    /// entries `Actionname`, and retail's numbers count both (Observed, retail captures).
     ///
     /// # Errors
     ///
@@ -756,8 +1083,18 @@ impl CageGrid {
                         .into_iter()
                         .filter_map(|action| {
                             Some(GridAction {
-                                name: action.attribute(ACTION_NAME_ATTRIBUTE)?.to_owned(),
+                                name: action.attribute_any_case(ACTION_NAME_ATTRIBUTE)?.to_owned(),
                                 alias: action.attribute(ALIAS_ATTRIBUTE).map(str::to_owned),
+                                ignored_by_grid: action
+                                    .attribute(IGNORED_BY_GRID_ATTRIBUTE)
+                                    .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+                                input_requirements: action
+                                    .attribute(INPUT_REQUIREMENTS_ATTRIBUTE)
+                                    .map(|inputs| split_names(inputs, WEAPON_CLASS_SEPARATOR))
+                                    .unwrap_or_default(),
+                                input_back_ticks: action
+                                    .attribute(INPUT_BACK_TICKS_ATTRIBUTE)
+                                    .and_then(|ticks| ticks.parse().ok()),
                             })
                         })
                         .collect(),
@@ -832,12 +1169,9 @@ pub struct AnimClip {
     /// When it starts: the sum of the layer's blend exit times up to it, seconds after the
     /// fragment starts.
     pub start_s: f64,
-    /// The point of the animation it starts at (the blend's `StartTime`), seconds (Observed fit:
-    /// `grtswrd_prim_c1` at 0.1448 s and 1.15 times as fast puts the greatsword's
-    /// 0.433-0.533 s damage window on the clip's horizontal swing, frames 19 to 23).
-    pub anim_start_s: f64,
-    /// Its blend-in time (the blend's `Duration`), seconds.
-    pub blend_s: f64,
+    /// The blend's `StartTime`: how much of its play it leaves out at its start, seconds at its own
+    /// speed ([`Self::anim_start_s`]).
+    pub start_time_s: f64,
     /// How fast it plays (`speed`, 1 when not written).
     pub speed: f64,
     /// Whether it loops (`flags` has `Loop`).
@@ -866,9 +1200,20 @@ pub struct AnimClip {
 }
 
 impl AnimClip {
+    /// The point of the animation it starts at, seconds: its `StartTime` times its speed, and its
+    /// `StartTime` for a clip that stands still (Observed: client build 25810808 `FUN_146da8960`).
+    pub fn anim_start_s(&self) -> f64 {
+        if self.speed == 0.0 {
+            self.start_time_s
+        } else {
+            self.start_time_s * self.speed
+        }
+    }
+
     /// Where it ends when it plays its animation of `length_s` seconds to the end: its start
-    /// plus the rest of the animation from its `StartTime` at its speed, in f32 as the game
-    /// times clips (Observed: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
+    /// plus the whole animation at its speed, less its `StartTime`, in f32 as the game times
+    /// clips (Observed: client build 25810808 `FUN_146d86ce0`, where a clip that stands still has
+    /// no length; and: the elk's `POI_Graze` of three chained clips, 0.6 + 9.366667 +
     /// 1.1 s in f32, is 11.066668 s, the database's own `ExitTime` after it and past tick 332,
     /// where 111 retail plays of the reindeer and 4 of the spring stag stopped (none at 331;
     /// `11-elysian-wilds-8330a50b70ad5744/09a_m2_findoakes-...` 354.229 s the first); the f64 sum,
@@ -876,18 +1221,24 @@ impl AnimClip {
     pub fn natural_end_s(&self, length_s: f64) -> f64 {
         // Lengths and times of seconds, as the game holds them.
         #[allow(clippy::cast_possible_truncation, reason = "the game's f32 times")]
-        let (start, length, anim_start, speed) = (
+        let (start, length, start_time, speed) = (
             self.start_s as f32,
             length_s as f32,
-            self.anim_start_s as f32,
+            self.start_time_s as f32,
             self.speed as f32,
         );
-        f64::from(start + (length - anim_start).max(0.0) / speed)
+        let plays = if speed > 0.0 {
+            length / speed - start_time
+        } else {
+            0.0
+        };
+        f64::from(start + plays.max(0.0))
     }
 }
 
 impl ProcClip {
-    /// The value of parameter `key`; `None` when the clip has none.
+    /// The value of parameter `key`, a list joined by [`PARAM_LIST_SEPARATOR`]; `None` when the clip
+    /// has none.
     pub fn param(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
@@ -924,6 +1275,15 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// Whether this is an entry of fragment `name`, in any case.
+    ///
+    /// The game's files spell some fragments in two ways: `skeleton.grid` and its action list say
+    /// `Attack_2H_Whirlwind`, the animation database `Attack_2h_Whirlwind`. Retail skeletons play
+    /// it (Observed, 140 times); no database holds two spellings of one name.
+    pub fn is_named(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name)
+    }
+
     /// The body's animation: the first clip of the animation layers with a weight above 0, else
     /// the first clip (Inferred: the dagger's attacks and the rapier's third have only clips of
     /// weight 0, and they swing the weapon in the game, so the clip is played all the same).
@@ -936,7 +1296,7 @@ impl Fragment {
 
     /// Times the clips that start after the one before them ([`AnimClip::after_previous`]) and
     /// the clips an empty clip ends when they end ([`AnimClip::chained_end`]): such a clip ends
-    /// `(length - StartTime) / speed` after its start, the chained clip starts there, and the
+    /// `length / speed - StartTime` after its start, the chained clip starts there, and the
     /// later clips of its layer move with it (their exit times count from it). `length_s` gives
     /// an animation's length in seconds; `None` when it is not known. Without a length, or for
     /// a looping clip, the entry keeps [`Fragment::awaits_clip_lengths`] set. Timing twice
@@ -1065,9 +1425,8 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
                 clips.push(AnimClip {
                     name: name.to_owned(),
                     start_s: time_s,
-                    anim_start_s: blend
+                    start_time_s: blend
                         .map_or(0.0, |blend| number_or(blend, START_TIME_ATTRIBUTE, 0.0)),
-                    blend_s: blend.map_or(0.0, |blend| number_or(blend, DURATION_ATTRIBUTE, 0.0)),
                     speed: number_or(node, SPEED_ATTRIBUTE, DEFAULT_SPEED),
                     looped: node
                         .attribute(FLAGS_ATTRIBUTE)
@@ -1082,6 +1441,18 @@ fn anim_clips(layer: &Node) -> Result<(Vec<AnimClip>, Option<f64>), MannequinErr
         }
     }
     Ok((clips, layer_end_s))
+}
+
+/// the value of the clip parameter `param`; the values of a list (`AITargetOffsetInMeters`), joined
+fn param_value(param: &Node) -> String {
+    let own = param.attribute(VALUE_ATTRIBUTE).map(str::to_owned);
+    own.unwrap_or_else(|| {
+        let values = param.children.iter();
+        let values: Vec<&str> = values
+            .filter_map(|element| element.attribute(VALUE_ATTRIBUTE))
+            .collect();
+        values.join(PARAM_LIST_SEPARATOR)
+    })
 }
 
 /// The clips of one `<ProcLayer>`: start times are the running sum of the blend exit times.
@@ -1104,15 +1475,7 @@ fn layer_clips(layer: &Node, index: usize) -> Result<Vec<ProcClip>, MannequinErr
                     .iter()
                     .filter(|child| child.name == PROCEDURAL_PARAMS)
                     .flat_map(|params| &params.children)
-                    .map(|param| {
-                        (
-                            param.name.clone(),
-                            param
-                                .attribute(VALUE_ATTRIBUTE)
-                                .unwrap_or_default()
-                                .to_owned(),
-                        )
-                    })
+                    .map(|param| (param.name.clone(), param_value(param)))
                     .collect();
                 clips.push(ProcClip {
                     kind: kind.to_owned(),
@@ -1246,6 +1609,16 @@ impl AnimDatabase {
             }));
     }
 
+    /// The entries of fragment `name` without fragment tags, for any tag state, in file order.
+    pub fn entries<'a, 'n>(
+        &'a self,
+        name: &'n str,
+    ) -> impl Iterator<Item = &'a Fragment> + use<'a, 'n> {
+        self.fragments
+            .iter()
+            .filter(move |fragment| fragment.is_named(name) && fragment.frag_tags.is_empty())
+    }
+
     /// The entry of fragment `name` that Mannequin plays for the tag state `tags`: the first of
     /// its [`AnimDatabase::options`]; `None` when no entry fits.
     pub fn best(&self, name: &str, tags: &[&str]) -> Option<&Fragment> {
@@ -1258,13 +1631,8 @@ impl AnimDatabase {
     pub fn options(&self, name: &str, tags: &[&str]) -> Vec<&Fragment> {
         let has = |tag: &String| tags.iter().any(|wanted| wanted.eq_ignore_ascii_case(tag));
         let fitting: Vec<&Fragment> = self
-            .fragments
-            .iter()
-            .filter(|fragment| {
-                fragment.name == name
-                    && fragment.frag_tags.is_empty()
-                    && fragment.tags.iter().all(has)
-            })
+            .entries(name)
+            .filter(|fragment| fragment.tags.iter().all(has))
             .collect();
         let most = fitting.iter().map(|fragment| fragment.tags.len()).max();
         fitting
@@ -1292,28 +1660,37 @@ pub enum Condition {
     Tag(String),
     /// `<IfMannequinMarker MarkerName>`: a clip of the playing fragment sets the marker.
     Marker(String),
-    /// `<IfInput InputName>`: the input is on (a key press, a held key or a virtual input).
-    Input(String),
+    /// `<IfInput InputName BackTicks BackTickCancelInput IgnoreSlowdown>`: the input is on (a key
+    /// press, a held key or a virtual input), in this record or up to `BackTicks` records before.
+    Input(InputTest),
     /// `<IfExternalCondition ConditionName>` of a condition the list does not name (a named one
     /// is put in its place, [`ActionList::parse`]).
     External(String),
-    /// `<IfActionStatus ActionName Status>`: the action runs (`Installed`), else waits to
-    /// (`Pending`).
+    /// `<IfActionStatus ActionName Status ActiveTime ActiveTimeComparisonType>`: the action is in
+    /// this status, for a time that compares so when the test names one.
     ActionStatus {
         /// The action.
         action: String,
-        /// `Status="Installed"`.
-        installed: bool,
+        /// `Status`.
+        status: ActionPhase,
+        /// `ActiveTime` with its comparison: the time in the status.
+        time: Option<TimeTest>,
     },
-    /// `<IfFragmentPlaying FragmentName>`: the fragment plays; `None`: the action's own
-    /// (`UseHostActionFragment`).
-    FragmentPlaying(Option<String>),
+    /// `<IfFragmentPlaying FragmentName FragmentTime FragmentTimeComparisonType>`: the fragment
+    /// plays (`None`: the action's own, `UseHostActionFragment`), for a time that compares so
+    /// when the test names one.
+    FragmentPlaying {
+        /// The fragment; `None`: the action's own.
+        fragment: Option<String>,
+        /// `FragmentTime` with its comparison: the time since the fragment started.
+        time: Option<TimeTest>,
+    },
     /// `<IfFragmentDone FragmentName ExitOffsetSeconds>`: the fragment is done, this long
     /// before its end; `None`: the action's own.
     FragmentDone {
         /// The fragment.
         fragment: Option<String>,
-        /// `ExitOffsetSeconds`, ms.
+        /// `ExitOffsetSeconds`, ms; [`DEFAULT_EXIT_OFFSET_MS`] when the test names none.
         exit_offset_ms: u32,
     },
     /// `<IfActiveAbilityMoveName AbilityName BackTicks>`: the key of this mapped ability was
@@ -1325,9 +1702,25 @@ pub enum Condition {
         ability: String,
         /// `BackTicks`.
         back_ticks: u32,
+        /// `NumTicksToHoldFor`: the key held for at least this many records (0: a press).
+        hold_ticks: u32,
     },
-    /// `<IfCooldownTimer AbilityID>`: the ability's cooldown runs.
-    Cooldown(String),
+    /// `<IfCooldownTimer AbilityID SlotToCheckAlias CheckAllSlots IsInfinite>`: the ability's
+    /// cooldown runs.
+    Cooldown(CooldownTest),
+    /// `<MoveSpeed>`: the character's speed, in hundredths of a metre a second, compares with
+    /// `centi_mps` as `compare` says; `output`: the speed the movement asks for
+    /// (`UseOutputVelocity`), else the speed it moves at.
+    MoveSpeed {
+        /// `Value`, in hundredths of a metre a second.
+        centi_mps: i32,
+        /// `Comparison` (or `ComparisonType`).
+        compare: ValueCompare,
+        /// `UseOutputVelocity="true"`.
+        output: bool,
+    },
+    /// `<IfAnalogInput>`: the move stick, or the four move keys as one stick.
+    AnalogInput(AnalogTest),
     /// `<IfManaCost CostID ComparisonType>`: the mana compares with the cost so.
     ManaCost {
         /// `CostID`.
@@ -1343,8 +1736,8 @@ pub enum Condition {
         /// `ComparisonValue`, charge points.
         value: u32,
     },
-    /// `<IfHasStatusEffect StatusEffect>`: the character has the effect.
-    StatusEffect(String),
+    /// `<IfHasStatusEffect>`: the character has the effect, or an effect of the category.
+    StatusEffect(StatusTest),
     /// `<IfDamagedByAngle Min Max>`: the last hit came from this side, in whole degrees from
     /// the character's facing (Observed in the action lists: 0 to 90 and -90 to 0 are
     /// `damaged_front`, 90 to 180 and -180 to -90 `damaged_back`, 45 to 135 `damaged_right`,
@@ -1354,11 +1747,15 @@ pub enum Condition {
         min_deg: i32,
         /// `Max`, degrees.
         max_deg: i32,
+        /// `Tolerance`, hundredths of a degree (every retail value is 0.01).
+        tolerance_centi_deg: i32,
     },
     /// `<IfAbilityActive AbilityName>`: the passive ability (an upgrade perk) is on.
     AbilityActive(String),
-    /// `<IfItemInSlot SlotToCheckAlias>`: an item is in the slot.
-    ItemInSlot(String),
+    /// `<IfItemInSlot SlotToCheckAlias RequireSlotValid RequireSlotActive>`: the slot holds an
+    /// item (`RequireSlotValid`) and is the active weapon slot (`RequireSlotActive`), as the test
+    /// asks.
+    ItemInSlot(SlotTest),
     /// `<IfMannequinTagInItemSlot TagName SlotToCheckAlias>`: the item in the slot has the
     /// Mannequin tag (`Flail` in `ACTIVE_MAIN_HAND_WEAPON`: a flail is out).
     TagInSlot {
@@ -1372,8 +1769,482 @@ pub enum Condition {
     /// `<ActionConditionHasRequiredEquipment>`: an equipped item has one of these item classes
     /// (its `RequiredItemClasses`; Inferred: any one of them, as the lists name one class).
     RequiredEquipment(Vec<String>),
-    /// Any other test, by element name.
-    Other(String),
+    /// The compiled target lock test. No action list element has it: client build 25810808
+    /// tests it only in compiled named conditions (the blunderbuss shots, [`compiled`]). It holds
+    /// when the input record's flags have bit 8 (a camera lock) and bit 35 on and bit 34 off
+    /// (Observed: the character method at `+0x1158`, `FUN_1448969f0`, reads the record that
+    /// `FUN_14483c4a0` gives). The record builder `FUN_142a24660` sets bits 34 and 35 only with
+    /// bit 8: bit 34 from the camera lock component (`FUN_142ca2df0`), bit 35 from a question to
+    /// the lock target (`FUN_140fdd450`). What each of the two means is Unknown.
+    TargetLock,
+    /// Any other test: an engine test, by element name, with its settings.
+    Other(EngineTest),
+}
+
+/// An `<IfInput>` test.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InputTest {
+    /// `InputName`.
+    pub name: String,
+    /// `BackTicks`: how many records before this one the input may have been on in (0: this
+    /// record only; Observed: the client reads it as a whole number, `FUN_142c2a870`).
+    pub back_ticks: u32,
+    /// `BackTickCancelInput`: the input whose press, newer than the tested input's, makes the
+    /// back-tick search fail. Inferred from its 8 uses (`playeractions_sheathe.actionlist`): each
+    /// pairs one weapon slot key with the other slot's key, so only the newest of two weapon keys
+    /// counts.
+    pub cancel: Option<String>,
+    /// `IgnoreSlowdown="true"`. What the client's slowdown is: Unknown; the server has no such
+    /// state, so the test reads the same with or without it.
+    pub ignore_slowdown: bool,
+}
+
+impl InputTest {
+    /// The test of input `name` in this record only.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            back_ticks: 0,
+            cancel: None,
+            ignore_slowdown: false,
+        }
+    }
+}
+
+/// An action's status as `IfActionStatus` names it (`IAction::EStatus`, [`PENDING_STATUS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ActionPhase {
+    /// Value 0: neither waiting, running nor leaving. A name the enum does not hold also gives
+    /// this one (Inferred: the client's reader leaves the zeroed default on an unknown name,
+    /// `FUN_142be9260`; the lists write `Uninstalled` 3 times).
+    None,
+    /// `Pending`: it asked to start and waits.
+    Pending,
+    /// `Installed`: it runs.
+    Installed,
+    /// `Exiting`: it stopped in this record.
+    Exiting,
+    /// `Finished`.
+    Finished,
+}
+
+impl ActionPhase {
+    /// The status a `Status` value names.
+    #[must_use]
+    pub fn of(value: Option<&str>) -> Self {
+        match value {
+            Some(PENDING_STATUS) => Self::Pending,
+            Some(INSTALLED_STATUS) => Self::Installed,
+            Some(EXITING_STATUS) => Self::Exiting,
+            Some(FINISHED_STATUS) => Self::Finished,
+            _ => Self::None,
+        }
+    }
+}
+
+/// A time a test compares with: `ActiveTime`, `FragmentTime`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeTest {
+    /// The comparison.
+    pub compare: ValueCompare,
+    /// The time, ms.
+    pub ms: i32,
+}
+
+impl TimeTest {
+    /// The time test of attributes `value` and `comparison` of `node`; `None` without the value.
+    fn of(node: &Node, value: &str, comparison: &str) -> Option<Self> {
+        Self::parse(node.attribute(value), node.attribute(comparison))
+    }
+
+    /// The time test of a time value in seconds (`0.8f`) and its comparison name; `None`
+    /// without a time.
+    #[must_use]
+    pub fn parse(seconds: Option<&str>, comparison: Option<&str>) -> Option<Self> {
+        let seconds = seconds?
+            .trim()
+            .trim_end_matches(FLOAT_SUFFIX)
+            .parse::<f64>()
+            .ok()?;
+        Some(Self {
+            compare: ValueCompare::of(comparison),
+            // A few seconds at most.
+            ms: (seconds * MS_PER_SECOND).round() as i32,
+        })
+    }
+
+    /// Whether `elapsed_ms` compares so.
+    #[must_use]
+    pub fn holds(self, elapsed_ms: u64) -> bool {
+        self.compare
+            .holds(i32::try_from(elapsed_ms).unwrap_or(i32::MAX), self.ms)
+    }
+}
+
+/// An `<IfCooldownTimer>` test. Its `SlotToCheckAlias` and `CheckAllSlots` name nothing more
+/// than the ability: retail keeps one cooldown per ability id, in one map per ability key and no
+/// weapon slot (Observed: `CooldownTimersComponentReplicatedState`, `nw_messages::cooldowns`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CooldownTest {
+    /// `AbilityID`.
+    pub ability: String,
+    /// `IsInfinite="true"`: only a cooldown with no end counts (`SetCooldownTimer`
+    /// `IndefiniteCooldown`).
+    pub infinite: bool,
+}
+
+impl CooldownTest {
+    /// Whether the test holds at `now_ms` with the cooldowns `running` (the CRC-32 of the
+    /// lowercase ability id and the end, ms of the same clock; `u64::MAX`: no end): the cooldown
+    /// of its ability runs; with `IsInfinite`, only a cooldown with no end counts (Observed: the
+    /// client's test `FUN_142c02090` asks for the end value `u64::MAX`).
+    pub fn holds(&self, now_ms: u64, running: impl IntoIterator<Item = (u32, u64)>) -> bool {
+        let ability = crate::objectstream::lowercase_crc32(&self.ability);
+        running.into_iter().any(|(own, end_ms)| {
+            own == ability
+                && if self.infinite {
+                    end_ms == u64::MAX
+                } else {
+                    end_ms > now_ms
+                }
+        })
+    }
+}
+
+/// An `<IfHasStatusEffect>` test.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatusTest {
+    /// `StatusEffect`: the effect's id.
+    pub effect: Option<String>,
+    /// `StatusEffectCategory`: any effect of the category.
+    pub category: Option<String>,
+    /// `ComparisonType` and `StackSize` ([`holds_stacks`]).
+    pub stack: Option<StackTest>,
+    /// `OnlyCheckOwnedStatusEffects="true"`: only effects the character applied count.
+    pub owned_only: bool,
+    /// `CheckForPredictedStatusEffects="true"`: effects the client predicts count too. A server
+    /// predicts nothing: its own effects are the ones that count.
+    pub predicted: bool,
+}
+
+/// The `ComparisonType` and the `StackSize` of an `<IfHasStatusEffect>` test.
+pub type StackTest = (ValueCompare, i32);
+
+/// The stack test of an `<IfHasStatusEffect>`. Observed (client): its parser `FUN_142c1f2b0`
+/// leaves a comparison word it does not know at `Equal` (`GreatherThanOrEqual`, 13 times in the
+/// creature lists, and `GreaterThenOrEqual`, 9 times), and a `StackSize` of 0 is no stack test
+/// (`FUN_142c1de30`).
+fn stack_test(compare: Option<&str>, size: Option<&str>) -> Option<StackTest> {
+    let size = size?.trim().parse().ok().filter(|size| *size != 0)?;
+    let compare = compare
+        .and_then(ValueCompare::named)
+        .unwrap_or(ValueCompare::Equal);
+    Some((compare, size))
+}
+
+/// Whether `stacks` stacks of an effect pass the test `test`: no stack never does, and any does
+/// without a stack size. Observed (client, `FUN_142c1de30` and its machine code): the size stands
+/// left of the word, so `LessThanOrEqual` 1 holds for one stack and more, and
+/// `GreaterThanOrEqual` 1 for one stack alone. Observed (retail): the moves that ask for 2, 3 and
+/// 4 stacks of `AI_PalatineGuards_NearbyCheck` gave 23, 23 and 21 guards their own effects.
+#[must_use]
+pub fn holds_stacks(test: Option<StackTest>, stacks: u32) -> bool {
+    stacks > 0
+        && test.is_none_or(|(compare, size)| {
+            compare.holds(size, i32::try_from(stacks).unwrap_or(i32::MAX))
+        })
+}
+
+/// An `<IfItemInSlot>` test.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlotTest {
+    /// `SlotToCheckAlias`.
+    pub slot: String,
+    /// `RequireSlotValid="true"`: the slot holds an item.
+    pub valid: bool,
+    /// `RequireSlotActive="true"`: the slot is the active weapon slot (Inferred from the uses:
+    /// `MAIN_HAND_OPTION_1` with it and not `RequireSlotValid` is tested next to the slot's key).
+    pub active: bool,
+}
+
+/// The start of the slot aliases that name the slot in use (`ACTIVE_MAIN_HAND_WEAPON`,
+/// `ACTIVE_OFF_HAND_WEAPON`): such a slot is the active one by its name.
+const ACTIVE_SLOT_PREFIX: &str = "ACTIVE_";
+
+impl SlotTest {
+    /// Whether the slot holds an item when the test asks for one (`holds_item`), and is the
+    /// active slot when the test asks for that: an `ACTIVE_` alias names the active slot itself;
+    /// for another slot `is_active` answers.
+    pub fn holds(
+        &self,
+        holds_item: impl FnOnce() -> bool,
+        is_active: impl FnOnce() -> bool,
+    ) -> bool {
+        (!self.valid || holds_item()) && (!self.active || self.names_active_slot() || is_active())
+    }
+
+    /// The alias names the slot in use ([`ACTIVE_SLOT_PREFIX`], any case).
+    fn names_active_slot(&self) -> bool {
+        self.slot
+            .get(..ACTIVE_SLOT_PREFIX.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(ACTIVE_SLOT_PREFIX))
+    }
+}
+
+/// A test the engine answers (`IfAliasStatus`, `IfPlayerSetting`, `IfItemSheathed`,
+/// `HeightToGround`, ...): its element name and its attributes in file order, then those of its
+/// child elements, depth first in file order, without the `Name` of a named condition and
+/// without `Comment`. A child element holds a list of the test: `IsRequestingInteraction` lists
+/// its kinds as `<Interactions><Interaction InteractionId="..."/></Interactions>`, one
+/// `InteractionId` pair each (the only engine test with child elements in the client's action
+/// lists of build 25810808).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EngineTest {
+    /// The element name.
+    pub name: String,
+    /// The attributes: name and value.
+    pub attributes: Vec<(String, String)>,
+}
+
+impl EngineTest {
+    /// The test `name` with no attributes.
+    #[must_use]
+    pub fn named(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            attributes: Vec::new(),
+        }
+    }
+
+    /// The value of attribute `key` (any case).
+    #[must_use]
+    pub fn attribute(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(own, _)| own.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn of(node: &Node) -> Self {
+        let mut attributes = Vec::new();
+        Self::collect_attributes(node, &mut attributes);
+        Self {
+            name: test_name(&node.name).to_owned(),
+            attributes,
+        }
+    }
+
+    /// Adds the attributes of `node` and of its child elements, depth first in file order, to
+    /// `attributes`.
+    fn collect_attributes(node: &Node, attributes: &mut Vec<(String, String)>) {
+        attributes.extend(
+            node.attributes
+                .iter()
+                .filter(|(key, _)| key != ACTION_LIST_NAME_ATTRIBUTE && key != COMMENT_ATTRIBUTE)
+                .cloned(),
+        );
+        for child in &node.children {
+            Self::collect_attributes(child, attributes);
+        }
+    }
+}
+
+/// How a `MoveSpeed` test compares the character's speed with its value (`Comparison` or
+/// `ComparisonType`; the player lists use `GreaterThan`, `GreaterThanOrEqual`, `LessThan` and
+/// `LessThanOrEqual`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ValueCompare {
+    /// `GreaterThan`.
+    Above,
+    /// `GreaterThanOrEqual` (and no comparison).
+    AtLeast,
+    /// `LessThan`.
+    Below,
+    /// `LessThanOrEqual`.
+    AtMost,
+    /// `Equal`.
+    Equal,
+}
+
+impl ValueCompare {
+    /// The comparison a `Comparison` (or `ComparisonType`) value names; an unknown one and none
+    /// compare as at least.
+    #[must_use]
+    pub fn of(value: Option<&str>) -> Self {
+        value.and_then(Self::named).unwrap_or(Self::AtLeast)
+    }
+
+    /// The comparison that `name` names.
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            GREATER_THAN => Self::Above,
+            GREATER_THAN_OR_EQUAL => Self::AtLeast,
+            LESS_THAN => Self::Below,
+            LESS_THAN_OR_EQUAL => Self::AtMost,
+            EQUAL => Self::Equal,
+            _ => return None,
+        })
+    }
+
+    /// Whether `value` compares with `limit` so.
+    #[must_use]
+    pub const fn holds(self, value: i32, limit: i32) -> bool {
+        match self {
+            Self::Above => value > limit,
+            Self::AtLeast => value >= limit,
+            Self::Below => value < limit,
+            Self::AtMost => value <= limit,
+            Self::Equal => value == limit,
+        }
+    }
+
+    /// Whether `value` compares with `limit` so in the client's value tests. Observed (slot 18
+    /// of each test's vtable: `IfStaminaValue` `FUN_142c4d6c0`, `IfManaValue` `FUN_142c36250`,
+    /// `IfHealthPercentage` `FUN_142c24650`, `IfOnRoad` `FUN_142c41000`, `IfMountStamina`
+    /// `FUN_142c3b070`, `IfGritValue` `FUN_142c1daf0`): each compares in `f32` within
+    /// [`f32::EPSILON`] (`DAT_147f41070`): `Equal` is `|value - number| <= eps`, `LessThan`
+    /// `value < number - eps`, `LessThanOrEqual` `value < number + eps`, `GreaterThan`
+    /// `number + eps < value`, `GreaterThanOrEqual` `number - eps < value` (the `Equal` of
+    /// `IfHealthPercentage` leaves out its two bounds: no other value differs). So a stamina
+    /// share of 0.999999 is not `Equal 1.00`, and a share of 0.004 is not
+    /// `LessThanOrEqual 0.00`. `IfAmmoLoaded` (`FUN_142bed070`) compares whole counts, which
+    /// this rule compares the same.
+    #[must_use]
+    pub fn holds_value(self, value: f32, limit: f32) -> bool {
+        match self {
+            Self::Equal => (value - limit).abs() <= f32::EPSILON,
+            Self::Below => value < limit - f32::EPSILON,
+            Self::AtMost => value < limit + f32::EPSILON,
+            Self::Above => limit + f32::EPSILON < value,
+            Self::AtLeast => limit - f32::EPSILON < value,
+        }
+    }
+}
+
+/// What an `IfAnalogInput` reads as its stick.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AnalogSource {
+    /// The left stick of a game pad (`AnalogInput="LeftAnalog"`).
+    LeftStick,
+    /// `AnalogInput="None"`: the four inputs as one stick, each a full step of its axis.
+    Keys {
+        /// `DigitalForwardInput`.
+        forward: String,
+        /// `DigitalBackInput`.
+        back: String,
+        /// `DigitalLeftInput`.
+        left: String,
+        /// `DigitalRightInput`.
+        right: String,
+    },
+}
+
+/// An `IfAnalogInput` test: the stick's length is between `min` and `max` and, when `angle` is
+/// set, the stick points within the tolerance of the target angle. Angles are degrees clockwise
+/// from forward (Observed in `playeractions_nav.actionlist`: `ForwardNav` goes with `0`,
+/// `moveback` with `180`, `moveleft` with `270`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AnalogTest {
+    /// What it reads as the stick.
+    pub source: AnalogSource,
+    /// `MinInputMagnitude`, hundredths.
+    pub min_hundredths: u32,
+    /// `MaxInputMagnitude`, hundredths (the full stick when not set).
+    pub max_hundredths: u32,
+    /// `TargetAngle` and `TargetAngleTolerance`, whole degrees, when
+    /// `RequireTargetAngleMatch="true"`.
+    pub angle: Option<(i32, i32)>,
+    /// `UseCharacterRelativeAngle="true"`: the angle is read from the character's facing, else
+    /// from the camera's.
+    pub character_relative: bool,
+}
+
+impl AnalogTest {
+    fn of(node: &Node) -> Self {
+        let text = |key| node.attribute(key).unwrap_or_default().to_owned();
+        let number = |key| {
+            node.attribute(key)
+                .and_then(|value| value.trim().parse::<f64>().ok())
+        };
+        let flag = |key| {
+            node.attribute(key)
+                .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
+        };
+        // A stick length of 0 to 1, in hundredths.
+        let hundredths = |value: f64| (value.max(0.0) * HUNDREDTHS_PER_UNIT).round() as u32;
+        let degrees = |key| number(key).map_or(0, |value| value.round() as i32);
+        Self {
+            source: if node.attribute(ANALOG_INPUT_ATTRIBUTE) == Some(NO_ANALOG_VALUE) {
+                AnalogSource::Keys {
+                    forward: text(DIGITAL_FORWARD_ATTRIBUTE),
+                    back: text(DIGITAL_BACK_ATTRIBUTE),
+                    left: text(DIGITAL_LEFT_ATTRIBUTE),
+                    right: text(DIGITAL_RIGHT_ATTRIBUTE),
+                }
+            } else {
+                AnalogSource::LeftStick
+            },
+            min_hundredths: number(MIN_MAGNITUDE_ATTRIBUTE).map_or(0, hundredths),
+            max_hundredths: number(MAX_MAGNITUDE_ATTRIBUTE)
+                .map_or(FULL_MAGNITUDE_HUNDREDTHS, hundredths),
+            angle: flag(ANGLE_MATCH_ATTRIBUTE).then(|| {
+                (
+                    degrees(TARGET_ANGLE_ATTRIBUTE),
+                    degrees(ANGLE_TOLERANCE_ATTRIBUTE),
+                )
+            }),
+            character_relative: flag(CHARACTER_RELATIVE_ATTRIBUTE),
+        }
+    }
+
+    /// Whether it holds with the inputs that `input` says are on, the left stick `stick` (right
+    /// and forward, each -1 to 1, as the camera sees it; `None` at rest) and a body turned
+    /// `body_turn_deg` degrees clockwise of the camera. The keys make a stick of length 1 in
+    /// their direction: two keys of one axis cancel out, and two keys of two axes make a
+    /// diagonal of length 1 (Inferred: `MaxInputMagnitude="1.00"` with the comment "A
+    /// combination of WAD is pressed").
+    pub fn holds(
+        &self,
+        input: &dyn Fn(&str) -> bool,
+        stick: Option<[f32; 2]>,
+        body_turn_deg: f32,
+    ) -> bool {
+        let [right, forward] = match &self.source {
+            AnalogSource::LeftStick => stick.unwrap_or_default(),
+            AnalogSource::Keys {
+                forward,
+                back,
+                left,
+                right,
+            } => {
+                let axis = |plus: &str, minus: &str| {
+                    let on = |name: &str| !name.is_empty() && input(name);
+                    f32::from(u8::from(on(plus))) - f32::from(u8::from(on(minus)))
+                };
+                let [x, y] = [axis(right, left), axis(forward, back)];
+                let length = x.hypot(y);
+                if length > 0.0 {
+                    [x / length, y / length]
+                } else {
+                    [0.0, 0.0]
+                }
+            }
+        };
+        let length = right.hypot(forward).min(1.0);
+        let hundredths = (f64::from(length) * HUNDREDTHS_PER_UNIT).round() as u32;
+        if hundredths == 0 || hundredths < self.min_hundredths || hundredths > self.max_hundredths {
+            return false;
+        }
+        self.angle.is_none_or(|(target, tolerance)| {
+            let mut angle = right.atan2(forward).to_degrees();
+            if self.character_relative {
+                angle -= body_turn_deg;
+            }
+            let off = (angle - target as f32).rem_euclid(FULL_TURN_DEG);
+            off.min(FULL_TURN_DEG - off) <= tolerance as f32 + f32::EPSILON
+        })
+    }
 }
 
 /// How an `IfManaCost` compares the mana with the cost, or an `IfChargeAmount` the charge with
@@ -1403,6 +2274,16 @@ impl ManaCompare {
     }
 }
 
+/// The emote an input record asks the character to play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmoteRequest {
+    /// The emote id of the record: the CRC-32 of the emote's lowercase `UniqueTagID`.
+    pub id: u32,
+    /// The emote's `FragmentName`; `None` when the character may not play it (no enabled emote
+    /// has the id, or its account holds no entitlement for it).
+    pub fragment: Option<String>,
+}
+
 /// What the tests of an action list read from a character. A test this world does not know is
 /// false.
 pub trait CageWorld {
@@ -1410,18 +2291,25 @@ pub trait CageWorld {
     fn tag(&self, tag: &str) -> bool;
     /// Its playing fragment sets `marker`.
     fn marker(&self, marker: &str) -> bool;
-    /// Its input `input` is on.
+    /// Its input `input` is on in this record.
     fn input(&self, input: &str) -> bool;
-    /// Action `action` runs (`installed`), else waits to.
-    fn action_status(&self, _action: &str, _installed: bool) -> bool {
+    /// Its input passes `test`: on in this record or up to its back ticks before, with no newer
+    /// press of its cancel input. A world with no input history reads this record only.
+    fn input_test(&self, test: &InputTest) -> bool {
+        self.input(&test.name)
+    }
+    /// Action `action` is in `status`, for a time that passes `time` when the test names one.
+    fn action_status(&self, _action: &str, _status: ActionPhase, _time: Option<TimeTest>) -> bool {
         false
     }
-    /// Fragment `fragment` plays (`None`: the testing action's own).
-    fn fragment_playing(&self, _fragment: Option<&str>) -> bool {
+    /// Fragment `fragment` plays (`None`: the testing action's own), for a time that passes
+    /// `time` when the test names one.
+    fn fragment_playing(&self, _fragment: Option<&str>, _time: Option<TimeTest>) -> bool {
         false
     }
-    /// The last hit on it came from between `min_deg` and `max_deg` degrees of its facing.
-    fn damaged_by_angle(&self, _min_deg: i32, _max_deg: i32) -> bool {
+    /// The last hit on it came from between `min_deg` and `max_deg` degrees of its facing,
+    /// within `tolerance_centi_deg` hundredths of a degree.
+    fn damaged_by_angle(&self, _min_deg: i32, _max_deg: i32, _tolerance_centi_deg: i32) -> bool {
         false
     }
     /// Fragment `fragment` is done, `exit_offset_ms` before its end (`None`: the testing
@@ -1430,13 +2318,26 @@ pub trait CageWorld {
         false
     }
     /// The key of mapped ability `ability` was pressed this frame or up to `back_ticks` frames
-    /// before.
-    fn ability_move(&self, _ability: &str, _back_ticks: u32) -> bool {
+    /// before, and held for at least `hold_ticks` frames.
+    fn ability_move(&self, _ability: &str, _back_ticks: u32, _hold_ticks: u32) -> bool {
         false
     }
-    /// The cooldown of `ability` runs.
-    fn cooldown(&self, _ability: &str) -> bool {
+    /// The cooldown `test` names runs.
+    fn cooldown(&self, _test: &CooldownTest) -> bool {
         false
+    }
+    /// Its move speed (`output`: the speed its movement asks for), in hundredths of a metre a
+    /// second, compares with `centi_mps` as `compare` says.
+    fn move_speed(&self, _centi_mps: i32, _compare: ValueCompare, _output: bool) -> bool {
+        false
+    }
+    /// Its move stick (or move keys as one stick) passes `test`.
+    fn analog_input(&self, _test: &AnalogTest) -> bool {
+        false
+    }
+    /// The emote the input record asks for; `None` when it asks for none.
+    fn emote(&self) -> Option<EmoteRequest> {
+        None
     }
     /// The mana compares with cost `cost` as `compare` says.
     fn mana_cost(&self, _cost: &str, _compare: ManaCompare) -> bool {
@@ -1446,16 +2347,21 @@ pub trait CageWorld {
     fn charge_amount(&self, _compare: ManaCompare, _value: u32) -> bool {
         false
     }
-    /// It has status effect `effect`.
-    fn status_effect(&self, _effect: &str) -> bool {
+    /// It has the status effect `test` names, or one of its category.
+    fn status_effect(&self, _test: &StatusTest) -> bool {
         false
     }
     /// Passive ability `ability` is on.
     fn ability_active(&self, _ability: &str) -> bool {
         false
     }
-    /// An item is in slot `slot`.
-    fn item_in_slot(&self, _slot: &str) -> bool {
+    /// The free cooldowns each use of the cooldown of `ability` has: the sum of the
+    /// `NumFreeCooldownsPerUse` of the held abilities that give them to it.
+    fn free_cooldowns(&self, _ability: &str) -> u32 {
+        0
+    }
+    /// Slot `test.slot` holds an item and is the active weapon slot, as `test` asks.
+    fn item_in_slot(&self, _test: &SlotTest) -> bool {
         false
     }
     /// The item in slot `slot` has Mannequin tag `tag`.
@@ -1470,8 +2376,12 @@ pub trait CageWorld {
     fn required_equipment(&self, _classes: &[String]) -> bool {
         false
     }
-    /// Another test, by element name.
-    fn other(&self, _test: &str) -> bool {
+    /// The input record has the compiled target lock ([`Condition::TargetLock`]).
+    fn target_lock(&self) -> bool {
+        false
+    }
+    /// An engine test.
+    fn other(&self, _test: &EngineTest) -> bool {
         false
     }
     /// The external condition `name` that no named condition of the list resolves holds: a
@@ -1500,7 +2410,9 @@ impl CageWorld for CageState<'_> {
     }
 
     fn marker(&self, marker: &str) -> bool {
-        self.markers.contains(&marker)
+        self.markers
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(marker))
     }
 
     fn input(&self, input: &str) -> bool {
@@ -1526,6 +2438,12 @@ fn required_classes(node: &Node) -> Vec<String> {
 }
 
 impl Condition {
+    /// `True`: the condition of an activity in no branch.
+    #[must_use]
+    pub const fn always() -> Self {
+        Self::True
+    }
+
     /// Whether it reads more of the character than its tags and markers (an input, an ability,
     /// an effect, a slot, an equipment or another test): it holds or not only at run time.
     pub fn reads_state(&self) -> bool {
@@ -1539,6 +2457,15 @@ impl Condition {
     fn of(node: &Node) -> Self {
         let parts = || node.children.iter().map(Self::of).collect();
         let attribute = |key| node.attribute(key).unwrap_or_default().to_owned();
+        let flag = |key| {
+            node.attribute(key)
+                .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
+        };
+        let whole = |key| {
+            node.attribute(key)
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or_default()
+        };
         // The action's own fragment, or the one it names.
         let fragment = || {
             (node.attribute(USE_HOST_FRAGMENT_ATTRIBUTE) != Some(TRUE_VALUE))
@@ -1547,7 +2474,7 @@ impl Condition {
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned)
         };
-        match node.name.as_str() {
+        match test_name(&node.name) {
             AND_ELEMENT | TEST_GROUP_ELEMENT => Self::All(parts()),
             OR_ELEMENT => Self::Any(parts()),
             NOT_ELEMENT => Self::Not(Box::new(Self::All(parts()))),
@@ -1562,33 +2489,66 @@ impl Condition {
                     .unwrap_or_default()
                     .to_owned(),
             ),
-            INPUT_TEST_ELEMENT => Self::Input(
-                node.attribute(INPUT_NAME_ATTRIBUTE)
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
+            INPUT_TEST_ELEMENT => Self::Input(InputTest {
+                name: attribute(INPUT_NAME_ATTRIBUTE),
+                back_ticks: whole(BACK_TICKS_ATTRIBUTE),
+                cancel: node
+                    .attribute(BACK_TICK_CANCEL_ATTRIBUTE)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                ignore_slowdown: flag(IGNORE_SLOWDOWN_ATTRIBUTE),
+            }),
             EXTERNAL_TEST_ELEMENT => Self::External(attribute(CONDITION_NAME_ATTRIBUTE)),
             ACTION_STATUS_TEST_ELEMENT => Self::ActionStatus {
                 action: attribute(ACTION_NAME_ATTRIBUTE),
-                installed: node.attribute(STATUS_ATTRIBUTE) == Some(INSTALLED_STATUS),
+                status: ActionPhase::of(node.attribute(STATUS_ATTRIBUTE)),
+                time: TimeTest::of(
+                    node,
+                    ACTIVE_TIME_ATTRIBUTE,
+                    ACTIVE_TIME_COMPARISON_ATTRIBUTE,
+                ),
             },
-            FRAGMENT_PLAYING_TEST_ELEMENT => Self::FragmentPlaying(fragment()),
+            FRAGMENT_PLAYING_TEST_ELEMENT => Self::FragmentPlaying {
+                fragment: fragment(),
+                time: TimeTest::of(
+                    node,
+                    FRAGMENT_TIME_ATTRIBUTE,
+                    FRAGMENT_TIME_COMPARISON_ATTRIBUTE,
+                ),
+            },
             FRAGMENT_DONE_TEST_ELEMENT => Self::FragmentDone {
                 fragment: fragment(),
                 exit_offset_ms: node
                     .attribute(EXIT_OFFSET_ATTRIBUTE)
                     .and_then(|offset| offset.parse::<f64>().ok())
                     // A fraction of a fragment's length.
-                    .map_or(0, |seconds| (seconds * MS_PER_SECOND).round() as u32),
+                    .map_or(DEFAULT_EXIT_OFFSET_MS, |seconds| {
+                        (seconds * MS_PER_SECOND).round() as u32
+                    }),
             },
             ABILITY_MOVE_TEST_ELEMENT => Self::AbilityMove {
                 ability: attribute(ABILITY_NAME_ATTRIBUTE),
-                back_ticks: node
-                    .attribute(BACK_TICKS_ATTRIBUTE)
-                    .and_then(|ticks| ticks.parse().ok())
-                    .unwrap_or_default(),
+                back_ticks: whole(BACK_TICKS_ATTRIBUTE),
+                hold_ticks: whole(HOLD_TICKS_ATTRIBUTE),
             },
-            COOLDOWN_TEST_ELEMENT => Self::Cooldown(attribute(ABILITY_ID_ATTRIBUTE)),
+            COOLDOWN_TEST_ELEMENT => Self::Cooldown(CooldownTest {
+                ability: attribute(ABILITY_ID_ATTRIBUTE),
+                infinite: flag(INFINITE_COOLDOWN_ATTRIBUTE),
+            }),
+            MOVE_SPEED_TEST_ELEMENT => Self::MoveSpeed {
+                centi_mps: node
+                    .attribute(SPEED_VALUE_ATTRIBUTE)
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .map_or(0, |value| (value * CENTI_PER_UNIT).round() as i32),
+                compare: ValueCompare::of(
+                    node.attribute(SHORT_COMPARISON_ATTRIBUTE)
+                        .or_else(|| node.attribute(COMPARISON_ATTRIBUTE)),
+                ),
+                output: node
+                    .attribute(OUTPUT_VELOCITY_ATTRIBUTE)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+            },
+            ANALOG_TEST_ELEMENT => Self::AnalogInput(AnalogTest::of(node)),
             MANA_COST_TEST_ELEMENT => Self::ManaCost {
                 cost: attribute(COST_ID_ATTRIBUTE),
                 compare: compare_of(node.attribute(COMPARISON_ATTRIBUTE)),
@@ -1600,7 +2560,23 @@ impl Condition {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or_default(),
             },
-            STATUS_EFFECT_TEST_ELEMENT => Self::StatusEffect(attribute(STATUS_EFFECT_ATTRIBUTE)),
+            STATUS_EFFECT_TEST_ELEMENT => {
+                let named = |key| {
+                    node.attribute(key)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                };
+                Self::StatusEffect(StatusTest {
+                    effect: named(STATUS_EFFECT_ATTRIBUTE),
+                    category: named(STATUS_CATEGORY_ATTRIBUTE),
+                    stack: stack_test(
+                        node.attribute(COMPARISON_ATTRIBUTE),
+                        node.attribute(STACK_SIZE_ATTRIBUTE),
+                    ),
+                    owned_only: flag(OWNED_EFFECTS_ATTRIBUTE),
+                    predicted: flag(PREDICTED_EFFECTS_ATTRIBUTE),
+                })
+            }
             DAMAGED_BY_ANGLE_TEST_ELEMENT => {
                 let degrees = |name: &str| {
                     node.attribute(name)
@@ -1611,17 +2587,29 @@ impl Condition {
                 Self::DamagedByAngle {
                     min_deg: degrees(ANGLE_MIN_ATTRIBUTE),
                     max_deg: degrees(ANGLE_MAX_ATTRIBUTE),
+                    tolerance_centi_deg: node
+                        .attribute(ANGLE_TOLERANCE_TEST_ATTRIBUTE)
+                        .and_then(|value| value.trim().parse::<f64>().ok())
+                        // A tolerance of a few hundredths of a degree.
+                        .map_or(0, |value| (value * HUNDREDTHS_PER_UNIT).round() as i32),
                 }
             }
             ABILITY_ACTIVE_TEST_ELEMENT => Self::AbilityActive(attribute(ABILITY_NAME_ATTRIBUTE)),
-            ITEM_IN_SLOT_TEST_ELEMENT => Self::ItemInSlot(attribute(SLOT_ALIAS_ATTRIBUTE)),
+            ITEM_IN_SLOT_TEST_ELEMENT => Self::ItemInSlot(SlotTest {
+                slot: attribute(SLOT_ALIAS_ATTRIBUTE),
+                // Every retail test writes both; without them the test asks for an item.
+                valid: node
+                    .attribute(REQUIRE_SLOT_VALID_ATTRIBUTE)
+                    .is_none_or(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+                active: flag(REQUIRE_SLOT_ACTIVE_ATTRIBUTE),
+            }),
             TAG_IN_SLOT_TEST_ELEMENT => Self::TagInSlot {
                 tag: attribute(TAG_NAME_ATTRIBUTE),
                 slot: attribute(SLOT_ALIAS_ATTRIBUTE),
             },
             CONFIG_VAR_TEST_ELEMENT => Self::ConfigVar(attribute(STACK_VAR_ATTRIBUTE)),
             REQUIRED_EQUIPMENT_TEST_ELEMENT => Self::RequiredEquipment(required_classes(node)),
-            other => Self::Other(other.to_owned()),
+            _ => Self::Other(EngineTest::of(node)),
         }
     }
 
@@ -1646,10 +2634,16 @@ impl Condition {
             Self::True => true,
             Self::Tag(tag) => world.tag(tag),
             Self::Marker(marker) => world.marker(marker),
-            Self::Input(input) => world.input(input),
+            Self::Input(test) => world.input_test(test),
             Self::External(name) => world.external(name),
-            Self::ActionStatus { action, installed } => world.action_status(action, *installed),
-            Self::FragmentPlaying(fragment) => world.fragment_playing(fragment.as_deref()),
+            Self::ActionStatus {
+                action,
+                status,
+                time,
+            } => world.action_status(action, *status, *time),
+            Self::FragmentPlaying { fragment, time } => {
+                world.fragment_playing(fragment.as_deref(), *time)
+            }
             Self::FragmentDone {
                 fragment,
                 exit_offset_ms,
@@ -1657,23 +2651,36 @@ impl Condition {
             Self::AbilityMove {
                 ability,
                 back_ticks,
-            } => world.ability_move(ability, *back_ticks),
-            Self::Cooldown(ability) => world.cooldown(ability),
+                hold_ticks,
+            } => world.ability_move(ability, *back_ticks, *hold_ticks),
+            Self::Cooldown(test) => world.cooldown(test),
+            Self::MoveSpeed {
+                centi_mps,
+                compare,
+                output,
+            } => world.move_speed(*centi_mps, *compare, *output),
+            Self::AnalogInput(test) => world.analog_input(test),
             Self::ManaCost { cost, compare } => world.mana_cost(cost, *compare),
             Self::ChargeAmount { compare, value } => world.charge_amount(*compare, *value),
-            Self::StatusEffect(effect) => world.status_effect(effect),
-            Self::DamagedByAngle { min_deg, max_deg } => world.damaged_by_angle(*min_deg, *max_deg),
+            Self::StatusEffect(test) => world.status_effect(test),
+            Self::DamagedByAngle {
+                min_deg,
+                max_deg,
+                tolerance_centi_deg,
+            } => world.damaged_by_angle(*min_deg, *max_deg, *tolerance_centi_deg),
             Self::AbilityActive(ability) => world.ability_active(ability),
-            Self::ItemInSlot(slot) => world.item_in_slot(slot),
+            Self::ItemInSlot(test) => world.item_in_slot(test),
             Self::TagInSlot { tag, slot } => world.tag_in_slot(tag, slot),
             Self::ConfigVar(variable) => world.config_var(variable),
             Self::RequiredEquipment(classes) => world.required_equipment(classes),
+            Self::TargetLock => world.target_lock(),
             Self::Other(test) => world.other(test),
         }
     }
 
-    /// The condition with each [`Condition::External`] that `named` names put in its place,
-    /// itself resolved, down to [`MAX_EXTERNAL_DEPTH`] names deep.
+    /// The condition with each [`Condition::External`] put in its place, itself resolved, down
+    /// to [`MAX_EXTERNAL_DEPTH`] names deep: the compiled body of the name where the client runs
+    /// one ([`compiled::condition`]), else the condition `named` names so.
     fn resolved(self, named: &[(String, Condition)], depth: usize) -> Self {
         let parts = |parts: Vec<Self>| {
             parts
@@ -1685,10 +2692,14 @@ impl Condition {
             Self::All(list) => Self::All(parts(list)),
             Self::Any(list) => Self::Any(parts(list)),
             Self::Not(part) => Self::Not(Box::new(part.resolved(named, depth))),
-            Self::External(name) if depth < MAX_EXTERNAL_DEPTH => named
-                .iter()
-                .find(|(own, _)| *own == name)
-                .map_or(Self::External(name), |(_, condition)| {
+            Self::External(name) if depth < MAX_EXTERNAL_DEPTH => compiled::condition(&name)
+                .or_else(|| {
+                    named
+                        .iter()
+                        .find(|(own, _)| same_condition_name(own, &name))
+                        .map(|(_, condition)| condition)
+                })
+                .map_or(Self::External(name), |condition| {
                     condition.clone().resolved(named, depth + 1)
                 }),
             other => other,
@@ -1711,10 +2722,12 @@ impl Condition {
             Self::Input(_) => INPUT_TEST_ELEMENT,
             Self::External(_) => EXTERNAL_TEST_ELEMENT,
             Self::ActionStatus { .. } => ACTION_STATUS_TEST_ELEMENT,
-            Self::FragmentPlaying(_) => FRAGMENT_PLAYING_TEST_ELEMENT,
+            Self::FragmentPlaying { .. } => FRAGMENT_PLAYING_TEST_ELEMENT,
             Self::FragmentDone { .. } => FRAGMENT_DONE_TEST_ELEMENT,
             Self::AbilityMove { .. } => ABILITY_MOVE_TEST_ELEMENT,
             Self::Cooldown(_) => COOLDOWN_TEST_ELEMENT,
+            Self::MoveSpeed { .. } => MOVE_SPEED_TEST_ELEMENT,
+            Self::AnalogInput(_) => ANALOG_TEST_ELEMENT,
             Self::ManaCost { .. } => MANA_COST_TEST_ELEMENT,
             Self::ChargeAmount { .. } => CHARGE_TEST_ELEMENT,
             Self::StatusEffect(_) => STATUS_EFFECT_TEST_ELEMENT,
@@ -1724,8 +2737,18 @@ impl Condition {
             Self::TagInSlot { .. } => TAG_IN_SLOT_TEST_ELEMENT,
             Self::ConfigVar(_) => CONFIG_VAR_TEST_ELEMENT,
             Self::RequiredEquipment(_) => REQUIRED_EQUIPMENT_TEST_ELEMENT,
-            Self::Other(test) => test,
+            Self::TargetLock => TARGET_LOCK_TEST,
+            Self::Other(test) => &test.name,
         })
+    }
+
+    /// Whether a part of it is the test of element name `element` ([`Self::test_element`]).
+    pub fn tests(&self, element: &str) -> bool {
+        match self {
+            Self::All(parts) | Self::Any(parts) => parts.iter().any(|part| part.tests(element)),
+            Self::Not(part) => part.tests(element),
+            other => other.test_element() == Some(element),
+        }
     }
 
     /// The markers it tests, in order.
@@ -1735,6 +2758,19 @@ impl Condition {
             Self::Not(part) => part.markers(),
             Self::Marker(marker) => vec![marker.as_str()],
             _ => Vec::new(),
+        }
+    }
+
+    /// The parts that keep it from holding in `world`: through each `All`, the parts that do
+    /// not hold; any other part that does not hold is itself one. Empty when it holds.
+    pub fn failing_parts<'a>(&'a self, world: &dyn CageWorld) -> Vec<&'a Self> {
+        match self {
+            Self::All(parts) => parts
+                .iter()
+                .flat_map(|part| part.failing_parts(world))
+                .collect(),
+            other if other.holds_in(world) => Vec::new(),
+            other => vec![other],
         }
     }
 }
@@ -1834,10 +2870,21 @@ pub struct Action {
     pub name: String,
     /// `FragmentName`.
     pub fragment: String,
+    /// `Priority` (0 when it names none): the client's action queue starts the higher first
+    /// (findings `2026-12-03-cage-engine.md` of the research repository, section 6; 3 player
+    /// actions name one).
+    pub priority: i32,
     /// The spells its activities cast, in file order.
     pub casts: Vec<SpellCast>,
     /// The slice triggers its `TriggerEntity` activities run, in file order.
     pub triggers: Vec<EntityTrigger>,
+    /// Its `Death` activity, when one is among its activities (no mob list has one under a branch).
+    pub death: Option<DeathActivity>,
+    /// Its `ReviveFromDeathsDoor` activity, when one is directly among its activities.
+    pub revive: Option<ReviveActivity>,
+    /// The orders of its `AIAssignOrder` activities to those that its character called, each with
+    /// the conditions of the branches it is in; `True` for an unconditional one.
+    pub orders: Vec<(Condition, String)>,
     /// Its activation on a status effect: an `<ActivationCondition>` whose `And` holds one test
     /// `<IfHasStatusEffect>` (not under a `Not`), the effect and the rest of the `And`.
     pub on_status_effect: Option<(String, Condition)>,
@@ -1872,6 +2919,99 @@ pub struct Action {
     /// `Reaction_Staggered` plays `r_Stagger_F` for `damaged_front`, `r_Stagger_B` for
     /// `damaged_back`, else its own `r_Stagger`).
     pub fragment_cases: Vec<FragmentCase>,
+    /// Its state activities (weapon tags from a slot, sheathing, input clears and toggles, the
+    /// weapon option in use, status effects), in file order, with the branches they are in.
+    pub state_activities: Vec<StateActivity>,
+    /// Its body motion activities (`CameraRelativeFacing`, `InputRelativeFacing`,
+    /// `AnimationDrivenMotion`), in file order, with the branches they are in.
+    pub motion_activities: Vec<MotionActivity>,
+    /// Its `SetWeaponAccuracyBonus` activities, in file order, with the branches they are in.
+    pub accuracy_activities: Vec<AccuracyActivity>,
+}
+
+/// A body motion activity ([`BodyMotion`]): the body turns or moves by its entry, the first
+/// `<Conditional>` whose named condition holds, else its `<Default>` (Observed: the entry pick
+/// of `InputRelativeFacing` `FUN_142a731f0` and `CameraRelativeFacing` `FUN_142a730e0`). Each
+/// entry has the constructor's values where it leaves a value out, not its `<Default>`'s, and
+/// an entry whose value does not read is not kept ([`crate::mannequin_motion`]).
+pub type MotionActivity = CasedActivity<BodyMotion>;
+
+/// An activity whose entry is the first `<Conditional>` whose named condition holds, else its
+/// `<Default>` ([`MotionActivity`], [`AccuracyActivity`]).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CasedActivity<C> {
+    /// The conditions of the branches it is in; `True` for none.
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again.
+    #[serde(default)]
+    pub resets: bool,
+    /// Its `<Conditional>` entries, in file order: the named condition (resolved) and the entry.
+    pub cases: Vec<(Condition, C)>,
+    /// Its `<Default>` entry.
+    pub default: Option<C>,
+}
+
+impl<C> CasedActivity<C> {
+    /// The entry it uses in `world`: the first `<Conditional>` whose condition holds, else its
+    /// `<Default>`.
+    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&C> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| condition.holds_in(world))
+            .map(|(_, case)| case)
+            .or(self.default.as_ref())
+    }
+
+    /// This activity with its conditions resolved from the list's own `conditions`.
+    fn resolved(self, conditions: &[(String, Condition)]) -> Self {
+        Self {
+            condition: self.condition.resolved(conditions, 0),
+            cases: self
+                .cases
+                .into_iter()
+                .map(|(condition, case)| (condition.resolved(conditions, 0), case))
+                .collect(),
+            ..self
+        }
+    }
+
+    /// Each of its conditions passed through `resolve`.
+    fn resolve_each(&mut self, resolve: impl Fn(&mut Condition)) {
+        resolve(&mut self.condition);
+        self.cases
+            .iter_mut()
+            .for_each(|(condition, _)| resolve(condition));
+    }
+}
+
+/// A `SetWeaponAccuracyBonus` activity: the weapon accuracy bonus of the character's stance and
+/// movement while it runs ([`AccuracyBonus`]).
+pub type AccuracyActivity = CasedActivity<AccuracyBonus>;
+
+/// One entry of a `SetWeaponAccuracyBonus` activity: `StanceBonus` and `MovementBonus`, each
+/// `None` where the entry leaves it out. The client's entry reader (`FUN_142bb85b0`) reads the
+/// two attributes into the entry at `+0x8` and `+0xc` and leaves an absent one at the entry's
+/// constructor value (Unknown: that value; the constructor of `MovementAccuracyBonus` sets the
+/// none value -101, `DAT_14811ba40`). Inferred: an absent bonus leaves the component's value as
+/// it was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AccuracyBonus {
+    /// `StanceBonus`.
+    pub stance: Option<f32>,
+    /// `MovementBonus`.
+    pub movement: Option<f32>,
+}
+
+impl AccuracyBonus {
+    /// The entry `entry`; `None` when it sets neither bonus.
+    fn of(entry: &Node) -> Option<Self> {
+        let read = |key| entry.attribute(key).and_then(|value| value.parse().ok());
+        let bonus = Self {
+            stance: read(STANCE_BONUS_ATTRIBUTE),
+            movement: read(MOVEMENT_BONUS_ATTRIBUTE),
+        };
+        (bonus != Self::default()).then_some(bonus)
+    }
 }
 
 /// A `<Conditional>` case of a `ChangeActionFragment` activity: while its named condition holds
@@ -1911,14 +3051,22 @@ pub struct MoveClear {
     pub on_exit: bool,
 }
 
-/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group`
-/// ([`TagGroup`]) goes off as the action starts (`OnEnter="Clear"`) or as it stops
-/// (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
+/// A `ClearMannequinTagGroup` activity: every tag of the Mannequin tag group `group` goes off as
+/// the action starts (`OnEnter="Clear"`) or as it stops (`OnExit="Clear"`). Observed (`playeractions_ability_bow.actionlist`, build 25810808):
 /// `Bow_Penetrating_Aim_SubState`, `Bow_Smoke_Aim_SubState` and `Bow_RainOfArrows_AimSubState`
 /// clear the `Aiming` group (`PenetratingAim`, `SmokeAim`, `HeavyAim`, `Aim`, ...) as they stop:
 /// an aim that another ability ends leaves no aim tag behind.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GroupClear {
+    /// The conditions of the branches it is in; `True` for none (Observed:
+    /// `playeractions_nav.actionlist`'s `Nav_Stop` clears `NavigationType` in the branch "Reset
+    /// Nav Tags after settling", once its `PreventNav` and `ResumeNav` markers are over).
+    #[serde(default = "Condition::always")]
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again (`ResetWhenReinstalled="true"` on
+    /// it or on a branch it is in).
+    #[serde(default)]
+    pub resets: bool,
     /// `TagGroupName`.
     pub group: String,
     /// `OnEnter="Clear"`.
@@ -1936,6 +3084,10 @@ pub enum CastKind {
     Raycast,
     /// `CastSpellTargeting`: at the point the player picks with its targeting slice.
     Targeting,
+    /// `ChannelSpell`: from the caster while the action runs (Observed: the fire staff's
+    /// `Ability_Fire_Staff_FlameThrower` channels `FireStaff_FlameThrower`, its only damage
+    /// spell; `playeractions_ability_firemagic.actionlist`, build 25810808).
+    Channel,
 }
 
 /// What a tag activity does to its tag when it starts or ends.
@@ -2028,6 +3180,11 @@ pub struct StaminaActivities {
 pub struct TagActivity {
     /// The conditions of the branches it is in; `True` for none.
     pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again with the case that holds then
+    /// (`ResetWhenReinstalled="true"` on it or on a branch it is in; 131 of the 2,258 player
+    /// `SetMannequinTag` activities, such as `Nav`'s speed tag `Walk`, `Run` or `Sprint`).
+    #[serde(default)]
+    pub resets: bool,
     /// Its `<Conditional>` cases: the named condition (resolved) and the case.
     pub cases: Vec<(Condition, TagCase)>,
     /// Its `<Default>` case; `None` without a tag name.
@@ -2037,6 +3194,217 @@ pub struct TagActivity {
 impl TagActivity {
     /// The case it starts with in `world`.
     pub fn case_in(&self, world: &dyn CageWorld) -> Option<&TagCase> {
+        self.cases
+            .iter()
+            .find(|(condition, _)| condition.holds_in(world))
+            .map(|(_, case)| case)
+            .or(self.default.as_ref())
+    }
+}
+
+/// What a case of a state activity changes: the state of the character that the action lists
+/// test and that the server keeps for the runner of the player's lists.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StateCase {
+    /// `SetMannequinTagFromSource TagSource SourceSlot`: the Mannequin tags of the item in a
+    /// slot (`TagSource="PaperdollSlot"`: the paper doll slot `SourceSlot`, such as
+    /// `ACTIVE_MAIN_HAND_WEAPON`) go on or off.
+    SourceTags {
+        /// `TagSource`.
+        source: String,
+        /// `SourceSlot`.
+        slot: String,
+        /// `OnEnter`.
+        on_enter: TagChange,
+        /// `OnExit`.
+        on_exit: TagChange,
+    },
+    /// `SheatheWeapon SheatheOption SlotToSheathe`: the item in the slot is sheathed
+    /// (`Sheathe`) or drawn (`UnSheathe`); `Set` does so, `Unset` does the other.
+    Sheathe {
+        /// `SlotToSheathe`.
+        slot: String,
+        /// `SheatheOption="Sheathe"`, else draw.
+        sheathe: bool,
+        /// `OnEnter`.
+        on_enter: TagChange,
+        /// `OnExit`.
+        on_exit: TagChange,
+    },
+    /// `ClearInput InputName`: the input reads off until it is let go and pressed again
+    /// (`Clear`).
+    ClearInput {
+        /// `InputName`.
+        input: String,
+        /// `OnEnter="Clear"`.
+        on_enter: bool,
+        /// `OnExit="Clear"`.
+        on_exit: bool,
+    },
+    /// `SetToggleInput InputName OnEnter="ToggleOff"` (the only value of the player lists):
+    /// the toggled input (such as `block`) goes off as the action starts.
+    ToggleOff {
+        /// `InputName`.
+        input: String,
+    },
+    /// `SetActiveWeapon WeaponOption`: the weapon option in use (such as `heart-gem-slot`)
+    /// is set as the action starts and, with `OnExit="Unset"`, put back as it ends.
+    ActiveWeapon {
+        /// `WeaponOption`.
+        option: String,
+        /// `OnExit="Unset"`.
+        unset_on_exit: bool,
+    },
+    /// `ModifyStatusEffects`: status effects go on and come off the character.
+    StatusEffects(StatusEffectChange),
+    /// `SetReactionFragment ReactionTablePath`: as the activity comes on, its action plays the
+    /// fragment of the first row of the reaction table whose power level and tests hold for the
+    /// hit the character took (the player lists name one table,
+    /// `PlayerReactionTableHarness.sbs`; Observed comment of `playeractions_reaction`: "This needs
+    /// to be after any tag changes").
+    ReactionFragment {
+        /// `ReactionTablePath`.
+        table: String,
+    },
+    /// `ClearDamaged`: as the activity comes on, the hit the character took is gone, so the
+    /// damage tests read no hit (Observed comment of `playeractions_reaction`: "This needs to be
+    /// after SetReactionFragment").
+    ClearDamaged,
+    /// `PlayerEmoteController` (`playeractions_social.actionlist`, action `Emote`): as the
+    /// activity comes on, its action plays the fragment of the emote the input record names, in
+    /// place of its own. Observed (`NewWorld.exe` build 25810808): the activity's enter
+    /// `FUN_142b495f0` (slot 12 of its vtable `0x148114be8`) reads the emote id at `+0x474` of
+    /// the current input record (context slot 0x70), takes the emote's fragment name from the
+    /// static emote data (`FUN_1430396a0`) and gives the action that fragment (action slot
+    /// 0x108) when the action's fragment table holds its CRC-32; its exit `FUN_142b491c0` ends
+    /// the emote on the character's emote controller (`FUN_143042040`).
+    EmoteController,
+    /// `BlockEmotes` (`playeractions_interact.actionlist`, action `AzothStaff_Barrier`): while
+    /// the activity is on, the character plays no emote. Observed (`NewWorld.exe` build
+    /// 25810808, class registered at `FUN_142a8d9d0`, vtable `0x1481075d0`): its enter
+    /// `FUN_142a926d0` calls `FUN_14304e590(controller, 1)`, which ends the playing emote and
+    /// sets the controller's block flag (`+0xde`); its exit `FUN_142a92080` clears the flag. The
+    /// `IsEmoteEnabled` test (`FUN_142c5c4e0`) is false while the flag is set.
+    BlockEmotes,
+    /// `SetLoadedAmmo`: the shots loaded in the weapon in the hand are set as the activity
+    /// comes on (`OnEnter="Set"`) or goes off (`OnExit="Set"`); `None` is `NoEffect`. Observed
+    /// (`playeractions_ability_blunderbuss.actionlist`, build 25810808): the Mortar Shot loads 3
+    /// shots at its `MortarChargeComplete` marker (4 under `MobileOverload`) and
+    /// `Ability_Blunderbuss_MortarShot_Active` empties the weapon as it ends; the blunderbuss's
+    /// reload loads it full at its `WeaponReloaded` marker (`playeractions_firearms`).
+    LoadedAmmo {
+        /// `OnEnter="Set"`.
+        on_enter: Option<AmmoLoad>,
+        /// `OnExit="Set"`.
+        on_exit: Option<AmmoLoad>,
+    },
+    /// `DisableInteractor` or `DisableInteractions`: the character can interact (`Enable`) or
+    /// cannot (`Disable`) from the change on, until another change; `None` is `NoEffect`.
+    Interactor {
+        /// `OnEnter`.
+        on_enter: Option<bool>,
+        /// `OnExit`.
+        on_exit: Option<bool>,
+    },
+}
+
+/// The shots a `SetLoadedAmmo` case loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AmmoLoad {
+    /// `FullReload="true"`: as many as the weapon holds.
+    Full,
+    /// `AmmoCount`: that many.
+    Count(u8),
+}
+
+impl AmmoLoad {
+    /// The load of a `<Default>` or `<Conditional>` entry of a `SetLoadedAmmo`: a full reload,
+    /// else its `AmmoCount`; `None` with neither.
+    fn of(entry: &Node) -> Option<Self> {
+        if entry
+            .attribute(FULL_RELOAD_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
+        {
+            return Some(Self::Full);
+        }
+        entry
+            .attribute(AMMO_COUNT_ATTRIBUTE)
+            .and_then(|count| count.trim().parse().ok())
+            .map(Self::Count)
+    }
+}
+
+/// A case of a `ModifyStatusEffects` activity: the status effects (`EffectId`s, in file order)
+/// it puts on and takes off the character as its activity comes on and goes off. Its rows are
+/// read whole, an empty case too: a `<Conditional>` case with no row changes nothing while its
+/// condition holds (895 activities in the player lists of build 25810808, 499 of them in an
+/// `IfThenElse` branch, such as the ranged attacks' `Sprint_Delay_Timer` under
+/// `Not IsMelee`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatusEffectChange {
+    /// `EffectsToApplyOnEnter`.
+    pub apply_on_enter: Vec<String>,
+    /// `EffectsToRemoveOnEnter`.
+    pub remove_on_enter: Vec<String>,
+    /// `EffectsToApplyOnExit`.
+    pub apply_on_exit: Vec<String>,
+    /// `EffectsToRemoveOnExit`.
+    pub remove_on_exit: Vec<String>,
+    /// `OnlyRemoveOneStack="true"`: a removal takes one stack off.
+    pub one_stack: bool,
+    /// `OnlyRemoveOwnedStatusEffects="true"`: a removal takes off only an effect the character
+    /// applied itself.
+    pub owned_only: bool,
+}
+
+impl StatusEffectChange {
+    /// Reads the `<Default>` or `<Conditional>` entry `entry` of a `ModifyStatusEffects`.
+    fn of(entry: &Node) -> Self {
+        let ids = |element: &str| -> Vec<String> {
+            entry
+                .children
+                .iter()
+                .filter(|rows| rows.name == element)
+                .flat_map(|rows| &rows.children)
+                .filter(|child| child.name == EFFECT_ID_ELEMENT)
+                .filter_map(|child| child.attribute(EFFECT_ID_ATTRIBUTE))
+                .map(str::to_owned)
+                .collect()
+        };
+        let on = |key: &str| {
+            entry
+                .attribute(key)
+                .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
+        };
+        Self {
+            apply_on_enter: ids(APPLY_ON_ENTER_ELEMENT),
+            remove_on_enter: ids(REMOVE_ON_ENTER_ELEMENT),
+            apply_on_exit: ids(APPLY_ON_EXIT_ELEMENT),
+            remove_on_exit: ids(REMOVE_ON_EXIT_ELEMENT),
+            one_stack: on(ONLY_ONE_STACK_ATTRIBUTE),
+            owned_only: on(ONLY_OWNED_ATTRIBUTE),
+        }
+    }
+}
+
+/// A state activity (see [`StateCase`]), with its `<Conditional>` cases and its `<Default>`, as
+/// a [`TagActivity`] has them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateActivity {
+    /// The conditions of the branches it is in; `True` for none.
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again.
+    pub resets: bool,
+    /// Its `<Conditional>` cases: the named condition (resolved) and the case.
+    pub cases: Vec<(Condition, StateCase)>,
+    /// Its `<Default>` case.
+    pub default: Option<StateCase>,
+}
+
+impl StateActivity {
+    /// The case it starts with in `world`: the first `<Conditional>` whose condition holds, else
+    /// its `<Default>`.
+    pub fn case_in(&self, world: &dyn CageWorld) -> Option<&StateCase> {
         self.cases
             .iter()
             .find(|(condition, _)| condition.holds_in(world))
@@ -2066,6 +3434,27 @@ pub struct EntityTrigger {
     pub name: String,
 }
 
+/// A `ReviveFromDeathsDoor` activity: the action stands its character up.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReviveActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end.
+    pub after_s: Option<f32>,
+    /// `HealthPercent`: the share of its max health it has then.
+    pub health_share: f32,
+}
+
+/// A `Death` activity: the action kills its character.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DeathActivity {
+    /// How long after the start of the action, s; `None` for `TriggerOption="OnExit"`: at its
+    /// end. Observed: with no `TriggerOption` it comes on the start (`Minion_Despawn`: 186 of 199
+    /// retail plays, most within 70 ms).
+    pub after_s: Option<f32>,
+    /// `ClearContributors="true"`: no player gets credit for it.
+    pub clears_credit: bool,
+}
+
 /// The active ability parts of an action (the `playeractions_ability_*` lists).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AbilityUse {
@@ -2079,19 +3468,142 @@ pub struct AbilityUse {
     pub needs_ready: Vec<String>,
     /// `PerformActiveAbility AbilityName` activities, in file order, once each.
     pub performs: Vec<String>,
-    /// `SetCooldownTimer AbilityID` activities, in file order, once each.
-    pub starts_cooldowns: Vec<String>,
-    /// The `EffectId`s of its `EffectsToApplyOnEnter` rows (of its `ModifyStatusEffects`), in
-    /// file order, once each.
-    pub applies_on_enter: Vec<String>,
+    /// `SetCooldownTimer` activities, in file order, but the
+    /// [`AbilityUse::fragment_cooldowns`]: each starts its cooldown as its branches come to hold
+    /// or stop holding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cooldowns: Vec<CooldownActivity>,
+    /// `SetCooldownTimer AbilityID` activities under a branch whose only test is that a named
+    /// fragment plays (`IfFragmentPlaying FragmentName`, no `FragmentTime`), in file order, once
+    /// each: the cooldown starts as that fragment starts to play, not as the action starts.
+    /// Observed (build 25810808, the 123 `SetCooldownTimer` of the 63 player lists, all in
+    /// `Activities`): one, `Firearm_AimShoot_SubState`'s `Ability_Musket_StoppingPower` under
+    /// `IfFragmentPlaying Firearm_Shoot_Primary_Upperbody_StoppingPower`, the aim's shot that
+    /// Stopping Power's key plays; the aim's own shot is the musket's aimed shot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fragment_cooldowns: Vec<FragmentCooldown>,
+}
+
+/// One `SetCooldownTimer` activity ([`AbilityUse::cooldowns`]). The client reads `OnEnter` and
+/// `OnExit` each as a time first, else as a `SetCooldownTimerOptions` name (Observed:
+/// `FUN_142b7e820` parses the float, and the name only while the float keeps its unset `-1.0`;
+/// with a time the option is `Enable`). Inferred from the player lists (build 25810808): with no
+/// `OnEnter` the cooldown starts as the activity comes on (the 86 ability actions that set their
+/// cooldown under `Not Ability_Startup` give no `OnEnter`), and with no `OnExit` it does nothing
+/// as it goes off (`Hatchet_Berserk_Cooldown` sets the endless cooldown with no `OnExit` and the
+/// real one in a second activity with `OnEnter="NoEffect" OnExit="Enable"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CooldownActivity {
+    /// The conditions of the branches it is in; `True` for none.
+    pub condition: Condition,
+    /// A reinstall of its action ends it and starts it again (`ResetWhenReinstalled="true"` on
+    /// it or on a branch it is in).
+    #[serde(default)]
+    pub resets: bool,
+    /// `AbilityID`.
+    pub ability: String,
+    /// `IndefiniteCooldown="true"`: the cooldown has no end until a later activity sets it.
+    #[serde(default)]
+    pub indefinite: bool,
+    /// What it does as it comes on.
+    pub on_enter: CooldownStart,
+    /// What it does as it goes off.
+    pub on_exit: CooldownStart,
+}
+
+impl CooldownActivity {
+    /// The length of the cooldown that `start` (its [`Self::on_enter`] or [`Self::on_exit`])
+    /// starts; `None` when it starts none. An endless one stays endless with a time (no list
+    /// gives both).
+    pub const fn length(&self, start: CooldownStart) -> Option<CooldownLength> {
+        match start {
+            CooldownStart::NoEffect => None,
+            _ if self.indefinite => Some(CooldownLength::Endless),
+            CooldownStart::Enable => Some(CooldownLength::Table),
+            CooldownStart::Time { ms } => Some(CooldownLength::Fixed { ms }),
+        }
+    }
+}
+
+/// What a `SetCooldownTimer` activity does as it comes on or goes off
+/// ([`CooldownActivity::on_enter`], [`CooldownActivity::on_exit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CooldownStart {
+    /// `Enable`: it starts the ability's cooldown of the `Cooldowns_Player` table.
+    Enable,
+    /// `NoEffect`: nothing.
+    NoEffect,
+    /// A time (`OnEnter="1.0"`, seconds): it starts a cooldown of that length. Observed in the
+    /// lists: `PowerLoadResets` sets 0.1 on a teleport, `Musket_PowerShot_Upperbody` 1.0 on a
+    /// loaded Powder Burn, `FireStaff_FlameThrower_Stagger_CD` 2.5, the spear's artifact
+    /// javelin 20.
+    Time {
+        /// The time, ms.
+        ms: u32,
+    },
+}
+
+impl CooldownStart {
+    /// The value `value` of an `OnEnter` or `OnExit` attribute; `default` without one.
+    fn of(value: Option<&str>, default: Self) -> Self {
+        let Some(value) = value.map(str::trim) else {
+            return default;
+        };
+        if let Ok(seconds) = value.parse::<f32>() {
+            // A time of some seconds.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a time of a few seconds"
+            )]
+            return Self::Time {
+                ms: (seconds * MS_PER_S).round().max(0.0) as u32,
+            };
+        }
+        if value.eq_ignore_ascii_case(NO_EFFECT_VALUE) {
+            Self::NoEffect
+        } else {
+            Self::Enable
+        }
+    }
+}
+
+/// How long a cooldown that a `SetCooldownTimer` activity starts runs
+/// ([`CooldownActivity::length`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CooldownLength {
+    /// The ability's time in the `Cooldowns_Player` table.
+    Table,
+    /// The activity's own time, ms.
+    Fixed {
+        /// The time, ms.
+        ms: u32,
+    },
+    /// No end (`IndefiniteCooldown`): only the `IsInfinite` cooldown test sees it as endless.
+    Endless,
+}
+
+/// A cooldown that a fragment of an action starts as it starts to play
+/// ([`AbilityUse::fragment_cooldowns`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FragmentCooldown {
+    /// `IfFragmentPlaying FragmentName`.
+    pub fragment: String,
+    /// `SetCooldownTimer AbilityID`.
+    pub ability: String,
 }
 
 /// The child `element` of `action` (`<ActivationCondition>`, ...) as one condition: all its parts.
+/// The condition of `action`'s `element`; `None` without one, and for an empty element: an
+/// action with `<ActivationCondition/>` does not start by itself (`playeractions_attack`'s
+/// `Attack_Sprint`, which a sprint fragment's transition clip starts; the intro's `IslandStart`;
+/// the server-started `Stun`).
 fn condition_of(action: &Node, element: &str) -> Option<Condition> {
     action
         .children
         .iter()
         .find(|child| child.name == element)
+        .filter(|test| !test.children.is_empty())
         .map(|test| Condition::All(test.children.iter().map(Condition::of).collect()))
 }
 
@@ -2140,19 +3652,7 @@ fn ability_use(action: &Node) -> Option<AbilityUse> {
             .find(|(_, negated)| !negated)
             .and_then(|(test, _)| test.attribute(key).map(str::to_owned))
     };
-    let mut effect_rows = Vec::new();
-    action.descendants(APPLY_ON_ENTER_ELEMENT, &mut effect_rows);
-    let mut applies_on_enter: Vec<String> = Vec::new();
-    for effect in effect_rows
-        .into_iter()
-        .flat_map(|row| &row.children)
-        .filter(|child| child.name == EFFECT_ID_ELEMENT)
-        .filter_map(|child| child.attribute(EFFECT_ID_ATTRIBUTE))
-    {
-        if !applies_on_enter.iter().any(|own| own == effect) {
-            applies_on_enter.push(effect.to_owned());
-        }
-    }
+    let (fragment_cooldowns, cooldowns) = cooldowns(action);
     let ability = AbilityUse {
         move_name: first_positive(ABILITY_MOVE_TEST_ELEMENT, ABILITY_NAME_ATTRIBUTE),
         mana_cost: first_positive(MANA_COST_TEST_ELEMENT, COST_ID_ATTRIBUTE),
@@ -2162,13 +3662,105 @@ fn ability_use(action: &Node) -> Option<AbilityUse> {
             .filter_map(|(test, _)| test.attribute(ABILITY_ID_ATTRIBUTE).map(str::to_owned))
             .collect(),
         performs: attribute_values(action, PERFORM_ABILITY_ELEMENT, ABILITY_NAME_ATTRIBUTE),
-        starts_cooldowns: attribute_values(action, SET_COOLDOWN_ELEMENT, ABILITY_ID_ATTRIBUTE),
-        applies_on_enter,
+        cooldowns,
+        fragment_cooldowns,
     };
     (ability.move_name.is_some()
         || !ability.performs.is_empty()
-        || !ability.starts_cooldowns.is_empty())
+        || !ability.cooldowns.is_empty()
+        || !ability.fragment_cooldowns.is_empty())
     .then_some(ability)
+}
+
+/// The `SetCooldownTimer` activities of `action`, in file order: those of a branch whose only
+/// test is that a named fragment plays, once each ([`AbilityUse::fragment_cooldowns`]), and the
+/// others with their branches ([`AbilityUse::cooldowns`]).
+fn cooldowns(action: &Node) -> (Vec<FragmentCooldown>, Vec<CooldownActivity>) {
+    let mut of_fragments: Vec<FragmentCooldown> = Vec::new();
+    let mut with_branches: Vec<CooldownActivity> = Vec::new();
+    walk_activities(action, &mut |node, condition, resets| {
+        if node.name != SET_COOLDOWN_ELEMENT {
+            return false;
+        }
+        let cases: Vec<Condition> = node
+            .children
+            .iter()
+            .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+            .filter_map(|entry| entry.attribute(CASE_NAME_ATTRIBUTE))
+            .map(|name| Condition::External(name.to_owned()))
+            .collect();
+        for (entry, ability) in std::iter::once(node)
+            .chain(&node.children)
+            .filter_map(|own| Some((own, own.attribute(ABILITY_ID_ATTRIBUTE)?)))
+        {
+            let condition = cooldown_entry_condition(entry, &condition, &cases);
+            match lone_fragment_test(&condition) {
+                Some(fragment) => {
+                    let cooldown = FragmentCooldown {
+                        fragment: fragment.to_owned(),
+                        ability: ability.to_owned(),
+                    };
+                    if !of_fragments.contains(&cooldown) {
+                        of_fragments.push(cooldown);
+                    }
+                }
+                None => with_branches.push(CooldownActivity {
+                    condition: condition.clone(),
+                    resets,
+                    ability: ability.to_owned(),
+                    indefinite: entry
+                        .attribute(INDEFINITE_COOLDOWN_ATTRIBUTE)
+                        .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+                    on_enter: CooldownStart::of(
+                        entry.attribute(ON_ENTER_ATTRIBUTE),
+                        CooldownStart::Enable,
+                    ),
+                    on_exit: CooldownStart::of(
+                        entry.attribute(ON_EXIT_ATTRIBUTE),
+                        CooldownStart::NoEffect,
+                    ),
+                }),
+            }
+        }
+        true
+    });
+    (of_fragments, with_branches)
+}
+
+/// The condition under which entry `entry` of a `SetCooldownTimer` activity in branches
+/// `branch` is on: a `<Conditional Name>` entry only while its named condition holds too, and a
+/// `<Default>` beside the named `cases` only while none of them holds. Inferred from the one
+/// player `Conditional` cooldown entry (build 25810808, `Ability_Blunderbuss_MortarShot_Active`):
+/// its `Default` does nothing and its `MortarChargeHasBeenFired` case starts Mortar Shot's
+/// cooldown as the action ends, so the cooldown starts after a fired mortar only; when the
+/// client picks the case is Unknown.
+fn cooldown_entry_condition(entry: &Node, branch: &Condition, cases: &[Condition]) -> Condition {
+    let own = match entry.name.as_str() {
+        CONDITIONAL_ELEMENT => entry
+            .attribute(CASE_NAME_ATTRIBUTE)
+            .map(|name| Condition::External(name.to_owned())),
+        DEFAULT_ELEMENT if !cases.is_empty() => {
+            Some(Condition::Not(Box::new(Condition::Any(cases.to_vec()))))
+        }
+        _ => None,
+    };
+    own.map_or_else(
+        || branch.clone(),
+        |own| Condition::All(vec![branch.clone(), own]),
+    )
+}
+
+/// The fragment that branch condition `condition` ([`walk_activities`]) only tests the play of:
+/// one `IfFragmentPlaying` of a named fragment with no time, under no other test.
+fn lone_fragment_test(condition: &Condition) -> Option<&str> {
+    match condition {
+        Condition::All(parts) if parts.len() == 1 => lone_fragment_test(&parts[0]),
+        Condition::FragmentPlaying {
+            fragment: Some(fragment),
+            time: None,
+        } => Some(fragment),
+        _ => None,
+    }
 }
 
 fn driven_motion(action: &Node) -> Option<DrivenMotion> {
@@ -2226,7 +3818,7 @@ fn sets_tags(action: &Node) -> Vec<String> {
 /// for an unconditional cast), in file order.
 fn casts(action: &Node) -> Vec<SpellCast> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, _| {
         let Some((spell, kind)) = spell_of(activity) else {
             return false;
         };
@@ -2240,32 +3832,70 @@ fn casts(action: &Node) -> Vec<SpellCast> {
     found
 }
 
-/// The `TriggerEntity` activities of `action`, each with the conditions of the branches it is
-/// in, in file order.
-fn entity_triggers(action: &Node) -> Vec<EntityTrigger> {
+/// What the `Default` of each `element` activity of `action` names in `attribute`, with the
+/// conditions of the branches it is in, in file order.
+fn named_in_branches(action: &Node, element: &str, attribute: &str) -> Vec<(Condition, String)> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, condition| {
-        if activity.name != TRIGGER_ENTITY_ELEMENT {
+    walk_activities(action, &mut |activity, condition, _| {
+        if activity.name != element {
             return false;
         }
         if let Some(name) = activity
             .children
             .iter()
             .find(|child| child.name == DEFAULT_ELEMENT)
-            .and_then(|default| default.attribute(TRIGGER_NAME_ATTRIBUTE))
+            .and_then(|default| default.attribute(attribute))
         {
-            found.push(EntityTrigger {
-                condition,
-                name: name.to_owned(),
-            });
+            found.push((condition, name.to_owned()));
         }
         true
     });
     found
 }
 
-/// The spell an activity casts and how: `<CastSpell><Default SpellName>`, or a raycast or
-/// targeting cast that names it.
+/// The `Default` of the activity `element` directly among the activities of `action`.
+fn activity_default<'a>(action: &'a Node, element: &str) -> Option<&'a Node> {
+    action
+        .children
+        .iter()
+        .filter(|child| child.name == ACTIVITIES_ELEMENT)
+        .flat_map(|activities| &activities.children)
+        .find(|activity| activity.name == element)?
+        .children
+        .iter()
+        .find(|child| child.name == DEFAULT_ELEMENT)
+}
+
+/// The `ReviveFromDeathsDoor` activity of `action`; `None` also for one without a health share,
+/// whose share the client's default gives.
+fn revive_activity(action: &Node) -> Option<ReviveActivity> {
+    let default = activity_default(action, REVIVE_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let number = |name| default.attribute(name)?.trim().parse::<f32>().ok();
+    Some(ReviveActivity {
+        after_s: (!at_end).then_some(number(REVIVE_DELAY_ATTRIBUTE).unwrap_or_default()),
+        health_share: number(REVIVE_HEALTH_ATTRIBUTE)?,
+    })
+}
+
+/// The `Death` activity directly among the activities of `action`.
+fn death_activity(action: &Node) -> Option<DeathActivity> {
+    let default = activity_default(action, DEATH_ELEMENT)?;
+    let at_end = default.attribute(TRIGGER_OPTION_ATTRIBUTE) == Some(ON_EXIT_VALUE);
+    let delay_s = default
+        .attribute(DEATH_DELAY_ATTRIBUTE)
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or_default();
+    Some(DeathActivity {
+        after_s: (!at_end).then_some(delay_s),
+        clears_credit: default
+            .attribute(CLEAR_CONTRIBUTORS_ATTRIBUTE)
+            .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE)),
+    })
+}
+
+/// The spell an activity casts and how: `<CastSpell><Default SpellName>`, or a raycast,
+/// targeting or channel cast that names it.
 fn spell_of(activity: &Node) -> Option<(&str, CastKind)> {
     match activity.name.as_str() {
         CAST_SPELL_ELEMENT => Some((
@@ -2283,12 +3913,19 @@ fn spell_of(activity: &Node) -> Option<(&str, CastKind)> {
             activity.attribute(SPELL_NAME_ATTRIBUTE)?,
             CastKind::Targeting,
         )),
+        CAST_CHANNEL_ELEMENT => {
+            Some((activity.attribute(SPELL_NAME_ATTRIBUTE)?, CastKind::Channel))
+        }
         _ => None,
     }
 }
 
 /// The `SetMannequinTag` activities of `action` (named cases unresolved), each with the
-/// conditions of the branches it is in, in file order.
+/// conditions of the branches it is in, in file order. A `SetMannequinTag` with several
+/// `<Default>` entries gives one activity per entry, each on the same branches: the first with
+/// the `<Conditional>` cases (Observed: `Nav_Stop` of `playeractions_nav.actionlist` unsets
+/// `ForwardNav`, `BackNav`, `LeftNav` and `RightNav` as it ends with four `<Default>` entries
+/// in one activity, the only such activity of the 64 player lists; none has cases).
 fn tag_activities(action: &Node) -> Vec<TagActivity> {
     let case = |entry: &Node| {
         Some(TagCase {
@@ -2303,12 +3940,18 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
         })
     };
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, resets| {
         if activity.name != SET_TAG_ELEMENT {
             return false;
         }
+        let mut defaults = activity
+            .children
+            .iter()
+            .filter(|entry| entry.name == DEFAULT_ELEMENT)
+            .map(case);
         found.push(TagActivity {
-            condition,
+            condition: condition.clone(),
+            resets,
             cases: activity
                 .children
                 .iter()
@@ -2318,11 +3961,64 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
                     Some((Condition::External(name.to_owned()), case(entry)?))
                 })
                 .collect(),
+            default: defaults.next().flatten(),
+        });
+        found.extend(defaults.flatten().map(|default| TagActivity {
+            condition: condition.clone(),
+            resets,
+            cases: Vec::new(),
+            default: Some(default),
+        }));
+        true
+    });
+    found
+}
+
+/// The body motion activities of `action` (named entries unresolved, [`MotionActivity`]), each
+/// with the conditions of the branches it is in, in file order. The client finds an entry's
+/// `Name` in any case ([`crate::mannequin_motion`]).
+fn motion_activities(action: &Node) -> Vec<MotionActivity> {
+    cased_activities(action, &BODY_MOTION_ELEMENTS, body_motion)
+}
+
+/// The `SetWeaponAccuracyBonus` activities of `action` (named conditions not resolved yet), with
+/// the branches they are in, in file order.
+fn accuracy_activities(action: &Node) -> Vec<AccuracyActivity> {
+    cased_activities(action, &[WEAPON_ACCURACY_ELEMENT], |_, entry| {
+        AccuracyBonus::of(entry)
+    })
+}
+
+/// The activities of `action` named in `kinds` (named conditions not resolved yet), with the
+/// branches they are in, in file order; `read` reads an entry of an activity of a kind.
+fn cased_activities<C>(
+    action: &Node,
+    kinds: &[&str],
+    read: impl Fn(&str, &Node) -> Option<C>,
+) -> Vec<CasedActivity<C>> {
+    let mut found = Vec::new();
+    walk_activities(action, &mut |activity, condition, resets| {
+        let kind = activity.name.as_str();
+        if !kinds.contains(&kind) {
+            return false;
+        }
+        found.push(CasedActivity {
+            condition,
+            resets,
+            cases: activity
+                .children
+                .iter()
+                .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+                .filter_map(|entry| {
+                    let name = entry.attribute_any_case(CASE_NAME_ATTRIBUTE)?;
+                    Some((Condition::External(name.to_owned()), read(kind, entry)?))
+                })
+                .collect(),
             default: activity
                 .children
                 .iter()
                 .find(|entry| entry.name == DEFAULT_ELEMENT)
-                .and_then(case),
+                .and_then(|entry| read(kind, entry)),
         });
         true
     });
@@ -2330,35 +4026,44 @@ fn tag_activities(action: &Node) -> Vec<TagActivity> {
 }
 
 /// The fragment cases of the `ChangeActionFragment` activities of `action` (named conditions
-/// not resolved yet), in file order.
+/// not resolved yet), in file order: each activity's `<Conditional>` cases, then its
+/// `<Default>` when it names a fragment (`UseDefaultFragment="false"`; 34 player activities,
+/// such as the great axe's `Ability_GreatAxe_Whirlwind_Upgrade` in the branch of its upgrade).
 fn fragment_cases(action: &Node) -> Vec<FragmentCase> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, _| {
         if activity.name != CHANGE_FRAGMENT_ELEMENT {
             return false;
         }
-        found.extend(
-            activity
-                .children
-                .iter()
-                .filter(|entry| {
-                    entry.name == CONDITIONAL_ELEMENT
-                        && entry.attribute(USE_DEFAULT_FRAGMENT_ATTRIBUTE) == Some(FALSE_VALUE)
-                })
-                .filter_map(|entry| {
-                    let name = entry.attribute(CASE_NAME_ATTRIBUTE)?;
-                    let fragment = entry
-                        .attribute(FRAGMENT_NAME_ATTRIBUTE)
-                        .filter(|fragment| !fragment.is_empty())?;
-                    Some(FragmentCase {
-                        condition: Condition::All(vec![
-                            condition.clone(),
-                            Condition::External(name.to_owned()),
-                        ]),
-                        fragment: fragment.to_owned(),
-                    })
-                }),
-        );
+        // The `<Conditional>` cases first, then the `<Default>`: the first that holds plays.
+        let cases = activity
+            .children
+            .iter()
+            .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+            .chain(
+                activity
+                    .children
+                    .iter()
+                    .filter(|entry| entry.name == DEFAULT_ELEMENT),
+            );
+        found.extend(cases.filter_map(|entry| {
+            if entry.attribute(USE_DEFAULT_FRAGMENT_ATTRIBUTE) != Some(FALSE_VALUE) {
+                return None;
+            }
+            let fragment = entry
+                .attribute(FRAGMENT_NAME_ATTRIBUTE)
+                .filter(|fragment| !fragment.is_empty())?;
+            let mut parts = vec![condition.clone()];
+            if entry.name == CONDITIONAL_ELEMENT {
+                parts.push(Condition::External(
+                    entry.attribute(CASE_NAME_ATTRIBUTE)?.to_owned(),
+                ));
+            }
+            Some(FragmentCase {
+                condition: Condition::All(parts),
+                fragment: fragment.to_owned(),
+            })
+        }));
         true
     });
     found
@@ -2368,7 +4073,7 @@ fn fragment_cases(action: &Node) -> Vec<FragmentCase> {
 /// in file order.
 fn block_activities(action: &Node) -> Vec<BlockActivity> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, _| {
         if activity.name != ACTIVATE_BLOCK_ELEMENT {
             return false;
         }
@@ -2403,7 +4108,7 @@ fn compare_of(value: Option<&str>) -> ManaCompare {
 /// condition of its `IfThenElse` branch (`True` outside one).
 fn charge_take(action: &Node) -> Option<ChargeTake> {
     let mut found = None;
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, _| {
         if activity.name != CONSUME_CHARGE_ELEMENT {
             return false;
         }
@@ -2427,7 +4132,7 @@ fn charge_take(action: &Node) -> Option<ChargeTake> {
 /// The `ClearActiveAbilityMoveInput` activities of `action`, in file order, in any branch.
 fn move_clears(action: &Node) -> Vec<MoveClear> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, _| {
+    walk_activities(action, &mut |activity, _, _| {
         if activity.name != CLEAR_MOVE_ELEMENT {
             return false;
         }
@@ -2449,10 +4154,11 @@ fn move_clears(action: &Node) -> Vec<MoveClear> {
     found
 }
 
-/// The `ClearMannequinTagGroup` activities of `action`, in file order, in any branch.
+/// The `ClearMannequinTagGroup` activities of `action`, each with the conditions of the
+/// branches it is in, in file order.
 fn group_clears(action: &Node) -> Vec<GroupClear> {
     let mut found = Vec::new();
-    walk_activities(action, &mut |activity, _| {
+    walk_activities(action, &mut |activity, condition, resets| {
         if activity.name != CLEAR_TAG_GROUP_ELEMENT {
             return false;
         }
@@ -2463,6 +4169,8 @@ fn group_clears(action: &Node) -> Vec<GroupClear> {
                 .filter(|entry| entry.name == DEFAULT_ELEMENT)
                 .filter_map(|entry| {
                     Some(GroupClear {
+                        condition: condition.clone(),
+                        resets,
                         group: entry.attribute(TAG_GROUP_NAME_ATTRIBUTE)?.to_owned(),
                         on_enter: entry.attribute(ON_ENTER_ATTRIBUTE) == Some(CLEAR_VALUE),
                         on_exit: entry.attribute(ON_EXIT_ATTRIBUTE) == Some(CLEAR_VALUE),
@@ -2474,10 +4182,135 @@ fn group_clears(action: &Node) -> Vec<GroupClear> {
     found
 }
 
+/// The state activities of `action` (named cases unresolved: [`StateCase`], status effects
+/// too), each with the conditions of the branches it is in, in file order. An activity with several `<Default>` entries gives one
+/// activity per entry, the first with the `<Conditional>` cases (as [`tag_activities`]).
+fn state_activities(action: &Node) -> Vec<StateActivity> {
+    fn case(kind: &str, entry: &Node) -> Option<StateCase> {
+        let text = |key| entry.attribute(key).unwrap_or_default().to_owned();
+        let change = |key| TagChange::of(entry.attribute(key));
+        let cleared = |key| entry.attribute(key) == Some(CLEAR_VALUE);
+        Some(match kind {
+            SOURCE_TAGS_ELEMENT => StateCase::SourceTags {
+                source: text(TAG_SOURCE_ATTRIBUTE),
+                slot: text(SOURCE_SLOT_ATTRIBUTE),
+                on_enter: change(ON_ENTER_ATTRIBUTE),
+                on_exit: change(ON_EXIT_ATTRIBUTE),
+            },
+            SHEATHE_ELEMENT => StateCase::Sheathe {
+                slot: text(SLOT_TO_SHEATHE_ATTRIBUTE),
+                sheathe: entry.attribute(SHEATHE_OPTION_ATTRIBUTE) == Some(SHEATHE_VALUE),
+                on_enter: change(ON_ENTER_ATTRIBUTE),
+                on_exit: change(ON_EXIT_ATTRIBUTE),
+            },
+            CLEAR_INPUT_ELEMENT => StateCase::ClearInput {
+                input: entry.attribute(INPUT_NAME_ATTRIBUTE)?.to_owned(),
+                on_enter: cleared(ON_ENTER_ATTRIBUTE),
+                on_exit: cleared(ON_EXIT_ATTRIBUTE),
+            },
+            TOGGLE_INPUT_ELEMENT => {
+                if entry.attribute(ON_ENTER_ATTRIBUTE) != Some(TOGGLE_OFF_VALUE) {
+                    return None;
+                }
+                StateCase::ToggleOff {
+                    input: entry.attribute(INPUT_NAME_ATTRIBUTE)?.to_owned(),
+                }
+            }
+            ACTIVE_WEAPON_ELEMENT => StateCase::ActiveWeapon {
+                option: entry.attribute(WEAPON_OPTION_ATTRIBUTE)?.to_owned(),
+                unset_on_exit: entry.attribute(ON_EXIT_ATTRIBUTE) == Some(UNSET_VALUE),
+            },
+            MODIFY_STATUS_EFFECTS_ELEMENT => {
+                StateCase::StatusEffects(StatusEffectChange::of(entry))
+            }
+            REACTION_FRAGMENT_ELEMENT => StateCase::ReactionFragment {
+                table: entry.attribute(REACTION_TABLE_PATH_ATTRIBUTE)?.to_owned(),
+            },
+            CLEAR_DAMAGED_ELEMENT => StateCase::ClearDamaged,
+            EMOTE_CONTROLLER_ELEMENT => StateCase::EmoteController,
+            BLOCK_EMOTES_ELEMENT => StateCase::BlockEmotes,
+            LOADED_AMMO_ELEMENT => {
+                let load = AmmoLoad::of(entry)?;
+                let set = |key| (entry.attribute(key) == Some(SET_VALUE)).then_some(load);
+                StateCase::LoadedAmmo {
+                    on_enter: set(ON_ENTER_ATTRIBUTE),
+                    on_exit: set(ON_EXIT_ATTRIBUTE),
+                }
+            }
+            _ if INTERACTOR_ELEMENTS.contains(&kind) => {
+                let can_interact = |key| match entry.attribute(key) {
+                    Some(INTERACTOR_DISABLE_VALUE) => Some(false),
+                    Some(INTERACTOR_ENABLE_VALUE) => Some(true),
+                    _ => None,
+                };
+                StateCase::Interactor {
+                    on_enter: can_interact(ON_ENTER_ATTRIBUTE),
+                    on_exit: can_interact(ON_EXIT_ATTRIBUTE),
+                }
+            }
+            _ => return None,
+        })
+    }
+    let mut found = Vec::new();
+    walk_activities(action, &mut |activity, condition, resets| {
+        let kind = activity.name.as_str();
+        if ![
+            SOURCE_TAGS_ELEMENT,
+            SHEATHE_ELEMENT,
+            CLEAR_INPUT_ELEMENT,
+            TOGGLE_INPUT_ELEMENT,
+            ACTIVE_WEAPON_ELEMENT,
+            MODIFY_STATUS_EFFECTS_ELEMENT,
+            REACTION_FRAGMENT_ELEMENT,
+            LOADED_AMMO_ELEMENT,
+        ]
+        .contains(&kind)
+            && !INTERACTOR_ELEMENTS.contains(&kind)
+            && !ENTRYLESS_ELEMENTS.contains(&kind)
+        {
+            return false;
+        }
+        // An activity with no settings is its own single case (`<ClearDamaged/>`).
+        let entryless = [activity];
+        let mut defaults = activity
+            .children
+            .iter()
+            .filter(|entry| entry.name == DEFAULT_ELEMENT)
+            .chain(
+                entryless
+                    .into_iter()
+                    .filter(|_| ENTRYLESS_ELEMENTS.contains(&kind)),
+            )
+            .map(|entry| case(kind, entry));
+        found.push(StateActivity {
+            condition: condition.clone(),
+            resets,
+            cases: activity
+                .children
+                .iter()
+                .filter(|entry| entry.name == CONDITIONAL_ELEMENT)
+                .filter_map(|entry| {
+                    let name = entry.attribute(CASE_NAME_ATTRIBUTE)?;
+                    Some((Condition::External(name.to_owned()), case(kind, entry)?))
+                })
+                .collect(),
+            default: defaults.next().flatten(),
+        });
+        found.extend(defaults.flatten().map(|default| StateActivity {
+            condition: condition.clone(),
+            resets,
+            cases: Vec::new(),
+            default: Some(default),
+        }));
+        true
+    });
+    found
+}
+
 /// The stamina activities of `action` (the first of each kind).
 fn stamina_activities(action: &Node) -> StaminaActivities {
     let mut found = StaminaActivities::default();
-    walk_activities(action, &mut |activity, condition| {
+    walk_activities(action, &mut |activity, condition, _| {
         let default = activity
             .children
             .iter()
@@ -2514,22 +4347,32 @@ fn stamina_activities(action: &Node) -> StaminaActivities {
 }
 
 /// Visits each activity under the `<Activities>` of `action` with the conditions of the
-/// branches (`IfThenElse`) it is in (`True` for none), in file order; `visit` tells whether it
-/// took the activity, else its children are visited.
-fn walk_activities(action: &Node, visit: &mut dyn FnMut(&Node, Condition) -> bool) {
+/// branches (`IfThenElse`) it is in (`True` for none) and whether a reinstall of the action
+/// starts it again (`ResetWhenReinstalled="true"` on it or on a branch it is in), in file order;
+/// `visit` tells whether it took the activity, else its children are visited.
+fn walk_activities(action: &Node, visit: &mut dyn FnMut(&Node, Condition, bool) -> bool) {
     for activities in action
         .children
         .iter()
         .filter(|child| child.name == ACTIVITIES_ELEMENT)
     {
-        walk_branches(activities, &[], visit);
+        walk_branches(activities, &[], false, visit);
     }
+}
+
+/// Whether `node` says `ResetWhenReinstalled="true"`. The six `ResetWhenInstalled` of the player
+/// lists (a misspelling, on `IfThenElse` only) are not read (Inferred: the client reads the
+/// attribute by its name).
+fn resets_on_reinstall(node: &Node) -> bool {
+    node.attribute(RESET_ON_REINSTALL_ATTRIBUTE)
+        .is_some_and(|value| value.eq_ignore_ascii_case(TRUE_VALUE))
 }
 
 fn walk_branches(
     node: &Node,
     conditions: &[Condition],
-    visit: &mut dyn FnMut(&Node, Condition) -> bool,
+    resets: bool,
+    visit: &mut dyn FnMut(&Node, Condition, bool) -> bool,
 ) {
     for child in &node.children {
         let condition = if conditions.is_empty() {
@@ -2537,18 +4380,24 @@ fn walk_branches(
         } else {
             Condition::All(conditions.to_vec())
         };
-        if visit(child, condition) {
+        let resets = resets || resets_on_reinstall(child);
+        if visit(child, condition, resets) {
             continue;
         }
         if child.name == IF_THEN_ELSE_ELEMENT {
-            let Some(test) = child
+            // A branch with no `IfCondition` runs its `ThenActivity`. Inferred: the client C
+            // text shows only the `IfThenElse` reflection (`FUN_142b0fee0`, `FUN_142b1b3d0`), not
+            // its runtime. Observed: retail `20261010-122623-479` at 387.958 s and 415.724 s,
+            // `Musket_Pass_DodgeReloadSpamPrevention` went on and `Musket_ReloadStartComplete`
+            // came off 65 ms later, as the clear of `Musket_Dodge_Reload`'s branch with no test
+            // ("Clear ReloadRequired Tag") took `ReloadRequired` off.
+            let test = child
                 .children
                 .iter()
                 .find(|part| part.name == IF_CONDITION_ELEMENT)
-                .map(|test| Condition::All(test.children.iter().map(Condition::of).collect()))
-            else {
-                continue;
-            };
+                .map_or(Condition::True, |test| {
+                    Condition::All(test.children.iter().map(Condition::of).collect())
+                });
             for (branch, holds) in [
                 (THEN_ACTIVITY_ELEMENT, true),
                 (ELSE_ACTIVITY_ELEMENT, false),
@@ -2560,11 +4409,11 @@ fn walk_branches(
                     } else {
                         Condition::Not(Box::new(test.clone()))
                     });
-                    walk_branches(activity, &inner, visit);
+                    walk_branches(activity, &inner, resets, visit);
                 }
             }
         } else {
-            walk_branches(child, conditions, visit);
+            walk_branches(child, conditions, resets, visit);
         }
     }
 }
@@ -2575,11 +4424,112 @@ pub struct ActionList {
     /// Every `<Action>` with a `Name`, in file order (an action without a `FragmentName`, such
     /// as one that only sets a tag, has an empty fragment).
     pub actions: Vec<Action>,
-    /// The named conditions of its `<Conditions>`, in file order.
+    /// The named conditions of its `<Conditions>`, in file order, as the list writes them (the
+    /// lookups, [`Self::condition`], give the compiled body where the client runs one).
     pub conditions: Vec<(String, Condition)>,
 }
 
+/// The named conditions of every list of `lists`, the first of each name: the client holds one
+/// table of named conditions for all the lists of a character, and a list's
+/// `<IfExternalCondition>` names a condition of another list in 1,092 of the player grid's
+/// 1,492 uses (Observed, findings `2026-12-03-cage-engine.md` of the research repository,
+/// section 4). Which of two lists' conditions of one name the client keeps is Unknown: here the
+/// first in `lists` order.
+pub fn shared_conditions(lists: &[ActionList]) -> Vec<(String, Condition)> {
+    let mut shared: Vec<(String, Condition)> = Vec::new();
+    for (name, condition) in lists.iter().flat_map(|list| &list.conditions) {
+        if !shared.iter().any(|(own, _)| same_condition_name(own, name)) {
+            shared.push((name.clone(), condition.clone()));
+        }
+    }
+    shared
+}
+
+/// The named condition `name` of the character, with the names it reads put in place: the
+/// compiled body where the client runs one ([`compiled::condition`]), else the one of the
+/// character's one table `shared` ([`shared_conditions`]); `None` when neither has it. A fragment
+/// transition's `Condition` reads its name so (Observed: the transition clip's start,
+/// `FUN_14257db00`, looks the name up through the component's one table).
+#[must_use]
+pub fn shared_condition(shared: &[(String, Condition)], name: &str) -> Option<Condition> {
+    compiled::condition(name)
+        .or_else(|| {
+            shared
+                .iter()
+                .find(|(known, _)| same_condition_name(known, name))
+                .map(|(_, condition)| condition)
+        })
+        .map(|condition| condition.clone().resolved(shared, 1))
+}
+
 impl ActionList {
+    /// This list with each [`Condition::External`] its own conditions left open put in place from
+    /// `shared` ([`shared_conditions`]), in its actions and in its own named conditions (a
+    /// fragment transition's `Condition` reads one of those by name, [`Self::resolved_condition`]:
+    /// the weapon lists' `CanAttack_*` name `Exhausted` of `playeractions_global` and
+    /// `Trigger_From_Sheathed` of `playeractions_attack`).
+    #[must_use]
+    pub fn resolved_with(mut self, shared: &[(String, Condition)]) -> Self {
+        let resolve = |condition: &mut Condition| {
+            *condition = condition.clone().resolved(shared, 0);
+        };
+        let own = self.conditions.clone();
+        for (_, condition) in &mut self.conditions {
+            *condition = condition.clone().resolved(&own, 0).resolved(shared, 0);
+        }
+        for action in &mut self.actions {
+            action
+                .casts
+                .iter_mut()
+                .for_each(|cast| resolve(&mut cast.condition));
+            action
+                .triggers
+                .iter_mut()
+                .for_each(|trigger| resolve(&mut trigger.condition));
+            if let Some((_, rest)) = action.on_status_effect.as_mut() {
+                resolve(rest);
+            }
+            for activity in &mut action.tag_activities {
+                resolve(&mut activity.condition);
+                activity
+                    .cases
+                    .iter_mut()
+                    .for_each(|(condition, _)| resolve(condition));
+            }
+            action.activation.iter_mut().for_each(resolve);
+            action.deactivation.iter_mut().for_each(resolve);
+            action
+                .block_activities
+                .iter_mut()
+                .for_each(|activity| resolve(&mut activity.condition));
+            action
+                .group_clears
+                .iter_mut()
+                .for_each(|clear| resolve(&mut clear.condition));
+            for activity in &mut action.state_activities {
+                resolve(&mut activity.condition);
+                activity
+                    .cases
+                    .iter_mut()
+                    .for_each(|(condition, _)| resolve(condition));
+            }
+            for activity in &mut action.motion_activities {
+                activity.resolve_each(resolve);
+            }
+            for activity in &mut action.accuracy_activities {
+                activity.resolve_each(resolve);
+            }
+            action
+                .fragment_cases
+                .iter_mut()
+                .for_each(|case| resolve(&mut case.condition));
+            if let Some(take) = action.charge_take.as_mut() {
+                resolve(&mut take.condition);
+            }
+        }
+        self
+    }
+
     /// Reads `*.actionlist`.
     ///
     /// # Errors
@@ -2589,20 +4539,7 @@ impl ActionList {
         let root = parse_tree(text)?;
         let mut actions = Vec::new();
         root.descendants(ACTION_ELEMENT, &mut actions);
-        let conditions: Vec<(String, Condition)> = root
-            .children
-            .iter()
-            .filter(|child| child.name == CONDITIONS_ELEMENT)
-            .flat_map(|conditions| &conditions.children)
-            .filter_map(|condition| {
-                Some((
-                    condition
-                        .attribute_any_case(ACTION_LIST_NAME_ATTRIBUTE)?
-                        .to_owned(),
-                    Condition::of(condition),
-                ))
-            })
-            .collect();
+        let conditions = named_conditions(&root);
         Ok(Self {
             actions: actions
                 .into_iter()
@@ -2613,6 +4550,10 @@ impl ActionList {
                             .attribute(FRAGMENT_NAME_ATTRIBUTE)
                             .unwrap_or_default()
                             .to_owned(),
+                        priority: action
+                            .attribute(ACTION_PRIORITY_ATTRIBUTE)
+                            .and_then(|value| value.trim().parse().ok())
+                            .unwrap_or_default(),
                         casts: casts(action)
                             .into_iter()
                             .map(|cast| SpellCast {
@@ -2620,12 +4561,22 @@ impl ActionList {
                                 ..cast
                             })
                             .collect(),
-                        triggers: entity_triggers(action)
+                        triggers: named_in_branches(
+                            action,
+                            TRIGGER_ENTITY_ELEMENT,
+                            TRIGGER_NAME_ATTRIBUTE,
+                        )
+                        .into_iter()
+                        .map(|(condition, name)| EntityTrigger {
+                            condition: condition.resolved(&conditions, 0),
+                            name,
+                        })
+                        .collect(),
+                        death: death_activity(action),
+                        revive: revive_activity(action),
+                        orders: named_in_branches(action, ASSIGN_ORDER_ELEMENT, ORDER_ATTRIBUTE)
                             .into_iter()
-                            .map(|trigger| EntityTrigger {
-                                condition: trigger.condition.resolved(&conditions, 0),
-                                ..trigger
-                            })
+                            .map(|(condition, order)| (condition.resolved(&conditions, 0), order))
                             .collect(),
                         on_status_effect: on_status_effect(action)
                             .map(|(effect, rest)| (effect, rest.resolved(&conditions, 0))),
@@ -2641,7 +4592,7 @@ impl ActionList {
                                         (condition.resolved(&conditions, 0), case)
                                     })
                                     .collect(),
-                                default: activity.default,
+                                ..activity
                             })
                             .collect(),
                         driven_motion: driven_motion(action),
@@ -2649,7 +4600,17 @@ impl ActionList {
                             .map(|condition| condition.resolved(&conditions, 0)),
                         deactivation: condition_of(action, DEACTIVATION_CONDITION_ELEMENT)
                             .map(|condition| condition.resolved(&conditions, 0)),
-                        ability: ability_use(action),
+                        ability: ability_use(action).map(|ability| AbilityUse {
+                            cooldowns: ability
+                                .cooldowns
+                                .into_iter()
+                                .map(|cooldown| CooldownActivity {
+                                    condition: cooldown.condition.resolved(&conditions, 0),
+                                    ..cooldown
+                                })
+                                .collect(),
+                            ..ability
+                        }),
                         block_activities: block_activities(action)
                             .into_iter()
                             .map(|activity| BlockActivity {
@@ -2664,12 +4625,40 @@ impl ActionList {
                                 ..case
                             })
                             .collect(),
+                        state_activities: state_activities(action)
+                            .into_iter()
+                            .map(|activity| StateActivity {
+                                condition: activity.condition.resolved(&conditions, 0),
+                                cases: activity
+                                    .cases
+                                    .into_iter()
+                                    .map(|(condition, case)| {
+                                        (condition.resolved(&conditions, 0), case)
+                                    })
+                                    .collect(),
+                                ..activity
+                            })
+                            .collect(),
+                        motion_activities: motion_activities(action)
+                            .into_iter()
+                            .map(|activity| activity.resolved(&conditions))
+                            .collect(),
+                        accuracy_activities: accuracy_activities(action)
+                            .into_iter()
+                            .map(|activity| activity.resolved(&conditions))
+                            .collect(),
                         charge_take: charge_take(action).map(|take| ChargeTake {
                             condition: take.condition.resolved(&conditions, 0),
                             ..take
                         }),
                         move_clears: move_clears(action),
-                        group_clears: group_clears(action),
+                        group_clears: group_clears(action)
+                            .into_iter()
+                            .map(|clear| GroupClear {
+                                condition: clear.condition.resolved(&conditions, 0),
+                                ..clear
+                            })
+                            .collect(),
                         stamina: {
                             let found = stamina_activities(action);
                             StaminaActivities {
@@ -2709,13 +4698,33 @@ impl ActionList {
             .map(|condition| condition.clone().resolved(&self.conditions, 1))
     }
 
-    /// The named condition `name`.
+    /// The named condition `name` (any case, [`same_condition_name`]): the compiled body where the
+    /// client runs one ([`compiled::condition`]), else the list's own.
     pub fn condition(&self, name: &str) -> Option<&Condition> {
-        self.conditions
-            .iter()
-            .find(|(known, _)| known == name)
-            .map(|(_, condition)| condition)
+        compiled::condition(name).or_else(|| {
+            self.conditions
+                .iter()
+                .find(|(known, _)| same_condition_name(known, name))
+                .map(|(_, condition)| condition)
+        })
     }
+}
+
+/// The named conditions of the `<Conditions>` of a list's root, in file order, unresolved.
+fn named_conditions(root: &Node) -> Vec<(String, Condition)> {
+    root.children
+        .iter()
+        .filter(|child| child.name == CONDITIONS_ELEMENT)
+        .flat_map(|conditions| &conditions.children)
+        .filter_map(|condition| {
+            Some((
+                condition
+                    .attribute_any_case(ACTION_LIST_NAME_ATTRIBUTE)?
+                    .to_owned(),
+                Condition::of(condition),
+            ))
+        })
+        .collect()
 }
 
 /// One row of a reaction table (`playerreactiontableharness.actionlist`): the engine plays the
@@ -2727,18 +4736,26 @@ pub struct ReactionRow {
     pub power_level: Option<u32>,
     /// `Reaction`: the fragment it plays (`r_R2_F`).
     pub fragment: String,
+    /// `AlignOffsetAngle`, degrees, of a row with `AlignToDirection`: the body turns until the
+    /// attacker is this far to its left; `None` for a row that does not turn it (Observed,
+    /// `FUN_142ba0170`: it turns by the offset less the angle of the hit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_offset_deg: Option<i32>,
     /// Its tests, all of which must hold (`True` when it has none).
     pub condition: Condition,
 }
 
-/// Reads the rows of a reaction table, in file order; a row without a fragment, or with a
-/// power level that is neither `*` nor a number, is left out.
+/// Reads the rows of a reaction table, in file order, each named condition of its row tests put
+/// in its place from the table's own `<Conditions>` (`blocked`: `IfDamaged
+/// RequireDamageWasBlocked`); a name the table does not hold stays [`Condition::External`]. A row
+/// without a fragment, or with a power level that is neither `*` nor a number, is left out.
 ///
 /// # Errors
 ///
 /// Returns [`MannequinError`] when the XML is not well formed.
 pub fn reaction_table(text: &str) -> Result<Vec<ReactionRow>, MannequinError> {
     let root = parse_tree(text)?;
+    let named = named_conditions(&root);
     let mut rows = Vec::new();
     root.descendants(REACTION_ROW_ELEMENT, &mut rows);
     Ok(rows
@@ -2751,11 +4768,15 @@ pub fn reaction_table(text: &str) -> Result<Vec<ReactionRow>, MannequinError> {
             let condition = if row.children.is_empty() {
                 Condition::True
             } else {
-                Condition::All(row.children.iter().map(Condition::of).collect())
+                Condition::All(row.children.iter().map(Condition::of).collect()).resolved(&named, 0)
             };
             Some(ReactionRow {
                 power_level,
                 fragment: row.attribute(REACTION_ATTRIBUTE)?.to_owned(),
+                align_offset_deg: row
+                    .attribute(ALIGN_ATTRIBUTE)
+                    .filter(|align| align.eq_ignore_ascii_case(TRUE_VALUE))
+                    .and_then(|_| row.attribute(ALIGN_OFFSET_ATTRIBUTE)?.parse().ok()),
                 condition,
             })
         })
@@ -2868,6 +4889,26 @@ mod tests {
         );
     }
 
+    /// The player's scopes, cut (`playermalecontrollerdefs.xml`, build 25810808): the two off
+    /// hand scopes have the tag `Offhand`, the others none.
+    #[test]
+    fn a_scope_keeps_its_own_tags() {
+        let text = r#"<ControllerDef>
+ <Tags filename="Animations/Mannequin/ADB/Player/PlayerMaleTags.xml"/>
+ <FragmentDefs><Ability_Musket_LoadChargeShot_UB scopes="OffhandTransition"/></FragmentDefs>
+ <ScopeDefs>
+  <UpperBody layer="4" numLayers="2" context="Char3P"/>
+  <Offhand layer="8" numLayers="1" context="Char3P" Tags="Offhand"/>
+  <OffhandTransition layer="9" numLayers="1" context="Char3P" Tags="Offhand"/>
+ </ScopeDefs>
+</ControllerDef>"#;
+        let def = ControllerDef::parse(text).expect("defs");
+        assert_eq!(def.scope_tags("Offhand"), ["Offhand"]);
+        assert_eq!(def.scope_tags("OffhandTransition"), ["Offhand"]);
+        assert!(def.scope_tags("UpperBody").is_empty(), "no tags");
+        assert!(def.scope_tags("Weapon").is_empty(), "not named");
+    }
+
     /// A cut of `ftue_thorpe.grid` (build 25810808): its `<AliasMap>` order is not the list
     /// files' order, one `<AliasMap>` entry has no `Alias` (as the swarmer's `Equip` in
     /// `broken.grid`) and its reaction tables name no actions.
@@ -2878,7 +4919,7 @@ mod tests {
   </AliasMap></ActionList>
   <ActionList Path="SharedAssets/Broken_Global.actionlist"><AliasMap>
     <Action ActionName="LookPose" Alias="LookPose"/>
-    <Action ActionName="equip" IsIgnoredByGrid="true"/>
+    <Action ActionName="Equip" IsIgnoredByGrid="true"/>
   </AliasMap></ActionList>
 </ActionLists><ReactionTables><ActionList Path="SharedAssets/Harness.actionlist"/></ReactionTables></Grid>"#;
     /// `Thorpe_Combat.actionlist` holds `Phase_Transition_1_to_2`, which this grid's
@@ -2920,6 +4961,62 @@ mod tests {
         );
     }
 
+    /// The numbers of the actions of `list` in `grid`, which has that one list.
+    fn numbered(grid: &str, list: &str) -> Vec<String> {
+        let lists = CageGrid::lists(grid).expect("grid");
+        let list = ActionList::parse(list).expect("list");
+        CageGrid::number(&lists, |_| Some(&list))
+            .expect("numbered")
+            .actions
+    }
+
+    /// `legionsignifer.grid` lines 77 and 78, cut: retail's numbers after `LookPose` are 2 higher
+    /// than without the two `Actionname` entries.
+    #[test]
+    fn a_grid_entry_counts_with_its_attribute_in_another_case() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Signifer.actionlist"><AliasMap>
+  <Action ActionName="LookPose" Alias="LookPose"/>
+  <Action Actionname="HeroOfLegion_Broken" Alias="Reaction" IsIgnoredByGrid="false"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="LookPose"/><Action Name="HeroOfLegion_Broken"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(
+            numbered(grid, list),
+            ["LookPose", "HeroOfLegion_Broken", "Idle"]
+        );
+    }
+
+    /// `cryptkeeper.grid` lines 64 to 68, cut: retail's numbers do not count the names that the
+    /// grid writes in another case than the list.
+    #[test]
+    fn a_grid_name_in_another_case_than_its_list_does_not_count() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/Gravedigger.actionlist"><AliasMap>
+  <Action ActionName="GraveDigger_Slam" Alias="Attack"/>
+  <Action ActionName="Gravedigger_WalkBack" Alias="Attack"/>
+  <Action ActionName="Idle" Alias="Idle"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="GraveDigger_Slam"/><Action Name="GraveDigger_WalkBack"/><Action Name="Idle"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["GraveDigger_Slam", "Idle"]);
+    }
+
+    /// `player.grid`, cut: each of its 530 entries writes `ActionName` and the name in the case
+    /// of its list, so each counts, in the list's order.
+    #[test]
+    fn a_player_grid_counts_each_action_it_names() {
+        let grid = r#"<Grid><ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
+  <Action ActionName="Use_2" Alias="Use" IsIgnoredByGrid="false"/>
+  <Action ActionName="Use_1" Alias="Use" IsIgnoredByGrid="false"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let list = r#"<ActionList><Actions>
+  <Action Name="Use_1"/><Action Name="Use_2"/><Action Name="Use_Not_In_Grid"/>
+</Actions></ActionList>"#;
+        assert_eq!(numbered(grid, list), ["Use_1", "Use_2"]);
+    }
+
     #[test]
     fn a_player_grid_list_names_its_weapon_classes() {
         // `player.grid`.
@@ -2933,6 +5030,35 @@ mod tests {
             lists[1].weapon_classes.is_empty(),
             "a list for every weapon"
         );
+    }
+
+    #[test]
+    fn a_player_grid_gives_its_alias_map_flags() {
+        // `player.grid`: three alias map rows.
+        let grid = r#"<Grid>
+<ActionLists><ActionList Path="x/PlayerActions_Use.actionlist"><AliasMap>
+  <Action ActionName="Use_1" InputRequirements="Use_Quickslot_1" InputRequirementsBackTicks="15" Alias="Use" IsIgnoredByGrid="false"/>
+  <Action ActionName="Build_Up" InputRequirements="Placing_Building+shift_mod" IsIgnoredByGrid="true"/>
+  <Action ActionName="Plain" Alias="Idle" IsIgnoredByGrid="false"/>
+</AliasMap></ActionList></ActionLists></Grid>"#;
+        let actions = &CageGrid::lists(grid).expect("lists")[0].aliased;
+        assert_eq!(
+            (
+                actions[0].input_requirements.clone(),
+                actions[0].input_back_ticks,
+                actions[0].ignored_by_grid
+            ),
+            (vec!["Use_Quickslot_1".to_owned()], Some(15), false)
+        );
+        assert_eq!(
+            (
+                actions[1].alias.clone(),
+                actions[1].input_requirements.len(),
+                actions[1].ignored_by_grid
+            ),
+            (None, 2, true)
+        );
+        assert_eq!(actions[2].input_requirements, Vec::<String>::new());
     }
 
     #[test]
@@ -2991,6 +5117,23 @@ mod tests {
 
     fn ms(seconds: f64) -> u64 {
         (seconds * MS_PER_SECOND).round() as u64
+    }
+
+    /// the clip of a boss that casts at its target: a list has one `Element` for each axis
+    #[test]
+    fn a_clip_parameter_that_is_a_list_keeps_all_its_values() {
+        let adb = AnimDatabase::parse(
+            r#"<AnimDB FragDef="x" TagDef="y"><FragmentList><Cast><Fragment BlendOutDuration="0.2" Tags="">
+<ProcLayer><Blend ExitTime="0" StartTime="0" Duration="0"/>
+<Procedural type="CAGE-CastSpell" contextType="CastSpellContext"><ProceduralParams>
+<AimAtTarget value="1"/><AITargetOffsetInMeters><Element value="0"/><Element value="0"/><Element value="-1"/></AITargetOffsetInMeters><Empty/>
+</ProceduralParams></Procedural></ProcLayer></Fragment></Cast></FragmentList></AnimDB>"#,
+        )
+        .expect("adb");
+        let clip = &adb.fragments[0].clips[0];
+        assert_eq!(clip.param("AimAtTarget"), Some("1"));
+        assert_eq!(clip.param("AITargetOffsetInMeters"), Some("0,0,-1"));
+        assert_eq!(clip.param("Empty"), Some(""));
     }
 
     #[test]
@@ -3235,14 +5378,43 @@ mod tests {
             "only clips of weight 0: the first"
         );
         assert_eq!(
-            (main.anim_start_s, main.speed, main.looped),
+            (main.start_time_s, main.speed, main.looped),
             (0.144_800_01, 1.15, false)
         );
+        assert!((main.anim_start_s() - 0.144_800_01 * 1.15).abs() < 1e-9);
+        assert_eq!(main.natural_end_s(1.15), f64::from(1.0 - 0.144_8_f32));
+        let still = AnimClip {
+            speed: 0.0,
+            ..main.clone()
+        };
+        assert_eq!(still.anim_start_s(), still.start_time_s);
+        assert_eq!(still.natural_end_s(1.15), still.start_s);
         assert_eq!(main.end_s, Some(0.5));
         let idle = &entry.anim_layers[1][1];
         assert!(idle.looped && (idle.start_s - 0.5).abs() < 1e-9);
         assert_eq!(idle.end_s, Some(0.8), "the empty clip ends it");
         assert_eq!(entry.clips[0].layer, 1, "the second procedural layer");
+    }
+
+    #[test]
+    fn a_clip_starts_at_its_start_time_times_its_speed() {
+        // `player_warhammer.adb`, the Armor Breaker
+        const START_TIME_S: f64 = 0.982_999_98;
+        const SPEED: f64 = 1.1;
+        const LENGTH_S: f64 = 2.2;
+        let text = r#"<AnimDB><FragmentList><Ability_WarHammer_BlockBreaker>
+ <Fragment BlendOutDuration="0.2" Tags="2H_Melee+Warhammer"><AnimLayer>
+  <Blend ExitTime="0" StartTime="0.98299998" Duration="0.36715049" CurveType="0"/>
+  <Animation name="warham_special_c3" speed="1.1"/>
+ </AnimLayer></Fragment>
+</Ability_WarHammer_BlockBreaker></FragmentList></AnimDB>"#;
+        let adb = AnimDatabase::parse(text).expect("adb");
+        let clip = adb.fragments[0].main_animation().expect("the swing");
+        assert!((clip.anim_start_s() - START_TIME_S * SPEED).abs() < 1e-9);
+        let plays_s = clip.natural_end_s(LENGTH_S);
+        assert!((plays_s - (LENGTH_S / SPEED - START_TIME_S)).abs() < 1e-6);
+        let reached_s = clip.anim_start_s() + plays_s * SPEED;
+        assert!((reached_s - LENGTH_S).abs() < 1e-6, "it plays to its end");
     }
 
     #[test]
@@ -3265,6 +5437,11 @@ mod tests {
             adb.options("r_Death", &["BlightFiend"]).len(),
             1,
             "only the tagged one: it has more tags"
+        );
+        assert_eq!(
+            adb.options("r_death", &["Base"]).len(),
+            2,
+            "a grid may spell the fragment in another case"
         );
         assert_eq!(
             adb.best("r_Death", &["Base"])
@@ -3337,19 +5514,30 @@ mod tests {
         assert!(ManaCompare::Equal.holds(100.0, 100.0) && !ManaCompare::Equal.holds(99.0, 100.0));
     }
 
+    /// A list's own named condition, and a name the client also compiles: the player's compiled
+    /// script binds its handles to the compiled table (`FUN_1418194e0`, `FUN_146082360`; looked
+    /// up by `FUN_146084910` in the map at script `+0x2a8`), and only the Mannequin lookup
+    /// `FUN_14483a650` reads the lists' XML table (`FUN_144834680`), so the compiled body wins.
     #[test]
-    fn an_action_list_names_each_action_fragment() {
+    fn an_action_list_names_each_action_fragment_and_a_compiled_name_wins() {
         let text = r#"<ActionList><Actions>
   <Action Name="Attack_Primary_C1" FragmentName="Attack_Primary" Predictive="true"><ActivationCondition/></Action>
   <Action Name="Dodge" FragmentName="Dodge_Roll"/>
-</Actions><Conditions><And Name="Attack_Heavy_NotHeld"/></Conditions></ActionList>"#;
+</Actions><Conditions><And Name="CanAttack_Primary"/><And Name="Attack_Heavy_NotHeld"/></Conditions></ActionList>"#;
         let list = ActionList::parse(text).expect("list");
         assert_eq!(list.fragment("Attack_Primary_C1"), Some("Attack_Primary"));
         assert_eq!(list.fragment("Dodge"), Some("Dodge_Roll"));
-        assert_eq!(list.fragment("Attack_Heavy_NotHeld"), None);
+        assert_eq!(list.fragment("CanAttack_Primary"), None);
         assert_eq!(
-            list.condition("Attack_Heavy_NotHeld"),
+            list.condition("CanAttack_Primary"),
             Some(&Condition::All(Vec::new()))
+        );
+        // A name the client also compiles gives the compiled body, not the list's.
+        let compiled = list.condition("Attack_Heavy_NotHeld").expect("compiled");
+        assert_ne!(compiled, &Condition::All(Vec::new()));
+        assert_eq!(
+            shared_condition(&list.conditions, "attack_heavy_notheld").as_ref(),
+            Some(compiled)
         );
     }
 
@@ -3503,6 +5691,8 @@ mod tests {
         assert_eq!(
             action.group_clears,
             [GroupClear {
+                condition: Condition::True,
+                resets: false,
                 group: "Aiming".to_owned(),
                 on_enter: false,
                 on_exit: true,
@@ -3511,7 +5701,495 @@ mod tests {
     }
 
     #[test]
-    fn a_tag_definition_names_its_groups_and_their_tags() {
+    fn a_group_clear_and_each_default_tag_keep_their_branch() {
+        // `playeractions_nav.actionlist`, build 25810808, trimmed: `Nav_Stop`.
+        let text = r#"<ActionList><Actions>
+ <Action Name="Nav_Stop" FragmentName="Nav_Stop"><Activities>
+  <SetMannequinTag ResetWhenReinstalled="false">
+   <Default TagName="ForwardNav" OnEnter="NoEffect" OnExit="Unset" DelayTimer="0.0"/>
+   <Default TagName="RightNav" OnEnter="NoEffect" OnExit="Unset" DelayTimer="0.0"/>
+  </SetMannequinTag>
+  <IfThenElse ResetWhenReinstalled="false" Comment="Reset Nav Tags after settling">
+   <IfCondition><Not><Or><IfMannequinMarker MarkerName="PreventNav"/>
+    <IfMannequinMarker MarkerName="ResumeNav"/></Or></Not></IfCondition>
+   <ThenActivity><ClearMannequinTagGroup ResetWhenReinstalled="false">
+    <Default TagGroupName="NavigationType" OnEnter="Clear" OnExit="Clear"/>
+   </ClearMannequinTagGroup></ThenActivity>
+   <ElseActivity/>
+  </IfThenElse>
+ </Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Nav_Stop").expect("action");
+        let tags: Vec<(&str, TagChange)> = action
+            .tag_activities
+            .iter()
+            .filter_map(|activity| activity.default.as_ref())
+            .map(|case| (case.tag.as_str(), case.on_exit))
+            .collect();
+        assert_eq!(
+            tags,
+            [
+                ("ForwardNav", TagChange::Unset),
+                ("RightNav", TagChange::Unset)
+            ]
+        );
+        let [clear] = action.group_clears.as_slice() else {
+            panic!("one clear: {:?}", action.group_clears);
+        };
+        assert!((clear.on_enter, clear.on_exit) == (true, true));
+        assert!(clear.condition.holds(&[], &[]), "settled");
+        assert!(
+            !clear.condition.holds(&[], &["ResumeNav"]),
+            "still settling"
+        );
+    }
+
+    /// `playeractions_ability_musket.actionlist`, build 25810808: `Musket_Dodge_Reload` as the
+    /// game writes it. Its `IfThenElse` has no `IfCondition`, and its `ThenActivity` clears
+    /// `WeaponStatus` (the group of `ReloadRequired`) as the action comes on.
+    #[test]
+    fn a_branch_with_no_test_runs_its_then_activity() {
+        let text = r#"<ActionList><Actions>
+		<Action Name="Musket_Dodge_Reload">
+			<ActivationCondition>
+				<And>
+					<IfAbilityActive AbilityName="Passive_Musket_Trapper_DodgeReload"/>
+					<IfMannequinTagInItemSlot TagName="Rifle" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/>
+					<IfActionStatus ActionName="Dodge" Status="Installed"/>
+					<IfMannequinTag TagName="ReloadRequired"/>
+					<Not>
+						<IfHasStatusEffect StatusEffect="Musket_Pass_DodgeReloadSpamPrevention"/>
+					</Not>
+				</And>
+			</ActivationCondition>
+			<DeactivationCondition>
+				<Not>
+					<And>
+						<IfMannequinTagInItemSlot TagName="Rifle" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/>
+						<IfActionStatus ActionName="Dodge" Status="Installed"/>
+					</And>
+				</Not>
+			</DeactivationCondition>
+			<Activities>
+				<ModifyStatusEffects>
+					<Default>
+						<EffectsToApplyOnEnter>
+							<EffectId EffectId="Musket_Pass_DodgeReloadSpamPrevention"/>
+						</EffectsToApplyOnEnter>
+					</Default>
+				</ModifyStatusEffects>
+				<IfThenElse ResetWhenReinstalled="false" Comment="Clear ReloadRequired Tag">
+					<ThenActivity>
+						<ClearMannequinTagGroup ResetWhenReinstalled="false">
+							<Default TagGroupName="WeaponStatus" OnEnter="Clear" OnExit="NoEffect"/>
+						</ClearMannequinTagGroup>
+					</ThenActivity>
+				</IfThenElse>
+			</Activities>
+		</Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Musket_Dodge_Reload").expect("action");
+        let [clear] = action.group_clears.as_slice() else {
+            panic!("one clear: {:?}", action.group_clears);
+        };
+        assert_eq!(clear.group, "WeaponStatus");
+        assert!((clear.on_enter, clear.on_exit) == (true, false));
+        assert!(clear.condition.holds(&[], &[]), "no test: it always holds");
+    }
+
+    /// `DisableInteractor` and `DisableInteractions` (`playeractions_fishing.actionlist`, build
+    /// 25810808, trimmed, with the inventory case of the dodge lists): each reads as an
+    /// interactor case; `NoEffect` changes nothing.
+    #[test]
+    fn the_interactor_activities_read_their_disable_and_enable() {
+        let text = r#"<ActionList><Conditions>
+ <And Name="IfInventoryActive"><IfMannequinTag TagName="Inventory"/></And>
+</Conditions><Actions><Action Name="Fishing" FragmentName="Fishing"><Activities>
+  <DisableInteractions><Default OnEnter="Disable" OnExit="Enable"/></DisableInteractions>
+  <DisableInteractor>
+   <Default OnEnter="Disable" OnExit="Enable"/>
+   <Conditional Name="IfInventoryActive" OnEnter="NoEffect" OnExit="NoEffect"/>
+  </DisableInteractor>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let activities = &list.action("Fishing").expect("action").state_activities;
+        let disable = StateCase::Interactor {
+            on_enter: Some(false),
+            on_exit: Some(true),
+        };
+        let no_effect = StateCase::Interactor {
+            on_enter: None,
+            on_exit: None,
+        };
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].default, Some(disable.clone()));
+        assert!(activities[0].cases.is_empty());
+        assert_eq!(activities[1].default, Some(disable));
+        assert_eq!(activities[1].cases.len(), 1);
+        assert_eq!(activities[1].cases[0].1, no_effect);
+    }
+
+    /// The roll's `Rotation Logic` and translation (`playeractions_dodge.actionlist`, build
+    /// 25810808, trimmed): each body motion activity keeps its branch, its `<Default>` and its
+    /// `<Conditional>` entries in file order with their named conditions, and an entry starts
+    /// from the constructor's values, not the `<Default>`'s.
+    /// `SetWeaponAccuracyBonus` (`playeractions_idle.actionlist` and
+    /// `playeractions_ability_blunderbuss.actionlist`, build 25810808, trimmed): the first
+    /// `<Conditional>` whose named condition holds gives the stance bonus, else the `<Default>`;
+    /// an entry keeps only the bonuses it names.
+    #[test]
+    fn accuracy_activities_pick_the_first_case_that_holds_else_the_default() {
+        let text = r#"<ActionList><Conditions>
+ <And Name="AimStandMusket"><IfMannequinTag TagName="Rifle"/><IfMannequinTag TagName="Stand"/><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Leviathon"><And><IfMannequinTag TagName="Blunderbuss"/><Not><IfMannequinTag TagName="Aim"/></Not></And></And>
+ <And Name="AimStand"><IfMannequinTag TagName="Stand"/><Not><IfMannequinTag TagName="Rifle"/></Not><IfMannequinTag TagName="Aim"/></And>
+ <And Name="Crouch"><IfMannequinTag TagName="Crouch"/></And>
+</Conditions><Actions>
+<Action Name="Idle" FragmentName="Idle"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true">
+  <Default StanceBonus="12.25"/>
+  <Conditional Name="AimStandMusket" StanceBonus="13"/>
+  <Conditional Name="Leviathon" StanceBonus="12.0"/>
+  <Conditional Name="AimStand" StanceBonus="25.0"/>
+  <Conditional Name="Crouch" StanceBonus="12.5"/>
+ </SetWeaponAccuracyBonus>
+</Activities></Action>
+<Action Name="ClawShot" FragmentName="Ability_Blunderbuss_ClawShot"><Activities>
+ <SetWeaponAccuracyBonus ResetWhenReinstalled="true"><Default StanceBonus="0.0" MovementBonus="75.0"/></SetWeaponAccuracyBonus>
+</Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let idle = &list.action("Idle").expect("idle").accuracy_activities;
+        let [idle] = idle.as_slice() else {
+            panic!("one activity: {idle:?}");
+        };
+        assert!(idle.resets);
+        let stance = |tags: &[&str]| {
+            idle.case_in(&CageState {
+                tags,
+                ..CageState::default()
+            })
+            .and_then(|bonus| bonus.stance)
+        };
+        assert_eq!(stance(&["Stand"]), Some(12.25));
+        assert_eq!(stance(&["Stand", "Rifle", "Aim"]), Some(13.0));
+        assert_eq!(stance(&["Stand", "Blunderbuss"]), Some(12.0));
+        assert_eq!(stance(&["Stand", "Bow", "Aim"]), Some(25.0));
+        assert_eq!(stance(&["Crouch"]), Some(12.5));
+        let claw = &list.action("ClawShot").expect("claw").accuracy_activities;
+        assert_eq!(
+            claw.first().and_then(|activity| activity.default),
+            Some(AccuracyBonus {
+                stance: Some(0.0),
+                movement: Some(75.0),
+            })
+        );
+    }
+
+    #[test]
+    fn motion_activities_keep_their_branch_default_and_conditionals_in_file_order() {
+        use crate::mannequin_motion::AnalogStick;
+        let text = r#"<ActionList><Conditions>
+ <And Name="ApplyRotation"><IfMannequinMarker MarkerName="ApplyRotation"/></And>
+ <And Name="ApplyRotation_Back"><IfMannequinMarker MarkerName="ApplyRotation"/><IfMannequinTag TagName="BackNav"/></And>
+ <And Name="FastRoll_Translation"><IfMannequinMarker MarkerName="Dodge_Roll_Fast_Translation"/></And>
+ <And Name="Roll_Translation"><IfMannequinMarker MarkerName="Dodge_Roll_Translation"/></And>
+</Conditions><Actions><Action Name="Dodge" FragmentName="Dodge_Roll"><Activities>
+  <IfThenElse Comment="Rotation Logic" ResetWhenReinstalled="true">
+   <IfCondition><IfMannequinTag TagName="LeftNav"/></IfCondition>
+   <ThenActivity><CameraRelativeFacing>
+    <Default TurnRate="0.6" UseExponentialTurnRate="true"/>
+    <Conditional Name="ApplyRotation" TurnRate="0.80" UseExponentialTurnRate="true"/>
+   </CameraRelativeFacing></ThenActivity>
+   <ElseActivity><InputRelativeFacing>
+    <Default/>
+    <Conditional Name="ApplyRotation_Back"/>
+    <Conditional Name="ApplyRotation" TurnRate="0.80" UseExponentialTurnRate="true" RepeatInitialInput="true" ForwardInput="moveforward" BackwardInput="moveback" LeftInput="moveleft" RightInput="moveright" AnalogInputOverride="LeftAnalog"/>
+   </InputRelativeFacing></ElseActivity>
+  </IfThenElse>
+  <AnimationDrivenMotion>
+   <Default InheritVelocity="true" InheritVelocityMaxSpeed="6"/>
+   <Conditional Name="FastRoll_Translation" MotionMultiplier="1.15" RotationMultiplier="0.00"/>
+   <Conditional Name="Roll_Translation" MotionMultiplier="1.28" RotationMultiplier="0.00"/>
+  </AnimationDrivenMotion>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let activities = &list.action("Dodge").expect("action").motion_activities;
+        let [camera, input, driven] = activities.as_slice() else {
+            panic!("three activities: {activities:?}");
+        };
+        let shown = |condition: &Condition| format!("{condition:?}");
+        assert!(
+            shown(&camera.condition).contains("LeftNav"),
+            "the Then branch"
+        );
+        assert!(shown(&input.condition).contains("Not"), "the Else branch");
+        assert!(camera.resets && input.resets);
+        assert_eq!(driven.condition, Condition::True);
+        let rate = |entry: Option<&BodyMotion>| match entry {
+            Some(BodyMotion::CameraFacing(facing)) => facing.turn_rate,
+            Some(BodyMotion::InputFacing(facing)) => facing.turn_rate,
+            Some(BodyMotion::Driven(row)) => row.motion_multiplier,
+            Some(BodyMotion::Keys(_)) | None => f32::NAN,
+        };
+        assert!((rate(camera.default.as_ref()) - 0.6).abs() < f32::EPSILON);
+        assert_eq!(camera.cases.len(), 1);
+        assert!(shown(&camera.cases[0].0).contains("\"ApplyRotation\""));
+        let Some(BodyMotion::InputFacing(default)) = &input.default else {
+            panic!("an input facing default: {:?}", input.default);
+        };
+        assert!(default.turn_rate.abs() < f32::EPSILON);
+        let [back, apply] = input.cases.as_slice() else {
+            panic!("two input cases: {:?}", input.cases);
+        };
+        assert!(shown(&back.0).contains("BackNav"), "file order");
+        let BodyMotion::InputFacing(back_entry) = &back.1 else {
+            panic!("{back:?}");
+        };
+        assert_eq!(back_entry, default, "the constructor's values");
+        let BodyMotion::InputFacing(apply_entry) = &apply.1 else {
+            panic!("{apply:?}");
+        };
+        assert!((apply_entry.turn_rate - 0.80).abs() < f32::EPSILON);
+        assert!(apply_entry.exponential && apply_entry.repeat_initial_input);
+        assert_eq!(apply_entry.stick, AnalogStick::Left);
+        assert_eq!(apply_entry.inputs.backward, "moveback");
+        let Some(BodyMotion::Driven(default_row)) = &driven.default else {
+            panic!("a driven default: {:?}", driven.default);
+        };
+        assert!(default_row.inherit_velocity);
+        assert!((default_row.motion_multiplier - 1.0).abs() < f32::EPSILON);
+        let multipliers: Vec<f32> = driven
+            .cases
+            .iter()
+            .map(|case| rate(Some(&case.1)))
+            .collect();
+        assert_eq!(multipliers, [1.15, 1.28]);
+        let BodyMotion::Driven(fast) = &driven.cases[0].1 else {
+            panic!("{:?}", driven.cases[0]);
+        };
+        assert!(
+            !fast.inherit_velocity,
+            "the constructor's, not the Default's"
+        );
+        assert!(shown(&driven.cases[0].0).contains("Dodge_Roll_Fast_Translation"));
+    }
+
+    #[test]
+    fn state_activities_keep_their_slot_sheathe_input_and_weapon_cases() {
+        // `playeractions_sheathe.actionlist`, build 25810808, trimmed: `Sheathe_MainHand_1_UB`
+        // with a clear and a weapon option of other actions.
+        let text = r#"<ActionList><Conditions>
+ <And Name="Shield_OH"><IfMannequinTag TagName="Shield"/></And>
+</Conditions><Actions><Action Name="Sheathe" FragmentName="Sheathe_UpperBody"><Activities>
+  <IfThenElse ResetWhenReinstalled="false"><IfCondition><IfMannequinMarker MarkerName="sheathe_weapon"/></IfCondition>
+   <ThenActivity><Group>
+    <SheatheWeapon ResetWhenReinstalled="false"><Default SheatheOption="Sheathe" SlotToSheathe="MAIN_HAND_OPTION_1" OnEnter="Set" OnExit="NoEffect"/></SheatheWeapon>
+    <SetToggleInput><Default InputName="block" OnEnter="ToggleOff" OnExit="NoEffect"/></SetToggleInput>
+   </Group></ThenActivity>
+  </IfThenElse>
+  <SetMannequinTagFromSource ResetWhenReinstalled="false">
+   <Default TagSource="PaperdollSlot" SourceSlot="MAIN_HAND_OPTION_1" OnEnter="Unset" OnExit="NoEffect"/>
+   <Conditional Name="Shield_OH" TagSource="PaperdollSlot" SourceSlot="ACTIVE_OFF_HAND_WEAPON" OnEnter="Set" OnExit="NoEffect"/>
+  </SetMannequinTagFromSource>
+  <ClearInput><Default InputName="sheathe" OnEnter="Clear" OnExit="NoEffect"/><Default InputName="block" OnEnter="NoEffect" OnExit="Clear"/></ClearInput>
+  <SetActiveWeapon ResetWhenReinstalled="true"><Default WeaponOption="heart-gem-slot" OnEnter="Set" OnExit="Unset"/></SetActiveWeapon>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let activities = &list.action("Sheathe").expect("action").state_activities;
+        let marker = Condition::All(vec![Condition::All(vec![Condition::Marker(
+            "sheathe_weapon".to_owned(),
+        )])]);
+        let cases: Vec<(&Condition, bool, usize, Option<&StateCase>)> = activities
+            .iter()
+            .map(|activity| {
+                (
+                    &activity.condition,
+                    activity.resets,
+                    activity.cases.len(),
+                    activity.default.as_ref(),
+                )
+            })
+            .collect();
+        let sheathe = StateCase::Sheathe {
+            slot: "MAIN_HAND_OPTION_1".to_owned(),
+            sheathe: true,
+            on_enter: TagChange::Set,
+            on_exit: TagChange::Keep,
+        };
+        let toggle = StateCase::ToggleOff {
+            input: "block".to_owned(),
+        };
+        let unset_tags = StateCase::SourceTags {
+            source: "PaperdollSlot".to_owned(),
+            slot: "MAIN_HAND_OPTION_1".to_owned(),
+            on_enter: TagChange::Unset,
+            on_exit: TagChange::Keep,
+        };
+        let clear_sheathe = StateCase::ClearInput {
+            input: "sheathe".to_owned(),
+            on_enter: true,
+            on_exit: false,
+        };
+        let clear_block = StateCase::ClearInput {
+            input: "block".to_owned(),
+            on_enter: false,
+            on_exit: true,
+        };
+        let weapon = StateCase::ActiveWeapon {
+            option: "heart-gem-slot".to_owned(),
+            unset_on_exit: true,
+        };
+        assert_eq!(
+            cases,
+            [
+                (&marker, false, 0, Some(&sheathe)),
+                (&marker, false, 0, Some(&toggle)),
+                (&Condition::True, false, 1, Some(&unset_tags)),
+                (&Condition::True, false, 0, Some(&clear_sheathe)),
+                (&Condition::True, false, 0, Some(&clear_block)),
+                (&Condition::True, true, 0, Some(&weapon)),
+            ]
+        );
+        let shielded = CageState {
+            tags: &["Shield"],
+            ..CageState::default()
+        };
+        assert!(
+            matches!(
+                activities[2].case_in(&shielded),
+                Some(StateCase::SourceTags {
+                    on_enter: TagChange::Set,
+                    ..
+                })
+            ),
+            "the named case first"
+        );
+        assert_eq!(
+            activities[2].case_in(&CageState::default()),
+            Some(&unset_tags)
+        );
+    }
+
+    #[test]
+    fn a_default_fragment_change_in_a_branch_is_a_fragment_case() {
+        // `playeractions_ability_greataxe.actionlist`, build 25810808, trimmed.
+        let text = r#"<ActionList><Actions><Action Name="Whirlwind" FragmentName="Ability_GreatAxe_Whirlwind"><Activities>
+  <IfThenElse><IfCondition><IfAbilityActive AbilityName="Upgrade"/></IfCondition>
+   <ThenActivity><ChangeActionFragment><Default UseDefaultFragment="false" FragmentName="Ability_GreatAxe_Whirlwind_Upgrade"/></ChangeActionFragment></ThenActivity>
+  </IfThenElse>
+  <ChangeActionFragment><Default UseDefaultFragment="true"/></ChangeActionFragment>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cases = &list.action("Whirlwind").expect("action").fragment_cases;
+        assert_eq!(
+            cases,
+            &[FragmentCase {
+                condition: Condition::All(vec![Condition::All(vec![Condition::All(vec![
+                    Condition::AbilityActive("Upgrade".to_owned())
+                ])])]),
+                fragment: "Ability_GreatAxe_Whirlwind_Upgrade".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_analog_input_test_reads_the_stick_or_the_four_keys_by_length_and_angle() {
+        // `playeractions_nav.actionlist`, build 25810808: the back and left direction tests,
+        // and a key test of any direction but back.
+        let text = r#"<ActionList><Actions><Action Name="A" FragmentName="F"><ActivationCondition><And>
+ <IfAnalogInput AnalogInput="LeftAnalog" MinInputMagnitude="0.10" MaxInputMagnitude="1.00" RequireTargetAngleMatch="true" UseCharacterRelativeAngle="false" TargetAngle="180.00" TargetAngleTolerance="70.00"/>
+ <IfAnalogInput AnalogInput="None" DigitalForwardInput="ForwardNav" DigitalBackInput="moveback" DigitalLeftInput="moveleft" DigitalRightInput="moveright" MinInputMagnitude="0.10" MaxInputMagnitude="1.00" RequireTargetAngleMatch="true" UseCharacterRelativeAngle="false" TargetAngle="0.00" TargetAngleTolerance="135"/>
+ <IfAnalogInput AnalogInput="None" DigitalForwardInput="ForwardNav" DigitalBackInput="moveback" DigitalRightInput="moveright" DigitalLeftInput="moveleft" MinInputMagnitude="0.20" RequireTargetAngleMatch="true" TargetAngle="90.0" TargetAngleTolerance="45.0"/>
+</And></ActivationCondition></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let Some(Condition::All(outer)) = &list.action("A").expect("action").activation else {
+            panic!("the activation's And");
+        };
+        let [Condition::All(tests)] = outer.as_slice() else {
+            panic!("the list's And: {outer:?}");
+        };
+        let analog: Vec<&AnalogTest> = tests
+            .iter()
+            .filter_map(|test| match test {
+                Condition::AnalogInput(test) => Some(test),
+                _ => None,
+            })
+            .collect();
+        let [stick_back, keys_not_back, keys_right] = analog.as_slice() else {
+            panic!("three tests: {tests:?}");
+        };
+        assert_eq!(stick_back.source, AnalogSource::LeftStick);
+        assert_eq!(
+            (
+                stick_back.min_hundredths,
+                stick_back.max_hundredths,
+                stick_back.angle
+            ),
+            (10, 100, Some((180, 70)))
+        );
+        assert_eq!(keys_right.max_hundredths, 100, "no maximum: the full stick");
+        let none = |_: &str| false;
+        let keys = |held: &'static [&'static str]| move |input: &str| held.contains(&input);
+        assert!(
+            stick_back.holds(&none, Some([0.3, -0.9]), 0.0),
+            "back and a bit right"
+        );
+        assert!(!stick_back.holds(&none, Some([0.9, -0.1]), 0.0), "right");
+        assert!(
+            !stick_back.holds(&none, Some([0.0, -0.05]), 0.0),
+            "under the dead zone"
+        );
+        assert!(!stick_back.holds(&none, None, 0.0), "at rest");
+        assert!(keys_not_back.holds(&keys(&["ForwardNav", "moveright"]), None, 0.0));
+        assert!(
+            keys_not_back.holds(&keys(&["moveleft"]), None, 0.0),
+            "left: 270"
+        );
+        assert!(!keys_not_back.holds(&keys(&["moveback"]), None, 0.0));
+        assert!(
+            !keys_not_back.holds(&keys(&["ForwardNav", "moveback"]), None, 0.0),
+            "two keys of one axis cancel out"
+        );
+        assert!(keys_right.holds(&keys(&["moveright"]), None, 0.0));
+        assert!(
+            keys_right.holds(&keys(&["moveright", "moveback"]), None, 0.0),
+            "135"
+        );
+        assert!(!keys_right.holds(&keys(&["moveleft"]), None, 0.0));
+    }
+
+    #[test]
+    fn a_character_relative_analog_test_reads_the_angle_from_the_body() {
+        // `playeractions_nav.actionlist`, build 25810808: `180_Turn_Detected`'s key test.
+        let test = AnalogTest {
+            source: AnalogSource::Keys {
+                forward: "ForwardNav".to_owned(),
+                back: "moveback".to_owned(),
+                left: "moveleft".to_owned(),
+                right: "moveright".to_owned(),
+            },
+            min_hundredths: 20,
+            max_hundredths: 100,
+            angle: Some((180, 45)),
+            character_relative: true,
+        };
+        let forward = |input: &str| input == "ForwardNav";
+        assert!(
+            !test.holds(&forward, None, 0.0),
+            "the body faces the camera"
+        );
+        assert!(
+            test.holds(&forward, None, 180.0),
+            "the body faces the camera's back"
+        );
+        assert!(test.holds(&forward, None, -150.0));
+    }
+
+    #[test]
+    fn a_tag_definition_keeps_the_file_order_of_its_tags() {
         // `playermaletags.xml`, build 25810808, trimmed.
         let text = r#"<TagDefinition version="2"><Tags>
  <Group name="Aiming"><Tag name="ChargedAim" priority="1"/><Tag name="Aim" priority="1"/>
@@ -3519,18 +6197,222 @@ mod tests {
  <Tag name="Idle"/>
 </Tags></TagDefinition>"#;
         let tags = TagDefinition::parse(text).expect("tags");
+        assert!(tags.has("Aim") && tags.has("Idle"));
         assert_eq!(
-            tags.groups(),
-            [TagGroup {
-                name: "Aiming".to_owned(),
-                tags: vec![
-                    "ChargedAim".to_owned(),
-                    "Aim".to_owned(),
-                    "PenetratingAim".to_owned()
-                ],
+            tags.file_order(),
+            ["ChargedAim", "Aim", "PenetratingAim", "Idle"],
+            "a group's tags where the group stands"
+        );
+    }
+
+    /// A cooldown whose branch only tests that a named fragment plays is that fragment's
+    /// (`playeractions_firearms.actionlist`, `Firearm_AimShoot_SubState`, build 25810808); a
+    /// cooldown under another test keeps its branch (`PowerShotActive`'s, under a marker test,
+    /// here in the same action): it starts as the marker comes, not as the action starts.
+    #[test]
+    fn a_cooldown_under_a_lone_fragment_test_is_that_fragment_s() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Firearm_AimShoot_SubState" FragmentName="Firearm_Aim_UpperBody">
+  <ActivationCondition><IfMannequinTag TagName="Aim"/></ActivationCondition>
+  <Activities>
+   <IfThenElse ResetWhenReinstalled="false" Comment="Activate Stopping Power CoolDown if fired">
+    <IfCondition><IfFragmentPlaying FragmentName="Firearm_Shoot_Primary_Upperbody_StoppingPower" UseHostActionFragment="false"/></IfCondition>
+    <ThenActivity><SetCooldownTimer><Default AbilityID="Ability_Musket_StoppingPower" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/></SetCooldownTimer></ThenActivity>
+   </IfThenElse>
+   <IfThenElse ResetWhenReinstalled="false">
+    <IfCondition><IfMannequinMarker MarkerName="DisableChargedShot"/></IfCondition>
+    <ThenActivity><SetCooldownTimer><Default AbilityID="Ability_Musket_PowerShot" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON"/></SetCooldownTimer></ThenActivity>
+   </IfThenElse>
+  </Activities>
+ </Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let ability = list
+            .action("Firearm_AimShoot_SubState")
+            .and_then(|action| action.ability.as_ref())
+            .expect("an ability action");
+        let [marked] = ability.cooldowns.as_slice() else {
+            panic!("one cooldown with its branch: {:?}", ability.cooldowns);
+        };
+        assert_eq!(marked.ability, "Ability_Musket_PowerShot");
+        assert_eq!(marked.condition.markers(), ["DisableChargedShot"]);
+        assert_eq!(
+            marked.length(marked.on_enter),
+            Some(CooldownLength::Table),
+            "the table's cooldown as the marker comes"
+        );
+        assert_eq!(marked.length(marked.on_exit), None, "none as it goes");
+        assert_eq!(
+            ability.fragment_cooldowns,
+            [FragmentCooldown {
+                fragment: "Firearm_Shoot_Primary_Upperbody_StoppingPower".to_owned(),
+                ability: "Ability_Musket_StoppingPower".to_owned(),
             }]
         );
-        assert!(tags.has("Idle"), "a single tag is in no group");
+    }
+
+    /// A player whose Powder Burn cooldown runs to `end_ms` (`u64::MAX`: no end), at time 0.
+    struct BurnCooling {
+        end_ms: u64,
+    }
+
+    impl CageWorld for BurnCooling {
+        fn tag(&self, _: &str) -> bool {
+            false
+        }
+
+        fn marker(&self, _: &str) -> bool {
+            false
+        }
+
+        fn input(&self, _: &str) -> bool {
+            false
+        }
+
+        fn cooldown(&self, test: &CooldownTest) -> bool {
+            let burn = crate::objectstream::lowercase_crc32("Ability_Musket_PowderBurn");
+            test.holds(0, [(burn, self.end_ms)])
+        }
+    }
+
+    /// A cooldown activity reads its `OnEnter` and `OnExit` as a time first, else as a name, and
+    /// keeps `IndefiniteCooldown` (`playeractions_ability_musket.actionlist`,
+    /// `Musket_PowerShot_Upperbody`, and `playeractions_ability_hatchet.actionlist`,
+    /// `Hatchet_Berserk_Cooldown`, build 25810808, trimmed).
+    #[test]
+    fn a_cooldown_activity_keeps_its_times_and_an_endless_cooldown() {
+        const LOAD: &str = "Musket_PowerShot_Upperbody";
+        const BERSERK: &str = "Hatchet_Berserk_Cooldown";
+        let text = r#"<ActionList><Actions>
+ <Action Name="Musket_PowerShot_Upperbody" FragmentName="Ability_Musket_LoadChargeShot_UB">
+  <ActivationCondition><IfActiveAbilityMoveName AbilityName="Ability_Musket_PowerShot"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer><Default AbilityID="Ability_Musket_PowerShot" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IndefiniteCooldown="true"/></SetCooldownTimer>
+   <IfThenElse ResetWhenReinstalled="false" Comment="Activate CoolDown after startup">
+    <IfCondition><And><IfCooldownTimer AbilityID="Ability_Musket_PowderBurn" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IsInfinite="true"/></And></IfCondition>
+    <ThenActivity><Group><SetCooldownTimer><Default AbilityID="Ability_Musket_PowderBurn" SlotToCHeckAlias="ACTIVE_MAIN_HAND_WEAPON" OnEnter="1.0" OnExit="1.0"/></SetCooldownTimer></Group></ThenActivity>
+   </IfThenElse>
+  </Activities>
+ </Action>
+ <Action Name="Hatchet_Berserk_Cooldown">
+  <ActivationCondition><IfHasStatusEffect StatusEffect="Hatchet_Berserk"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer><Default AbilityID="Ability_Hatchet_Berserk" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IndefiniteCooldown="true"/></SetCooldownTimer>
+   <SetCooldownTimer><Default AbilityID="Ability_Hatchet_Berserk" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" CheckAllSlots="true" OnEnter="NoEffect" OnExit="Enable"/></SetCooldownTimer>
+  </Activities>
+ </Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cooldowns = |name: &str| {
+            list.action(name)
+                .and_then(|action| action.ability.as_ref())
+                .map(|ability| ability.cooldowns.clone())
+                .expect("an ability action")
+        };
+        let lengths = |cooldown: &CooldownActivity| {
+            (
+                cooldown.length(cooldown.on_enter),
+                cooldown.length(cooldown.on_exit),
+            )
+        };
+        let [load, loaded_burn] = cooldowns(LOAD).try_into().expect("two cooldowns");
+        assert_eq!(
+            lengths(&load),
+            (Some(CooldownLength::Endless), None),
+            "the load's cooldown has no end"
+        );
+        assert_eq!(load.condition, Condition::True);
+        assert_eq!(
+            lengths(&loaded_burn),
+            (
+                Some(CooldownLength::Fixed { ms: 1_000 }),
+                Some(CooldownLength::Fixed { ms: 1_000 })
+            ),
+            "a time in place of the table's"
+        );
+        assert!(
+            loaded_burn
+                .condition
+                .holds_in(&BurnCooling { end_ms: u64::MAX }),
+            "only on a loaded Powder Burn"
+        );
+        assert!(
+            !loaded_burn.condition.holds_in(&BurnCooling {
+                end_ms: u64::from(u32::MAX)
+            }),
+            "not on its plain cooldown"
+        );
+        let [endless, on_exit] = cooldowns(BERSERK).try_into().expect("two cooldowns");
+        assert_eq!(lengths(&endless), (Some(CooldownLength::Endless), None));
+        assert_eq!(lengths(&on_exit), (None, Some(CooldownLength::Table)));
+    }
+
+    /// A `<Conditional Name>` cooldown entry is on only while its named condition holds, and the
+    /// `<Default>` beside it only while that condition does not
+    /// (`playeractions_ability_blunderbuss.actionlist`, `Ability_Blunderbuss_MortarShot_Active`
+    /// and its `MortarChargeHasBeenFired`, build 25810808, trimmed): Mortar Shot's cooldown
+    /// starts as the action ends only after a fired mortar.
+    #[test]
+    fn a_conditional_cooldown_entry_is_on_only_while_its_named_condition_holds() {
+        const ACTIVE: &str = "Ability_Blunderbuss_MortarShot_Active";
+        const FIRED_MARKER: &str = "MortarChargeFired";
+        let text = r#"<ActionList><Actions>
+ <Action Name="Ability_Blunderbuss_MortarShot_Active">
+  <ActivationCondition><IfMannequinTag TagName="Blunderbuss"/></ActivationCondition>
+  <Activities>
+   <SetCooldownTimer>
+    <Default AbilityID="Ability_Blunderbuss_MortarShot" CheckAllSlots="true" OnEnter="NoEffect" OnExit="NoEffect"/>
+    <Conditional Name="MortarChargeHasBeenFired" AbilityID="Ability_Blunderbuss_MortarShot" CheckAllSlots="true" OnEnter="NoEffect" OnExit="Enable"/>
+   </SetCooldownTimer>
+  </Activities>
+ </Action>
+</Actions>
+<Conditions>
+ <Or Name="MortarChargeHasBeenFired">
+  <And><IfMannequinTag TagName="Blunderbuss"/><IfMannequinMarker MarkerName="MortarChargeFired"/></And>
+ </Or>
+</Conditions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let [default, fired] = list
+            .action(ACTIVE)
+            .and_then(|action| action.ability.as_ref())
+            .map(|ability| ability.cooldowns.clone())
+            .expect("an ability action")
+            .try_into()
+            .expect("two cooldown entries");
+        let world = |markers| CageState {
+            tags: &["Blunderbuss"],
+            markers,
+            inputs: &[],
+        };
+        let not_fired = world(&[]);
+        let after_a_shot = world(&[FIRED_MARKER]);
+        assert!(
+            default.condition.holds_in(&not_fired),
+            "the default before a shot"
+        );
+        assert!(
+            !default.condition.holds_in(&after_a_shot),
+            "not after a shot"
+        );
+        assert!(
+            !fired.condition.holds_in(&not_fired),
+            "the case waits for a shot"
+        );
+        assert!(
+            fired.condition.holds_in(&after_a_shot),
+            "the case after a shot"
+        );
+        assert_eq!(
+            fired.length(fired.on_exit),
+            Some(CooldownLength::Table),
+            "its exit starts the table's cooldown"
+        );
+        assert_eq!(
+            default.length(default.on_exit),
+            None,
+            "the default starts none"
+        );
     }
 
     #[test]
@@ -3568,8 +6450,24 @@ mod tests {
         assert_eq!(ability.mana_cost.as_deref(), Some("LifeStaff_Smite"));
         assert_eq!(ability.needs_ready, ["Ability_Life_Staff_Smite"]);
         assert_eq!(ability.performs, ["Ability_Life_Staff_Smite"]);
-        assert_eq!(ability.starts_cooldowns, ["Ability_Life_Staff_Smite"]);
-        assert_eq!(ability.applies_on_enter, ["Smite_Slow"]);
+        assert_eq!(
+            ability
+                .cooldowns
+                .iter()
+                .map(|cooldown| cooldown.ability.as_str())
+                .collect::<Vec<&str>>(),
+            ["Ability_Life_Staff_Smite"]
+        );
+        let effects: Vec<&StatusEffectChange> = action
+            .state_activities
+            .iter()
+            .filter_map(|activity| match &activity.default {
+                Some(StateCase::StatusEffects(change)) => Some(change),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].apply_on_enter, ["Smite_Slow"]);
         let spells: Vec<(&str, CastKind)> = action
             .casts
             .iter()
@@ -3601,6 +6499,66 @@ mod tests {
             list.action("Ability_Life_Staff_Smite")
                 .is_some_and(|action| action.ability.is_some())
         );
+    }
+
+    /// `playeractions_ability_firemagic.actionlist` (build 25810808), Flame Thrower, trimmed:
+    /// its damage spell is a `ChannelSpell` activity. Before, the parser read no channel, and
+    /// the flame thrower cast nothing (live 2026-12-01).
+    #[test]
+    fn a_channel_activity_is_a_cast_of_its_spell() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Ability_Fire_Staff_FlameThrower" FragmentName="Ability_Fire_Staff_FlameThrower">
+  <Activities><ChannelSpell SpellName="FireStaff_FlameThrower"/></Activities>
+ </Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list
+            .action("Ability_Fire_Staff_FlameThrower")
+            .expect("action");
+        let spells: Vec<(&str, CastKind)> = action
+            .casts
+            .iter()
+            .map(|cast| (cast.spell.as_str(), cast.kind))
+            .collect();
+        assert_eq!(spells, [("FireStaff_FlameThrower", CastKind::Channel)]);
+    }
+
+    /// A marker test holds for a marker clip of another case: the ice gauntlet's Ice Storm
+    /// casts test `Magic_IsReady_IceStorm`, and its fragments set `Magic_IsReady_Icestorm`
+    /// (`player_magicgauntlet_ice.adb`, build 25810808). Inferred: the client compares the
+    /// names without case, since retail Ice Storm casts with this data.
+    #[test]
+    fn a_marker_test_ignores_the_case_of_the_marker() {
+        let state = CageState {
+            tags: &[],
+            markers: &["Magic_IsReady_Icestorm"],
+            inputs: &[],
+        };
+        assert!(Condition::Marker("Magic_IsReady_IceStorm".to_owned()).holds_in(&state));
+    }
+
+    /// The parts that keep a condition from holding: through each `All`, the failing parts
+    /// only.
+    #[test]
+    fn the_failing_parts_name_the_tests_that_do_not_hold() {
+        let state = CageState {
+            tags: &["Ice"],
+            markers: &[],
+            inputs: &[],
+        };
+        let condition = Condition::All(vec![
+            Condition::Tag("Ice".to_owned()),
+            Condition::All(vec![Condition::Marker("Ready".to_owned())]),
+            Condition::Not(Box::new(Condition::Tag("Ice".to_owned()))),
+        ]);
+        assert_eq!(
+            condition.failing_parts(&state),
+            [
+                &Condition::Marker("Ready".to_owned()),
+                &Condition::Not(Box::new(Condition::Tag("Ice".to_owned())))
+            ]
+        );
+        assert!(Condition::True.failing_parts(&state).is_empty());
     }
 
     /// `Slam_Upgrade_KiteShield_Stagger` of `playeractions_ability_flail.actionlist` (build
@@ -3681,6 +6639,49 @@ mod tests {
         );
     }
 
+    /// A named condition is found, put in place and shared by its name in any case: the fire
+    /// staff's `Passive_Firestaff_FireMage_DmgNoDmg_Inactive` names the list's `..._InActive`
+    /// (build 25810808).
+    #[test]
+    fn a_named_condition_is_looked_up_by_its_name_in_any_case() {
+        const DEFINED: &str = "Passive_Firestaff_FireMage_DmgNoDmg_InActive";
+        const ASKED: &str = "Passive_Firestaff_FireMage_DmgNoDmg_Inactive";
+        let text = format!(
+            r#"<ActionList><Actions/>
+<Conditions>
+ <And Name="{DEFINED}"><IfMannequinTag TagName="Fire"/></And>
+ <And Name="Reads_It"><IfExternalCondition ConditionName="{ASKED}"/></And>
+</Conditions></ActionList>"#
+        );
+        let list = ActionList::parse(&text).expect("list");
+        let state = CageState {
+            tags: &["Fire"],
+            markers: &[],
+            inputs: &[],
+        };
+        assert!(list.condition(ASKED).is_some(), "the list's own lookup");
+        assert!(
+            list.resolved_condition("reads_it")
+                .is_some_and(|condition| condition.holds_in(&state)),
+            "a name that names it is put in place"
+        );
+        let other_case = ActionList::parse(&format!(
+            r#"<ActionList><Actions/>
+<Conditions><And Name="{ASKED}"><IfMannequinTag TagName="Ice"/></And></Conditions></ActionList>"#
+        ))
+        .expect("list");
+        let shared = shared_conditions(&[list, other_case]);
+        assert_eq!(
+            shared.len(),
+            2,
+            "the other case names the first list's condition"
+        );
+        assert!(
+            shared_condition(&shared, ASKED).is_some(),
+            "the shared table"
+        );
+    }
+
     /// A player whose Smite key is pressed, with mana, and the cooldowns `cooling`.
     struct Pressed {
         cooling: &'static [&'static str],
@@ -3699,12 +6700,12 @@ mod tests {
             false
         }
 
-        fn ability_move(&self, ability: &str, _: u32) -> bool {
+        fn ability_move(&self, ability: &str, _: u32, _: u32) -> bool {
             ability == "Ability_Life_Staff_Smite"
         }
 
-        fn cooldown(&self, ability: &str) -> bool {
-            self.cooling.contains(&ability)
+        fn cooldown(&self, test: &CooldownTest) -> bool {
+            self.cooling.contains(&test.ability.as_str())
         }
 
         fn mana_cost(&self, _: &str, compare: ManaCompare) -> bool {
@@ -3740,6 +6741,39 @@ mod tests {
         );
     }
 
+    /// `IfFragmentDone` without `ExitOffsetSeconds` is done 0.2 s before the end of its fragment
+    /// (the client's maker of the test sets that offset; its loader writes the attribute over
+    /// it): `Nav_Stop` and `Sheathe_MainHand_1_UB` name none, `Unsheathe_MainHand_1_UB` names
+    /// `"0"`, `Unsheathe_MainHand_1_Attack` `"0.1"` (build 25810808).
+    #[test]
+    fn a_fragment_done_test_without_an_exit_offset_is_done_two_tenths_before_the_end() {
+        const NAMED_NONE_MS: u32 = 200;
+        const NAMED_ZERO_MS: u32 = 0;
+        const NAMED_TENTH_MS: u32 = 100;
+        let text = r#"<ActionList><Actions>
+ <Action Name="Nav_Stop" FragmentName="Nav_Stop"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" FragmentName=""/></DeactivationCondition></Action>
+ <Action Name="Unsheathe_MainHand_1_UB" FragmentName="Unsheathe_UpperBody"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0"/></DeactivationCondition></Action>
+ <Action Name="Unsheathe_MainHand_1_Attack" FragmentName="Attack_Unsheathe_C1"><DeactivationCondition>
+  <IfFragmentDone UseHostActionFragment="true" ExitOffsetSeconds="0.1"/></DeactivationCondition></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let offset = |name: &str| {
+            let deactivation = list.action(name).expect("action").deactivation.clone();
+            match deactivation {
+                Some(Condition::All(tests)) => match tests.as_slice() {
+                    [Condition::FragmentDone { exit_offset_ms, .. }] => Some(*exit_offset_ms),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        assert_eq!(offset("Nav_Stop"), Some(NAMED_NONE_MS), "no attribute");
+        assert_eq!(offset("Unsheathe_MainHand_1_UB"), Some(NAMED_ZERO_MS));
+        assert_eq!(offset("Unsheathe_MainHand_1_Attack"), Some(NAMED_TENTH_MS));
+    }
+
     /// `playeractions_ability_musket.actionlist` and `playeractions_archery.actionlist`: a tag
     /// activity keeps its `OnEnter` and `OnExit`, the branch it is in and its named cases.
     /// The `TriggerEntity` activities of an action, as the creature lists write them
@@ -3771,6 +6805,83 @@ mod tests {
                     name: "EnableNameplate".to_owned(),
                 },
             ]
+        );
+    }
+
+    /// `Revive` of `broken_reaction.actionlist` and `HeavyRevive` of
+    /// `ancientguardian_heavyboss_combat.actionlist` (build 25810808), cut to their revives. The
+    /// retail skeletons stand up 0.03 to 0.1 s after their fall, not after the 6 s of `DelayTime`.
+    #[test]
+    fn a_revive_activity_reads_the_delay_the_client_reads() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Revive" FragmentName="Revive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnUpdate" DelayTime="6.0" HealthPercent="0.45"/></ReviveFromDeathsDoor></Activities></Action>
+ <Action Name="HeavyRevive" FragmentName="HeavyRevive"><Activities><ReviveFromDeathsDoor><Default TriggerOption="OnExit" DelayTimeSeconds="0.0" HealthPercent="1.00"/></ReviveFromDeathsDoor></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("a list");
+        let revive = |name| list.action(name).expect("the action").revive;
+        assert_eq!(
+            revive("Revive"),
+            Some(ReviveActivity {
+                after_s: Some(0.0),
+                health_share: 0.45,
+            })
+        );
+        assert_eq!(
+            revive("HeavyRevive"),
+            Some(ReviveActivity {
+                after_s: None,
+                health_share: 1.0,
+            })
+        );
+    }
+
+    /// `Despawn` of `baseai_spawn.actionlist`, `Minion_Despawn` of `baseai_summon_reset.actionlist`,
+    /// `Attack_SelfExplode` of `autoguided_surprise_combat.actionlist` and `Death_Interact_End` of
+    /// `isabella_phase2_combat.actionlist` (build 25810808), cut to their deaths.
+    #[test]
+    fn a_death_activity_keeps_its_time_and_its_credit() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Despawn" FragmentName="Idle"><Activities><Death><Default TriggerOption="OnEnter" DelayTime="0.0" SkipDeathsDoor="true" ClearContributors="true"/></Death></Activities></Action>
+ <Action Name="Minion_Despawn" FragmentName="r_Death"><Activities><Death><Default DelayTime="0.0"/></Death></Activities></Action>
+ <Action Name="Attack_SelfExplode" FragmentName="SelfExplode"><Activities><Death><Default TriggerOption="OnExit" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Death_Interact_End" FragmentName="End"><Activities><Death><Default TriggerOption="OnUpdate" DelayTime="18.25" SkipDeathsDoor="true" ClearContributors="false"/></Death></Activities></Action>
+ <Action Name="Idle" FragmentName="Idle"><Activities/></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let death = |name: &str| list.action(name).expect("action").death;
+        let dies = |after_s, clears_credit| {
+            Some(DeathActivity {
+                after_s,
+                clears_credit,
+            })
+        };
+        assert_eq!(death("Despawn"), dies(Some(0.0), true));
+        assert_eq!(death("Minion_Despawn"), dies(Some(0.0), false));
+        assert_eq!(death("Attack_SelfExplode"), dies(None, false));
+        assert_eq!(death("Death_Interact_End"), dies(Some(18.25), false));
+        assert_eq!(death("Idle"), None);
+    }
+
+    /// `Leash` of `baseai_leash.actionlist` and `SummonReset` of `baseai_summon_reset.actionlist`
+    /// (build 25810808), cut to their orders.
+    #[test]
+    fn an_order_keeps_its_branch() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Leash" FragmentName="Leash"><Activities><IfThenElse ResetWhenReinstalled="true"><IfCondition><IfMannequinTag TagName="HasSummonedMinion"/></IfCondition>
+  <ThenActivity><Group><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Group></ThenActivity><ElseActivity/></IfThenElse></Activities></Action>
+ <Action Name="SummonReset" FragmentName=""><Activities><AIAssignOrder><Default Order="Despawn"/></AIAssignOrder></Activities></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let orders = |name: &str| list.action(name).expect("action").orders.clone();
+        let [(branch, order)] = &orders("Leash")[..] else {
+            panic!("one order");
+        };
+        assert_eq!(order, "Despawn");
+        assert!(branch.holds(&["HasSummonedMinion"], &[]));
+        assert!(!branch.holds(&[], &[]));
+        assert_eq!(
+            orders("SummonReset"),
+            [(Condition::True, "Despawn".to_owned())]
         );
     }
 
@@ -3870,7 +6981,11 @@ mod tests {
 </Conditions></ActionList>"#;
         let list = ActionList::parse(text).expect("list");
         let stagger = list.action("Reaction_Staggered").expect("stagger");
-        let side = |min_deg, max_deg| Condition::DamagedByAngle { min_deg, max_deg };
+        let side = |min_deg, max_deg| Condition::DamagedByAngle {
+            min_deg,
+            max_deg,
+            tolerance_centi_deg: 1,
+        };
         let case = |sides: Vec<Condition>, fragment: &str| FragmentCase {
             condition: Condition::All(vec![Condition::True, Condition::Any(sides)]),
             fragment: fragment.to_owned(),
@@ -3896,7 +7011,7 @@ mod tests {
  <Action Name="Aim" FragmentName="Aim"><Activities>
   <SetMannequinTag><Default TagName="Aim" OnEnter="Set" OnExit="Unset"/>
    <Conditional Name="Bow_PenetratingAimActive" TagName="PenetratingAim" OnEnter="NoEffect" OnExit="Unset"/></SetMannequinTag>
-  <IfThenElse><IfCondition><IfMannequinMarker MarkerName="ShotFired"/></IfCondition>
+  <IfThenElse ResetWhenReinstalled="true"><IfCondition><IfMannequinMarker MarkerName="ShotFired"/></IfCondition>
    <ThenActivity><Group><SetMannequinTag><Default TagName="ReloadRequired" OnEnter="Set" OnExit="NoEffect"/></SetMannequinTag></Group></ThenActivity>
    <ElseActivity><SetMannequinTag><Default TagName="AimDownSights" OnEnter="UnSet" OnExit="Unset"/></SetMannequinTag></ElseActivity>
   </IfThenElse>
@@ -3916,6 +7031,7 @@ mod tests {
             [
                 TagActivity {
                     condition: Condition::True,
+                    resets: false,
                     cases: vec![(
                         Condition::All(vec![Condition::Tag("Penetrating".to_owned())]),
                         case("PenetratingAim", TagChange::Keep, TagChange::Unset)
@@ -3924,11 +7040,13 @@ mod tests {
                 },
                 TagActivity {
                     condition: Condition::All(vec![shot.clone()]),
+                    resets: true,
                     cases: Vec::new(),
                     default: Some(case("ReloadRequired", TagChange::Set, TagChange::Keep)),
                 },
                 TagActivity {
                     condition: Condition::All(vec![Condition::Not(Box::new(shot))]),
+                    resets: true,
                     cases: Vec::new(),
                     default: Some(case("AimDownSights", TagChange::Unset, TagChange::Unset)),
                 },
@@ -3969,10 +7087,193 @@ mod tests {
             Condition::All(vec![Condition::AbilityMove {
                 ability: "Ability_Musket_ShootersStance".to_owned(),
                 back_ticks: ticks,
+                hold_ticks: 0,
             }])
         };
         assert_eq!(action.activation, Some(test(20)));
         assert_eq!(action.deactivation, Some(test(0)));
+    }
+
+    /// A test reads as the client knows it: in any case and with or without its class prefix
+    /// (the retail `ifInput` of `playeractions_attack` and `ActionConditionIfTransmogOpen` of
+    /// `playeractions_inventory`).
+    #[test]
+    fn a_test_reads_in_any_case_and_with_its_class_prefix() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Tests" FragmentName="Tests"><ActivationCondition><and>
+  <ifInput InputName="attack_primary_hold"/>
+  <ActionConditionIfTransmogOpen/>
+  <IfTransmogOpen/>
+  <ActionConditionHasRequiredEquipment><RequiredItemClasses>
+   <RequiredClass RequiredClass="KiteShield"/>
+  </RequiredItemClasses></ActionConditionHasRequiredEquipment>
+  <group><TRUE/></group>
+ </and></ActivationCondition></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Tests").expect("action");
+        // The activation condition wraps its tests in an `All` of its own.
+        assert_eq!(
+            action.activation,
+            Some(Condition::All(vec![Condition::All(vec![
+                Condition::Input(InputTest::named("attack_primary_hold")),
+                Condition::Other(EngineTest::named("IfTransmogOpen")),
+                Condition::Other(EngineTest::named("IfTransmogOpen")),
+                Condition::RequiredEquipment(vec!["KiteShield".to_owned()]),
+                Condition::All(vec![Condition::True]),
+            ])]))
+        );
+    }
+
+    /// `IsRequestingInteraction` keeps its list (`playeractions_interact.actionlist`, build
+    /// 25810808: the `CommittedInteraction` activation): one `InteractionId` pair per listed
+    /// kind, in file order, after the test's own attributes.
+    #[test]
+    fn a_test_keeps_the_list_of_its_child_elements() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="CommittedInteraction" FragmentName="Crafting_Station_Interaction"><ActivationCondition><And>
+  <IsRequestingInteraction Comment="stations">
+   <Interactions>
+    <Interaction InteractionId="OpenTradingPost"/>
+    <Interaction InteractionId="OpenStorage"/>
+   </Interactions>
+  </IsRequestingInteraction>
+ </And></ActivationCondition></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("CommittedInteraction").expect("action");
+        assert_eq!(
+            action.activation,
+            Some(Condition::All(vec![Condition::All(vec![
+                Condition::Other(EngineTest {
+                    name: "IsRequestingInteraction".to_owned(),
+                    attributes: vec![
+                        ("InteractionId".to_owned(), "OpenTradingPost".to_owned()),
+                        ("InteractionId".to_owned(), "OpenStorage".to_owned()),
+                    ],
+                })
+            ])]))
+        );
+    }
+
+    /// Each setting of the retail tests reads into its test (the values of
+    /// `playeractions_sheathe`, `playeractions_global`, `playeractions_ability_*` and
+    /// `playeractions_reaction` lists): none is dropped.
+    #[test]
+    fn every_test_setting_reads_as_the_list_writes_it() {
+        let text = r#"<ActionList><Actions>
+ <Action Name="Tests" FragmentName="Tests"><ActivationCondition><And>
+  <IfInput InputName="Use_MainHandSlot_2" BackTicks="20" BackTickCancelInput="Use_MainHandSlot_1" IgnoreSlowdown="true"/>
+  <IfActionStatus ActionName="UseBacktickInputs" Status="Installed" ActiveTime="0.8f" ActiveTimeComparisonType="GreaterThanOrEqual"/>
+  <IfActionStatus ActionName="Switch_MainHand_2_UB" Status="Pending"/>
+  <IfActionStatus ActionName="Attack" Status="Uninstalled"/>
+  <IfFragmentPlaying UseHostActionFragment="false" FragmentName="Ability_Fire_Staff_Storm_Loop" FragmentTime="6.0"/>
+  <IfHasStatusEffect StatusEffectCategory="CarryOrb"/>
+  <IfHasStatusEffect StatusEffect="Greatsword_Counter_BlockCount" ComparisonType="Equal" StackSize="2"/>
+  <IfHasStatusEffect StatusEffect="Hatchet_Berserk" OnlyCheckOwnedStatusEffects="true"/>
+  <IfHasStatusEffect CheckForPredictedStatusEffects="true"/>
+  <IfItemInSlot SlotToCheckAlias="MAIN_HAND_OPTION_2" RequireSlotValid="false" RequireSlotActive="true"/>
+  <IfCooldownTimer AbilityID="IceMagic_IcePylon" SlotToCheckAlias="ACTIVE_MAIN_HAND_WEAPON" IsInfinite="true"/>
+  <IfActiveAbilityMoveName AbilityName="IceMagic_IcePylon" NumTicksToHoldFor="30"/>
+  <IfDamagedByAngle Max="90.000000" Min="0.000000" Tolerance="0.010000"/>
+ </And></ActivationCondition></Action>
+</Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Tests").expect("action");
+        let status = |effect: Option<&str>, category: Option<&str>| StatusTest {
+            effect: effect.map(str::to_owned),
+            category: category.map(str::to_owned),
+            stack: None,
+            owned_only: false,
+            predicted: false,
+        };
+        let expected = vec![
+            Condition::Input(InputTest {
+                back_ticks: 20,
+                cancel: Some("Use_MainHandSlot_1".to_owned()),
+                ignore_slowdown: true,
+                ..InputTest::named("Use_MainHandSlot_2")
+            }),
+            Condition::ActionStatus {
+                action: "UseBacktickInputs".to_owned(),
+                status: ActionPhase::Installed,
+                time: Some(TimeTest {
+                    compare: ValueCompare::AtLeast,
+                    ms: 800,
+                }),
+            },
+            Condition::ActionStatus {
+                action: "Switch_MainHand_2_UB".to_owned(),
+                status: ActionPhase::Pending,
+                time: None,
+            },
+            Condition::ActionStatus {
+                action: "Attack".to_owned(),
+                status: ActionPhase::None,
+                time: None,
+            },
+            Condition::FragmentPlaying {
+                fragment: Some("Ability_Fire_Staff_Storm_Loop".to_owned()),
+                time: Some(TimeTest {
+                    compare: ValueCompare::AtLeast,
+                    ms: 6_000,
+                }),
+            },
+            Condition::StatusEffect(status(None, Some("CarryOrb"))),
+            Condition::StatusEffect(StatusTest {
+                stack: Some((ValueCompare::Equal, 2)),
+                ..status(Some("Greatsword_Counter_BlockCount"), None)
+            }),
+            Condition::StatusEffect(StatusTest {
+                owned_only: true,
+                ..status(Some("Hatchet_Berserk"), None)
+            }),
+            Condition::StatusEffect(StatusTest {
+                predicted: true,
+                ..status(None, None)
+            }),
+            Condition::ItemInSlot(SlotTest {
+                slot: "MAIN_HAND_OPTION_2".to_owned(),
+                valid: false,
+                active: true,
+            }),
+            Condition::Cooldown(CooldownTest {
+                ability: "IceMagic_IcePylon".to_owned(),
+                infinite: true,
+            }),
+            Condition::AbilityMove {
+                ability: "IceMagic_IcePylon".to_owned(),
+                back_ticks: 0,
+                hold_ticks: 30,
+            },
+            Condition::DamagedByAngle {
+                min_deg: 0,
+                max_deg: 90,
+                tolerance_centi_deg: 1,
+            },
+        ];
+        assert_eq!(
+            action.activation,
+            Some(Condition::All(vec![Condition::All(expected)]))
+        );
+    }
+
+    /// A time test compares the time in the status (or since the fragment started) with its
+    /// own value as its comparison says.
+    #[test]
+    fn a_time_test_compares_the_elapsed_time() {
+        let at_least = TimeTest {
+            compare: ValueCompare::AtLeast,
+            ms: 800,
+        };
+        assert!(!at_least.holds(799));
+        assert!(at_least.holds(800));
+        let below = TimeTest {
+            compare: ValueCompare::Below,
+            ms: 100,
+        };
+        assert!(below.holds(99));
+        assert!(!below.holds(100));
     }
 
     /// `playeractions_ability_lifemagic.actionlist`: Beacon needs more mana than its cost
@@ -4045,6 +7346,141 @@ mod tests {
             list.action("Idle")
                 .and_then(|action| action.ability.as_ref()),
             None
+        );
+    }
+
+    #[test]
+    fn status_effect_rows_keep_their_branch_their_cases_and_their_four_kinds() {
+        // `playeractions_attack.actionlist` (build 25810808): the ranged attack's sprint delay
+        // under `Not IsMelee`; the other entries are made up from the row kinds of the lists.
+        let text = r#"<ActionList><Actions>
+ <Action Name="Attack" FragmentName="Attack_Primary"><Activities>
+  <IfThenElse ResetWhenReinstalled="false"><IfCondition><Not><IfExternalCondition ConditionName="IsMelee"/></Not></IfCondition>
+   <ThenActivity><ModifyStatusEffects><Default><EffectsToApplyOnEnter><EffectId EffectId="Sprint_Delay_Timer"/></EffectsToApplyOnEnter></Default></ModifyStatusEffects></ThenActivity>
+  </IfThenElse>
+  <ModifyStatusEffects>
+   <Default OnlyRemoveOwnedStatusEffects="true" OnlyRemoveOneStack="false">
+    <EffectsToRemoveOnEnter><EffectId EffectId="Old"/></EffectsToRemoveOnEnter>
+    <EffectsToApplyOnExit><EffectId EffectId="After"/></EffectsToApplyOnExit>
+    <EffectsToRemoveOnExit><EffectId EffectId="During"/><EffectId EffectId="Stack"/></EffectsToRemoveOnExit>
+   </Default>
+   <Conditional Name="IsMelee" OnlyRemoveOneStack="true"/>
+  </ModifyStatusEffects>
+ </Activities></Action>
+</Actions>
+<Conditions><Or Name="IsMelee"><IfMannequinTag TagName="Melee"/></Or></Conditions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let action = list.action("Attack").expect("action");
+        let [delay, rows] = action.state_activities.as_slice() else {
+            panic!(
+                "two status effect activities: {:?}",
+                action.state_activities
+            );
+        };
+        assert!(
+            delay.condition.holds(&[], &[]),
+            "a ranged attack delays the sprint"
+        );
+        assert!(
+            !delay.condition.holds(&["Melee"], &[]),
+            "a melee one does not"
+        );
+        assert_eq!(
+            delay.default,
+            Some(StateCase::StatusEffects(StatusEffectChange {
+                apply_on_enter: vec!["Sprint_Delay_Timer".to_owned()],
+                ..StatusEffectChange::default()
+            }))
+        );
+        assert_eq!(
+            rows.default,
+            Some(StateCase::StatusEffects(StatusEffectChange {
+                apply_on_enter: Vec::new(),
+                remove_on_enter: vec!["Old".to_owned()],
+                apply_on_exit: vec!["After".to_owned()],
+                remove_on_exit: vec!["During".to_owned(), "Stack".to_owned()],
+                one_stack: false,
+                owned_only: true,
+            }))
+        );
+        let [(melee, empty)] = rows.cases.as_slice() else {
+            panic!("one conditional case: {:?}", rows.cases);
+        };
+        assert!(melee.holds(&["Melee"], &[]));
+        assert_eq!(
+            empty,
+            &StateCase::StatusEffects(StatusEffectChange {
+                one_stack: true,
+                ..StatusEffectChange::default()
+            }),
+            "a case with no row changes nothing while it holds"
+        );
+    }
+
+    #[test]
+    fn set_loaded_ammo_loads_at_its_marker_and_empties_on_exit() {
+        // `playeractions_ability_blunderbuss.actionlist`, build 25810808: the Mortar Shot and
+        // its mode.
+        let text = r#"<ActionList><Actions>
+ <Action Name="Ability_Blunderbuss_MortarShot" FragmentName="Ability_Blunderbuss_MortarShot_Start"><Activities>
+  <IfThenElse ResetWhenReinstalled="false"><IfCondition><IfMannequinMarker MarkerName="MortarChargeComplete"/></IfCondition>
+   <ThenActivity><Group><SetLoadedAmmo>
+    <Default AmmoCount="3" OnEnter="Set" OnExit="NoEffect"/>
+    <Conditional Name="MobileOverload" AmmoCount="4" OnEnter="Set" OnExit="NoEffect"/>
+   </SetLoadedAmmo></Group></ThenActivity>
+  </IfThenElse>
+ </Activities></Action>
+ <Action Name="Ability_Blunderbuss_MortarShot_Active"><Activities>
+  <SetLoadedAmmo><Default AmmoCount="0" OnEnter="NoEffect" OnExit="Set"/></SetLoadedAmmo>
+ </Activities></Action>
+ <Action Name="Firearm_Reload_SubState" FragmentName="Firearm_Reload_Start_UpperBody"><Activities>
+  <SetLoadedAmmo><Default FullReload="true" OnEnter="Set" OnExit="NoEffect"/></SetLoadedAmmo>
+ </Activities></Action>
+</Actions>
+<Conditions><Or Name="MobileOverload"><IfMannequinTag TagName="Overload"/></Or></Conditions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let shot = list.action("Ability_Blunderbuss_MortarShot").expect("shot");
+        let [load] = shot.state_activities.as_slice() else {
+            panic!("one ammo activity: {:?}", shot.state_activities);
+        };
+        assert!(!load.condition.holds(&[], &[]), "only at its marker");
+        assert!(load.condition.holds(&[], &["MortarChargeComplete"]));
+        assert_eq!(
+            load.default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Count(3)),
+                on_exit: None,
+            })
+        );
+        let [(overload, four)] = load.cases.as_slice() else {
+            panic!("one conditional case: {:?}", load.cases);
+        };
+        assert!(overload.holds(&["Overload"], &[]));
+        assert_eq!(
+            four,
+            &StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Count(4)),
+                on_exit: None,
+            }
+        );
+        let mode = list
+            .action("Ability_Blunderbuss_MortarShot_Active")
+            .expect("mode");
+        assert_eq!(
+            mode.state_activities[0].default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: None,
+                on_exit: Some(AmmoLoad::Count(0)),
+            }),
+            "the mode empties the weapon as it ends"
+        );
+        let reload = list.action("Firearm_Reload_SubState").expect("reload");
+        assert_eq!(
+            reload.state_activities[0].default,
+            Some(StateCase::LoadedAmmo {
+                on_enter: Some(AmmoLoad::Full),
+                on_exit: None,
+            })
         );
     }
 
@@ -4137,6 +7573,107 @@ mod tests {
         assert!(!rows[3].condition.holds_in(&HitFacts(&["damaged_front"])));
     }
 
+    /// The harness's own named conditions take the place of the names its rows test
+    /// (`playerreactiontableharness.actionlist`, build 25810808, its first row and two of its
+    /// conditions): the rows read the hit's typed tests.
+    #[test]
+    fn a_reaction_table_puts_its_named_conditions_in_its_rows() {
+        let text = r#"<ActionList><Reactions>
+ <ReactionTableData PowerLevel="*" Reaction="r_B0_Break"><And>
+  <IfExternalCondition ConditionName="blocked"/>
+  <IfExternalCondition ConditionName="last_hit_depleted_stamina"/></And></ReactionTableData>
+ <ReactionTableData PowerLevel="0" Reaction="r_R2_F" AlignToDirection="true" AlignOffsetAngle="-90"><IfExternalCondition ConditionName="unknown_fact"/></ReactionTableData>
+</Reactions><Conditions>
+ <And Name="blocked"><IfDamaged RequireDamageWasBlocked="true" RequireDamageDepletedStamina="false"/></And>
+ <IfDamaged Name="last_hit_depleted_stamina" RequireDamageDepletedStamina="true"/>
+</Conditions></ActionList>"#;
+        let rows = reaction_table(text).expect("table");
+        let damaged = |attributes: &[(&str, &str)]| {
+            Condition::Other(EngineTest {
+                name: "IfDamaged".to_owned(),
+                attributes: attributes
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+            })
+        };
+        assert_eq!(
+            rows[0].condition,
+            Condition::All(vec![Condition::All(vec![
+                Condition::All(vec![damaged(&[
+                    ("RequireDamageWasBlocked", "true"),
+                    ("RequireDamageDepletedStamina", "false"),
+                ])]),
+                damaged(&[("RequireDamageDepletedStamina", "true")]),
+            ])])
+        );
+        assert_eq!(
+            rows[1].condition,
+            Condition::All(vec![Condition::External("unknown_fact".to_owned())]),
+            "a name the table does not hold stays a name"
+        );
+        assert_eq!(
+            [rows[0].align_offset_deg, rows[1].align_offset_deg],
+            [None, Some(-90)]
+        );
+    }
+
+    /// `SetReactionFragment` and `ClearDamaged` (`playeractions_reaction.actionlist`, build
+    /// 25810808): the second has no settings and is its own case.
+    #[test]
+    fn the_reaction_activities_read_their_table_and_the_clear() {
+        let text = r#"<ActionList><Actions><Action Name="Reaction" FragmentName="r_R2_F"><Activities>
+  <SetReactionFragment Comment="This needs to be after any tag changes">
+   <Default ReactionTablePath="SharedAssets/springboardentitites/PlayerData/PlayerReactionTableHarness.sbs"/>
+  </SetReactionFragment>
+  <ClearDamaged Comment="This needs to be after SetReactionFragment"/>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cases: Vec<Option<&StateCase>> = list
+            .action("Reaction")
+            .expect("action")
+            .state_activities
+            .iter()
+            .map(|activity| activity.default.as_ref())
+            .collect();
+        let table = StateCase::ReactionFragment {
+            table: "SharedAssets/springboardentitites/PlayerData/PlayerReactionTableHarness.sbs"
+                .to_owned(),
+        };
+        assert_eq!(cases, [Some(&table), Some(&StateCase::ClearDamaged)]);
+    }
+
+    /// `PlayerEmoteController` (`playeractions_social.actionlist`, build 25810808) and
+    /// `BlockEmotes` (`playeractions_interact.actionlist`) have no settings: each is its own
+    /// case, in file order with the action's other state activities.
+    #[test]
+    fn the_emote_activities_are_state_activities_of_their_own() {
+        let text = r#"<ActionList><Actions><Action Name="Emote" FragmentName="Emote_Wave"><Activities>
+  <PlayerEmoteController/>
+  <SetToggleInput><Default InputName="block" OnEnter="ToggleOff" OnExit="NoEffect"/></SetToggleInput>
+  <BlockEmotes/>
+ </Activities></Action></Actions></ActionList>"#;
+        let list = ActionList::parse(text).expect("list");
+        let cases: Vec<Option<&StateCase>> = list
+            .action("Emote")
+            .expect("action")
+            .state_activities
+            .iter()
+            .map(|activity| activity.default.as_ref())
+            .collect();
+        let toggle = StateCase::ToggleOff {
+            input: "block".to_owned(),
+        };
+        assert_eq!(
+            cases,
+            [
+                Some(&StateCase::EmoteController),
+                Some(&toggle),
+                Some(&StateCase::BlockEmotes)
+            ]
+        );
+    }
+
     /// A cut of `player_male.chrparams` (build 25810808): its include and folders stay in file
     /// order; the wildcards and the event database are left out.
     #[test]
@@ -4155,9 +7692,13 @@ mod tests {
   <Animation name="*" path="*/*.bspace"/>
  </AnimationList>
  <BBoxIncludeList/>
+ <IK_Definition><AimIK_Definition><DirectionalBlends>
+  <Joint AnimToken="aim_poses" ParameterJoint="aim_direction"/>
+ </DirectionalBlends></AimIK_Definition></IK_Definition>
 </Params>"##
         );
         let list = AnimationList::parse(&text).expect("list");
+        assert_eq!(list.pose_tokens, ["aim_poses"]);
         assert_eq!(
             list.sources,
             [
@@ -4169,6 +7710,178 @@ mod tests {
         assert!(
             AnimationList::parse("<ControllerDef/>").is_err(),
             "not a .chrparams file"
+        );
+    }
+
+    /// A list's `<IfExternalCondition>` that names another list's condition reads it from the
+    /// shared table; its own names stay its own.
+    #[test]
+    fn an_external_condition_of_another_list_is_read_from_the_shared_table() {
+        const NAV: &str = r#"<ActionList><Actions/><Conditions>
+            <IfInput Name="AnyNavInput" InputName="ForwardNav"/>
+            <IfInput Name="Own" InputName="walk"/>
+        </Conditions></ActionList>"#;
+        const SPRINT: &str = r#"<ActionList><Actions>
+            <Action Name="Sprint" FragmentName="Sprint"><ActivationCondition><And>
+                <IfExternalCondition ConditionName="AnyNavInput"/>
+                <IfExternalCondition ConditionName="Own"/>
+            </And></ActivationCondition></Action>
+        </Actions><Conditions><IfInput Name="Own" InputName="sprint"/></Conditions></ActionList>"#;
+        let nav = ActionList::parse(NAV).expect("nav");
+        let sprint = ActionList::parse(SPRINT).expect("sprint");
+        let shared = shared_conditions(&[nav, sprint.clone()]);
+        assert_eq!(shared.len(), 2, "one of each name");
+        let sprint = sprint.resolved_with(&shared);
+        assert_eq!(
+            sprint.actions[0].activation,
+            Some(Condition::All(vec![Condition::All(vec![
+                Condition::Input(InputTest::named("ForwardNav")),
+                Condition::Input(InputTest::named("sprint")),
+            ])]))
+        );
+    }
+
+    /// A named condition of a list that names another list's condition reads it from the shared
+    /// table too, so a fragment transition that names it by name gets it whole (the weapon lists'
+    /// `CanAttack_*` and `Exhausted` of `playeractions_global`); its own names stay its own.
+    #[test]
+    fn a_named_condition_reads_the_other_lists_names_from_the_shared_table() {
+        const GLOBAL: &str = r#"<ActionList><Actions/><Conditions>
+            <IfInput Name="Exhausted" InputName="exhausted"/>
+            <IfInput Name="Own" InputName="global"/>
+        </Conditions></ActionList>"#;
+        const WEAPON: &str = r#"<ActionList><Actions/><Conditions>
+            <And Name="CanAttack_Heavy">
+                <Not><IfExternalCondition ConditionName="Exhausted"/></Not>
+                <IfExternalCondition ConditionName="Own"/>
+            </And>
+            <IfInput Name="Own" InputName="weapon"/>
+        </Conditions></ActionList>"#;
+        let global = ActionList::parse(GLOBAL).expect("global");
+        let weapon = ActionList::parse(WEAPON).expect("weapon");
+        let shared = shared_conditions(&[global, weapon.clone()]);
+        let weapon = weapon.resolved_with(&shared);
+        assert_eq!(
+            weapon.resolved_condition("CanAttack_Heavy"),
+            Some(Condition::All(vec![
+                Condition::Not(Box::new(Condition::All(vec![Condition::Input(
+                    InputTest::named("exhausted")
+                )]))),
+                Condition::Input(InputTest::named("weapon")),
+            ]))
+        );
+    }
+
+    /// A transition's condition name reads the character's one table, with the names in it
+    /// put in place from that table; a name no list holds reads none.
+    #[test]
+    fn a_shared_condition_resolves_its_names_from_the_one_table() {
+        const GLOBAL: &str = r#"<ActionList><Actions/><Conditions>
+            <IfInput Name="Exhausted" InputName="exhausted"/>
+        </Conditions></ActionList>"#;
+        const ATTACK: &str = r#"<ActionList><Actions/><Conditions>
+            <And Name="CanAttack_Sprint">
+                <Not><IfExternalCondition ConditionName="Exhausted"/></Not>
+            </And>
+        </Conditions></ActionList>"#;
+        let shared = shared_conditions(&[
+            ActionList::parse(GLOBAL).expect("global"),
+            ActionList::parse(ATTACK).expect("attack"),
+        ]);
+        assert_eq!(
+            shared_condition(&shared, "CanAttack_Sprint"),
+            Some(Condition::All(vec![Condition::Not(Box::new(
+                Condition::All(vec![Condition::Input(InputTest::named("exhausted"))])
+            ))]))
+        );
+        assert_eq!(shared_condition(&shared, "Missing"), None);
+    }
+
+    /// An empty activation condition starts nothing by itself.
+    #[test]
+    fn an_action_with_an_empty_activation_does_not_start_by_itself() {
+        const LIST: &str = r#"<ActionList><Actions>
+            <Action Name="Attack_Sprint" FragmentName="Attack_Sprint"><ActivationCondition/>
+                <DeactivationCondition><Or><IfFragmentDone UseHostActionFragment="true"/></Or>
+                </DeactivationCondition></Action>
+        </Actions></ActionList>"#;
+        let list = ActionList::parse(LIST).expect("list");
+        assert_eq!(list.actions[0].activation, None);
+        assert!(list.actions[0].deactivation.is_some());
+    }
+
+    /// `MoveSpeed` keeps its value and comparison, in both attribute spellings.
+    #[test]
+    fn a_move_speed_test_keeps_its_value_and_comparison() {
+        const LIST: &str = r#"<ActionList><Actions/><Conditions>
+            <And Name="Sprint_Speed"><MoveSpeed Value="4.5" Comparison="GreaterThanOrEqual"/></And>
+            <MoveSpeed Name="Slow" Value="2.50" ComparisonType="LessThanOrEqual" UseOutputVelocity="true"/>
+            <MoveSpeed Name="Moving" Comparison="GreaterThan" Value="0.0"/>
+        </Conditions></ActionList>"#;
+        let list = ActionList::parse(LIST).expect("list");
+        let speed = |name: &str| {
+            list.conditions
+                .iter()
+                .find(|(own, _)| own == name)
+                .map(|(_, condition)| condition.clone())
+        };
+        assert_eq!(
+            speed("Sprint_Speed"),
+            Some(Condition::All(vec![Condition::MoveSpeed {
+                centi_mps: 450,
+                compare: ValueCompare::AtLeast,
+                output: false,
+            }]))
+        );
+        assert_eq!(
+            speed("Slow"),
+            Some(Condition::MoveSpeed {
+                centi_mps: 250,
+                compare: ValueCompare::AtMost,
+                output: true,
+            })
+        );
+        assert!(ValueCompare::Above.holds(1, 0) && !ValueCompare::Above.holds(0, 0));
+    }
+
+    /// The stack tests of the creature lists (build 25810808): a misspelled word is `Equal`, and
+    /// the size stands left of the word.
+    #[test]
+    fn a_stack_test_puts_its_size_left_of_the_word() {
+        const MOST: u32 = 4;
+        let held = |compare, size| -> Vec<u32> {
+            let test = stack_test(Some(compare), Some(size));
+            (0..=MOST)
+                .filter(|stacks| holds_stacks(test, *stacks))
+                .collect()
+        };
+        assert_eq!(held("Equal", "2"), [2]);
+        assert_eq!(held("GreatherThanOrEqual", "2"), [2]);
+        assert_eq!(held("GreaterThenOrEqual", "4"), [4]);
+        assert_eq!(held("GreaterThanOrEqual", "1"), [1]);
+        assert_eq!(held("LessThanOrEqual", "1"), [1, 2, 3, 4]);
+        assert_eq!(held("GreaterThan", "0"), [1, 2, 3, 4], "0 is no stack test");
+        assert_eq!(held("Equal", "0"), [1, 2, 3, 4]);
+        assert_eq!(stack_test(None, None), None);
+        assert_eq!(stack_test(None, Some("2")), Some((ValueCompare::Equal, 2)));
+    }
+
+    /// A condition tests an element through its `All`, `Any` and `Not` parts (the gather's
+    /// deactivation: `Not IsRequestingInteraction`, in an `Any` with other tests).
+    #[test]
+    fn a_condition_tests_an_element_through_its_logic_parts() {
+        const REQUEST: &str = "IsRequestingInteraction";
+        const BROKEN_TOOL: &str = "IfItemInSlotBroken";
+        const CAN_SPRINT: &str = "IfCanSprint";
+        let deactivation = Condition::All(vec![Condition::Any(vec![
+            Condition::Not(Box::new(Condition::Other(EngineTest::named(REQUEST)))),
+            Condition::Other(EngineTest::named(BROKEN_TOOL)),
+        ])]);
+        assert!(deactivation.tests(REQUEST));
+        assert!(!deactivation.tests(CAN_SPRINT));
+        assert!(
+            !Condition::Tag(REQUEST.to_owned()).tests(REQUEST),
+            "a tag is no test"
         );
     }
 }

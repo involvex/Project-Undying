@@ -8,20 +8,20 @@
 //! only through `edge-http migrate`; the server checks the schema version at start.
 
 mod account;
-mod account_security;
-mod second_factor;
 mod account_delete;
+mod account_totp;
 mod admin;
+mod admin_folders;
+mod admin_session;
 mod analytics;
 mod arena;
-mod batch;
 mod character;
 mod character_save;
-mod conflicts;
-mod earn;
-mod connect;
 mod community_goals;
+mod conflicts;
+mod connect;
 mod consumable_cooldowns;
+mod contact;
 mod control_points;
 mod economy_check;
 mod entitlements;
@@ -30,8 +30,11 @@ mod error;
 mod faction;
 mod gather_nodes;
 mod invasions;
+mod issues;
 mod items;
+mod layer;
 mod log_out_state;
+mod login_ban;
 mod loot_tracker;
 mod meta_achievements;
 mod migrate;
@@ -42,6 +45,7 @@ mod player_raids;
 mod position;
 mod privacy;
 mod progression;
+mod pvp_track;
 mod quests;
 mod recipe_cooldowns;
 mod rested;
@@ -66,36 +70,27 @@ mod world_map;
 pub mod test_db;
 
 pub use account::{
-    DiscordLogin, account_by_discord, account_by_id, account_by_login_name,
-    create_password_account, discord_account, discord_login, link_discord_login, password_login,
-    set_banned,
-};
-pub use account_security::{
-    AccountIp, AccountRecord, BanKind, SealedRef, ValueBan, account_has_email,
-    account_id_by_email_hash, add_account_email,
-    account_ids_by_ip_hash, account_ips, account_records, account_records_by_id,
-    active_value_ban, add_value_ban, ban_account_with_reason,
-    create_password_account_with_email, lift_value_bans, record_account_ip, unban_account,
-    value_bans,
-};
-pub use second_factor::{
-    PendingLogin, PendingPurpose, SecondFactorRow, accept_totp_step, confirm_totp,
-    create_pending_login, insert_security_event, launcher_session_verified,
-    mark_launcher_session_verified, pending_login, reset_second_factor, second_factor_failure,
-    second_factor_state, security_events, set_enrol_secret, take_pending_login,
-    use_recovery_code,
+    DiscordLogin, SteamIdBind, account_by_discord, account_by_id, account_by_login_name,
+    bind_steam_id, create_password_account, discord_account, discord_login, link_discord_login,
+    password_login, set_banned,
 };
 pub use account_delete::{
     RemovedFromWorld, WORLD_ACCOUNT_TABLES, delete_account_from_global, delete_account_from_world,
+};
+pub use account_totp::{
+    AccountTotp, account_totp, begin_totp, clear_totp, confirm_totp, recovery_codes_left,
+    use_recovery_code, use_totp_step,
 };
 pub use admin::{
     AdminRank, AuditEntry, AuditRow, RankRow, admin_rank, admin_ranks, audit_rows, insert_audit,
     remove_admin_rank, set_admin_rank,
 };
-pub use analytics::{
-    AnalyticsRecord, analytics_characters_after, delete_old_analytics_events,
-    insert_analytics_events, latest_analytics_event_id,
+pub use admin_folders::{FolderKind, PickedFolder, pick_folder, picked_folders};
+pub use admin_session::{
+    AdminSession, PlayerSession, admin_session, close_admin_session, close_player_session,
+    open_admin_session, open_player_session, player_session,
 };
+pub use analytics::{AnalyticsRecord, delete_old_analytics_events, insert_analytics_events};
 pub use arena::{DUNGEON_ID_LEN, SavedArena, SavedStay};
 pub use character::{
     CHANGED_LOOK_KEY, character_by_id, character_name_taken, characters_for_account,
@@ -103,46 +98,59 @@ pub use character::{
     save_changed_look, save_published_look,
 };
 pub use character_save::CharacterSave;
+pub use community_goals::SavedCommunityGoal;
 pub use conflicts::{
-    DAY_MS, Declaration, LotteryDraw, LotteryEntry, RACE_MIN_MS, TerritoryConflict,
-    WAR_DEC_THRESHOLD_POINTS, WAR_DECLARATION_COST, WarRefusal, WarRequest, add_influence,
-    advance_conflicts, declare_in_lottery, territory_conflicts, war_cost,
+    Declaration, LotteryDraw, LotteryEntry, TerritoryConflict, WAR_DEC_THRESHOLD_POINTS,
+    WAR_DECLARATION_COST, WarRefusal, WarRequest, add_influence, advance_conflicts,
+    declare_in_lottery, territory_conflicts, war_cost,
 };
 pub use connect::{DatabaseConfig, GlobalDatabase, connect, connect_lazy, connect_options};
-pub use community_goals::SavedCommunityGoal;
 pub use consumable_cooldowns::SavedConsumableCooldown;
+pub use contact::{
+    AccountContact, SEALED_CONTACTS_MIGRATION, Sealed, account_contact, migrate_global,
+    record_login_address,
+};
 pub use control_points::{
     ControlPoint, FIRST_TOWER_POINT, FORT_EXPERIENCE_BONUS_PERCENT, FORT_LOCK_MS, FORT_POINTS,
-    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, TOWERS_PER_TERRITORY,
-    control_points, in_race_window, is_tower, store_control_point, with_bonus,
+    RACE_WINDOW_MS, TOWER_BONUS_PERCENT, TOWER_INFLUENCE_POINTS, control_points, in_race_window,
+    is_tower, running_captures, store_capture, store_control_point, with_bonus,
 };
 pub use economy_check::{
     ChangeKind, EconomyChange, EconomyDay, EconomyTotals, JumpRule, ReasonJump, check_economy_day,
     insert_economy_changes,
 };
-pub use earn::{Earned, earn_active_time, earn_event, earn_milestones};
 pub use entitlements::{
-    AccountConsumable, AccountEntitlement, OfferHeld, Purchase, Wallet, account_consumables,
-    account_entitlements, buy_consumable, buy_entitlement, buy_offer, give_marks, use_consumable,
-    wallet,
+    AccountConsumable, AccountEntitlement, Purchase, Wallet, account_consumables,
+    account_entitlements, buy_consumable, buy_entitlement, give_marks, use_consumable, wallet,
 };
-pub use entity::{MAX_ENTITY_NUMBER, next_entity_number};
+pub use entity::next_entity_number;
 pub use error::DbError;
 pub use faction::SavedFaction;
-pub use gather_nodes::{NODE_ID_LEN, SavedGatherNode, level_gather_nodes, save_gather_node};
+pub use gather_nodes::{
+    NODE_ID_LEN, SHARED_LAYER, SavedGatherNode, level_gather_nodes, save_gather_node,
+};
 pub use invasions::{
     DARKNESS_INVASION_LEVEL, DarknessRow, DarknessStep, InvasionScheduled, TerritoryDarkness,
     TerritoryUpgrade, UPGRADE_TIER_MAX, apply_darkness, darkness_rows, fill_invasion_roster,
     lose_invasion, schedule_invasion, set_darkness, set_territory_upgrade, territory_darkness,
     territory_upgrades,
 };
+pub use issues::{
+    IssueFields, IssueRow, IssueSource, IssueStatus, create_issue, import_issue, issues,
+    update_issue,
+};
 pub use items::{
     AccountSkins, SavedInventory, SavedItem, SavedItemRolls, SavedLoadout, SavedPlace,
     SavedStoredItem, character_inventory, character_items, collect_account_skins,
-    save_character_items,
+    save_character_items, take_saved_stack,
 };
+pub use layer::{SavedLayer, character_layer, save_character_layer};
 pub use log_out_state::{
     ENDLESS_COOLDOWN_END_US, SavedAbilityCooldown, SavedLogOutState, SavedVitals,
+};
+pub use login_ban::{
+    BanKey, BanKind, LoginBanRow, account_login_refused, add_login_ban, login_ban_hit, login_bans,
+    remove_login_ban,
 };
 pub use loot_tracker::SavedTrackedLoot;
 pub use meta_achievements::SavedSlot;
@@ -151,7 +159,10 @@ pub use mounts::{DYE_LEN, SavedMount, SavedMounts};
 pub use music::SavedMusic;
 pub use notifications::SavedNotifications;
 pub use player_raids::{PlayerRaidRecord, delete_player_raid, load_player_raids, save_player_raid};
-pub use position::{SaveOutcome, SavedPosition, character_position, save_character_position};
+pub use position::{
+    SaveOutcome, SavedCharacter, SavedPosition, character_position, save_character_position,
+    saved_character_count, saved_characters,
+};
 pub use privacy::{
     AccountPrivacySetting, PRIVACY_EVERYONE, PRIVACY_FRIEND_REQUESTS, PRIVACY_FRIENDS,
     PRIVACY_NO_ONE, PRIVACY_ONLINE_STATUS, PRIVACY_ONLY_ME, PRIVACY_PRIVATE_CHAT,
@@ -170,7 +181,8 @@ pub use seasons::{
 };
 pub use session::{create_launcher_session, delete_launcher_session, launcher_session_account};
 pub use social::{
-    AccountTitle, StoredPlayer, clear_new_account_titles, earn_account_titles, stored_players,
+    AccountTitle, AccountTitles, StoredPlayer, clear_new_account_titles, earn_account_titles,
+    stored_players,
 };
 pub use social_graph::{
     CREST_LEN, CROSSPLAY_LEN, CoinReturn, Company, CompanyInvite, CompanyListing, CompanyMember,
@@ -210,10 +222,10 @@ pub use trading_post::AUDIT_TRADE as ECONOMY_KIND_PLAYER_TRADE;
 pub use trading_post::{
     CharacterOrders, Completed, Delivery, DeliveryNotice, MAX_COUNTED_MATCHES, NewOrder, Order,
     OrderEnd, OrderItem, OrderKind, OrderPage, OrderRefusal, OrderSearch, OrderStatus,
-    TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase, complete_order,
-    count_open_orders, expire_orders, orders_by_id, owe_deliveries, peek_deliveries, post_order,
-    record_trade, release_shop_purchase, return_deliveries, search_orders, settle_deliveries,
-    take_deliveries, tax_of,
+    ShopPurchase, TakenDelivery, TradeSide, cancel_order, character_orders, claim_shop_purchase,
+    complete_order, expire_orders, orders_by_id, owe_deliveries, post_order, record_trade,
+    release_shop_purchase, return_deliveries, search_orders, shop_purchases_of, take_deliveries,
+    tax_of,
 };
 pub use travel::{
     PLOT_ID_LEN, SavedCamp, SavedHome, SavedHomeRecord, SavedHousingItem, SavedTravel,
@@ -256,6 +268,8 @@ pub struct Account {
     pub created_at_unix: i64,
     /// A banned account (for good, or until its temporary ban ends) cannot log in or play.
     pub banned: bool,
+    /// Its Steam id from the first checked Steam ticket ([`bind_steam_id`]); `None` before one.
+    pub steam_id: Option<u64>,
 }
 
 /// A character row in one world database.
@@ -276,6 +290,9 @@ pub struct Character {
     /// The armor look the character select screen shows (migration 0032): per armor slot the
     /// CRC-32 of the appearance worn there, 0 for none; `None` before its first item save.
     pub published_look: Option<Vec<u32>>,
+    /// Unix time it was last in the world, seconds: its newest position save; its creation
+    /// before its first time in the world.
+    pub last_played_unix: i64,
 }
 
 /// A character to insert.

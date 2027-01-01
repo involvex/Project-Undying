@@ -88,6 +88,8 @@ pub mod keys {
     pub const ACTIVITY_PENALTIES: &str = "javelin.gamemode-activity-type-penalty-overrides";
     /// Game modes the matchmaking service runs.
     pub const MATCHMAKING_MODES: &str = "javelin.game-mode-matchmaking-service-enabled-modes";
+    /// The client's dungeon screens ask for no least group size (client cvar `FUN_1400c3ca0`).
+    pub const EASY_DUNGEON_TESTING: &str = "javelin.enable-easy-dungeon-testing";
     /// Company-only war slots.
     pub const COMPANY_ONLY_WAR_SLOTS: &str = "javelin.social.enable-company-only-war-slots";
     /// The server's Twitch system.
@@ -163,6 +165,45 @@ pub enum GameplayConfigError {
     Datatable(#[from] DatatableOverrideError),
 }
 
+/// The switches that are on in the client when no layer sets them. `FUN_14616d7b0` registers each
+/// with its default (the table's entry `0x60`: the name, the default); it gives these 1 and every
+/// other switch the player script asks for 0 (`javelin.jumppad-auto-enabled`,
+/// `javelin.enable-mount-speed-test`).
+pub const CLIENT_SWITCHES_ON: [&str; 12] = [
+    "javelin.enable-ammoless-weapons",
+    "javelin.enable-camera-lock-break-angle-camera-facing",
+    "javelin.enable-camera-lock-break-angle-enabled-all-states",
+    "javelin.enable-camera-lock-break-angle-enabled-pve",
+    "javelin.enable-camera-lock-break-angle-enabled-pvp",
+    "javelin.enable-hold-conditions-for-abilities",
+    "javelin.enable-inventory-while-running",
+    "javelin.enable-running-on-roads",
+    "javelin.enable-santorini",
+    "javelin.fishing.enable-fishing",
+    "javelin.musical-performances.enabled",
+    "javelin.player-enable-air-control",
+];
+
+/// The numbers the player script asks for, with the client's own value when no layer sets them
+/// (`FUN_14616d7b0`, the table's entry `0x50`: the name, the default).
+pub const CLIENT_NUMBERS: [(&str, f32); 12] = [
+    ("javelin.camera-lock-target-facing-speed-scale-pve", 1.0),
+    ("javelin.camera-lock-target-facing-speed-scale-pvp", 0.5),
+    ("javelin.enable-camera-lock-break-angle-deg-pve", 90.0),
+    ("javelin.enable-camera-lock-break-angle-deg-pvp", 90.0),
+    (
+        "javelin.enable-camera-lock-break-angle-grace-time-in-seconds",
+        1.0,
+    ),
+    ("javelin.enable-camera-lock-break-angle-offset", 1.5),
+    ("javelin.jumppad-scalar-override", 0.0),
+    ("javelin.mount-force-walk-area-speed-bonus", 2.0),
+    ("javelin.mount-lerp-to-offroad-from-onroad-seconds", 1.0),
+    ("javelin.mount-override-max-speed", 0.0),
+    ("javelin.mount-remain-onroad-when-offroad-seconds", 1.0),
+    ("javelin.mount-speed-max-speed-scale", 2.0),
+];
+
 /// The layers merged into one key stack: every leaf by its dotted key.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyStack {
@@ -182,6 +223,26 @@ impl KeyStack {
     /// The value of `key`.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.values.get(key)
+    }
+
+    /// The switch `key` as the client has it: the layers' value, else the client's own default.
+    /// `None` when a layer's value is not true or false.
+    pub fn client_switch(&self, key: &str) -> Option<bool> {
+        self.get(key)
+            .map_or_else(|| Some(CLIENT_SWITCHES_ON.contains(&key)), Value::as_bool)
+    }
+
+    /// The number `key` as the client has it: the layers' value, else the client's own
+    /// ([`CLIENT_NUMBERS`]). `None` when a layer's value is not a number, or the client's is not
+    /// known.
+    // The client keeps it as an f32.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn client_number(&self, key: &str) -> Option<f32> {
+        if let Some(value) = self.get(key) {
+            return value.as_f64().map(|number| number as f32);
+        }
+        let own = CLIENT_NUMBERS.iter().find(|(name, _)| *name == key);
+        own.map(|(_, number)| *number)
     }
 
     fn bool(&self, key: &'static str) -> Result<Option<bool>, GameplayConfigError> {
@@ -412,6 +473,8 @@ pub struct GameModes {
     pub activity_penalty_seconds: Vec<(String, u64)>,
     /// `game-mode-matchmaking-service-enabled-modes`.
     pub matchmaking_modes: Vec<String>,
+    /// `enable-easy-dungeon-testing`; `None`: the client default, off.
+    pub easy_dungeon_testing: Option<bool>,
 }
 
 /// The travel keys (the client's registration `FUN_14358d7c0` for the housing ones and
@@ -591,6 +654,7 @@ impl GameplayConfig {
                 scheduler_cadence_seconds: entries(stack, keys::SCHEDULER_CADENCE, whole)?,
                 activity_penalty_seconds: entries(stack, keys::ACTIVITY_PENALTIES, whole)?,
                 matchmaking_modes: stack.texts(keys::MATCHMAKING_MODES)?,
+                easy_dungeon_testing: stack.bool(keys::EASY_DUNGEON_TESTING)?,
             },
             company_only_war_slots: stack.bool(keys::COMPANY_ONLY_WAR_SLOTS)?,
             twitch_system: stack.bool(keys::TWITCH_SYSTEM)?,
@@ -625,6 +689,12 @@ impl GameplayConfig {
     /// (retail: no item record of 730 ledgers lost durability, through deaths and gathers).
     pub fn durability_loss(&self) -> bool {
         self.item_durability_loss.unwrap_or(DURABILITY_LOSS_DEFAULT)
+    }
+
+    /// Whether one player alone may enter an expedition, a raid or a season trial:
+    /// `javelin.enable-easy-dungeon-testing`, off by default (retail's group size).
+    pub fn solo_dungeons(&self) -> bool {
+        self.game_modes.easy_dungeon_testing.unwrap_or_default()
     }
 
     /// Whether an item of `item_class` (an `ItemClass` cell, `+`-separated, for example
@@ -810,6 +880,7 @@ mod tests {
                     ("Catacombs".to_owned(), 300)
                 ],
                 matchmaking_modes: vec!["OutpostRush".to_owned(), "Dungeon".to_owned()],
+                easy_dungeon_testing: None,
             }
         );
         assert_eq!(config.company_only_war_slots, Some(false));

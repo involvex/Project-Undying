@@ -6,10 +6,8 @@
 //! encounter's `AI_Wall_Collision` box on the deck and the Thorpe arena's fog-wall gate
 //! (`ftue_v2_enc_thorpe_gate_fogwall.dynamicslice`, two gate meshes).
 //!
-//! An asset entity of the tutorial table names its slice and where it came into view; the
-//! deferred slice of that slice whose spawner places it there is its own (Observed: the boat
-//! wreck at 484.350, 848.598, 91.383 against the retail 484.350, 848.598, 91.366, the fog wall at
-//! 474.000, 238.000, 23.000 against 474.000, 238.000, 22.985).
+//! A new entity of the tutorial table names its slice and its place; the deferred slice of that
+//! slice whose spawner places it there is its own.
 //!
 //! The open world's settlement stations are such slices too ([`SliceSolids`]): the sim spawns
 //! each at its slot's place ([`crate::world`] town stations), and their solids stand in every
@@ -21,27 +19,27 @@
 //! The gates, bridges, blockers, pressure plates, teleporters and portal stones of an instance
 //! level are such slices too ([`crate::world`] gates): the instance sim spawns each where its
 //! level script's spawner places it, and while it stands its solids stand in every player's
-//! ground there, those of its `Healthy` or `Depleted` entity by its gatherable state
-//! ([`nw_world::collision::SliceState`]; level-collision note section 5.2: retail players stood
-//! on the Shattered Mountain throne bridge at 1,345 own places while its entity was healthy, on
-//! the Amrine light bridge at 116 while it was depleted).
+//! ground there and in the mobs' ([`nw_sim_core::StandingSolids`]), those of its `Healthy` or
+//! `Depleted` entity by its gatherable state ([`nw_world::collision::SliceState`]; level-collision
+//! note section 5.2: retail players stood on the Shattered Mountain throne bridge at 1,345 own
+//! places while its entity was healthy, on the Amrine light bridge at 116 while it was depleted).
 
 use std::sync::Arc;
 
-use nw_content::ftue_entities::AssetEntity;
 use nw_world::collision::{Body, DeferredSlice, LevelCollision, SliceState};
-use nw_world::collision_index::CollisionIndex;
+use nw_world::collision_index::{Bounds, CollisionIndex};
+use nw_world::tutorial_level::{EntityCard, TutorialEntity};
 
-/// How far an asset entity's place may be from its deferred slice's origin, m (our choice: the
-/// retail places are within 0.02 m of them; deferred slices of one kind stand metres apart).
+/// How far an entity's place may be from its deferred slice's origin, m (our choice: a place on
+/// the wire is within 0.02 m of it; deferred slices of one kind stand metres apart).
 const ASSET_MATCH_M: f32 = 0.5;
 
-/// The solids of each tutorial asset entity.
+/// The solids of each tutorial entity.
 #[derive(Debug, Clone, Default)]
 pub struct AssetSolids {
     /// The level's collision, whose shapes the solids use.
     level: Option<Arc<CollisionIndex>>,
-    /// The placed shapes of each asset entity, by index in the level table.
+    /// The placed shapes of each entity, by index in the level table.
     bodies: Vec<Vec<Body>>,
 }
 
@@ -53,20 +51,20 @@ impl PartialEq for AssetSolids {
 }
 
 impl AssetSolids {
-    /// The solids of each of `assets` in `collision`, whose index is `level`.
+    /// The solids of each of `entities` in `collision`, whose index is `level`.
     pub fn of(
         collision: &LevelCollision,
         level: &Arc<CollisionIndex>,
-        assets: &[AssetEntity],
+        entities: &[TutorialEntity],
     ) -> Self {
-        let bodies = assets
+        let bodies = entities
             .iter()
-            .map(|asset| {
-                asset
-                    .position
-                    .and_then(|at| {
-                        collision.deferred_at(asset.asset, asset.asset_sub_id, at, ASSET_MATCH_M)
-                    })
+            .map(|entity| {
+                let EntityCard::Asset { id, sub_id } = entity.card else {
+                    return Vec::new();
+                };
+                collision
+                    .deferred_at(id, sub_id, entity.position, ASSET_MATCH_M)
                     .map(|deferred| spawned_bodies(deferred, SliceState::Healthy))
                     .unwrap_or_default()
             })
@@ -77,7 +75,7 @@ impl AssetSolids {
         }
     }
 
-    /// The asset entities that have solids.
+    /// The entities that have solids.
     pub fn solid_assets(&self) -> usize {
         self.bodies
             .iter()
@@ -85,7 +83,7 @@ impl AssetSolids {
             .count()
     }
 
-    /// The solids of the shown asset entities `shown` (indices in the level table); `None` when
+    /// The solids of the shown entities `shown` (indices in the level table); `None` when
     /// they have none.
     pub fn shown(&self, shown: impl Iterator<Item = usize>) -> Option<Arc<CollisionIndex>> {
         let bodies: Vec<Body> = shown
@@ -164,6 +162,21 @@ impl SliceSolids {
             .unwrap_or_default()
     }
 
+    /// Those of `bodies` that stop the mobs too.
+    fn for_mobs(&self, bodies: &[Body]) -> Vec<Body> {
+        let deferred = &self.deferred.deferred;
+        let passed = |body: &Body| {
+            deferred
+                .iter()
+                .any(|slice| slice.passed_by_mobs.contains(body))
+        };
+        bodies
+            .iter()
+            .filter(|body| !passed(body))
+            .copied()
+            .collect()
+    }
+
     /// The solids `bodies` as a ground's structures; `None` without any.
     pub fn index(&self, bodies: Vec<Body>) -> Option<Arc<CollisionIndex>> {
         solids_index(self.level.as_ref(), bodies)
@@ -176,6 +189,8 @@ impl SliceSolids {
 pub struct ShownSolids {
     bodies: Vec<Body>,
     index: Option<Arc<CollisionIndex>>,
+    /// Those that stop the mobs too: [`Self::index`] itself when all do.
+    mob_index: Option<Arc<CollisionIndex>>,
 }
 
 /// Two are equal when their solids are: the index only places them.
@@ -186,17 +201,33 @@ impl PartialEq for ShownSolids {
 }
 
 impl ShownSolids {
-    /// Shows `bodies` over the shapes of `solids`.
-    pub fn show(&mut self, solids: &SliceSolids, bodies: Vec<Body>) {
-        if bodies != self.bodies {
-            self.index = solids.index(bodies.clone());
-            self.bodies = bodies;
+    /// Shows `bodies` over the shapes of `solids`: the box around those that came or went.
+    pub fn show(&mut self, solids: &SliceSolids, bodies: Vec<Body>) -> Option<Bounds> {
+        if bodies == self.bodies {
+            return None;
         }
+        let went = self.bodies.iter().filter(|body| !bodies.contains(body));
+        let came = bodies.iter().filter(|body| !self.bodies.contains(body));
+        let turned = solids.index(went.chain(came).copied().collect());
+        self.index = solids.index(bodies.clone());
+        let for_mobs = solids.for_mobs(&bodies);
+        self.mob_index = if for_mobs.len() == bodies.len() {
+            self.index.clone()
+        } else {
+            solids.index(for_mobs)
+        };
+        self.bodies = bodies;
+        turned?.area()
     }
 
     /// The shown solids as a ground's structures; `None` without any.
     pub const fn index(&self) -> Option<&Arc<CollisionIndex>> {
         self.index.as_ref()
+    }
+
+    /// The shown solids as the mobs' ground has them; `None` without any that stops a mob.
+    pub const fn mob_index(&self) -> Option<&Arc<CollisionIndex>> {
+        self.mob_index.as_ref()
     }
 }
 
@@ -224,21 +255,26 @@ mod tests {
                 bodies: vec![Body { geometry: 0, place }],
                 healthy: Vec::new(),
                 depleted: Vec::new(),
+                passed_by_mobs: Vec::new(),
             }],
-            volumes: Vec::new(),
             ..LevelCollision::default()
         }
     }
 
-    fn asset(at: [f32; 3]) -> AssetEntity {
-        AssetEntity {
-            asset: [7; 16],
-            asset_sub_id: 2,
-            retail_gde_ref: [0; 16],
-            position: Some(at),
-            spawns: Vec::new(),
-            changes: Vec::new(),
-            despawns: Vec::new(),
+    fn asset(at: [f32; 3]) -> TutorialEntity {
+        TutorialEntity {
+            slice: "fogwall.dynamicslice".to_owned(),
+            card: EntityCard::Asset {
+                id: [7; 16],
+                sub_id: 2,
+            },
+            position: at,
+            stands: false,
+            sent: true,
+            aoi_radius_m: None,
+            states: Vec::new(),
+            cues: Vec::new(),
+            encounter: None,
         }
     }
 
@@ -272,5 +308,44 @@ mod tests {
             index.floor_at(10.0, 0.0, 1.0).is_none(),
             "not in the level itself"
         );
+    }
+
+    #[test]
+    fn a_show_names_the_box_of_what_turned() {
+        let collision = level();
+        let index = Arc::new(CollisionIndex::new(collision.clone()));
+        let solids = SliceSolids::of(&collision, &index);
+        let deferred = &collision.deferred[0];
+        let bodies = solids.bodies_of(deferred.slice, deferred.sub_id, deferred.origin);
+        let mut shown = ShownSolids::default();
+        let wall = Some(([9.75, -5.0, 0.0], [10.25, 5.0, 1.0]));
+        let mut show = |bodies| {
+            shown
+                .show(&solids, bodies)
+                .map(|area| (area.min(), area.max()))
+        };
+        assert_eq!(show(bodies.clone()), wall, "it comes");
+        assert_eq!(show(bodies), None, "nothing turned");
+        assert_eq!(show(Vec::new()), wall, "it goes");
+    }
+
+    #[test]
+    fn a_solid_for_the_players_alone_is_not_in_the_mobs_ground() {
+        let mut collision = level();
+        let of = |collision: &LevelCollision| {
+            let index = Arc::new(CollisionIndex::new(collision.clone()));
+            let solids = SliceSolids::of(collision, &index);
+            let bodies = collision.deferred[0].bodies.clone();
+            let mut shown = ShownSolids::default();
+            assert!(shown.show(&solids, bodies).is_some());
+            shown
+        };
+        let shown = of(&collision);
+        let (players, mobs) = (shown.index().expect("wall"), shown.mob_index());
+        assert!(Arc::ptr_eq(players, mobs.expect("wall")), "one ground");
+        collision.deferred[0].passed_by_mobs = collision.deferred[0].bodies.clone();
+        let shown = of(&collision);
+        assert!(shown.index().is_some());
+        assert!(shown.mob_index().is_none());
     }
 }

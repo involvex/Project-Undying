@@ -1,6 +1,10 @@
-# Settings of the world director. The director runs one world. It splits the map into cells,
-# gives the cells to the sims, puts each player who logs in on the right sim, and starts
-# expeditions and other instances.
+# Settings of the world director. The director runs one world. It gives the blocks of the map to
+# the sims, chooses the layer of each player who logs in, puts the player on the right sim, and
+# starts expeditions and other instances.
+#
+# A block is one connected piece of the map. The blocks come from the content folder: make them
+# with `content-tool map-cut` (see "Content data" in README.md). Without that file the
+# whole map is one block, so only one open-world sim of each layer can run a part of it.
 #
 # This file holds no passwords. The world database password comes from the environment variable
 # that world_database_password_env names. The global database password comes from the one that
@@ -33,45 +37,61 @@ level = "newworld_vitaeeterna"
 # entry is next to a fast travel shrine near Edengrove. Add more { x = ..., y = ... } entries to
 # spread new players over the map.
 start_positions = [{ x = 11132.5, y = 7305.9 }]
-# The edge length of one map cell, in metres. 2048 is one region of the map file.
-cell_size_m = 512.0
-# Undying, BOT TEST ONLY: the border of two sims at x = 11264, 132 m east of the start position
-# where the load-test bots stand, so that undying-border-test.sh reaches it in half a minute.
-stripe_borders_m = [[11264.0]]
 # The longest wait, in milliseconds, for a sim to take a player who logs in. Keep it below
 # join_timeout_ms of config/rep-gateway.toml.
 admit_timeout_ms = 3000
+# The longest wait, in milliseconds, of a login while the sims end and save the character's old
+# session (the same character logs in again while it is still in the world, on any sim). After
+# the wait the login goes on: a sim that did not answer in time (stopped or stuck) is passed.
+# Default 800. 0 is refused. Keep takeover_timeout_ms + admit_timeout_ms + about 1100 (the
+# account reads) below join_timeout_ms of config/rep-gateway.toml.
+takeover_timeout_ms = 800
 # How often, in milliseconds, the sims say that they are alive. Use the same value as
 # heartbeat_interval_ms of config/sim.toml.
 heartbeat_interval_ms = 1000
-# How many heartbeats in a row a sim may miss. After that, the director gives its cells to the
-# other sims.
-heartbeat_misses = 15
+# How many heartbeats in a row a sim may miss. After that, the director gives its blocks to the
+# other sims of its layer.
+heartbeat_misses = 3
 # The address of the Prometheus metrics page. Keep it on an address that only your servers can
 # reach.
 metrics_listen = "127.0.0.1:9103"
 # How much the director logs: "error", "warn", "info", "debug" or "trace", or a filter per
 # module, for example "info,world_director=debug".
 log_filter = "info"
+# Chat wait for new accounts, in hours. Retail did not let an account use global chat and trade
+# chat until the account was 72 hours old. Staff accounts (CSR, game master, head admin) never
+# wait. The wait needs [global_database], which holds the account ages.
+# 0 turns the wait off: every account can chat at once. This is the default.
+# Set 72 for the retail wait, or any other number of hours. When a player in the wait tries to
+# chat, the client says "...until your account is older than 72 hours". The client takes the
+# hours of that text from its own setting, not from this value.
+chat_probation_hours = 0
 
-# Layers (the client calls them shards): copies of the open world, each run by the sims with its
-# `layer` in config/sim.toml. A player who logs in goes to the layer of the group, else the last
-# layer when it has room, else the least full. (Undying T060) Left out, every setting below is
-# its default; with sims of one layer it changes nothing.
-# [layers]
-# A layer whose sim at the spot has this many players takes new players only when every layer
-# is over it. Left out, only the sims' max_players counts.
-# soft_cap = 50
-# How long, in milliseconds, the director keeps a player's last layer after the player left.
-# last_layer_ttl_ms = 900000
-# How long, in milliseconds, the director waits for social to name the player's group.
-# group_timeout_ms = 300
-# The shortest time, in milliseconds, between two layer switches of a player, kept over a
-# relog (game masters have none): a gather node cannot be farmed by hopping layers.
-# switch_cooldown_ms = 600000
-# How long, in milliseconds, a layer that a game master drains (!shard drain <layer>) takes no
-# new players before its sims move the rest to the other layers.
-# drain_grace_ms = 1800000
+# Testers. A player whose Discord login holds one of these Discord role ids (of the [discord]
+# guild_id server of config/edge.toml) is a tester: its own character may use the quest GM chat
+# commands and teleport (!help, !where, !quest, !unlock, !questreset, !queststate, !questplan,
+# !tp), and no other command. A role that you give or take counts from the player's next
+# Discord login. Find a role id in Discord: Server Settings, Roles, right-click the role, Copy
+# Role ID. This needs [global_database], which holds the saved roles. [] (the default): no
+# testers.
+tester_role_ids = []
+
+# The layers. A layer is a whole copy of the open world with its own players and mobs. All layers
+# share the characters, the companies and the territories. Which layers the world has is set in
+# config/sim.toml: each open-world sim names its layers there. This section may be left out; the
+# values below are the defaults.
+[layers]
+# How long, in seconds, a player waits between two moves to another layer by hand. 0 is no wait.
+switch_wait_s = 600
+# true: when a sim is too slow or full, the director gives one of its blocks to another sim of
+# the same layer that has time left. The players in the block go with it and stay online.
+move_blocks = true
+# How long, in seconds, a sim must be too slow or full before it gives a block away.
+hot_for_s = 30
+# A sim takes a block only when at most this many of its last 1000 ticks ran late.
+cool_late_permille = 10
+# The wait, in seconds, after a block moved before the next block of that layer can move.
+move_pause_s = 120
 
 # The world database: characters and the saved world. Write the address without the password.
 # max_connections is the size of the connection pool.
@@ -101,12 +121,6 @@ empty_timeout_ms = 300000
 open_timeout_ms = 1000
 # The longest wait, in milliseconds, for the social service to answer a question about a group.
 group_timeout_ms = 500
-# Undying: an expedition queue (random or chosen expedition) does not wait for a full party of 5.
-# After small_group_wait_ms a lone player or short group gets its pop and goes in as it is.
-# Must match small_group_entry of config/sim.toml and config/edge.toml. false = retail (wait
-# for 5).
-small_group_entry = true
-small_group_wait_ms = 0
 
 # The 3v3 arena queue. match_size is the number of players in one match: 6 for a 3v3. With 2,
 # the queue makes 1v1 matches, as retail did when few players queued. accept_timeout_ms is how
@@ -116,16 +130,14 @@ match_size = 6
 accept_timeout_ms = 45000
 
 # The Outpost Rush queue: two teams of half the match size each (retail: 40, two teams of 20). A
-# small even size such as 2 or 4 lets a few test players start a match; 1 starts a solo test
-# match (one team, no win for the empty team). accept_timeout_ms counts from the moment the
-# instance is open.
+# small even size such as 2 or 4 lets a few test players start a match. accept_timeout_ms counts
+# from the moment the instance is open.
 [instances.outpost_rush]
-match_size = 4
+match_size = 40
 accept_timeout_ms = 90000
 
 # The capture the flag queue: two teams of half the match size each (retail: 20, two teams of
-# 10). A small even size such as 2 or 4 lets a few test players start a match; 1 starts a solo
-# test match (one team, no win for the empty team).
+# 10). A small even size such as 2 or 4 lets a few test players start a match.
 [instances.capture_the_flag]
 match_size = 20
 accept_timeout_ms = 90000
@@ -138,27 +150,28 @@ accept_timeout_ms = 90000
 accept_timeout_ms = 90000
 fill_wait_ms = 60000
 
+# The random regular expedition queue: one party of match_size players (retail: 5, Observed).
+# A small size such as 1 or 2 lets a few test players start a run. Left out, it is 5 and 45000.
+[instances.random_dungeon]
+match_size = 5
+accept_timeout_ms = 45000
+
 # The director can start the instance sims itself, on this machine, and stop the ones it started
-# when they stay free. Leave this section out to start instance sims by hand.
-[instances.launch]
+# when they stay free. Leave this section out to start instance sims by hand. A sim it starts gets
+# the admin snapshot interval of the open-map sims (NW_SIM_ADMIN__SNAPSHOT_INTERVAL_MS), so the
+# admin site lists its players.
+# [instances.launch]
 # The sim program and its arguments.
-program = "target/release/sim"
-args = ["--config", "config/sim.toml"]
+# program = "target/release/sim"
+# args = ["--config", "config/sim.toml"]
 # How many free instance sims each level keeps ready while players ask for it.
-spare_per_level = 1
-# The most instance sims that run at one time. (Undying: 6, memory on the test VM)
-max_sims = 6
+# spare_per_level = 1
+# The most instance sims that run at one time.
+# max_sims = 64
 # The start of the names of the sims the director starts.
-id_prefix = "inst"
+# id_prefix = "inst"
 # A level that nobody asked for in this many milliseconds keeps no free sim ready.
-forget_after_ms = 600000
+# forget_after_ms = 600000
 # How long, in milliseconds, a player waits for a sim that the director starts for the player.
 # Keep it below instance_request_timeout_ms of config/sim.toml. Left out, it is 60000.
 # start_wait_ms = 60000
-
-# Undying (intro1): new characters skip the tutorial: they start on a start beach with the
-# kit, potions and quest a finished tutorial gives, and no tutorial sim is needed. Set
-# everyone = false (or leave the section out) to send new characters to the tutorial sim.
-# character_prefixes and game_masters skip it for some characters only.
-[tutorial_skip]
-everyone = true

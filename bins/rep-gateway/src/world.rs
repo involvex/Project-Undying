@@ -19,18 +19,18 @@ use std::time::{Duration, Instant};
 use std::collections::BTreeMap;
 
 use nw_bus::{
-    Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, GatewayStatus, Heartbeat,
-    InputBatch, Join, JoinReply, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
+    Bus, BusError, BusId, CellTable, ConnectionRef, GatewayOutput, Heartbeat, InputBatch, Join,
+    JoinCancel, JoinReply, LayerWish, MAX_BATCH_BYTES, OutputBatch, Publisher, ResumeOf, SimInput,
     Subscription, split_batches, subject,
 };
 use nw_common::time::unix_ms;
 use nw_login::queue::EntryRecord;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use uuid::Uuid;
 
 use crate::events::{Delivery, EventReceiver, EventSender, event_queue};
 use crate::registration::{Admission, Refusal};
-use crate::routes::{Hold, Resume, Routes, Stray};
+use crate::routes::{HeldInput, Hold, Resume, Routes, Stray};
 use crate::workers::worker_of;
 
 /// Input batches that may wait for the publishing task: about 0.3 s of batches of eight sims.
@@ -39,7 +39,8 @@ pub const INPUT_QUEUE: usize = 256;
 pub const METRIC_EVENTS_DROPPED: &str = "rep_gateway_world_events_dropped_total";
 /// Tries of one resume: the first and one more after a request without an answer.
 const RESUME_ATTEMPTS: usize = 2;
-/// Time between two input batches to one sim (the gateway loop tick).
+/// Least time between two rounds of input batches (the gateway loop tick). An input that comes
+/// after a quiet time does not wait for it.
 pub const INPUT_FLUSH: Duration = Duration::from_millis(10);
 /// Bundles that may wait for one worker; other events always wait.
 pub const EVENT_QUEUE: usize = 4096;
@@ -83,12 +84,17 @@ pub enum WorldEvent {
         /// The connection id.
         connection: u64,
     },
+    /// Drop the connection with no word to the client ([`GatewayOutput::Forget`]).
+    Forget {
+        /// The connection id.
+        connection: u64,
+    },
 }
 
 /// The world as the server loop sees it.
 pub trait World: Clone + Send + Sync + 'static {
-    /// Asks the world to take the character of `record` on `connection`; what it said about the
-    /// account.
+    /// Asks the world to take the character of `record` on `connection`, on the layer its player
+    /// wants (`wish`); what it said about the account.
     ///
     /// # Errors
     ///
@@ -97,14 +103,30 @@ pub trait World: Clone + Send + Sync + 'static {
         &self,
         connection: u64,
         record: &EntryRecord,
+        wish: LayerWish,
     ) -> impl Future<Output = Result<Admission, Refusal>> + Send;
 
     /// Forwards one client message envelope, unchanged, without waiting; `reliable` when the
-    /// client sent it reliably (the world must not lose it).
-    fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool);
+    /// client sent it reliably (the world must not lose it). `received_unix_ms` is when its
+    /// datagram came (ms since the Unix epoch).
+    fn client_message(
+        &self,
+        connection: u64,
+        envelope: Vec<u8>,
+        reliable: bool,
+        received_unix_ms: u64,
+    );
+
+    /// Tells the world the round trip of a connection, as this gateway measured it, without
+    /// waiting.
+    fn round_trip(&self, connection: u64, ms: u64);
 
     /// Tells the world that a connection is gone, without waiting.
     fn left(&self, connection: u64);
+
+    /// Tells the world that the login of `connection` ends before its answer (the client went
+    /// away while [`World::join`] waited), without waiting.
+    fn join_cancelled(&self, connection: u64);
 
     /// `sim` sent messages for a connection this gateway does not have (for example after a
     /// join that timed out); it hears that the connection left.
@@ -124,12 +146,6 @@ pub struct WorldLinkSettings {
     pub heartbeat_interval: Duration,
     /// Most resumes that wait for the director at one time.
     pub max_resumes_in_flight: usize,
-    /// Undying (gateway per box): the public address in the status (`public_address`).
-    pub public_address: Option<String>,
-    /// Undying (gateway per box): the layers of this machine (`layers`).
-    pub layers: Vec<u16>,
-    /// Undying (gateway per box): `limits.max_connections`, for the status.
-    pub max_players: u32,
 }
 
 /// The inputs of each sim that wait for the next batch, and their bytes.
@@ -138,7 +154,7 @@ type PendingInputs = BTreeMap<BusId, (Vec<SimInput>, usize)>;
 /// How an input is treated when its sim's backlog is full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backlog {
-    /// An unreliable client message: dropped.
+    /// An unreliable client message or a round trip: dropped.
     Droppable,
     /// A reliable client message: its connection closes.
     Reliable,
@@ -160,6 +176,13 @@ fn requeue(pending: &mut PendingInputs, sim: BusId, unsent: Vec<SimInput>) {
     *waiting = waiting.saturating_add(bytes);
 }
 
+/// Waits for the next round of input batches: for the next input, and at most [`INPUT_FLUSH`] for
+/// the inputs that the publishing queue did not take.
+async fn next_round(arrived: &Notify) {
+    // The end of the wait is a round too.
+    let _ = tokio::time::timeout(INPUT_FLUSH, arrived.notified()).await;
+}
+
 /// The world over NATS.
 #[derive(Debug, Clone)]
 pub struct BusWorld {
@@ -167,6 +190,8 @@ pub struct BusWorld {
     settings: Arc<WorldLinkSettings>,
     inputs: Publisher<InputBatch>,
     pending: Arc<Mutex<PendingInputs>>,
+    /// An input came since the last round of batches.
+    arrived: Arc<Notify>,
     routes: Arc<Mutex<Routes>>,
     /// Permits of the resumes in flight.
     resumes: Arc<Semaphore>,
@@ -201,6 +226,7 @@ impl BusWorld {
         let world = Self {
             inputs: Publisher::start(bus.clone(), INPUT_QUEUE),
             pending: Arc::default(),
+            arrived: Arc::default(),
             routes: Arc::default(),
             resumes: Arc::new(Semaphore::new(settings.max_resumes_in_flight)),
             bus: bus.clone(),
@@ -211,11 +237,9 @@ impl BusWorld {
         tokio::spawn(world.clone().follow_tables(tables));
         tokio::spawn(world.clone().flush_inputs());
         tokio::spawn(heartbeats(
-            Publisher::start(bus.clone(), HEARTBEAT_QUEUE),
             Publisher::start(bus, HEARTBEAT_QUEUE),
             settings,
             Arc::clone(&world.events),
-            Arc::clone(&world.routes),
         ));
         Ok((world, receivers))
     }
@@ -269,16 +293,19 @@ impl BusWorld {
         }
     }
 
-    /// Sends the waiting inputs every [`INPUT_FLUSH`]. Ends when every worker is gone.
+    /// Sends the waiting inputs in rounds ([`next_round`]). Ends when every worker is gone.
     async fn flush_inputs(self) {
-        let mut timer = tokio::time::interval(INPUT_FLUSH);
         loop {
-            timer.tick().await;
+            next_round(&self.arrived).await;
             if self.events.iter().all(EventSender::is_closed) {
                 return;
             }
             let waiting = std::mem::take(&mut *self.pending());
+            if waiting.is_empty() {
+                continue;
+            }
             self.send_inputs(waiting);
+            tokio::time::sleep(INPUT_FLUSH).await;
         }
     }
 
@@ -315,8 +342,9 @@ impl BusWorld {
                 None
             }
         };
-        if let Some((sim, waiting)) = full {
-            self.send_inputs(BTreeMap::from([(sim, waiting)]));
+        match full {
+            Some((sim, waiting)) => self.send_inputs(BTreeMap::from([(sim, waiting)])),
+            None => self.arrived.notify_one(),
         }
     }
 
@@ -347,13 +375,14 @@ impl BusWorld {
     }
 
     /// Queues a client message of `connection` for `sim`.
-    fn send_client_message(&self, sim: &BusId, connection: u64, envelope: Vec<u8>, kind: Backlog) {
+    fn send_client_message(&self, sim: &BusId, connection: u64, input: HeldInput, kind: Backlog) {
         self.input(
             sim,
             connection,
             SimInput::ClientMessage {
                 connection: self.connection(connection),
-                envelope,
+                envelope: input.envelope,
+                received_unix_ms: input.received_unix_ms,
             },
             kind,
         );
@@ -365,12 +394,14 @@ impl BusWorld {
         connection: u64,
         account: Uuid,
         character: Uuid,
+        wish: LayerWish,
         resume: Option<ResumeOf>,
     ) -> Result<JoinReply, BusError> {
         let join = Join {
             connection: self.connection(connection),
             account,
             character,
+            wish,
             resume,
         };
         self.bus
@@ -435,6 +466,7 @@ impl BusWorld {
                 (connection, event)
             }
             GatewayOutput::Close { connection } => (connection, WorldEvent::Close { connection }),
+            GatewayOutput::Forget { connection } => (connection, WorldEvent::Forget { connection }),
             GatewayOutput::Route {
                 connection,
                 sim,
@@ -479,10 +511,20 @@ impl BusWorld {
             handoffs: job.handoffs,
             bundles_sent: job.bundles_sent,
         };
+        let wish = LayerWish {
+            layer: None,
+            pings: job.pings.clone(),
+        };
         let mut reply = Err(BusError::NoReplySubject);
         for _ in 0..RESUME_ATTEMPTS {
             reply = self
-                .ask_director(job.connection, job.account, job.character, Some(resume))
+                .ask_director(
+                    job.connection,
+                    job.account,
+                    job.character,
+                    wish.clone(),
+                    Some(resume),
+                )
                 .await;
             if reply.is_ok() {
                 break;
@@ -499,11 +541,11 @@ impl BusWorld {
                 let mut routes = self.routes();
                 match routes.resumed(&job, sim.clone(), generation) {
                     Some(held) => {
-                        for envelope in held {
+                        for input in held {
                             self.send_client_message(
                                 &sim,
                                 job.connection,
-                                envelope,
+                                input,
                                 Backlog::Reliable,
                             );
                         }
@@ -529,19 +571,33 @@ impl BusWorld {
 }
 
 impl World for BusWorld {
-    async fn join(&self, connection: u64, record: &EntryRecord) -> Result<Admission, Refusal> {
+    async fn join(
+        &self,
+        connection: u64,
+        record: &EntryRecord,
+        wish: LayerWish,
+    ) -> Result<Admission, Refusal> {
+        let pings = wish.pings.clone();
         let reply = self
-            .ask_director(connection, record.account_id, record.character_id, None)
+            .ask_director(
+                connection,
+                record.account_id,
+                record.character_id,
+                wish,
+                None,
+            )
             .await;
         match reply {
             Ok(JoinReply::Joined {
                 sim,
                 generation,
+                layer,
                 entity,
                 game_master,
             }) => {
+                tracing::info!(connection, %sim, %layer, "player joined the world");
                 self.routes()
-                    .joined(connection, record, sim, generation, entity);
+                    .joined(connection, record, pings, sim, generation, entity);
                 Ok(Admission { game_master })
             }
             Ok(JoinReply::Refused { reason }) => {
@@ -549,13 +605,24 @@ impl World for BusWorld {
                 Err(Refusal::WorldRefused)
             }
             Err(error) => {
-                tracing::warn!(%error, "world join failed");
+                tracing::warn!(%error, "world join failed; the login is cancelled");
+                self.join_cancelled(connection);
                 Err(Refusal::WorldUnavailable)
             }
         }
     }
 
-    fn client_message(&self, connection: u64, envelope: Vec<u8>, reliable: bool) {
+    fn client_message(
+        &self,
+        connection: u64,
+        envelope: Vec<u8>,
+        reliable: bool,
+        received_unix_ms: u64,
+    ) {
+        let input = HeldInput {
+            envelope,
+            received_unix_ms,
+        };
         let mut routes = self.routes();
         if let Some(sim) = routes.target(connection).cloned() {
             drop(routes);
@@ -564,11 +631,11 @@ impl World for BusWorld {
             } else {
                 Backlog::Droppable
             };
-            self.send_client_message(&sim, connection, envelope, kind);
+            self.send_client_message(&sim, connection, input, kind);
             return;
         }
         let hold = if reliable {
-            routes.hold(connection, envelope)
+            routes.hold(connection, input)
         } else {
             Hold::Unknown
         };
@@ -587,6 +654,17 @@ impl World for BusWorld {
         }
     }
 
+    fn round_trip(&self, connection: u64, ms: u64) {
+        let sim = self.routes().target(connection).cloned();
+        if let Some(sim) = sim {
+            let input = SimInput::RoundTrip {
+                connection: self.connection(connection),
+                ms,
+            };
+            self.input(&sim, connection, input, Backlog::Droppable);
+        }
+    }
+
     fn left(&self, connection: u64) {
         let sim = self.routes().left(connection);
         if let Some(sim) = sim {
@@ -598,19 +676,30 @@ impl World for BusWorld {
         self.routes().left(connection);
         self.send_left(connection, sim);
     }
+
+    fn join_cancelled(&self, connection: u64) {
+        let (bus, subject) = (
+            self.bus.clone(),
+            subject::director_join_cancel(self.settings.world_id),
+        );
+        let cancel = JoinCancel {
+            connection: self.connection(connection),
+        };
+        tokio::spawn(async move {
+            if let Err(error) = bus.publish(subject, &cancel).await {
+                tracing::warn!(%error, "join cancel not sent");
+            }
+        });
+    }
 }
 
-/// Queues this gateway's heartbeat, and (Undying, gateway per box) its status with the players
-/// routed through it, every interval. Ends when every worker is gone.
+/// Queues this gateway's heartbeat every interval. Ends when every worker is gone.
 async fn heartbeats(
     beats: Publisher<Heartbeat>,
-    statuses: Publisher<GatewayStatus>,
     settings: Arc<WorldLinkSettings>,
     events: Arc<Vec<EventSender>>,
-    routes: Arc<Mutex<Routes>>,
 ) {
     let subject = subject::gateway_heartbeat(settings.world_id, &settings.gateway_id);
-    let status_subject = subject::gateway_status(settings.world_id, &settings.gateway_id);
     let own = Heartbeat {
         id: settings.gateway_id.clone(),
         started_at_ms: unix_ms(),
@@ -624,20 +713,6 @@ async fn heartbeats(
         if !beats.send(subject.clone(), own.clone()) {
             tracing::warn!("heartbeat dropped; NATS is behind");
         }
-        // A panic while the lock was held cannot leave the count wrong.
-        let players = routes.lock().unwrap_or_else(PoisonError::into_inner).len();
-        let _ = statuses.send(status_subject.clone(), status_of(&settings, players));
-    }
-}
-
-/// Undying (gateway per box): the status of this gateway with `players` routed.
-fn status_of(settings: &WorldLinkSettings, players: usize) -> GatewayStatus {
-    GatewayStatus {
-        id: settings.gateway_id.clone(),
-        players: u32::try_from(players).unwrap_or(u32::MAX),
-        max_players: settings.max_players,
-        public_address: settings.public_address.clone(),
-        layers: settings.layers.clone(),
     }
 }
 
@@ -656,14 +731,18 @@ pub(crate) mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Sent {
         ClientMessage(u64, Vec<u8>),
+        RoundTrip(u64, u64),
         Left(u64),
+        JoinCancelled(u64),
     }
 
-    /// A world in memory: it accepts or refuses every join, sends `login` to each joined
-    /// connection before it answers (as `sim` does), and records what the gateway sends.
+    /// A world in memory: it accepts or refuses every join (or, holding, never answers), sends
+    /// `login` to each joined connection before it answers (as `sim` does), and records what
+    /// the gateway sends.
     #[derive(Clone)]
     pub(crate) struct TestWorld {
         refuse: bool,
+        hold: bool,
         login: Vec<Vec<u8>>,
         events: EventSender,
         pub(crate) joins: Arc<Mutex<Vec<u64>>>,
@@ -676,12 +755,25 @@ pub(crate) mod tests {
             let (events, receiver) = event_queue(EVENT_QUEUE);
             let world = Self {
                 refuse,
+                hold: false,
                 login,
                 events,
                 joins: Arc::default(),
                 sent: Arc::default(),
             };
             (world, receiver)
+        }
+
+        /// A world whose joins never answer.
+        pub(crate) fn holding() -> (Self, EventReceiver) {
+            let (world, receiver) = Self::new(false, Vec::new());
+            (
+                Self {
+                    hold: true,
+                    ..world
+                },
+                receiver,
+            )
         }
 
         /// Sends `event` to the gateway loop.
@@ -695,8 +787,16 @@ pub(crate) mod tests {
     }
 
     impl World for TestWorld {
-        async fn join(&self, connection: u64, _: &EntryRecord) -> Result<Admission, Refusal> {
+        async fn join(
+            &self,
+            connection: u64,
+            _: &EntryRecord,
+            _: LayerWish,
+        ) -> Result<Admission, Refusal> {
             self.joins.lock().expect("lock").push(connection);
+            if self.hold {
+                std::future::pending::<()>().await;
+            }
             if self.refuse {
                 return Err(Refusal::WorldRefused);
             }
@@ -710,11 +810,18 @@ pub(crate) mod tests {
             Ok(Admission::default())
         }
 
-        fn client_message(&self, connection: u64, envelope: Vec<u8>, _: bool) {
+        fn client_message(&self, connection: u64, envelope: Vec<u8>, _: bool, _: u64) {
             self.sent
                 .lock()
                 .expect("lock")
                 .push(Sent::ClientMessage(connection, envelope));
+        }
+
+        fn round_trip(&self, connection: u64, ms: u64) {
+            self.sent
+                .lock()
+                .expect("lock")
+                .push(Sent::RoundTrip(connection, ms));
         }
 
         fn left(&self, connection: u64) {
@@ -723,6 +830,13 @@ pub(crate) mod tests {
 
         fn unknown(&self, connection: u64, _: &BusId) {
             self.sent.lock().expect("lock").push(Sent::Left(connection));
+        }
+
+        fn join_cancelled(&self, connection: u64) {
+            self.sent
+                .lock()
+                .expect("lock")
+                .push(Sent::JoinCancelled(connection));
         }
     }
 
@@ -755,43 +869,22 @@ pub(crate) mod tests {
         );
     }
 
-    /// Undying (gateway per box): the status carries the link settings and the routed count.
-    #[test]
-    fn the_status_names_the_players_address_and_layers() {
-        let settings = WorldLinkSettings {
-            world_id: Uuid::nil(),
-            gateway_id: BusId::try_from("gw-w2".to_owned()).expect("id"),
-            join_timeout: Duration::from_secs(5),
-            heartbeat_interval: Duration::from_secs(1),
-            max_resumes_in_flight: 64,
-            public_address: Some("203.0.113.2:33435".to_owned()),
-            layers: vec![2],
-            max_players: 2000,
-        };
-        let status = status_of(&settings, 17);
-        assert_eq!(
-            status,
-            GatewayStatus {
-                id: settings.gateway_id.clone(),
-                players: 17,
-                max_players: 2000,
-                public_address: Some("203.0.113.2:33435".to_owned()),
-                layers: vec![2],
-            }
-        );
-        let one_box = WorldLinkSettings {
-            public_address: None,
-            layers: Vec::new(),
-            ..settings
-        };
-        assert_eq!(status_of(&one_box, 0).public_address, None);
+    #[tokio::test(start_paused = true)]
+    async fn a_round_starts_with_an_input_or_after_the_flush_time() {
+        let arrived = Notify::new();
+        let start = tokio::time::Instant::now();
+        arrived.notify_one();
+        next_round(&arrived).await;
+        assert_eq!(start.elapsed(), Duration::ZERO, "an input does not wait");
+        next_round(&arrived).await;
+        assert_eq!(start.elapsed(), INPUT_FLUSH, "unsent inputs go again");
     }
 }
 
 #[cfg(all(test, feature = "infra"))]
 mod bus_tests {
-    use nw_bus::SimSlot;
     use nw_bus::test_support::test_bus;
+    use nw_bus::{LayerId, SimSlot};
 
     use super::*;
     use crate::workers::first_connection;
@@ -806,6 +899,8 @@ mod bus_tests {
     const GENERATION: u64 = 1_800_000_000_000;
     const ENTITY: u64 = 12;
     const ENVELOPE: [u8; 2] = [4, 5];
+    const RECEIVED_UNIX_MS: u64 = 1_800_000_000_033;
+    const ROUND_TRIP_MS: u64 = 40;
 
     fn id(prefix: &str) -> BusId {
         BusId::try_from(format!("{prefix}-{}", Uuid::new_v4().simple())).expect("id")
@@ -818,9 +913,6 @@ mod bus_tests {
             join_timeout: JOIN_TIMEOUT,
             heartbeat_interval: HEARTBEAT,
             max_resumes_in_flight: RESUMES_IN_FLIGHT,
-            public_address: Some("203.0.113.2:33435".to_owned()),
-            layers: vec![2],
-            max_players: 2000,
         }
     }
 
@@ -838,6 +930,7 @@ mod bus_tests {
         JoinReply::Joined {
             sim: sim.clone(),
             generation: GENERATION,
+            layer: LayerId::FIRST,
             entity: ENTITY,
             game_master: false,
         }
@@ -1008,7 +1101,7 @@ mod bus_tests {
     async fn reaches(world: &BusWorld, inputs: &mut Inputs, connection: u64) {
         let reached = async {
             loop {
-                world.client_message(connection, ENVELOPE.to_vec(), true);
+                world.client_message(connection, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
                 if let Ok(Some(Ok(_))) = tokio::time::timeout(PAUSE, inputs.batches.next()).await {
                     return;
                 }
@@ -1025,6 +1118,7 @@ mod bus_tests {
             cell_size_m: 2048.0,
             columns: 0,
             rows: 0,
+            blocks: Vec::new(),
             sims: sims
                 .iter()
                 .map(|sim| SimSlot {
@@ -1032,9 +1126,50 @@ mod bus_tests {
                     generation: GENERATION,
                 })
                 .collect(),
-            owners: Vec::new(),
-            layer: 1,
+            layers: Vec::new(),
+            switch_wait_ms: 0,
+            maintenance_left_ms: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_join_without_an_answer_is_cancelled_at_the_director() {
+        let bus = test_bus().await;
+        let settings = settings();
+        let mut cancels = bus
+            .subscribe::<JoinCancel>(subject::director_join_cancel(settings.world_id))
+            .await
+            .expect("subscribe");
+        let mut joins = bus
+            .subscribe::<Join>(subject::director_join(settings.world_id))
+            .await
+            .expect("subscribe");
+        bus.flush().await.expect("flush");
+        let (world, _events) = start_one(&bus, settings.clone()).await;
+        assert_eq!(
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
+            Err(Refusal::WorldUnavailable)
+        );
+        let asked = tokio::time::timeout(WAIT, joins.next())
+            .await
+            .expect("join in time")
+            .expect("open")
+            .expect("decode");
+        let cancel = tokio::time::timeout(WAIT, cancels.next())
+            .await
+            .expect("cancel in time")
+            .expect("open")
+            .expect("decode");
+        assert_eq!(cancel.message.connection, asked.message.connection);
+        assert_eq!(
+            cancel.message.connection,
+            ConnectionRef {
+                gateway: settings.gateway_id,
+                connection: CONNECTION,
+            }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1043,7 +1178,9 @@ mod bus_tests {
         let settings = settings();
         let (world, _events) = start_one(&bus, settings.clone()).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldUnavailable)
         );
         let sim = id("sim");
@@ -1052,7 +1189,9 @@ mod bus_tests {
         };
         director(&bus, settings.world_id, joined(&sim), refused).await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Ok(Admission { game_master: false })
         );
 
@@ -1069,7 +1208,9 @@ mod bus_tests {
         )
         .await;
         assert_eq!(
-            world.join(CONNECTION, &record()).await,
+            world
+                .join(CONNECTION, &record(), LayerWish::default())
+                .await,
             Err(Refusal::WorldRefused)
         );
     }
@@ -1082,9 +1223,13 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&sim), joined(&sim)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &sim).await;
         let (world, mut events) = start_one(&bus, settings.clone()).await;
-        world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
-        world.join(CONNECTION, &record()).await.expect("join");
-        world.client_message(CONNECTION, ENVELOPE.to_vec(), true);
+        world.client_message(CONNECTION, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
+        world.client_message(CONNECTION, ENVELOPE.to_vec(), true, RECEIVED_UNIX_MS);
+        world.round_trip(CONNECTION, ROUND_TRIP_MS);
         world.left(CONNECTION);
         world.unknown(UNKNOWN_CONNECTION, &sim);
         let connection = |number| ConnectionRef {
@@ -1096,6 +1241,14 @@ mod bus_tests {
             SimInput::ClientMessage {
                 connection: connection(CONNECTION),
                 envelope: ENVELOPE.to_vec(),
+                received_unix_ms: RECEIVED_UNIX_MS,
+            }
+        );
+        assert_eq!(
+            next_input(&mut inputs).await,
+            SimInput::RoundTrip {
+                connection: connection(CONNECTION),
+                ms: ROUND_TRIP_MS,
             }
         );
         assert_eq!(
@@ -1133,7 +1286,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&first), joined(&first)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &second).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let route = GatewayOutput::Route {
             connection: CONNECTION,
             sim: second.clone(),
@@ -1155,7 +1311,10 @@ mod bus_tests {
         director(&bus, settings.world_id, joined(&lost), joined(&other)).await;
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))
             .await
@@ -1168,7 +1327,10 @@ mod bus_tests {
         };
         director(&bus, refusing.world_id, joined(&lost), refused).await;
         let (world, mut events) = start_one(&bus, refusing.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
+        world
+            .join(CONNECTION, &record(), LayerWish::default())
+            .await
+            .expect("join");
         let tables = subject::director_table(refusing.world_id);
         bus.publish(tables, &table_of(&[])).await.expect("table");
         assert_eq!(
@@ -1234,7 +1396,10 @@ mod bus_tests {
         let mut inputs = inputs_of(&bus, settings.world_id, &other).await;
         let (world, _events) = start_one(&bus, settings.clone()).await;
         for connection in CONNECTIONS {
-            world.join(connection, &record()).await.expect("join");
+            world
+                .join(connection, &record(), LayerWish::default())
+                .await
+                .expect("join");
         }
         let tables = subject::director_table(settings.world_id);
         bus.publish(tables, &table_of(&[&other]))
@@ -1275,41 +1440,5 @@ mod bus_tests {
             beat.expect("open").expect("decode").message.id,
             settings.gateway_id
         );
-    }
-
-    /// Undying (gateway per box): the status names the routed players, the public address and
-    /// the layers of the machine.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_gateway_reports_its_status() {
-        let bus = test_bus().await;
-        let settings = settings();
-        let sim = id("sim");
-        director(&bus, settings.world_id, joined(&sim), joined(&sim)).await;
-        let mut statuses = bus
-            .subscribe::<GatewayStatus>(subject::gateway_status(
-                settings.world_id,
-                &settings.gateway_id,
-            ))
-            .await
-            .expect("subscribe");
-        bus.flush().await.expect("flush");
-        let (world, _events) = start_one(&bus, settings.clone()).await;
-        world.join(CONNECTION, &record()).await.expect("join");
-        let routed = async {
-            loop {
-                let status = statuses
-                    .next()
-                    .await
-                    .expect("open")
-                    .expect("decode")
-                    .message;
-                if status.players == 1 {
-                    return status;
-                }
-            }
-        };
-        let status = tokio::time::timeout(WAIT, routed).await.expect("in time");
-        assert_eq!(status.public_address, settings.public_address);
-        assert_eq!(status.layers, vec![2]);
     }
 }

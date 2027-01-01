@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nw_common::net::bind_udp;
 use tokio::net::UdpSocket;
+
+use crate::config::NO_CONNECTION_LIMIT_PER_IP;
 
 /// Bit position of the worker number in a connection id.
 pub const WORKER_SHIFT: u32 = 48;
@@ -67,9 +68,10 @@ impl ConnectionCount {
     }
 }
 
-/// Undying (T383): the open connections of each IP address (IPv6: each /64) over every worker
-/// of a gateway, below `limits.connections_per_ip`. The kernel may put two connections of one
-/// address on two workers, so the count is shared.
+/// The open connections of each address key over every worker of a gateway, below one limit
+/// per key ([`GatewayLimits::max_connections_per_ip`](crate::config::GatewayLimits)). The
+/// kernel may put two clients of one address on two workers, so the count is shared. A limit of
+/// [`NO_CONNECTION_LIMIT_PER_IP`] counts nothing.
 #[derive(Debug, Clone)]
 pub struct AddressCount {
     open: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -77,7 +79,7 @@ pub struct AddressCount {
 }
 
 impl AddressCount {
-    /// No connection yet, at most `max` for each address.
+    /// No connection yet, at most `max` for each key.
     pub fn new(max: usize) -> Self {
         Self {
             open: Arc::default(),
@@ -87,8 +89,12 @@ impl AddressCount {
 
     /// Takes a place for one more connection of `key`; `false` when its places are taken.
     pub fn try_add(&self, key: IpAddr) -> bool {
+        if self.max == NO_CONNECTION_LIMIT_PER_IP {
+            return true;
+        }
+        // A panic while the lock was held cannot leave a count wrong: each change is one step.
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = open.entry(key).or_insert(0);
+        let count = open.entry(key).or_default();
         if *count >= self.max {
             return false;
         }
@@ -98,6 +104,9 @@ impl AddressCount {
 
     /// Gives a place of `key` back.
     pub fn remove(&self, key: IpAddr) {
+        if self.max == NO_CONNECTION_LIMIT_PER_IP {
+            return;
+        }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(count) = open.get_mut(&key) {
             *count = count.saturating_sub(1);
@@ -108,9 +117,10 @@ impl AddressCount {
     }
 
     /// Open connections of `key`.
-    pub fn open(&self, key: IpAddr) -> usize {
+    #[cfg(test)]
+    fn open(&self, key: IpAddr) -> usize {
         let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.get(&key).copied().unwrap_or(0)
+        open.get(&key).copied().unwrap_or_default()
     }
 }
 
@@ -197,6 +207,16 @@ mod tests {
         first.remove(other);
         first.remove(other);
         assert_eq!(first.open(other), 0, "never below 0");
+    }
+
+    #[test]
+    fn an_address_limit_of_0_takes_every_connection() {
+        const MANY: usize = 300;
+        let address: IpAddr = "127.0.0.1".parse().expect("ip");
+        let count = AddressCount::new(NO_CONNECTION_LIMIT_PER_IP);
+        assert!((0..MANY).all(|_| count.try_add(address)));
+        assert_eq!(count.open(address), 0, "no limit counts nothing");
+        count.remove(address);
     }
 
     /// Several workers share one port through SO_REUSEPORT, a Unix-only socket option.

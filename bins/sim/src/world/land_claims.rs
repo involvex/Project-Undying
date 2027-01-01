@@ -10,9 +10,8 @@
 //! all three ([`WORLD_ENTITY_ASSET`]); members sent to slot 2 without the card reach no entity
 //! (live 2026-11-06: the claims alone changed nothing). The retail state has the 13
 //! claims, their positions and one tax rate set for all ([`CLAIM_KEYS`], [`CLAIM_POSITIONS`],
-//! [`TERRITORY_GOVERNANCE`]). The global map data goes with them: the standing breaches
-//! ([`super::breach_map`]), again alone at each change; the war data (component 5) follows them
-//! ([`super::wars`]).
+//! [`TERRITORY_GOVERNANCE`]). The global map data follows them ([`super::world_map`]), then the
+//! war data (component 5, [`super::wars`]).
 //!
 //! **Owners** (territory ownership study 2026-11-11, every retail 3086 body of the capture
 //! index): companies own every retail claim; each owner entry is the company's id, name, crest
@@ -64,20 +63,19 @@
 
 use std::collections::BTreeMap;
 
-use nw_bus::ConnectionRef;
+use nw_bus::{ConnectionRef, LayerId};
 use nw_content::crafting::RecipeDetails;
 use nw_db::{
-    ControlPoint, DAY_MS, DbError, PgPool, RACE_MIN_MS, RACE_WINDOW_MS, TerritoryConflict,
-    TerritoryOwner, TerritoryWar, UPKEEP_INTERVAL_MS, add_influence, add_project_points,
-    clear_territory_owner, control_points, set_territory_owner, store_control_point,
-    territory_conflicts, territory_owners, territory_wars,
+    ControlPoint, DbError, PgPool, TerritoryConflict, TerritoryOwner, TerritoryWar,
+    UPKEEP_INTERVAL_MS, add_influence, add_project_points, clear_territory_owner, control_points,
+    running_captures, set_territory_owner, store_capture, store_control_point, territory_conflicts,
+    territory_owners, territory_wars,
 };
 use nw_messages::gde::AssetId;
-use nw_messages::global_map_data::{GlobalMapData, MapPoint};
 use nw_messages::items::{FIRST_VERSION, FullList};
+use nw_messages::land_claim::CLAIM_POSITIONS;
 use nw_messages::position::{PositionInTheWorldReplicatedState, WorldPosition};
 use nw_messages::social::crest_of_bytes;
-use nw_messages::war_states::InfluenceRace;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     BundleGroup, BundleMember, CLAIM_KEYS, ClaimOwner, EarningsInterval,
@@ -87,11 +85,11 @@ use nw_messages::{
 use uuid::Uuid;
 
 use super::SimWorld;
-use super::control_points::ControlPointStore;
+use super::control_points::{ControlChange, ControlPointStore};
 use super::crafting::CARD_COMPONENT;
-use super::gm_chat::DONE;
 use super::town_projects::ProjectPoints;
 use super::wars::{WarAnswer, WarJob};
+use nw_protocol::gm_text::DONE;
 
 /// The slice of the slot-2 world entity (Observed: the same in the three retail ledgers).
 const WORLD_ENTITY_ASSET: AssetId = AssetId {
@@ -112,37 +110,6 @@ const WORLD_ENTITY_POSITION: WorldPosition = WorldPosition {
 };
 /// The component of its position (Observed).
 const POSITION_COMPONENT: u64 = 4;
-/// The component and the class of its global map data
-/// (`Javelin::GlobalMapDataManagerComponentReplicatedState`; Observed: component 1 of the same
-/// group in 1,171 retail ledgers).
-const MAP_DATA_COMPONENT: u64 = 1;
-const MAP_DATA_TYPE_INDEX: u64 = 3780;
-
-/// The position of each claim, by claim index (Observed: the same in the three retail ledgers).
-pub(super) const CLAIM_POSITIONS: [[f32; 3]; CLAIM_KEYS.len()] = [
-    [6851.21, 1330.6776, 62.924_44],
-    [6305.3696, 3352.3557, 53.653_294],
-    [8928.186, 3289.11, 70.321_95],
-    [10986.032, 2357.098, 46.180_897],
-    [4344.5234, 4873.731, 120.192_15],
-    [5902.4795, 5428.118, 57.516_47],
-    [8913.23, 5783.515, 168.272_63],
-    [8461.229, 4877.2725, 180.431_1],
-    [11017.301, 5906.705, 146.002_23],
-    [14046.733, 4820.699, 57.624_416],
-    [5805.467, 7387.4556, 71.078],
-    [13694.403, 6314.9653, 45.882_137],
-    [11507.5625, 8964.927, 418.562_65],
-];
-
-/// The claim position of territory `territory` (its key in [`CLAIM_KEYS`]); `None` for a key
-/// that is no claim. A bot that defends an invasion stands there.
-pub fn claim_position(territory: u16) -> Option<[f32; 3]> {
-    CLAIM_KEYS
-        .iter()
-        .position(|key| *key == territory)
-        .map(|index| CLAIM_POSITIONS[index])
-}
 
 /// The taxes and fees of every claim: the only rates of `playerbaseattributes.pbadb` (each
 /// lowest rate equals its highest), and the governance of all 13 claims in every retail
@@ -216,13 +183,16 @@ pub(super) fn station_fee(details: &RecipeDetails, crafts: u32) -> u32 {
 }
 
 /// One value per claim.
-fn per_claim<T: Clone>(value: T) -> Option<ReplicatedList<T>> {
-    all_claims(vec![value; CLAIM_KEYS.len()])
+fn per_claim<T: Clone>(version: u64, value: T) -> Option<ReplicatedList<T>> {
+    all_claims(version, vec![value; CLAIM_KEYS.len()])
 }
 
-/// A full list of the claims' `values`, by claim index.
-fn all_claims<T>(values: Vec<T>) -> Option<ReplicatedList<T>> {
-    Some(ReplicatedList::Full(FullList::first(values)))
+/// A full list of the claims' `values`, by claim index, of list `version`.
+fn all_claims<T>(version: u64, values: Vec<T>) -> Option<ReplicatedList<T>> {
+    Some(ReplicatedList::Full(FullList {
+        version: Some(version),
+        elements: values,
+    }))
 }
 
 /// The claim entry of `owner`: the company id is its UUID bytes, as the company states of the
@@ -287,12 +257,13 @@ pub(crate) struct TerritoryJob {
     /// The darkness and the upgrades read with the wars ([`super::invasions`]).
     dominion: Option<super::invasions::Dominion>,
     /// The control point changes to store ([`super::control_points`]).
-    control_writes: Vec<ControlPoint>,
+    control_writes: Vec<ControlChange>,
 }
 
 impl TerritoryJob {
-    /// Runs the job against the world database.
-    pub(crate) async fn run(mut self, world: &PgPool) -> TerritoryDone {
+    /// Runs the job against the world database for a sim of `layer`; `None` for a sim that all
+    /// layers share, where no fort is taken.
+    pub(crate) async fn run(mut self, world: &PgPool, layer: Option<LayerId>) -> TerritoryDone {
         for gain in std::mem::take(&mut self.gains) {
             let InfluenceGain {
                 territory,
@@ -307,9 +278,16 @@ impl TerritoryJob {
                 tracing::error!(%error, territory, points, "influence gain not stored; lost");
             }
         }
-        for point in std::mem::take(&mut self.control_writes) {
-            if let Err(error) = store_control_point(world, &point).await {
-                tracing::error!(%error, entry = point.index, "control point not stored; lost");
+        for change in std::mem::take(&mut self.control_writes) {
+            let stored = match (change, layer) {
+                (ControlChange::Taken(point), _) => store_control_point(world, &point).await,
+                (ControlChange::Capture { entry, faction }, Some(layer)) => {
+                    store_capture(world, layer.number(), entry, faction).await
+                }
+                (ControlChange::Capture { .. }, None) => Ok(()),
+            };
+            if let Err(error) = stored {
+                tracing::error!(%error, ?change, "control point not stored; lost");
             }
         }
         for gain in std::mem::take(&mut self.points) {
@@ -324,7 +302,7 @@ impl TerritoryJob {
                 Ok(progress) => tracing::debug!(
                     territory,
                     kind,
-                    upgrade,
+                    ?upgrade,
                     points,
                     ?progress,
                     "town project points"
@@ -344,8 +322,8 @@ impl TerritoryJob {
                 self.dominion = super::invasions::Dominion::read(world, now_ms).await;
                 (
                     Some((answers, territory_wars(world, now_ms).await)),
-                    Some((now_ms, territory_conflicts(world, now_ms).await)),
-                    Some(control_points(world).await),
+                    Some(territory_conflicts(world, now_ms).await),
+                    Some(read_control_points(world, layer).await),
                 )
             }
         };
@@ -369,6 +347,16 @@ impl TerritoryJob {
     }
 }
 
+/// The control points of the world and the captures that run on `layer`.
+async fn read_control_points(world: &PgPool, layer: Option<LayerId>) -> PointsRead {
+    let points = control_points(world).await?;
+    let captures = match layer {
+        Some(layer) => running_captures(world, layer.number()).await?,
+        None => BTreeMap::new(),
+    };
+    Ok((points, captures))
+}
+
 /// What a [`TerritoryJob`] found: whether its change was made (false: no such company, or no
 /// owner to clear) and every owner after it.
 #[derive(Debug)]
@@ -378,14 +366,17 @@ pub(crate) struct TerritoryDone {
     owners: Result<Vec<TerritoryOwner>, DbError>,
     /// The war jobs' answers and the wars read after them, when the job carried wars.
     wars: Option<WarsDone>,
-    /// The Unix ms of the read and the races and conflicts, read with the wars.
-    conflicts: Option<(u64, Result<Vec<TerritoryConflict>, DbError>)>,
+    /// The races and conflicts, read with the wars.
+    conflicts: Option<Result<Vec<TerritoryConflict>, DbError>>,
     /// The control points, read with the wars.
-    points: Option<Result<Vec<ControlPoint>, DbError>>,
+    points: Option<PointsRead>,
 }
 
 /// The answers of a job's war jobs and the wars read after them.
 type WarsDone = (Vec<WarAnswer>, Result<Vec<TerritoryWar>, DbError>);
+
+/// The control points and the faction of each running capture by point.
+type PointsRead = Result<(Vec<ControlPoint>, BTreeMap<u8, u8>), DbError>;
 
 /// The upkeep of an owned claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,67 +439,6 @@ impl ClaimUpkeep {
     }
 }
 
-/// The influence race entries of the war data (child 2 `m_influenceRaceData` of 1739, sent by
-/// [`super::wars`]), one per territory with a race.
-///
-/// Observed (every 1739 of the capture index, 820 ledgers): an entry changes only when a race
-/// starts or its conflict starts. At a race start (4 of 4, `race_announcements_at_server_reset`
-/// 87.719 s and 92.719 s, the same bundle as the claims' new race start) it holds the owner's
-/// faction and three zero bytes, no influence, and the start of the race window of its first
-/// conflict slot. At a conflict start (73 changes, 69 of them within 1 s of it; the other 4 are
-/// the full list again after a reconnect) it holds the owner's faction twice, the conflict
-/// faction (0 when no attacking faction had influence) and 1, the influence percents of the
-/// claims at that moment (63 of 73 the same values in the same bundle), and the window start,
-/// 2,700 s before the conflict start. Inferred: the client's race announcements read these
-/// changes (the ledger of the announcements holds no other message for them).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct InfluenceRaces {
-    /// Rises with each change of the entries: the list version the client takes.
-    pub(super) version: u64,
-    /// The entries, by territory id.
-    pub(super) entries: Vec<(u16, InfluenceRace)>,
-}
-
-/// The last byte of a decided race's flags (Observed: 1 in 72 of 73 conflict starts).
-const RACE_DECIDED: u8 = 1;
-/// The faction byte of no faction.
-const NO_RACE_FACTION: u8 = 0;
-
-/// The race entry of `conflict` read at Unix ms `read_ms` for an owner of faction `owner`
-/// ([`InfluenceRaces`]): its conflict while one runs, else its race up to the next slot; `None`
-/// with no slot (no owner). A slot that passed with no attacking influence shows decided with no
-/// faction and no influence (Observed: 5 of 73 conflict starts, the claims showing no conflict);
-/// Inferred: until the next window starts, as this server's race runs on.
-fn race_entry(conflict: &TerritoryConflict, owner: u8, read_ms: u64) -> Option<InfluenceRace> {
-    if conflict.conflict_start_ms != NO_TIME {
-        return Some(InfluenceRace {
-            time_ns: ns_of(conflict.conflict_start_ms.saturating_sub(RACE_WINDOW_MS)),
-            territory: conflict.territory,
-            flags: [owner, owner, conflict.conflict_faction, RACE_DECIDED],
-            influence: conflict.influence.to_vec(),
-        });
-    }
-    let last_slot = conflict.next_slot_ms.saturating_sub(DAY_MS);
-    let next_window = conflict.next_slot_ms.saturating_sub(RACE_WINDOW_MS);
-    if conflict.next_slot_ms != NO_TIME
-        && last_slot >= conflict.race_start_ms.saturating_add(RACE_MIN_MS)
-        && read_ms < next_window
-    {
-        return Some(InfluenceRace {
-            time_ns: ns_of(last_slot.saturating_sub(RACE_WINDOW_MS)),
-            territory: conflict.territory,
-            flags: [owner, owner, NO_RACE_FACTION, RACE_DECIDED],
-            influence: vec![NO_INFLUENCE; conflict.influence.len()],
-        });
-    }
-    (conflict.next_slot_ms != NO_TIME).then(|| InfluenceRace {
-        time_ns: ns_of(next_window),
-        territory: conflict.territory,
-        flags: [owner, NO_RACE_FACTION, NO_RACE_FACTION, 0],
-        influence: vec![NO_INFLUENCE; conflict.influence.len()],
-    })
-}
-
 /// The claim owners as this sim last read them, and the jobs that read and change them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Territories {
@@ -529,65 +459,70 @@ pub(super) struct Territories {
     running: usize,
     /// The race and conflict of each territory with one, as last read.
     conflicts: BTreeMap<u16, TerritoryConflict>,
-    /// The race entries of the war data, from the conflicts and the owners.
-    races: InfluenceRaces,
-    /// The Unix ms of the last conflicts read.
-    conflicts_read_ms: u64,
     /// The influence gains that wait for the next read job.
     gains: Vec<InfluenceGain>,
     /// The town project points that wait for the next read job.
     points: Vec<ProjectPoints>,
     /// The darkness and the upgrades, as last read ([`super::invasions`]).
     dominion: super::invasions::Dominion,
+    /// Whether [`Self::dominion`] was read once.
+    dominion_read: bool,
     /// The control points ([`super::control_points`]).
     control: ControlPointStore,
-    /// The world map points ([`super::breach_map`]).
-    map_points: Vec<MapPoint>,
-    /// Rises with each change of the map points.
-    map_changes: u64,
 }
 
 impl Territories {
+    /// The version of the claim lists: it rises with [`Self::version`], so the client takes a
+    /// re-sent state (it keeps a list of the version it has; retail raises a list's version at
+    /// each send, town board note 2026-11-14, 1880 sign-up lists).
+    const fn list_version(&self) -> u64 {
+        FIRST_VERSION.saturating_add(self.version)
+    }
+
     /// The manager state of the claims.
     fn state(&self) -> LandClaimManagerState {
         LandClaimManagerState {
-            fcp_lock_timers: all_claims(self.control.locks()),
+            fcp_lock_timers: all_claims(self.list_version(), self.control.locks()),
             // Observed: one retail ledger leaves the anchor out; Inferred: no anchor while no
             // lock runs.
             fcp_lock_anchor: self.control.anchor_ms(),
-            claim_keys: all_claims(CLAIM_KEYS.to_vec()),
+            claim_keys: all_claims(self.list_version(), CLAIM_KEYS.to_vec()),
             conflict_faction: self.per_conflict(|conflict| conflict.conflict_faction, NO_FACTION),
             conflict_lottery_end_time: self
                 .per_conflict(|conflict| ns_of(conflict.lottery_end_ms), NO_TIME),
             conflict_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.conflict_start_ms), NO_TIME),
             darkness_threshold: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.level(*key))
                     .collect(),
             ),
             darkness_cycle_end_time: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.cycle_end_ns(*key))
                     .collect(),
             ),
-            faction_control_point_data: all_claims(self.control.data()),
+            faction_control_point_data: all_claims(self.list_version(), self.control.data()),
             faction_influence: [0, 1, 2].map(|faction| {
                 self.per_conflict(|conflict| conflict.influence[faction], NO_INFLUENCE)
             }),
-            governance: per_claim(TERRITORY_GOVERNANCE),
+            governance: per_claim(self.list_version(), TERRITORY_GOVERNANCE),
             influence_race_start_time: self
                 .per_conflict(|conflict| ns_of(conflict.race_start_ms), NO_TIME),
-            positions: all_claims(CLAIM_POSITIONS.to_vec()),
+            positions: all_claims(self.list_version(), CLAIM_POSITIONS.to_vec()),
             progression: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.dominion.progression(*key))
                     .collect(),
             ),
             owners: all_claims(
+                self.list_version(),
                 CLAIM_KEYS
                     .iter()
                     .map(|key| self.owners.get(key).cloned().unwrap_or(ClaimOwner::NONE))
@@ -608,16 +543,12 @@ impl Territories {
         T: Clone,
     {
         all_claims(
+            self.list_version(),
             CLAIM_KEYS
                 .iter()
                 .map(|key| self.conflicts.get(key).map_or(none.clone(), &value))
                 .collect(),
         )
-    }
-
-    /// The race entries of the war data ([`InfluenceRaces`]).
-    pub(super) const fn influence_races(&self) -> &InfluenceRaces {
-        &self.races
     }
 
     /// The race and conflict of `territory`, as last read.
@@ -651,8 +582,8 @@ impl Territories {
     }
 
     /// The slot-2 members a client with the claims version `sent` needs, in retail order (after
-    /// the mutations): for a client without the entity (`None`) the position, the card, the
-    /// claims and the global map data; for one with older claims the claims alone. Sets `sent`.
+    /// the mutations): for a client without the entity (`None`) the position, the card and the
+    /// claims; for one with older claims the claims alone. Sets `sent`.
     ///
     /// # Errors
     ///
@@ -679,7 +610,6 @@ impl Territories {
                     }),
                 },
                 self.state().member()?,
-                self.map_member()?,
             ])),
             Some(version) if version != self.version => Ok(Some(vec![self.state().member()?])),
             Some(_) => Ok(None),
@@ -712,9 +642,22 @@ impl Territories {
         Ok(())
     }
 
+    /// The level of `territory`; `None` before the first read of the upgrades.
+    pub(super) fn level(&self, territory: u16) -> Option<u32> {
+        self.dominion_read
+            .then(|| u32::from(self.dominion.progression(territory).level))
+    }
+
     /// The darkness and the upgrades as last read ([`super::invasions`]).
     pub(super) const fn dominion(&self) -> &super::invasions::Dominion {
         &self.dominion
+    }
+
+    /// The darkness and the upgrades are read as `dominion`.
+    #[cfg(test)]
+    pub(super) fn set_dominion(&mut self, dominion: super::invasions::Dominion) {
+        self.dominion_read = true;
+        self.dominion = dominion;
     }
 
     /// The owner of the claim of `territory`; `None` when no company owns it.
@@ -801,13 +744,14 @@ impl Territories {
         mut done: TerritoryDone,
     ) -> Option<(ConnectionRef, &'static str)> {
         self.running = self.running.saturating_sub(1);
-        if let Some(dominion) = done.job.dominion.take()
-            && dominion != self.dominion
-        {
-            // The claims show the tiers and the projects, the planning boards the projects.
-            self.dominion = dominion;
-            self.version += 1;
-            self.upkeep_version += 1;
+        if let Some(dominion) = done.job.dominion.take() {
+            self.dominion_read = true;
+            if dominion != self.dominion {
+                // The claims show the tiers and the projects, the planning boards the projects.
+                self.dominion = dominion;
+                self.version += 1;
+                self.upkeep_version += 1;
+            }
         }
         match done.owners {
             Ok(read) => {
@@ -831,8 +775,7 @@ impl Territories {
             Err(error) => tracing::warn!(%error, "territory owners not read"),
         }
         match done.conflicts {
-            Some((read_ms, Ok(read))) => {
-                self.conflicts_read_ms = read_ms;
+            Some(Ok(read)) => {
                 let conflicts: BTreeMap<u16, TerritoryConflict> = read
                     .into_iter()
                     .map(|conflict| (conflict.territory, conflict))
@@ -842,27 +785,11 @@ impl Territories {
                     self.version += 1;
                 }
             }
-            Some((_, Err(error))) => tracing::warn!(%error, "territory conflicts not read"),
+            Some(Err(error)) => tracing::warn!(%error, "territory conflicts not read"),
             None => {}
         }
-        let entries: Vec<(u16, InfluenceRace)> = self
-            .conflicts
-            .values()
-            .filter_map(|conflict| {
-                let owner = self
-                    .owners
-                    .get(&conflict.territory)
-                    .map_or(NO_RACE_FACTION, |owner| owner.faction);
-                race_entry(conflict, owner, self.conflicts_read_ms)
-                    .map(|entry| (conflict.territory, entry))
-            })
-            .collect();
-        if entries != self.races.entries {
-            self.races.entries = entries;
-            self.races.version += 1;
-        }
         match done.points {
-            Some(Ok(read)) => self.control.read(read),
+            Some(Ok((points, captures))) => self.control.read(points, captures),
             Some(Err(error)) => tracing::warn!(%error, "control points not read"),
             None => {}
         }
@@ -909,89 +836,6 @@ impl SimWorld {
     }
 }
 
-impl Territories {
-    /// The version of the map points list: [`FIRST_VERSION`] and a step per change (Inferred: a
-    /// client keeps a list of the version it has, as the war sign-up lists).
-    pub(super) const fn map_version(&self) -> u64 {
-        FIRST_VERSION.saturating_add(self.map_changes)
-    }
-
-    /// Takes the map points `points`; a change raises the version.
-    pub(super) fn set_map_points(&mut self, points: Vec<MapPoint>) {
-        if points != self.map_points {
-            self.map_points = points;
-            self.map_changes += 1;
-        }
-    }
-
-    /// The global map data member: the whole list (Inferred: no retail delta of it is held).
-    fn map_member(&self) -> Result<BundleMember, MessageError> {
-        self.map_member_above(0)
-    }
-
-    /// Undying: the global map data member for a client that another sim handed over with
-    /// version `floor` of the list: this sim's versions go on above it (each sim counts its
-    /// own changes, and a client keeps the list of the highest version).
-    fn map_member_above(&self, floor: u64) -> Result<BundleMember, MessageError> {
-        let data = GlobalMapData {
-            version: self.map_version().saturating_add(floor),
-            points: self.map_points.clone(),
-        };
-        Ok(BundleMember {
-            component: MAP_DATA_COMPONENT,
-            state: MemberState::Recorded {
-                class: MAP_DATA_TYPE_INDEX,
-                body: data.encode()?,
-            },
-        })
-    }
-
-    /// The map data member a client that has version `sent` needs (`None`: it has the current
-    /// one). Sets `sent`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MessageError`] when the list does not encode.
-    pub(super) fn map_member_due(
-        &self,
-        sent: &mut Option<u64>,
-        floor: u64,
-    ) -> Result<Option<BundleMember>, MessageError> {
-        if *sent == Some(self.map_version()) {
-            return Ok(None);
-        }
-        *sent = Some(self.map_version());
-        self.map_member_above(floor).map(Some)
-    }
-
-    /// Undying: the map data member of the spawn `members` ([`Self::members_due`]) goes on
-    /// above `floor`, the version a handed-over client has.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MessageError`] when the list does not encode.
-    pub(super) fn raise_map_member(
-        &self,
-        members: &mut [BundleMember],
-        floor: u64,
-    ) -> Result<(), MessageError> {
-        for member in members {
-            let map = member.component == MAP_DATA_COMPONENT
-                && matches!(
-                    member.state,
-                    MemberState::Recorded {
-                        class: MAP_DATA_TYPE_INDEX,
-                        ..
-                    }
-                );
-            if map {
-                *member = self.map_member_above(floor)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 impl Territories {
     /// The claims after a read of `owners`.
@@ -1013,14 +857,14 @@ impl Territories {
         });
     }
 
-    /// Takes a read of `conflicts` with no owner change, at Unix ms 0.
+    /// Takes a read of `conflicts` with no owner change.
     pub(super) fn read_conflicts_for_test(&mut self, conflicts: Vec<TerritoryConflict>) {
         self.done(TerritoryDone {
             job: TerritoryJob::default(),
             written: None,
             owners: Ok(Vec::new()),
             wars: None,
-            conflicts: Some((0, Ok(conflicts))),
+            conflicts: Some(Ok(conflicts)),
             points: None,
         });
     }
@@ -1028,6 +872,11 @@ impl Territories {
     /// The influence gains that wait for the next read job.
     pub(super) fn gains_for_test(&self) -> &[InfluenceGain] {
         &self.gains
+    }
+
+    /// The town project points that wait for the next read job.
+    pub(super) fn points_for_test(&self) -> &[ProjectPoints] {
+        &self.points
     }
 }
 
@@ -1052,14 +901,8 @@ pub(super) fn with_slot_2_members(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A made-up Unix ms of a conflicts read.
-    const READ_MS: u64 = 0;
     use nw_messages::{LAND_CLAIM_MANAGER_COMPONENT, LAND_CLAIM_MANAGER_INTEREST};
     use uuid::Uuid;
-
-    /// The global map data with no points: slot 0, child 0, the full form, the first version.
-    const EMPTY_MAP_DATA: [u8; 6] = [0x01, 0x01, 0x00, 0x01, 0x03, 0x00];
 
     /// A made-up company and the claim it owns.
     const TERRITORY: u16 = 6;
@@ -1115,102 +958,6 @@ mod tests {
     }
 
     #[test]
-    fn the_map_points_go_whole_at_a_new_version_after_each_change() {
-        let mut territories = Territories::default();
-        territories.members_due(&mut None).expect("encode").expect("spawn");
-        // The spawn carried the current list (the sim notes its version).
-        let mut map = Some(territories.map_version());
-        assert_eq!(territories.map_member_due(&mut map, 0), Ok(None));
-        let point = MapPoint {
-            key: 7,
-            x: 9158.6,
-            y: 5684.1,
-            kind: 8001,
-            number: 2,
-            flag: 0,
-        };
-        let sent = |territories: &Territories, map: &mut Option<u64>| {
-            let member = territories
-                .map_member_due(map, 0)
-                .expect("encode")
-                .expect("a change");
-            assert_eq!(member.component, MAP_DATA_COMPONENT);
-            let MemberState::Recorded { class, body } = member.state else {
-                panic!("recorded");
-            };
-            assert_eq!(class, MAP_DATA_TYPE_INDEX);
-            GlobalMapData::decode(&body).expect("decode")
-        };
-        territories.set_map_points(vec![point]);
-        assert_eq!(
-            sent(&territories, &mut map),
-            GlobalMapData {
-                version: FIRST_VERSION + 1,
-                points: vec![point]
-            }
-        );
-        territories.set_map_points(vec![point]);
-        assert_eq!(territories.map_member_due(&mut map, 0), Ok(None), "no change");
-        let later = territories
-            .members_due(&mut None)
-            .expect("encode")
-            .expect("spawn");
-        assert_eq!(
-            later[3],
-            territories.map_member().expect("encode"),
-            "a client that comes later gets the current list"
-        );
-        territories.set_map_points(Vec::new());
-        assert_eq!(
-            sent(&territories, &mut map),
-            GlobalMapData {
-                version: FIRST_VERSION + 2,
-                points: Vec::new()
-            },
-            "the won breach left the list"
-        );
-    }
-
-    /// Undying: a client that another sim handed over gets this sim's lists above the version
-    /// it has, in the spawn and at a change.
-    #[test]
-    fn the_map_points_of_a_handed_over_client_go_on_above_its_version() {
-        const FLOOR: u64 = 40;
-        let version_of = |member: &BundleMember| match &member.state {
-            MemberState::Recorded { class, body } if *class == MAP_DATA_TYPE_INDEX => {
-                Some(GlobalMapData::decode(body).expect("decode").version)
-            }
-            _ => None,
-        };
-        let mut territories = Territories::default();
-        let mut spawn = territories
-            .members_due(&mut None)
-            .expect("encode")
-            .expect("spawn");
-        territories
-            .raise_map_member(&mut spawn, FLOOR)
-            .expect("encode");
-        let versions: Vec<u64> = spawn.iter().filter_map(version_of).collect();
-        assert_eq!(versions, vec![FLOOR + FIRST_VERSION], "only the map data, raised");
-        assert_eq!(spawn.len(), 4, "the other members stay");
-        let mut sent = Some(territories.map_version());
-        territories.set_map_points(vec![MapPoint {
-            key: 7,
-            x: 9158.6,
-            y: 5684.1,
-            kind: 8001,
-            number: 2,
-            flag: 0,
-        }]);
-        let change = territories
-            .map_member_due(&mut sent, FLOOR)
-            .expect("encode")
-            .expect("a change");
-        assert_eq!(version_of(&change), Some(FLOOR + FIRST_VERSION + 1));
-        assert_eq!(territories.map_member_due(&mut sent, FLOOR), Ok(None));
-    }
-
-    #[test]
     fn the_entity_spawns_once_with_its_card_and_every_claim() {
         let territories = Territories::default();
         let mut sent = None;
@@ -1225,17 +972,8 @@ mod tests {
             [
                 POSITION_COMPONENT,
                 CARD_COMPONENT,
-                LAND_CLAIM_MANAGER_COMPONENT,
-                MAP_DATA_COMPONENT
+                LAND_CLAIM_MANAGER_COMPONENT
             ]
-        );
-        assert_eq!(
-            members[3].state,
-            MemberState::Recorded {
-                class: MAP_DATA_TYPE_INDEX,
-                body: EMPTY_MAP_DATA.to_vec()
-            },
-            "an empty list of map points"
         );
         let MemberState::GdeMetadata(card) = &members[1].state else {
             panic!("card");
@@ -1297,97 +1035,6 @@ mod tests {
             territories.members_due(&mut sent),
             Ok(None),
             "the same owners go once"
-        );
-    }
-
-    /// Retail race entries (`race_announcements_at_server_reset`, every conflict start of the
-    /// index): a race shows the owner's faction and its window start; a conflict the owner twice,
-    /// its faction, 1, the influence and the window start 2,700 s before it.
-    #[test]
-    fn the_race_entries_show_the_race_window_and_the_conflict() {
-        const SLOT_MS: u64 = 1_783_183_506_712;
-        const START_MS: u64 = 1_790_361_914_396;
-        let mut territories = Territories::default();
-        let race = TerritoryConflict {
-            territory: TERRITORY,
-            influence: [0, 7, 0],
-            race_start_ms: SLOT_MS - 49_500_000,
-            conflict_faction: 0,
-            conflict_start_ms: 0,
-            lottery_end_ms: 0,
-            war_dec_faction: 0,
-            next_slot_ms: SLOT_MS,
-        };
-        let unowned = TerritoryConflict {
-            territory: 11,
-            next_slot_ms: 0,
-            ..race
-        };
-        let read = |conflicts: Vec<TerritoryConflict>| TerritoryDone {
-            job: TerritoryJob::default(),
-            written: None,
-            owners: Ok(vec![owner()]),
-            wars: None,
-            conflicts: Some((READ_MS, Ok(conflicts))),
-            points: None,
-        };
-        assert_eq!(territories.done(read(vec![race, unowned])), None);
-        let races = territories.influence_races().clone();
-        assert_eq!(races.version, 1);
-        assert_eq!(
-            races.entries,
-            [(
-                TERRITORY,
-                InfluenceRace {
-                    time_ns: (SLOT_MS - 2_700_000) * NS_PER_MS,
-                    territory: TERRITORY,
-                    flags: [COMPANY_FACTION, 0, 0, 0],
-                    influence: vec![0, 0, 0],
-                }
-            )]
-        );
-        // The influence moves on in the race: the entry stays.
-        territories.done(read(vec![TerritoryConflict {
-            influence: [0, 9, 0],
-            ..race
-        }]));
-        assert_eq!(territories.influence_races().version, 1);
-        territories.done(read(vec![TerritoryConflict {
-            influence: [0, 58, 25],
-            conflict_faction: 2,
-            conflict_start_ms: START_MS,
-            ..race
-        }]));
-        let races = territories.influence_races().clone();
-        assert_eq!(races.version, 2);
-        assert_eq!(
-            races.entries[0].1,
-            InfluenceRace {
-                time_ns: (START_MS - 2_700_000) * NS_PER_MS,
-                territory: TERRITORY,
-                flags: [COMPANY_FACTION, COMPANY_FACTION, 2, 1],
-                influence: vec![0, 58, 25],
-            }
-        );
-        // A slot passed with no attacking influence (retail `Playthrough_Part_02` Everfall):
-        // decided for no faction until the next window, then the next race.
-        let passed = TerritoryConflict {
-            next_slot_ms: SLOT_MS + DAY_MS,
-            ..race
-        };
-        let entry = |read_ms| race_entry(&passed, COMPANY_FACTION, read_ms).expect("owned");
-        assert_eq!(
-            entry(SLOT_MS + 1),
-            InfluenceRace {
-                time_ns: (SLOT_MS - 2_700_000) * NS_PER_MS,
-                territory: TERRITORY,
-                flags: [COMPANY_FACTION, COMPANY_FACTION, 0, 1],
-                influence: vec![0, 0, 0],
-            }
-        );
-        assert_eq!(
-            entry(SLOT_MS + DAY_MS - 2_700_000).flags,
-            [COMPANY_FACTION, 0, 0, 0]
         );
     }
 
@@ -1554,6 +1201,37 @@ mod tests {
         );
         territories.read_soon();
         assert_eq!(territories.take_jobs(NOW_MS + 1, Vec::new(), 0).len(), 1);
+    }
+
+    #[test]
+    fn a_new_owner_goes_out_with_newer_claim_lists() {
+        let list_version = |state: &LandClaimManagerState| match &state.owners {
+            Some(ReplicatedList::Full(list)) => list.version,
+            other => panic!("full owners list, got {other:?}"),
+        };
+        let mut territories = Territories::default();
+        let mut sent = None;
+        let first = territories
+            .members_due(&mut sent)
+            .expect("members")
+            .expect("first");
+        let before = list_version(&claims_of(first.last().expect("claims")));
+        assert_eq!(before, Some(FIRST_VERSION));
+        territories.done(read_done(vec![owner()]));
+        let again = territories
+            .members_due(&mut sent)
+            .expect("members")
+            .expect("re-sent");
+        let after = claims_of(&again[0]);
+        assert!(
+            owners_of(&after)
+                .iter()
+                .any(|owner| owner.guild_name == COMPANY_NAME.as_bytes())
+        );
+        assert!(
+            list_version(&after) > before,
+            "the client keeps a list of the version it has"
+        );
     }
 
     #[test]

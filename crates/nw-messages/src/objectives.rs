@@ -25,6 +25,9 @@ use crate::wire::{MessageError, Reader, Writer};
 pub const OBJECTIVES_TYPE_INDEX: u64 = 3857;
 /// The own player component of the objectives.
 pub const OBJECTIVES_COMPONENT: u64 = 22;
+/// The target-id constant of the player's `ObjectivesComponent` (Observed: the target less the
+/// entity of the 2617 and 2709 headers of 4 retail characters).
+pub const OBJECTIVES_TARGET: u64 = 0x588a_5c02_9aec_02ac;
 
 /// Slots of the class: slot 0 (`gracePeriodEndTime`) and slot 1 (the lists).
 const SLOTS: u8 = 2;
@@ -185,7 +188,19 @@ pub struct ObjectiveRecord {
     pub dynamic_poi: bool,
     /// `m_parentObjectiveId`.
     pub parent: u64,
-    /// `m_isResetObjective`.
+    /// `m_isResetObjective`. The server sends it false: no client code reads it, and no data rule
+    /// of the retail records explains it.
+    ///
+    /// Searched (build 25810808): both sweeps and the Zword strings name it only in the version
+    /// converter `FUN_143ab43d0`; its CRC (`c64283b0`) is in no function of either sweep; no
+    /// `data/client-lua` text, script call, saved object or class of `data/client-tables` names
+    /// it. The journal's reset button reads `CanBeReset` (`objective.lua`), slot 0x48 of the
+    /// `Objective` vtable `0x148256198` (Observed: `0x1482561e0` holds `FUN_143a2e840`): it tests
+    /// the objective's owner, `ObjectiveData` `m_canBeAbandoned` (offset 0x35f) clear and
+    /// `FUN_143a8e0b0`, never this record. Retail records (1,474 ledgers): set on 23 objectives in
+    /// 73 ledgers with no 5600, on 1 of the 3 journal restarts, and it turns on and off on
+    /// objectives no call touched (`EF_Tour_0` off and `99A_MSQ_03_ClimbArcturus` off as another
+    /// quest started, `99A_MSQ_07_CorruptedPlans` on at a faction change).
     pub reset: bool,
     /// `m_selectedIngredientVector`.
     pub ingredients: Vec<u32>,

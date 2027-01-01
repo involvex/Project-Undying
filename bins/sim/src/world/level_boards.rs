@@ -22,8 +22,9 @@ use nw_messages::{
     BundleMember, GdeMetadataReplicatedState, InteractState, MemberState, TerritoryInterfaceState,
 };
 
-use super::crafting::{CARD_COMPONENT, Station, Stations, TERRITORY_REFS_SET, gde_ref_of};
-use crate::player_content::SignBoard;
+use super::crafting::{CARD_COMPONENT, Station, Stations, TERRITORY_REFS_SET};
+use nw_messages::entity_ids::gde_ref_of;
+use nw_world::sign_boards::SignBoard;
 
 /// A board's territory interface component (Observed: component 3 on every war board and town
 /// project board of the captures).
@@ -311,8 +312,8 @@ mod tests {
 /// The sign boards of the open world level as a live sim loads it (`local-data/content`).
 #[cfg(all(test, feature = "local-data"))]
 mod retail_tests {
-    use crate::player_content::SignBoard;
     use crate::world::SimWorld;
+    use nw_world::sign_boards::SignBoard;
 
     /// The `war_board` slices of the open world (build 25810808).
     const LEVEL_WAR_BOARDS: usize = 39;

@@ -51,6 +51,9 @@ const PLANT_LAYOUT_OTHERS: [&str; 11] = [
 /// and `99d_msq_04_destroymines` among them) had the same slots. Its other gatherable,
 /// `Gimmick_BreakingWallsCannon`, has no retail gather, so its slots are Unknown.
 const BREAKING_WALLS_CANNONS: [&str; 1] = ["Gimmick_BreakingWallsCannon_Vignette"];
+/// the lock of a beast glyph page: the retail card of its harvest had the gatherable controller
+/// in slot 2 and the interact in slot 3 (`Mount-quest`, 130.9 s)
+const GLYPH_LOCKS: [&str; 1] = ["09FL_BeastGlyphLock"];
 
 /// One gatherable of `javelindata_gatherables`.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,16 +72,17 @@ pub struct Gatherable {
     pub tradeskill: Option<String>,
     /// It needs its tradeskill's tool (`Restriction` ToolRequired).
     pub tool_required: bool,
-    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action (chopping,
-    /// cutting, dressing, mining, the Azoth staff). Retail put the drawn weapon away for 1,351
-    /// of 1,449 gathers by hand and for none of 827 with a tool (721 ledgers).
-    pub by_hand: bool,
+    /// `GatheringType`: the tool's action that takes it (chopping, cutting, dressing, mining, the
+    /// Azoth staff).
+    pub gathering_type: Option<String>,
     /// `GameEventID`: the game event of a gather of it (`MSQ_CorruptedNodule_1_interact` for a
     /// quest nodule, which a quest's `TaskGameEvent` counts).
     pub game_event: Option<String>,
-    /// The gatherer's animation: its `GatheringFragment`, else its `GatheringAction`
-    /// (`PlayerSequences::gather`).
-    pub animation: Option<String>,
+    /// `GatheringAction`: it names the Mannequin tag the gather gives the player's tag state.
+    pub action: Option<String>,
+    /// `GatheringFragment`: the fragment the gatherer plays in place of the gather's own
+    /// (`FUN_14440e3e0` reads the column).
+    pub fragment: Option<String>,
 }
 
 /// The gatherables by the CRC-32 of their lowercase id.
@@ -88,15 +92,115 @@ pub struct Gatherables {
     /// The CRC-32 of the lowercase id of each gatherable whose stopped gathers keep their work
     /// done ([`Gatherables::keeps_progress`]).
     kept_progress: HashSet<u32>,
+    /// The CRC-32 of the lowercase id of each gatherable whose tool gathers end at a swing's
+    /// impact ([`Gatherables::ends_at_impact`]).
+    impact_ends: HashSet<u32>,
     /// The gatherers each group gatherable needs, by the CRC-32 of its lowercase id
     /// ([`Gatherables::gatherers_needed`]).
     gatherers_needed: HashMap<u32, u32>,
-    /// The CRC-32 of the lowercase id of each gatherable whose `WaitForImpact` is 1
-    /// ([`Gatherables::waits_for_impact`]).
-    wait_for_impact: HashSet<u32>,
+    /// The CRC-32 of the lowercase `IdleFragment` of each gatherable that has one, by the CRC-32
+    /// of its lowercase id ([`Gatherables::gathering_tag`]).
+    idle_fragments: HashMap<u32, u32>,
+    /// The client's number of the `Restriction` of each gatherable that has one, by the CRC-32 of
+    /// its lowercase id ([`Gatherables::restriction`]).
+    restrictions: HashMap<u32, u8>,
+    /// The CRC-32 of the lowercase id of each gatherable whose gatherer goes to a place beside it
+    /// ([`Gatherables::aligns`]).
+    aligned: HashSet<u32>,
 }
 
+/// The animation tag of each `GatheringAction`
+/// (`sharedassets/genericassets/gathering/gatheringdatabase.gdb`, `Mannequin Tag`), by its name.
+/// Observed: the client loads it with `FUN_144412660` and looks the row's action up in
+/// `FUN_14336eda0`.
+const ACTION_TAGS: [(&str, &str); 20] = [
+    ("None", "Handpicking"),
+    ("Chopping", "Chopping"),
+    ("Mining", "Mining"),
+    ("Dressing", "Dressing"),
+    ("Filling", "Handpicking"),
+    ("Crafting", "Hammer_Craft"),
+    ("Fishing", "Handpicking"),
+    ("ChoppingVertical", "Chopping_Vertical"),
+    ("Cutting", "Cutting"),
+    ("Handcrafting", "Handcrafting"),
+    ("Key", "Handcrafting"),
+    ("AzothStaffHigh", "AzothStaff_High"),
+    ("AzothStaffLow", "AzothStaff_Low"),
+    ("LootContainer", "Handcrafting"),
+    ("Welling", "Welling"),
+    ("Etching", "Etching"),
+    ("AzothStaffCreate", "AzothStaffCreate"),
+    ("MSQTheRitual", "MSQTheRitual"),
+    ("MiningGleamite", "Mining_Gleamite"),
+    ("Kicking", "Kicking"),
+];
+/// The tradeskill of the tool of each `GatheringType` (Observed: the rows with a tradeskill and
+/// `ToolRequired` pair them this way, 608 of 610).
+const TOOL_ACTIONS: [(&str, &str); 6] = [
+    ("Chopping", "Logging"),
+    ("Cutting", "Harvesting"),
+    ("Dressing", SKINNING),
+    ("Mining", "Mining"),
+    ("AzothStaff", "AzothStaff"),
+    ("Fishing", "Fishing"),
+];
+/// The client's number of each `Restriction` (the enum `GatheringRestriction`, which
+/// `FUN_14337b050` registers), by its name.
+const RESTRICTIONS: [(&str, u8); 7] = [
+    ("NoToolNecessary", 1),
+    (TOOL_REQUIRED, 2),
+    ("ToolOptional", 3),
+    ("ItemRequired", 4),
+    ("MusicRequired", 5),
+    ("EmoteRequired", 6),
+    ("WhisperRequired", 7),
+];
+/// The client's number of no `Restriction` (`Invalid`).
+const NO_RESTRICTION: u8 = 0;
+
+/// The tag of an action with no row: the client gives the text at `+0x2b0` of the gatherable,
+/// which its constructor `FUN_143361f40` leaves empty (Inferred: no writer of it was found).
+const NO_ACTION_TAG: &str = "";
+
 impl Gatherable {
+    /// The animation tag of its `GatheringAction`, which the player's script picks the gather's
+    /// animation by.
+    #[must_use]
+    pub fn action_tag(&self) -> &'static str {
+        let action = self.action.as_deref().unwrap_or_default();
+        ACTION_TAGS
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(action))
+            .map_or(NO_ACTION_TAG, |(_, tag)| tag)
+    }
+
+    /// Its `GatheringType` is `None`: it is taken by hand, not with a tool's action. Retail put
+    /// the drawn weapon away for 1,351 of 1,449 gathers by hand and for none of 827 with a tool
+    /// (721 ledgers).
+    #[must_use]
+    pub fn by_hand(&self) -> bool {
+        self.gathering_type
+            .as_deref()
+            .is_none_or(|kind| kind == BY_HAND)
+    }
+
+    /// The tradeskill whose tool takes it: its `GatheringType` names the tool's action (a quest's
+    /// seam has `Mining` there and no tradeskill), else its own tradeskill does. `None` for one
+    /// that needs no tool.
+    #[must_use]
+    pub fn tool_tradeskill(&self) -> Option<&str> {
+        if !self.tool_required {
+            return None;
+        }
+        let kind = self.gathering_type.as_deref().unwrap_or(BY_HAND);
+        TOOL_ACTIONS
+            .iter()
+            .find(|(action, _)| action.eq_ignore_ascii_case(kind))
+            .map(|(_, tradeskill)| *tradeskill)
+            .or(self.tradeskill.as_deref())
+    }
+
     /// It is a corpse to skin (`Tradeskill` Skinning).
     pub fn skinning(&self) -> bool {
         self.tradeskill.as_deref() == Some(SKINNING)
@@ -127,6 +231,13 @@ impl Gatherable {
                 .any(|id| id.eq_ignore_ascii_case(&self.id))
     }
 
+    /// its node entity is a beast glyph lock ([`GLYPH_LOCKS`])
+    pub fn glyph_lock(&self) -> bool {
+        GLYPH_LOCKS
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&self.id))
+    }
+
     /// Its node entity is the Fire Cannon of a breaking walls vignette
     /// ([`BREAKING_WALLS_CANNONS`]), whose card holds a timeline beside the gatherable controller
     /// and the interact.
@@ -145,8 +256,9 @@ fn ms_of(seconds: f64) -> u64 {
 
 impl Gatherables {
     /// The gatherables of `tables`, with the progress kept by each gatherable whose
-    /// `ResetGatherTimeOnEndInteraction` is not true ([`Gatherables::keeps_progress`]) and the
-    /// gatherers of each `NumRequiredToGather` above one ([`Gatherables::gatherers_needed`]).
+    /// `ResetGatherTimeOnEndInteraction` is not true ([`Gatherables::keeps_progress`]), the
+    /// impact ends of each whose `WaitForImpact` is true ([`Gatherables::ends_at_impact`]) and
+    /// the gatherers of each `NumRequiredToGather` above one ([`Gatherables::gatherers_needed`]).
     pub fn from_tables(tables: &Tables) -> Self {
         let rows = || tables.gatherable_data.iter().flat_map(|table| &table.rows);
         Self::build(rows().map(|row| {
@@ -158,16 +270,13 @@ impl Gatherables {
                 loot_container: row.is_loot_container.unwrap_or_default(),
                 tradeskill: row.tradeskill.clone(),
                 tool_required: row.restriction.as_deref() == Some(TOOL_REQUIRED),
-                by_hand: row
-                    .gathering_type
-                    .as_deref()
-                    .is_none_or(|kind| kind == BY_HAND),
+                gathering_type: row.gathering_type.clone(),
                 game_event: row.game_event_id.clone().filter(|event| !event.is_empty()),
-                animation: row
+                action: row.gathering_action.clone(),
+                fragment: row
                     .gathering_fragment
                     .clone()
-                    .filter(|fragment| !fragment.is_empty())
-                    .or_else(|| row.gathering_action.clone()),
+                    .filter(|fragment| !fragment.is_empty()),
             }
         }))
         .with_kept_progress(
@@ -175,35 +284,32 @@ impl Gatherables {
                 .filter(|row| row.reset_gather_time_on_end_interaction != Some(true))
                 .map(|row| row.gatherable_id.as_str()),
         )
-        .with_gatherers_needed(rows().filter_map(|row| {
-            let needed = u32::try_from(row.num_required_to_gather?).ok()?;
-            (needed > ONE_GATHERER).then_some((row.gatherable_id.as_str(), needed))
-        }))
-        .with_wait_for_impact(
+        .with_impact_ends(
             rows()
                 .filter(|row| row.wait_for_impact == Some(true))
                 .map(|row| row.gatherable_id.as_str()),
         )
+        .with_gatherers_needed(rows().filter_map(|row| {
+            let needed = u32::try_from(row.num_required_to_gather?).ok()?;
+            (needed > ONE_GATHERER).then_some((row.gatherable_id.as_str(), needed))
+        }))
+        .with_idle_fragments(rows().filter_map(|row| {
+            let idle = row.idle_fragment.as_deref()?;
+            (!idle.is_empty()).then_some((row.gatherable_id.as_str(), idle))
+        }))
+        .with_restrictions(rows().filter_map(|row| {
+            let restriction = row.restriction.as_deref()?;
+            Some((row.gatherable_id.as_str(), restriction))
+        }))
+        .with_aligned(
+            rows()
+                .filter(|row| row.align_gatherer == Some(true))
+                .map(|row| row.gatherable_id.as_str()),
+        )
     }
 
-    /// The same gatherables, with the gatherables of ids `ids` (any case) waiting for the
-    /// tool's impact.
-    #[must_use]
-    pub fn with_wait_for_impact<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> Self {
-        self.wait_for_impact
-            .extend(ids.into_iter().map(lowercase_crc32));
-        self
-    }
-
-    /// Whether a tool gather of the gatherable whose lowercase id has the CRC-32 `crc` ends only
-    /// on a swing's impact (`WaitForImpact` 1; client 1.460.6033 by animation: `Mining` 145 of
-    /// 155, `Chopping` 79 of 80, `ChoppingVertical` 18 of 20, `Cutting` 29 of 163).
-    pub fn waits_for_impact(&self, crc: u32) -> bool {
-        self.wait_for_impact.contains(&crc)
-    }
-
-    /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, and each
-    /// needs one gatherer.
+    /// The gatherables of `gatherables`; none keeps the progress of a stopped gather, none ends
+    /// at an impact, and each needs one gatherer.
     pub fn build(gatherables: impl IntoIterator<Item = Gatherable>) -> Self {
         Self {
             by_crc: gatherables
@@ -211,8 +317,82 @@ impl Gatherables {
                 .map(|gatherable| (lowercase_crc32(&gatherable.id), gatherable))
                 .collect(),
             kept_progress: HashSet::new(),
+            impact_ends: HashSet::new(),
             gatherers_needed: HashMap::new(),
-            wait_for_impact: HashSet::new(),
+            idle_fragments: HashMap::new(),
+            restrictions: HashMap::new(),
+            aligned: HashSet::new(),
+        }
+    }
+
+    /// The same gatherables, with the `Restriction` of each of `restrictions` (id and name, in
+    /// any case).
+    fn with_restrictions<'a>(
+        mut self,
+        restrictions: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        self.restrictions = restrictions
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let mut numbers = RESTRICTIONS.iter();
+                let (_, number) = numbers.find(|(known, _)| known.eq_ignore_ascii_case(name))?;
+                Some((lowercase_crc32(id), *number))
+            })
+            .collect();
+        self
+    }
+
+    /// The same gatherables, with the gatherer of each of `aligned` (ids, in any case) at a place
+    /// beside it.
+    #[must_use]
+    pub fn with_aligned<'a>(mut self, aligned: impl IntoIterator<Item = &'a str>) -> Self {
+        self.aligned
+            .extend(aligned.into_iter().map(lowercase_crc32));
+        self
+    }
+
+    /// `AlignGatherer` of `gatherable`: its gatherer turns to it and goes to its gather radius
+    /// (`FUN_144901500` asks the row's byte `+0xb5` by `FUN_14337d620`).
+    #[must_use]
+    pub fn aligns(&self, gatherable: &Gatherable) -> bool {
+        self.aligned.contains(&lowercase_crc32(&gatherable.id))
+    }
+
+    /// The client's number of the `Restriction` of `gatherable` (`GatheringRestriction`).
+    #[must_use]
+    pub fn restriction(&self, gatherable: &Gatherable) -> u8 {
+        self.restrictions
+            .get(&lowercase_crc32(&gatherable.id))
+            .copied()
+            .unwrap_or(NO_RESTRICTION)
+    }
+
+    /// The same gatherables, with each gatherable of `idle` (id and `IdleFragment`, in any case)
+    /// waiting for its other gatherers in that fragment.
+    #[must_use]
+    pub fn with_idle_fragments<'a>(
+        mut self,
+        idle: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        self.idle_fragments.extend(
+            idle.into_iter()
+                .map(|(id, fragment)| (lowercase_crc32(id), lowercase_crc32(fragment))),
+        );
+        self
+    }
+
+    /// The CRC-32 of the lowercase tag of the animation a player plays while `gatherers` players
+    /// gather the gatherable whose lowercase id has the CRC-32 `crc`: its `GatheringFragment`
+    /// once all it needs are there, else its `IdleFragment`; `None` when its row names none.
+    /// Observed: the client's `FUN_1448fee10` gives the first (`+0xd8`) for a need (`+0xe4`)
+    /// below 2 or equal to the gatherers (`+0xe0`), and the second (`+0xdc`) otherwise.
+    pub fn gathering_tag(&self, crc: u32, gatherers: u32) -> Option<u32> {
+        let needed = self.gatherers_needed(crc);
+        if needed <= ONE_GATHERER || needed == gatherers {
+            let gatherable = self.get(crc)?;
+            gatherable.fragment.as_deref().map(lowercase_crc32)
+        } else {
+            self.idle_fragments.get(&crc).copied()
         }
     }
 
@@ -270,6 +450,30 @@ impl Gatherables {
         self.kept_progress.contains(&crc)
     }
 
+    /// The same gatherables, with the tool gathers of the gatherables of ids `ids` (any case)
+    /// ending at a swing's impact.
+    #[must_use]
+    pub fn with_impact_ends<'a>(mut self, ids: impl IntoIterator<Item = &'a str>) -> Self {
+        self.impact_ends
+            .extend(ids.into_iter().map(lowercase_crc32));
+        self
+    }
+
+    /// Whether a tool gather of the gatherable whose lowercase id has the CRC-32 `crc` ends at
+    /// the first impact of its swing after its work (`WaitForImpact` true), not when its work
+    /// is done.
+    ///
+    /// Observed (`gathering_S-M-L_orichalcum_nodes`, a 2H pick, efficiency 12.904): the work of
+    /// 85 and 110 took 6.587 and 8.525 s, and the gathers ended 7.648 and 9.369 s after their
+    /// accepts; the pick's `Gather` fragment repeats every 1,700 ms with its
+    /// `GatherMomentOfImpact` from 867 ms, so its impacts come at 0.867 + 1.7 n s (7.667 and
+    /// 9.367 s). `gather_node_20260912_233618`, a 2H axe (1,500 ms, impact from 500 ms), the
+    /// work of 0.39, 1.18, 1.69, 1.97 and 2.76 s ended at 0.495, 1.980, 1.967, 3.494 and
+    /// 3.496 s.
+    pub fn ends_at_impact(&self, crc: u32) -> bool {
+        self.impact_ends.contains(&crc)
+    }
+
     /// The gatherable whose lowercase id has the CRC-32 `crc`.
     pub fn get(&self, crc: u32) -> Option<&Gatherable> {
         self.by_crc.get(&crc)
@@ -290,6 +494,33 @@ pub struct GatherRule {
     /// `ItemRestrictionId` and `ItemRestrictionQuantity`: an item the bag must hold (a quest
     /// item: `0402_GruelBarrel` asks for one `0402_0401_BileSoakedMeat`).
     pub required_item: Option<(String, u32)>,
+    /// `IsFFARestricted`: only a player with the free-for-all flag may gather it. Observed
+    /// (client `gatheringtooladditionalinfo.luac`): the interact card of such a gatherable shows
+    /// `@ui_gather_ffa_required` to a player whose `FFAFlag` is not `eFfaFlag_On`.
+    pub ffa_flag_required: bool,
+    /// What it does with the gatherer's status effects.
+    pub effects: GatherEffects,
+}
+
+/// The status effects a gather asks for, takes and gives, each by the CRC-32 of its lowercase
+/// `StatusID` (`Dungeon_FirstLight_OrbGateKey_Get` gives the `Dungeon_OrbGateKey` that
+/// `Dungeon_FirstLight_OrbGateKey_Deposit` asks for and takes). Observed: the client reads the
+/// three columns in `FUN_14440e3e0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GatherEffects {
+    /// `RequiredStatusEffect`: only a player who holds it may gather.
+    pub required: Option<u32>,
+    /// `ConsumedStatusEffect`: the end of the gather takes it.
+    pub consumed: Option<u32>,
+    /// `AddedStatusEffect`: the end of the gather gives it.
+    pub added: Option<u32>,
+}
+
+/// The status effect a cell names; none for an empty one.
+fn effect_of(cell: Option<&str>) -> Option<u32> {
+    cell.map(str::trim)
+        .filter(|effect| !effect.is_empty())
+        .map(lowercase_crc32)
 }
 
 /// The item a gather asks for: `ItemRestrictionId` (`quantity` of it, at least one), unless the
@@ -313,7 +544,8 @@ pub struct GatherRules {
 }
 
 impl GatherRules {
-    /// The rules of `tables`: the gatherables with a required rank or item.
+    /// The rules of `tables`: the gatherables with a required rank, item, free-for-all flag or
+    /// status effect.
     pub fn from_tables(tables: &Tables) -> Self {
         Self::build(
             tables
@@ -335,6 +567,12 @@ impl GatherRules {
                         GatherRule {
                             required_rank: count(row.required_tradeskill_level),
                             required_item,
+                            ffa_flag_required: row.is_ffa_restricted.unwrap_or(false),
+                            effects: GatherEffects {
+                                required: effect_of(row.required_status_effect.as_deref()),
+                                consumed: effect_of(row.consumed_status_effect.as_deref()),
+                                added: effect_of(row.added_status_effect.as_deref()),
+                            },
                         },
                     )
                 }),
@@ -406,6 +644,64 @@ impl DetectionSpheres {
     /// The sphere radius of the gatherable whose lowercase id has the CRC-32 `crc`, in metres.
     pub fn radius_of(&self, crc: u32) -> Option<f32> {
         self.by_crc.get(&crc).copied()
+    }
+}
+
+/// The gather radii of the object variants (`javelindata_variations` `GatheringRadius`, m): the
+/// client's `m_gatherableRadius`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GatherRadii {
+    /// By the lowercase `VariantID`.
+    by_variant: HashMap<String, f32>,
+    /// By the CRC-32 of the lowercase gatherable id, where all its variants have the same one.
+    by_kind: HashMap<u32, Option<f32>>,
+}
+
+impl GatherRadii {
+    /// The radii of the variants of `tables`.
+    pub fn from_tables(tables: &Tables) -> Self {
+        Self::build(
+            tables
+                .variation_data
+                .iter()
+                .flat_map(|table| &table.rows)
+                .filter_map(|row| {
+                    let gatherable = row
+                        .gatherable_entry_id
+                        .as_deref()
+                        .or(row.gatherable_entry_id_2.as_deref())
+                        .filter(|id| !id.is_empty())?;
+                    let radius_m = row.gathering_radius? as f32;
+                    Some((row.variant_id.as_deref()?, gatherable, radius_m))
+                }),
+        )
+    }
+
+    /// The radii of `rows` (variant id, gatherable id, radius in metres).
+    pub fn build<'a>(rows: impl IntoIterator<Item = (&'a str, &'a str, f32)>) -> Self {
+        let mut radii = Self::default();
+        for (variant, gatherable, radius_m) in rows {
+            radii.by_variant.insert(variant.to_lowercase(), radius_m);
+            radii
+                .by_kind
+                .entry(lowercase_crc32(gatherable))
+                .and_modify(|known| *known = known.filter(|known| *known == radius_m))
+                .or_insert(Some(radius_m));
+        }
+        radii
+    }
+
+    /// The radius of variant `variant` (in any case), m.
+    #[must_use]
+    pub fn of_variant(&self, variant: &str) -> Option<f32> {
+        self.by_variant.get(&variant.to_lowercase()).copied()
+    }
+
+    /// The radius that all the variants of the gatherable whose lowercase id has the CRC-32 `crc`
+    /// have, m; `None` when they differ.
+    #[must_use]
+    pub fn of_kind(&self, crc: u32) -> Option<f32> {
+        self.by_kind.get(&crc).copied().flatten()
     }
 }
 
@@ -909,10 +1205,51 @@ mod tests {
             loot_container: false,
             tradeskill: tradeskill.map(str::to_owned),
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         }
+    }
+
+    /// Rows of `javelindata_gatherables` and `_questgatherables`.
+    #[test]
+    fn the_gathering_type_names_the_tool_of_a_node_without_a_tradeskill() {
+        let node = |tool_required, tradeskill, gathering_type: &str| Gatherable {
+            tool_required,
+            gathering_type: Some(gathering_type.to_owned()),
+            ..gatherable_of("node", Some(tradeskill))
+        };
+        assert_eq!(
+            node(true, NO_TRADESKILL, "Mining").tool_tradeskill(),
+            Some("Mining")
+        );
+        assert_eq!(
+            node(true, "Logging", "Chopping").tool_tradeskill(),
+            Some("Logging")
+        );
+        assert_eq!(
+            node(true, "Mining", BY_HAND).tool_tradeskill(),
+            Some("Mining")
+        );
+        assert_eq!(node(false, "Fishing", "Fishing").tool_tradeskill(), None);
+    }
+
+    /// Rows of `javelindata_variations_gatherables_trees` and `_minerals`.
+    #[test]
+    fn a_radius_is_the_variant_s_and_the_kind_s_only_when_its_variants_agree() {
+        let radii = GatherRadii::build([
+            ("BeechTree_a", "TreeHardwoodLarge", 0.85),
+            ("OakTree_a", "TreeHardwoodLarge", 1.4),
+            ("Vein_Platinum_a_dungeon", "PlatinumLarge_dungeon", 1.1),
+        ]);
+        assert_eq!(radii.of_variant("beechtree_A"), Some(0.85));
+        assert_eq!(radii.of_variant("no_such"), None);
+        assert_eq!(radii.of_kind(lowercase_crc32("TreeHardwoodLarge")), None);
+        assert_eq!(
+            radii.of_kind(lowercase_crc32("platinumlarge_dungeon")),
+            Some(1.1)
+        );
     }
 
     #[test]
@@ -980,9 +1317,10 @@ mod tests {
             loot_container: false,
             tradeskill: None,
             tool_required: false,
-            by_hand: true,
+            gathering_type: None,
             game_event: None,
-            animation: None,
+            action: None,
+            fragment: None,
         }]);
         // Retail flint request: crc `a417137f`.
         let flint = gatherables.get(0xa417_137f).cloned().expect("flint");
@@ -995,6 +1333,36 @@ mod tests {
             ["SingleStone"]
         );
         assert_eq!(ms_of(0.25), 250);
+    }
+
+    /// `WaitForImpact` of build 25810808: 1 for the orichalcum vein, 0 for a bush, an empty cell
+    /// for a quest object.
+    #[test]
+    fn a_gatherable_ends_at_an_impact_when_its_wait_cell_is_true() {
+        let row = |id: &str, wait: Option<bool>| {
+            let mut row = gatherable_row(id, None);
+            row.wait_for_impact = wait;
+            row
+        };
+        let mut tables = Tables::default();
+        tables.gatherable_data.push(crate::table::Table {
+            source_path: "javelindata_gatherables.datasheet".to_owned(),
+            unique_id: "Gatherables".to_owned(),
+            rows: vec![
+                row("OreVeinOrichalcumSmall", Some(true)),
+                row("BushLarge", Some(false)),
+                row("1624_0401_DiskAtumStart", None),
+            ],
+        });
+        let gatherables = Gatherables::from_tables(&tables);
+        assert!(gatherables.ends_at_impact(lowercase_crc32("oreveinorichalcumsmall")));
+        assert!(!gatherables.ends_at_impact(lowercase_crc32("bushlarge")));
+        assert!(!gatherables.ends_at_impact(lowercase_crc32("1624_0401_diskatumstart")));
+        assert!(
+            !Gatherables::build([gatherable_of("OreVeinOrichalcumSmall", Some("Mining"))])
+                .ends_at_impact(lowercase_crc32("oreveinorichalcumsmall")),
+            "a built set ends nothing at an impact unless told"
+        );
     }
 
     /// A gatherable row with only the required columns and its
@@ -1038,30 +1406,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gatherable_waits_for_the_impact_only_when_its_cell_is_true() {
-        // Client 1.460.6033: `OreVeinOrichalcumMedium` 1, `HempMedium` 0.
-        let row = |id: &str, wait: Option<bool>| {
-            let mut row = gatherable_row(id, None);
-            row.wait_for_impact = wait;
-            row
-        };
-        let mut tables = Tables::default();
-        tables.gatherable_data.push(crate::table::Table {
-            source_path: "javelindata_gatherables.datasheet".to_owned(),
-            unique_id: "Gatherables".to_owned(),
-            rows: vec![
-                row("OreVeinOrichalcumMedium", Some(true)),
-                row("HempMedium", Some(false)),
-                row("EmptyCell", None),
-            ],
-        });
-        let gatherables = Gatherables::from_tables(&tables);
-        assert!(gatherables.waits_for_impact(lowercase_crc32("oreveinorichalcummedium")));
-        assert!(!gatherables.waits_for_impact(lowercase_crc32("hempmedium")));
-        assert!(!gatherables.waits_for_impact(lowercase_crc32("emptycell")));
-    }
-
-    #[test]
     fn a_detection_sphere_is_found_by_its_gatherable_and_an_empty_one_is_left_out() {
         /// `94_BeastTorch`'s variant radius in build 25810808.
         const TORCH_RADIUS_M: f32 = 9.0;
@@ -1083,15 +1427,28 @@ mod tests {
             (
                 "0402_GruelBarrel".to_owned(),
                 GatherRule {
-                    required_rank: 0,
                     required_item: Some(("0402_0401_BileSoakedMeat".to_owned(), 1)),
+                    ..GatherRule::default()
                 },
             ),
             ("FlintSmall".to_owned(), GatherRule::default()),
+            (
+                "Cursed10ws_HempT1".to_owned(),
+                GatherRule {
+                    ffa_flag_required: true,
+                    ..GatherRule::default()
+                },
+            ),
         ]);
         assert_eq!(
             rules.of(lowercase_crc32("0402_gruelbarrel")).required_item,
             Some(("0402_0401_BileSoakedMeat".to_owned(), 1))
+        );
+        assert!(
+            rules
+                .of(lowercase_crc32("cursed10ws_hempt1"))
+                .ffa_flag_required,
+            "a rule of the flag alone is kept"
         );
         assert_eq!(
             rules.of(lowercase_crc32("FlintSmall")),

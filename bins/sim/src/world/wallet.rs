@@ -38,6 +38,8 @@ pub(super) enum CoinReason {
     Respec,
     /// A house purchase or its tax.
     Housing,
+    /// A tip for a performer: given, paid out or given back ([`super::music`]).
+    Tip,
     /// The company treasury (social service).
     Treasury,
     /// A staff take (a rollback).
@@ -63,10 +65,17 @@ impl CoinReason {
             Self::Repair => "repair",
             Self::Respec => "respec",
             Self::Housing => "housing",
+            Self::Tip => "tip",
             Self::Treasury => "treasury",
             Self::StaffTake => "staff_take",
             Self::GmSet => "gm_set",
         }
+    }
+
+    /// Whether the staff made the change (a game master's set, a staff take): no part of the
+    /// player's own play.
+    pub(super) const fn is_staff(self) -> bool {
+        matches!(self, Self::StaffTake | Self::GmSet)
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The Project Undying client interface update (`crates/nw-client-patch`,
+//! The Cursed Mists client interface update (`crates/nw-client-patch`,
 //! `docs/client-interface-patch.md`): the server's signed bundle of our own edits, applied into
-//! `assets/undying-patch.pak` on the player's machine before the game starts. No game file is
+//! `assets/cursed-mists-patch.pak` on the player's machine before the game starts. No game file is
 //! ever downloaded or shipped. A failure never stops play; it shows one short line.
 
 use std::path::{Path, PathBuf};
@@ -12,9 +12,10 @@ use nw_client_patch::{PUBLIC_KEY_LEN, Report, parse_public_key};
 use crate::api::{ApiError, LauncherApi};
 
 /// The owner's Ed25519 public key for interface updates, as the 64 hex digits that
-/// `undying-client-patch keygen` / `public-key` prints. Empty (the placeholder): no key yet, so
+/// `nw-client-patch keygen` / `public-key` prints. Empty (the placeholder): no key yet, so
 /// every bundle counts as unsigned and is skipped without a message, and nothing is fetched.
-pub const CLIENT_PATCH_PUBLIC_KEY_HEX: &str = "";
+pub const CLIENT_PATCH_PUBLIC_KEY_HEX: &str =
+    "4048c2af195d17c0faf742913bd83063835295721016cda4bbd399fec15e0228";
 /// Time limit of the bundle download.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// The game's data folder, next to `Bin64`.
@@ -59,10 +60,10 @@ impl Outcome {
         match self {
             Self::Nothing | Self::UpToDate => None,
             Self::Applied { serial, skipped: 0 } => Some(format!(
-                "Project Undying interface update {serial} is applied."
+                "Cursed Mists interface update {serial} is applied."
             )),
             Self::Applied { serial, skipped } => Some(format!(
-                "Project Undying interface update {serial} is applied ({skipped} part(s) skipped: \
+                "Cursed Mists interface update {serial} is applied ({skipped} part(s) skipped: \
                  the game files differ)."
             )),
             Self::Failed(reason) => Some(format!("Interface update not applied: {reason}")),
@@ -72,7 +73,7 @@ impl Outcome {
 
 /// The line shown while update `serial` is written.
 pub fn applying_line(serial: u64) -> String {
-    format!("Applying Project Undying interface update {serial}...")
+    format!("Applying Cursed Mists interface update {serial}...")
 }
 
 /// One pass: fetch the bundle from `api`, check it against `key` and apply it to `assets` when
@@ -103,7 +104,7 @@ pub fn apply_bundle(
         Ok(None) => Outcome::UpToDate,
         Ok(Some(report)) => applied(&report),
         Err(nw_client_patch::ApplyError::Bundle(_)) => {
-            Outcome::Failed("the update is not signed by Project Undying.".to_owned())
+            Outcome::Failed("the update is not signed by Cursed Mists.".to_owned())
         }
         // An older bundle than the one applied: keep the newer one, say nothing.
         Err(nw_client_patch::ApplyError::Older { .. }) => Outcome::UpToDate,
@@ -141,8 +142,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_placeholder_key_means_no_key() {
-        assert_eq!(public_key(), None, "the shipped placeholder");
+    fn the_shipped_key_is_present_and_placeholders_are_not() {
+        assert!(public_key().is_some(), "signing is on");
+        assert_eq!(key_from(""), None);
         assert_eq!(key_from(&"00".repeat(PUBLIC_KEY_LEN)), None);
         assert_eq!(key_from("abc"), None);
         assert!(key_from(&"1f".repeat(PUBLIC_KEY_LEN)).is_some());
@@ -151,7 +153,7 @@ mod tests {
     #[test]
     fn the_assets_folder_is_next_to_bin64() {
         let dir = tempfile::tempdir().expect("dir");
-        let exe = dir.path().join("Bin64").join("UndyingNewWorld.exe");
+        let exe = dir.path().join("Bin64").join("CursedMistsNewWorld.exe");
         assert_eq!(assets_dir(&exe), None);
         std::fs::create_dir_all(dir.path().join("assets")).expect("assets");
         assert_eq!(assets_dir(&exe), Some(dir.path().join("assets")));
@@ -248,7 +250,7 @@ mod tests {
         assert_eq!(Outcome::Nothing.line(), None);
         assert_eq!(
             applying_line(3),
-            "Applying Project Undying interface update 3..."
+            "Applying Cursed Mists interface update 3..."
         );
         assert!(
             Outcome::Applied {

@@ -22,43 +22,51 @@ use nw_content::passive_abilities::Trigger;
 use nw_content::starter::{KitItem, StarterKits};
 use nw_formats::objectstream::lowercase_crc32;
 use nw_messages::gear::record;
+use nw_messages::item_calls::loadout_status;
 use nw_messages::items::SYNC_OWNED;
 use nw_messages::wire::RAW_ID_LEN;
 use nw_messages::{
     AdjustFxScriptsMsg, ConsumableCooldown, InteractionRequest, ItemCallMsg, LoadoutStatusMsg,
-    ServerMessage, StoredItems,
+    ServerMessage,
 };
 use nw_world::capitals::capital_of_facet;
 
 use super::anti_cheat::Suspect;
 use super::attack::Vitals;
+use super::bag_gather::interactor_target;
 use super::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
 use super::gear::{Gear, ItemReason, ItemRefusal, MovedStack};
-use super::loot_bag::{bag_namespace, storage_emptied, storage_member};
+use super::loot_bag::{bag_contents, bag_namespace, storage_emptied, storage_member};
 use super::passives::EventCause;
 use super::stamina::Stamina;
-use super::statics::interactor_target;
 use super::storage_search::SearchFor;
 use super::{Body, Player, SimWorld, gather_answer, send_now};
 use crate::objectives::Event;
-use crate::trading_post::{STORAGE_REACH_M, settlement_storage, settlement_wire_id};
+use crate::trading_post::STORAGE_REACH_M;
+use nw_world::settlements::{settlement_storage, settlement_wire_id};
+
+mod open_bag;
 
 /// The interaction kind of a storage chest and of a bag of dropped items (`OpenStorage`).
 pub(super) const OPEN_STORAGE_KIND: u8 = 26;
+/// The interaction kind of a gear set choice on the player itself (`EquipGearSet`).
+pub(super) const EQUIP_GEAR_SET_KIND: u8 = 84;
 /// The name the accept of an opened bag of dropped items carries (retail 3743 at the open).
 const DROPPED_ITEMS_NAME: &[u8] = b"@inv_DroppedItems";
-/// The unnamed `u32` of the accept of a settlement storage: the CRC-32 of its slice's lowercase
-/// interact tag `SettlementStorage` (`settlement_storage_geo_master`; retail: 87 of 87
-/// `@ui_global_storage` accepts in 1,229 ledgers).
-const STORAGE_ANSWER_EXTRA: u32 = 0x3fa1_daea;
 /// The name of a refusal (retail sends a name only with an accept).
 const NO_NAME: &[u8] = &[];
 /// Microseconds per millisecond, the unit of a cooldown's end.
 const US_PER_MS: u64 = 1_000;
 /// Milliseconds per second.
 const MS_PER_SECOND: u64 = 1_000;
-/// The share of its own cooldown a held consumable of the same group gets when another starts
-/// it, in percent.
+/// The percent of its own `CooldownDuration` that a use puts each other held consumable of the
+/// used one's `CooldownId` on. Client `lyshineui/tooltip/dynamictooltip_flavor.luac` shows
+/// `@ui_consumables_shared_cooldown_text` with 100 x (1 +
+/// `javelin.shared-cooldown-reduction-percent`) while `javelin.enable-shared-cooldown-reduction`
+/// is on. Observed (the 2932 `ccdmap` lists of the capture index, proof script
+/// `local-data/scratch-work/quest-recheck/groupD/ccdshare.py`): 725 entries of another
+/// consumable than the one used ran 0.8 of their own duration from the use, the used one its
+/// whole duration; `PotionHealthT5` (25 s) put `SerumRegenT5` (40 s) on 32 s.
 const SHARED_COOLDOWN_PERCENT: u64 = 80;
 /// A whole, in percent.
 const WHOLE_PERCENT: u64 = 100;
@@ -129,6 +137,28 @@ impl ItemEffects {
             .map(|running| (running.next_ms, running.ends_ms))
     }
 
+    /// Ties the repeats at `now_ms` to the status effects that make them: `held` gives, for a
+    /// `StatusID`, `None` when the effect is not held, else its end (server ms; `None`: no
+    /// end). The repeats of a held effect run to its own end, which its held `EffectDurationMods`
+    /// can move past the consumable's duration; those of an effect that ended before the repeats'
+    /// end stop (a newer food of its category replaced it, a hit ended it). Observed, retail
+    /// `lazarus_capturing_arvaysa`: `FoodRecoveryT52` replaced `FoodRecoveryT5` (1416 s left) at
+    /// 59.315 s, and from 83.494 s to 87.496 s one food heal of 185.395 came every 2 s; retail
+    /// `20261002-184508-050`: `FoodRecoveryT5` eaten at 4968.641 s with 3142.6 s left healed
+    /// 170.062 every 2 s up to 7526.641 s, past its `BaseDuration` 2400 s.
+    fn follow_effects(&mut self, now_ms: u64, held: impl Fn(&str) -> Option<Option<u64>>) {
+        self.running
+            .retain_mut(|running| match held(&running.effect.status_id) {
+                Some(ends_ms) => {
+                    if let Some(ends_ms) = ends_ms {
+                        running.ends_ms = ends_ms;
+                    }
+                    true
+                }
+                None => running.ends_ms <= now_ms,
+            });
+    }
+
     /// The changes due at `now_ms`; the ended effects go. A dead player loses the effects that
     /// a death ends.
     fn due(&mut self, now_ms: u64, dead: bool) -> Vec<VitalsEffect> {
@@ -172,7 +202,10 @@ fn apply(
 }
 
 /// `items` with the own `values` of each as stacks that move (a missing entry is `None`).
-fn moved_stacks(items: &[(String, u32)], values: &[Option<ItemState>]) -> Vec<MovedStack> {
+pub(super) fn moved_stacks(
+    items: &[(String, u32)],
+    values: &[Option<ItemState>],
+) -> Vec<MovedStack> {
     items
         .iter()
         .zip(values.iter().cloned().chain(std::iter::repeat(None)))
@@ -235,11 +268,12 @@ impl SimWorld {
                         .inspect_err(|refusal| tracing::debug!(?refusal, "drop refused"))
                         .ok()
                 });
-                let dropped: Vec<_> = dropped.flatten().into_iter().collect();
-                if !dropped.is_empty() {
-                    self.send_notification(entity, super::notifications::NEW_ITEMS_DROPPED, None);
-                }
-                self.drop_items(entity, number, dropped, now_ms);
+                self.drop_items(
+                    entity,
+                    number,
+                    dropped.flatten().into_iter().collect(),
+                    now_ms,
+                );
             }
             ItemCallMsg::GiveItem {
                 container,
@@ -247,7 +281,12 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                if !self.outpost_rush_shed_give(entity, &container.id, instance, quantity) {
+                if self.outpost_rush_shed_give(entity, &container.id, instance, quantity) {
+                    return;
+                }
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    self.give_to_open_bag((entity, number), bag, (instance, quantity));
+                } else if self.storage_session_in_reach(entity) {
                     self.refused(entity, "deposit", |gear| gear.deposit(instance, quantity));
                 }
             }
@@ -269,21 +308,27 @@ impl SimWorld {
                 quantity,
                 ..
             } => {
-                let content = Arc::clone(&self.content);
-                self.refused(entity, "equip from storage", |gear| {
-                    gear.equip_from_storage(slot, instance, quantity)?;
-                    // Undying (T452): it binds as an equip from the bag.
-                    gear.bind_worn(|item_id| content.binds_on_equip(item_id));
-                    Ok(())
-                });
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    let taken = (slot, instance, quantity);
+                    self.equip_from_open_bag((entity, number), bag, taken, now_ms);
+                } else if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "equip from storage", |gear| {
+                        gear.equip_from_storage(slot, instance, quantity)
+                            .map(|_| ())
+                    });
+                }
             }
             ItemCallMsg::TradeUnequipItem { slot, instance, .. } => {
-                self.refused(entity, "unequip to storage", |gear| {
-                    gear.unequip_to_storage(slot, instance)
-                });
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    self.unequip_to_open_bag((entity, number), bag, (slot, instance));
+                } else if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "unequip to storage", |gear| {
+                        gear.unequip_to_storage(slot, instance)
+                    });
+                }
             }
-            // A storage seen from afar moves no item ([`Gear::open_storage`]); only a chest that
-            // exists shows.
+            // A storage seen from afar moves items only in a session opened near
+            // ([`Gear::open_storage`]); only a chest that exists shows.
             ItemCallMsg::UpdateStorageSession { storage, .. }
                 if self.storage_exists(entity, &storage) =>
             {
@@ -323,18 +368,12 @@ impl SimWorld {
                 }
             }
             ItemCallMsg::SwitchToLoadout { loadout, .. } => {
-                let content = Arc::clone(&self.content);
-                let status = self.with_gear(entity, |gear, _| {
-                    gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id))
-                });
-                if let Some(status) = status {
-                    self.loadout_status(entity, number, status, loadout);
-                }
+                self.switch_to_loadout(entity, number, loadout);
             }
             ItemCallMsg::SavePaperdollToLoadout { loadout, .. } => {
                 let content = Arc::clone(&self.content);
                 self.with_gear(entity, |gear, player| {
-                    let attributes = player.attributes.own_values(&content.progression.points);
+                    let attributes = player.attributes.values(&content.progression.points);
                     gear.save_to_loadout(loadout, attributes);
                 });
             }
@@ -389,14 +428,31 @@ impl SimWorld {
                 self.drop_items(entity, number, dropped.unwrap_or_default(), now_ms);
             }
             ItemCallMsg::GiveItemsByClass { class, .. } => {
+                if !self.storage_session_in_reach(entity) {
+                    return;
+                }
                 let content = Arc::clone(&self.content);
-                let stored = self.with_gear(entity, |gear, _| {
+                let of_class = |gear: &Gear| -> Vec<[u8; RAW_ID_LEN]> {
                     gear.bag_stacks()
                         .into_iter()
                         .filter(|(_, item_id, _, locked)| {
                             !locked && content.is_of_ui_class(item_id, class)
                         })
-                        .filter(|(_, _, instance, _)| {
+                        .map(|(_, _, instance, _)| instance)
+                        .collect()
+                };
+                if let Some(bag) = self.open_own_bag(entity, number) {
+                    let given = self.with_gear(entity, |gear, _| of_class(gear));
+                    for instance in given.unwrap_or_default() {
+                        let whole = (instance, ALL_OF_THE_STACK);
+                        self.give_to_open_bag((entity, number), bag, whole);
+                    }
+                    return;
+                }
+                let stored = self.with_gear(entity, |gear, _| {
+                    of_class(gear)
+                        .into_iter()
+                        .filter(|instance| {
                             gear.deposit(*instance, ALL_OF_THE_STACK)
                                 .inspect_err(|refusal| {
                                     tracing::debug!(?refusal, "deposit by class refused");
@@ -475,6 +531,56 @@ impl SimWorld {
         }
     }
 
+    /// Player `number` (`entity`) puts on loadout `loadout` and gets the status of it (5497),
+    /// which this returns; `None` without gear.
+    fn switch_to_loadout(&mut self, entity: Entity, number: u64, loadout: u8) -> Option<u32> {
+        let content = Arc::clone(&self.content);
+        let status = self.with_gear(entity, |gear, _| {
+            gear.switch_loadout(loadout, |item_id| content.is_item_disabled(item_id))
+        })?;
+        self.loadout_status(entity, number, status, loadout);
+        Some(status)
+    }
+
+    /// The gear set `gear_set` that the interaction request of `connection`'s client names.
+    pub(super) fn note_gear_set(&mut self, connection: &ConnectionRef, gear_set: Option<u8>) {
+        if let Some(&entity) = self.by_connection.get(connection)
+            && let Some(mut player) = self.world.get_mut::<Player>(entity)
+        {
+            player.asked_gear_set = gear_set;
+        }
+    }
+
+    /// Player `number` (`entity`) picks a gear set with interaction `request` on itself (Observed:
+    /// the target is the player's own entity): the loadout its request names goes on, its status
+    /// (5497) goes out, then the answer (3743). Observed:
+    /// status 0 then accepted (`CTF04` 61.022 s loadout 9, `CTF03` 34.350 s and
+    /// `FFA_LightningStrikeDeath` 17.663 s loadout 7, `FFA_BallLightningDeath` 63.135 s loadout
+    /// 4), a failed status then refused (`CTF04`, the repeat of the same press). It gives nothing
+    /// that the 5442 does not.
+    pub(super) fn equip_gear_set(
+        &mut self,
+        entity: Entity,
+        number: u64,
+        request: InteractionRequest,
+        name: &[u8],
+    ) {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return;
+        };
+        let connection = player.connection.clone();
+        let switched = player
+            .asked_gear_set
+            .and_then(|gear_set| self.switch_to_loadout(entity, number, gear_set));
+        let answer = if switched == Some(loadout_status::CHANGE_SUCCESS) {
+            GATHER_ACCEPTED
+        } else {
+            GATHER_BUSY
+        };
+        let answer = gather_answer(number, request, answer, name);
+        send_now(&mut self.combat_messages, &connection, &[answer]);
+    }
+
     /// Sends loadout status `status` of loadout `loadout` to player `number` (`entity`).
     fn loadout_status(&mut self, entity: Entity, number: u64, status: u32, loadout: u8) {
         let Some(player) = self.world.get::<Player>(entity) else {
@@ -536,6 +642,7 @@ impl SimWorld {
             .item_rules
             .item(&item_id)
             .is_some_and(|rule| rule.consume_on_use);
+        let refunded = consumes && self.refunds_consumable(entity, &item_id, now_ms);
         let server_ms = self.server_ms;
         let now_us = server_ms.saturating_mul(US_PER_MS);
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
@@ -568,6 +675,7 @@ impl SimWorld {
             return;
         }
         let taken = !consumes
+            || refunded
             || player.gear.as_mut().is_some_and(|gear| match from {
                 UsedFrom::Bag(bag_slot) => gear.take_from_slot(bag_slot, 1, ItemReason::Use),
                 UsedFrom::Worn(slot_id) => gear.use_one(slot_id, ItemReason::Use).is_some(),
@@ -579,7 +687,6 @@ impl SimWorld {
         for effect in &consumable.effects {
             player.item_effects.start(effect, server_ms);
         }
-        let connection = player.connection.clone();
         let instant: Vec<&VitalsEffect> = consumable
             .effects
             .iter()
@@ -592,33 +699,29 @@ impl SimWorld {
         self.affliction_used(entity, &item_id);
         self.run_own_passives(
             entity,
-            (Trigger::UsedConsumable, EventCause::default()),
+            (Trigger::UsedConsumable, EventCause::used(&item_id)),
             now_ms,
         );
-        let mut played: Vec<u32> = consumable
+        // A potion's effect has no end (-1) and a visual script: its use plays it, for the user
+        // and the players that see it (Observed: the 10 potion effects of the 68 scripts in
+        // retail 608s, `PotionHealT5` 5,234 times). An instant effect plays its own at its
+        // application ([`SimWorld::run_applied_effects`]).
+        let scripts: Vec<ServerMessage> = consumable
             .effects
             .iter()
             .filter(|effect| effect.has_fx)
             .map(|effect| lowercase_crc32(&effect.status_id))
-            .collect();
-        let texts: Vec<u32> = consumable
-            .status_effects
-            .iter()
-            .copied()
             .filter(|crc| {
-                !played.contains(crc)
-                    && content
-                        .status_effects
-                        .get(*crc)
-                        .is_some_and(|rule| rule.shows_damage_text)
+                !content
+                    .status_effects
+                    .get(*crc)
+                    .is_some_and(|rule| rule.instant || rule.duration_ms.is_some())
             })
-            .collect();
-        played.extend(texts);
-        let scripts: Vec<ServerMessage> = played
-            .into_iter()
             .map(|script| ServerMessage::AdjustFxScripts(AdjustFxScriptsMsg::on(number, script)))
             .collect();
-        send_now(&mut self.combat_messages, &connection, &scripts);
+        if !scripts.is_empty() {
+            self.send_with_seers(entity, &scripts);
+        }
         self.quest_event(number, Event::ItemUsed(&item_id), now_ms);
         tracing::debug!(player = number, item = %item_id, "used");
     }
@@ -662,7 +765,12 @@ impl SimWorld {
         let mut query = self.world.query::<(&mut Player, &mut Vitals)>();
         for (mut player, mut vitals) in query.iter_mut(&mut self.world) {
             let player = &mut *player;
-            for effect in player.item_effects.due(now_ms, vitals.health.is_dead()) {
+            let held = &player.status_effects;
+            player.item_effects.follow_effects(now_ms, |status_id| {
+                let crc = lowercase_crc32(status_id);
+                held.holds(crc).then(|| held.ends_ms(crc))
+            });
+            for effect in player.item_effects.due(now_ms, vitals.is_dead()) {
                 let scale = player
                     .status_effects
                     .potency_scale(rules, &effect.status_id);
@@ -698,10 +806,7 @@ impl SimWorld {
             return;
         };
         let namespace = bag_namespace(self.me.generation);
-        let (items, values) = dropped
-            .into_iter()
-            .map(|stack| ((stack.item_id, stack.quantity), stack.values))
-            .unzip();
+        let (items, values) = bag_contents(dropped);
         let bag = self
             .bags
             .drop_bag(namespace, at, number, items, values, now_ms);
@@ -732,6 +837,16 @@ impl SimWorld {
         } else {
             request.target
         };
+        self.storage_in_reach(entity, named)
+    }
+
+    /// Storage chest `named` when player `entity` may use it where it stands, by the rule of
+    /// [`SimWorld::storage_to_open`]; else the refusal of the flag score.
+    fn storage_in_reach(
+        &self,
+        entity: Entity,
+        named: [u8; RAW_ID_LEN],
+    ) -> Result<[u8; RAW_ID_LEN], Suspect> {
         let settlements = &self.content.settlements;
         let here = self
             .world
@@ -750,6 +865,36 @@ impl SimWorld {
             };
         }
         Err(Suspect::UnknownStorage)
+    }
+
+    /// Whether player `entity` may move items through the storage it shows: always, unless it
+    /// shows a storage seen from afar in a session opened at a chest it no longer stands at
+    /// ([`SimWorld::storage_in_reach`]). Such a move is refused, counted as the near open counts
+    /// a chest out of reach, and the session ends. Observed (`storage_open_deposit_withdraw_transfer`):
+    /// retail's own place stayed at the outpost of the near open (7727.0, 7193.7) from that open
+    /// at 14.6 s through the view from afar at 92.4 s, the take at 94.7 s and the deposit at
+    /// 98.1 s.
+    fn storage_session_in_reach(&mut self, entity: Entity) -> bool {
+        let Some(opened_at) = self
+            .world
+            .get::<Player>(entity)
+            .and_then(|player| player.gear.as_ref())
+            .and_then(super::gear::Gear::far_view_opened_at)
+        else {
+            return true;
+        };
+        let Err(suspect) = self.storage_in_reach(entity, opened_at) else {
+            return true;
+        };
+        tracing::info!(target = ?opened_at, ?suspect, "move through a storage seen from afar refused");
+        self.note_suspect(
+            entity,
+            suspect,
+            || serde_json::json!({ "target": opened_at, "view_from_afar": true }),
+            self.anti_cheat_ms(),
+        );
+        self.with_gear(entity, |gear, _| gear.close_container());
+        false
     }
 
     /// Whether storage chest `storage` exists for player `entity`: the chest of a settlement of
@@ -781,20 +926,8 @@ impl SimWorld {
         name: &[u8],
     ) {
         let content = Arc::clone(&self.content);
-        // Undying (T383): a bag out of reach does not open (the open is how its items are taken).
-        let reaches = self.world.get::<Body>(entity).is_some_and(|body| {
-            self.bags
-                .within_reach(&request.target, body.motion.position())
-        });
-        let bag = self
-            .bags
-            .takeable(&request.target, number)
-            .filter(|_| reaches);
+        let bag = self.bags.takeable(&request.target, number);
         let is_bag = self.bags.holds_bag(&request.target);
-        // Undying (bags1): an opened bag waits while open, with one interactor (retail).
-        if let Some(bag) = &bag {
-            self.bags.open(&bag.id, number, self.last_now_ms);
-        }
         let storage = (bag.is_none() && !is_bag).then(|| self.storage_to_open(entity, &request));
         if let Some(Err(suspect)) = storage {
             tracing::info!(player = number, target = ?request.target, ?suspect, "storage open refused");
@@ -812,7 +945,6 @@ impl SimWorld {
         let Some(gear) = player.gear.as_mut() else {
             return;
         };
-        let accepted = bag.is_some() || matches!(storage, Some(Ok(_)));
         let answer = match bag {
             Some(bag) => {
                 let items = valued_kit_items(&content.kits, &bag.items, &bag.values);
@@ -822,37 +954,20 @@ impl SimWorld {
             None => match storage {
                 Some(Ok(storage)) => {
                     gear.open_storage(storage, true);
-                    let mut answer = gather_answer(number, request, GATHER_ACCEPTED, name);
-                    if let ServerMessage::InteractionValidated(accept) = &mut answer {
-                        accept.extra = STORAGE_ANSWER_EXTRA;
-                    }
-                    answer
+                    gather_answer(number, request, GATHER_ACCEPTED, name)
                 }
                 Some(Err(_)) | None => gather_answer(number, request, GATHER_BUSY, NO_NAME),
             },
         };
         send_now(&mut self.combat_messages, &player.connection, &[answer]);
-        // Retail: an accepted open names the storage or bag as the interactor target (44 of 44
-        // new `@ui_global_storage` and 44 of 44 `@inv_DroppedItems` opens).
-        if accepted {
-            player
-                .extra_members
-                .push(interactor_target(request.target_entity));
-        }
     }
 
-    /// The player stopped using what its second container shows (2473); a bag of dropped items
-    /// it had open lies shut again ([`SimWorld::bag_closed`]).
+    /// The player stopped using what its second container shows (2473).
     pub(super) fn close_container(&mut self, entity: Entity) {
-        let mut bag = None;
         if let Some(mut player) = self.world.get_mut::<Player>(entity)
             && let Some(gear) = player.gear.as_mut()
         {
-            bag = gear.open_bag();
             gear.close_container();
-        }
-        if let Some(bag) = bag {
-            self.bag_closed(entity, &bag, self.last_now_ms);
         }
     }
 
@@ -929,7 +1044,11 @@ impl SimWorld {
                     .unzip();
                 self.take_from_bag(entity, number, bag, &items, &values);
             }
-            _ => self.refused(entity, "withdraw", |gear| gear.withdraw(instance, quantity)),
+            _ => {
+                if self.storage_session_in_reach(entity) {
+                    self.refused(entity, "withdraw", |gear| gear.withdraw(instance, quantity));
+                }
+            }
         }
     }
 
@@ -946,29 +1065,20 @@ impl SimWorld {
         values: &[Option<ItemState>],
     ) {
         let content = Arc::clone(&self.content);
-        let emptied = !self.bags.lying(&bag);
-        let left = self.bags.takeable(&bag, number);
-        let server_ms = self.server_ms;
-        let Some(mut player) = self.world.get_mut::<Player>(entity) else {
-            return;
-        };
-        let player = &mut *player;
         let kit_items = valued_kit_items(&content.kits, items, values);
-        if let Some(gear) = player.gear.as_mut() {
+        self.with_gear(entity, |gear, _| {
             if !gear.take_dropped(&content.kits, &kit_items, ItemReason::Drop) {
                 tracing::error!(?items, "dropped items did not fit after the room check");
             }
-            match left {
-                Some(left) => {
-                    let shown = valued_kit_items(&content.kits, &left.items, &left.values);
-                    gear.open_dropped(&content.kits, bag, &shown);
-                }
-                None => {
-                    gear.close_container();
-                }
-            }
-        }
-        if emptied {
+        });
+        self.show_open_bag(entity, number, bag);
+    }
+
+    /// The tracker of player `entity` lists its emptied bag `bag` as looted, with the global
+    /// storage emptied.
+    fn bag_looted(&mut self, entity: Entity, bag: [u8; RAW_ID_LEN]) {
+        let server_ms = self.server_ms;
+        if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.list_version += 1;
             let version = player.list_version;
             let taken = player.loot.taken(&bag, server_ms, version);
@@ -1000,30 +1110,24 @@ impl SimWorld {
             .iter()
             .map(|item| record(item, SYNC_OWNED, None))
             .collect();
-        player.extra_members.push(storage_member(
-            vec![StoredItems {
-                storage: *storage,
-                items: records,
-            }],
-            version,
-        ));
+        player
+            .extra_members
+            .push(storage_member(vec![(*storage, records)], version));
         true
     }
 }
 
-/// The consumables of cooldown id `cooldown_id` that `gear` holds, each once, with its own
-/// cooldown seconds.
+/// The consumables of cooldown id `cooldown_id` that `gear` holds (worn or in the bag), each once,
+/// with its own `CooldownDuration` (seconds): those a use of one of them puts on a share of their
+/// cooldown ([`start_cooldown`]).
 pub(super) fn held_of_cooldown<'a>(
     rules: &'a ItemRules,
     gear: Option<&Gear>,
     cooldown_id: &str,
 ) -> Vec<(&'a str, u32)> {
     let mut held: Vec<(&'a str, u32)> = Vec::new();
-    let Some(gear) = gear else {
-        return held;
-    };
-    for item in gear.carried() {
-        let Some(consumable) = rules.consumable(&item.item_id) else {
+    for item in gear.into_iter().flat_map(Gear::held_item_ids) {
+        let Some(consumable) = rules.consumable(item) else {
             continue;
         };
         let Some((id, seconds)) = &consumable.cooldown else {
@@ -1047,9 +1151,16 @@ fn seconds_us(seconds: u32) -> u64 {
         .saturating_mul(US_PER_MS)
 }
 
-/// Starts the cooldown `cooldown` of consumable `consumable_id` in `cooldowns` at `now_us`.
-/// `false` while that consumable's own entry runs. The used consumable gets its whole duration
-/// and each other held consumable of the same group [`SHARED_COOLDOWN_PERCENT`] of its own.
+/// Starts the cooldown `cooldown` (`CooldownId`, seconds) of consumable `consumable_id` in
+/// `cooldowns` at `now_us` (µs since 2000-01-01); `false`, changing nothing, while the
+/// consumable's own entry runs (xp-potion-exit note, section 2.3: an entry names the consumable,
+/// the end, the cooldown id and the consumable whose use started it). The used consumable gets
+/// its whole duration and each other consumable of `held` (the player's consumables of the same
+/// cooldown id, [`held_of_cooldown`]) [`SHARED_COOLDOWN_PERCENT`] of its own, all started by the
+/// used one; they replace the group's earlier entries. The entries of a group stay while one of
+/// them runs (Observed: retail lists keep ended entries beside running ones). A consumable with
+/// no entry in a group that runs (one the player did not hold at the use) waits for the group:
+/// our choice, retail Unknown. A consumable without a cooldown always starts.
 pub(super) fn start_cooldown(
     cooldowns: &mut Vec<ConsumableCooldown>,
     consumable_id: &str,
@@ -1084,10 +1195,9 @@ pub(super) fn start_cooldown(
     });
     for (other_id, other_seconds) in held {
         let other = lowercase_crc32(other_id);
-        if other == consumable
-            || cooldowns
-                .iter()
-                .any(|cooldown| cooldown.group == group && cooldown.consumable == other)
+        if cooldowns
+            .iter()
+            .any(|cooldown| cooldown.group == group && cooldown.consumable == other)
         {
             continue;
         }
@@ -1155,17 +1265,101 @@ mod tests {
             "it runs"
         );
         let ended = NOW_US + u64::from(COOLDOWN_S) * 1_000_000 + 1;
-        assert!(start_cooldown(
-            &mut cooldowns,
-            POTION,
-            COOLDOWN,
-            &[],
-            ended
-        ));
+        assert!(start_cooldown(&mut cooldowns, POTION, COOLDOWN, &[], ended));
         assert_eq!(cooldowns.len(), 1, "the ended one went");
         assert!(
             start_cooldown(&mut cooldowns, POTION, None, &[], ended),
             "no cooldown"
+        );
+    }
+
+    /// Retail (the 2932 `ccdmap` lists, `SHARED_COOLDOWN_PERCENT`): `PotionHealthT5` (25 s) put
+    /// itself on 25 s and the held `SerumRegenT5` (40 s) on 32 s, both started by the health
+    /// potion.
+    #[test]
+    fn a_use_puts_the_other_held_consumables_of_its_group_on_80_percent_of_their_own() {
+        const HEALTH: &str = "PotionHealthT5";
+        const SERUM: &str = "SerumRegenT5";
+        const NOT_HELD: &str = "PotionRegenT4";
+        const HEALTH_S: u32 = 25;
+        const SERUM_S: u32 = 40;
+        const SERUM_SHARE_S: u64 = 32;
+        const US_PER_S: u64 = 1_000_000;
+        let health = Some(("SurvivalPotion", HEALTH_S));
+        let held = [(HEALTH, HEALTH_S), (SERUM, SERUM_S)];
+        let mut cooldowns = Vec::new();
+        assert!(start_cooldown(
+            &mut cooldowns,
+            HEALTH,
+            health,
+            &held,
+            NOW_US
+        ));
+        let starter = lowercase_crc32(HEALTH);
+        let group = lowercase_crc32("SurvivalPotion");
+        assert_eq!(
+            cooldowns,
+            [
+                ConsumableCooldown {
+                    consumable: starter,
+                    end_us: NOW_US + u64::from(HEALTH_S) * US_PER_S,
+                    group,
+                    started_by: starter,
+                },
+                ConsumableCooldown {
+                    consumable: lowercase_crc32(SERUM),
+                    end_us: NOW_US + SERUM_SHARE_S * US_PER_S,
+                    group,
+                    started_by: starter,
+                },
+            ]
+        );
+        let health_free = NOW_US + u64::from(HEALTH_S) * US_PER_S;
+        assert!(
+            !start_cooldown(&mut cooldowns, HEALTH, health, &held, health_free - 1),
+            "the used one waits for its whole duration"
+        );
+        let serum = Some(("SurvivalPotion", SERUM_S));
+        let serum_free = NOW_US + SERUM_SHARE_S * US_PER_S;
+        assert!(
+            !start_cooldown(&mut cooldowns, SERUM, serum, &held, serum_free - 1),
+            "the serum waits for its share"
+        );
+        assert!(
+            !start_cooldown(&mut cooldowns, NOT_HELD, health, &held, serum_free - 1),
+            "one not held at the use waits for the group"
+        );
+        assert_eq!(
+            cooldowns.len(),
+            2,
+            "an ended entry stays beside a running one"
+        );
+        assert!(start_cooldown(
+            &mut cooldowns,
+            SERUM,
+            serum,
+            &held,
+            serum_free
+        ));
+        assert_eq!(
+            cooldowns
+                .iter()
+                .map(|cooldown| (cooldown.consumable, cooldown.end_us, cooldown.started_by))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    lowercase_crc32(SERUM),
+                    serum_free + u64::from(SERUM_S) * US_PER_S,
+                    lowercase_crc32(SERUM)
+                ),
+                (
+                    starter,
+                    serum_free
+                        + u64::from(HEALTH_S) * US_PER_S * SHARED_COOLDOWN_PERCENT / WHOLE_PERCENT,
+                    lowercase_crc32(SERUM)
+                ),
+            ],
+            "the serum's use replaces the group's entries"
         );
     }
 
@@ -1197,6 +1391,48 @@ mod tests {
         );
     }
 
+    /// Retail `lazarus_capturing_arvaysa` 59.315 s to 87.496 s: a replaced food heals no more
+    /// (one food heal of 185.395 every 2 s after `FoodRecoveryT52` replaced `FoodRecoveryT5`).
+    /// Retail `20261002-184508-050` 4968.641 s to 7526.641 s: a food whose effect lasts longer
+    /// than its `BaseDuration` heals to the effect's end.
+    #[test]
+    fn a_repeat_runs_while_its_status_effect_is_held_and_to_its_end() {
+        const START: u64 = 10_000;
+        const EVERY_MS: u64 = 1_000;
+        /// The effect's end after a duration mod: 2 s past the repeats' own 3 s.
+        const LONGER_END: u64 = START + 5_000;
+        let not_held = |_: &str| None;
+
+        let mut replaced = ItemEffects::default();
+        replaced.start(&regen(true), START);
+        assert_eq!(replaced.due(START, false).len(), 1, "the first tick");
+        replaced.follow_effects(START + EVERY_MS, not_held);
+        assert!(
+            replaced.due(START + EVERY_MS, false).is_empty(),
+            "no heal after its effect ended early"
+        );
+        assert!(replaced.running.is_empty(), "its repeats stopped");
+
+        let mut longer = ItemEffects::default();
+        longer.start(&regen(true), START);
+        longer.follow_effects(START, |_: &str| Some(Some(LONGER_END)));
+        assert_eq!(
+            longer.due(LONGER_END, false).len(),
+            6,
+            "a tick each second from the start to the effect's end"
+        );
+        assert!(longer.running.is_empty(), "it ended with its effect");
+
+        let mut expired = ItemEffects::default();
+        expired.start(&regen(true), START);
+        expired.follow_effects(START + 3_000, not_held);
+        assert_eq!(
+            expired.due(START + 3_000, false).len(),
+            4,
+            "an effect that ended at the repeats' end keeps its last tick"
+        );
+    }
+
     mod in_world {
         use std::sync::Arc;
 
@@ -1214,15 +1450,21 @@ mod tests {
         };
 
         use crate::player_content::PlayerContent;
+        use crate::world::OWN_CARD_DELAY_MS;
         use crate::world::attack::Vitals;
+        use crate::world::gathering::{GATHER_ACCEPTED, GATHER_BUSY};
         use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, POTION, kits};
         use crate::world::gear::{Gear, ItemReason};
-        use crate::world::item_calls::UsedFrom;
+        use crate::world::item_calls::{EQUIP_GEAR_SET_KIND, NO_NAME, OPEN_STORAGE_KIND, UsedFrom};
         use crate::world::tests::{
-            NOW, SERVER_TIME, connection, join, messages_to, tick, world_with_spawns,
+            NOW, SERVER_TIME, connection, join, messages_to, own_member_states, tick,
+            world_with_spawns,
         };
-        use crate::world::{Player, SimWorld, item_calls::OPEN_STORAGE_KIND};
-        use nw_messages::item_calls::LOCATION_BAG;
+        use crate::world::{Player, SimWorld, gather_answer};
+        use nw_content::equip_load::EquipLoads;
+        use nw_messages::item_calls::{LOCATION_BAG, LoadoutStatusMsg, loadout_status};
+        use nw_messages::keyed_list::{KeyedList, MapChange};
+        use nw_messages::{GlobalStorageState, MemberState, StorageCounts};
 
         const HEAL: f64 = 300.0;
         const HURT: u32 = 500;
@@ -1235,6 +1477,13 @@ mod tests {
             0x6b, 0xbf, 0x90, 0xec, 0x53, 0xd9, 0xf3, 0x5f, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         const STORAGE_NAME: &[u8] = b"@StorageT2_Outpost";
+        /// Another town's storage chest (the retail id of the second view from afar,
+        /// `storage_open_deposit_withdraw_transfer` 92.4 s), far from [`STORAGE`].
+        const FAR_STORAGE: [u8; RAW_ID_LEN] = [
+            0x03, 0xb1, 0x1a, 0x87, 0x64, 0x92, 0x64, 0xb4, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        /// Where the other town's capital stands, east.
+        const FAR_TOWN_X: f32 = 5_000.0;
 
         fn rules() -> ItemRules {
             ItemRules::build(ItemRuleSource {
@@ -1278,15 +1527,22 @@ mod tests {
         }
 
         /// [`world`] with `content` besides the test kit and the item rules.
-        /// The settlement whose storage is [`STORAGE`]: its capital where player 1 joins.
+        /// The settlements whose storages are [`STORAGE`], its capital where player 1 joins, and
+        /// [`FAR_STORAGE`].
         fn storage_settlement() -> crate::trading_post::Settlements {
-            let mut wire = [0; size_of::<u64>()];
-            wire.copy_from_slice(&STORAGE[..size_of::<u64>()]);
-            crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
-                id: u64::from_be_bytes(wire),
-                x: 0.0,
-                y: 10.0,
-            }])
+            let settlement = |storage: &[u8; RAW_ID_LEN], x| {
+                let mut wire = [0; size_of::<u64>()];
+                wire.copy_from_slice(&storage[..size_of::<u64>()]);
+                crate::trading_post::Settlement {
+                    id: u64::from_be_bytes(wire),
+                    x,
+                    y: 10.0,
+                }
+            };
+            crate::trading_post::Settlements::of(vec![
+                settlement(&STORAGE, 0.0),
+                settlement(&FAR_STORAGE, FAR_TOWN_X),
+            ])
         }
 
         fn world_of(content: PlayerContent) -> SimWorld {
@@ -1344,6 +1600,8 @@ mod tests {
             /// The food's potency while the regen runs: 1 + `PassiveFoodRegen=2`.
             const WITH_REGEN: f64 = 3.0;
             const REGEN_POTENCY: f64 = 1.0;
+            /// The food's own potency (none: plain).
+            const FOOD_POTENCY: f64 = 1.0;
             let status_effects = StatusEffectRules::build(StatusEffectSource {
                 effects: vec![
                     EffectSourceRow {
@@ -1382,12 +1640,19 @@ mod tests {
                 vitals.health.take(HURT);
                 vitals.health.max()
             };
-            world
-                .world
-                .get_mut::<Player>(entity)
-                .expect("player")
-                .item_effects
-                .start(&food, NOW);
+            let rules = Arc::clone(&world.content);
+            {
+                // A used food holds its effect, and its heals run while it is held.
+                let mut player = world.world.get_mut::<Player>(entity).expect("player");
+                player.item_effects.start(&food, NOW);
+                assert!(player.status_effects.add_by_id(
+                    &rules.status_effects,
+                    FOOD,
+                    FOOD_POTENCY,
+                    1,
+                    NOW
+                ));
+            }
             let health = |world: &SimWorld| {
                 world
                     .world
@@ -1399,7 +1664,6 @@ mod tests {
             let before = health(&world);
             world.tick_item_effects(NOW);
             let alone = health(&world) - before;
-            let rules = Arc::clone(&world.content);
             assert!(
                 world
                     .world
@@ -1510,10 +1774,9 @@ mod tests {
 
             let mut after = world_with_spawns(Vec::new());
             after.content = Arc::clone(&content);
-            after.server_ms = USED_MS + RAN_MS;
             let mut admit = admit_at(1, 0.0, true);
             admit.progression.status_effects = kept.clone();
-            after.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            after.admit(&admit, NOW, USED_MS + RAN_MS).expect("admit");
             let entity = after.by_connection[&connection(1)];
             let player = after.world.get::<Player>(entity).expect("player");
             assert_eq!(
@@ -1530,9 +1793,10 @@ mod tests {
 
             let mut ended = world_with_spawns(Vec::new());
             ended.content = Arc::clone(&content);
-            ended.server_ms = USED_MS + DURATION_MS;
             admit.progression.status_effects = kept;
-            ended.admit(&admit, NOW, SERVER_TIME).expect("admit");
+            ended
+                .admit(&admit, NOW, USED_MS + DURATION_MS)
+                .expect("admit");
             let entity = ended.by_connection[&connection(1)];
             let player = ended.world.get::<Player>(entity).expect("player");
             assert!(
@@ -1548,8 +1812,10 @@ mod tests {
             use crate::world::tests::admit_at;
 
             const POTION: &str = "PotionHealthT1";
+            const REGEN: &str = "PotionRegenT1";
             const GROUP: &str = "HealthPotion";
             const COOLDOWN_S: u32 = 20;
+            const SHARE_S: u32 = 16;
             const USED_US: u64 = 846_118_000_000_000;
             let mut before = world_with_spawns(Vec::new());
             join(&mut before, 1, 0.0);
@@ -1560,21 +1826,30 @@ mod tests {
                     &mut player.cooldowns,
                     POTION,
                     Some((GROUP, COOLDOWN_S)),
-                    &[],
+                    &[(REGEN, COOLDOWN_S)],
                     USED_US
                 ));
                 player.progression().consumable_cooldowns
             };
             let end_us = USED_US + u64::from(COOLDOWN_S) * MS_PER_SECOND * US_PER_MS;
+            let share_end_us = USED_US + u64::from(SHARE_S) * MS_PER_SECOND * US_PER_MS;
             assert_eq!(
                 kept,
-                vec![nw_bus::PlayerConsumableCooldown {
-                    group: lowercase_crc32(GROUP),
-                    consumable: lowercase_crc32(POTION),
-                    end_us,
-                    started_by: lowercase_crc32(POTION),
-                }],
-                "a save keeps it"
+                vec![
+                    nw_bus::PlayerConsumableCooldown {
+                        group: lowercase_crc32(GROUP),
+                        consumable: lowercase_crc32(POTION),
+                        end_us,
+                        started_by: lowercase_crc32(POTION),
+                    },
+                    nw_bus::PlayerConsumableCooldown {
+                        group: lowercase_crc32(GROUP),
+                        consumable: lowercase_crc32(REGEN),
+                        end_us: share_end_us,
+                        started_by: lowercase_crc32(POTION),
+                    },
+                ],
+                "a save keeps both, each with its starter"
             );
             let mut after = world_with_spawns(Vec::new());
             let mut admit = admit_at(1, 0.0, true);
@@ -1584,12 +1859,29 @@ mod tests {
             let mut player = after.world.get_mut::<Player>(entity).expect("player");
             assert!(player.cooldowns_changed, "the client gets it");
             assert!(
+                player
+                    .cooldowns
+                    .iter()
+                    .all(|cooldown| cooldown.started_by == lowercase_crc32(POTION)),
+                "the starter comes back"
+            );
+            assert!(
+                !start_cooldown(
+                    &mut player.cooldowns,
+                    REGEN,
+                    Some((GROUP, COOLDOWN_S)),
+                    &[],
+                    share_end_us - 1
+                ),
+                "no other potion while its share runs"
+            );
+            assert!(
                 !start_cooldown(
                     &mut player.cooldowns,
                     POTION,
                     Some((GROUP, COOLDOWN_S)),
                     &[],
-                    USED_US + 1
+                    share_end_us
                 ),
                 "no second potion while it runs"
             );
@@ -1600,6 +1892,34 @@ mod tests {
                 &[],
                 end_us
             ));
+        }
+
+        #[test]
+        fn a_used_potions_visual_script_goes_to_the_players_who_see_it() {
+            const SEER: u64 = 2;
+            const FAR: u64 = 3;
+            const NEAR_M: f32 = 5.0;
+            let mut world = world();
+            join(&mut world, SEER, NEAR_M);
+            let far_m = world.settings.interest_radius_m * 2.0;
+            join(&mut world, FAR, far_m);
+            let _ = tick(&mut world, NOW);
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::UseItem {
+                    header: header(),
+                    bag_slot: 0,
+                },
+                NOW,
+            );
+            let messages = tick(&mut world, NOW).messages;
+            let scripted = |number| {
+                messages_to(&messages, number)
+                    .iter()
+                    .any(|message| matches!(message, ServerMessage::AdjustFxScripts(_)))
+            };
+            assert!(scripted(1) && scripted(SEER), "the user and its seer");
+            assert!(!scripted(FAR), "no player out of sight");
         }
 
         #[test]
@@ -1646,13 +1966,9 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_dropped_stack_lies_in_a_bag_its_owner_opens_and_takes_back() {
-            let mut world = world();
-            let flint = gear_of(&world)
-                .bag_item(1)
-                .map(|(_, item)| item.instance)
-                .expect("flint");
+        /// Player 1 drops its flint and opens the bag of it; the bag.
+        fn drop_and_open(world: &mut SimWorld) -> [u8; RAW_ID_LEN] {
+            let flint = flint_instance(world);
             world.item_call(
                 &connection(1),
                 ItemCallMsg::DropInventoryItems {
@@ -1666,7 +1982,7 @@ mod tests {
                 },
                 NOW,
             );
-            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            assert_eq!(gear_of(world).bag_count(FLINT), 0);
             assert_eq!(world.bags.counts(), (1, 1), "one bag, the player's");
             let bag = world
                 .world
@@ -1685,6 +2001,95 @@ mod tests {
                 b"",
                 NOW,
             );
+            bag
+        }
+
+        /// The instance of the first stack of `item_id` that the second container shows.
+        fn shown_instance(world: &SimWorld, item_id: &str) -> Option<[u8; RAW_ID_LEN]> {
+            gear_of(world)
+                .open_stacks()
+                .into_iter()
+                .find(|(shown, _)| shown == item_id)
+                .map(|(_, instance)| instance)
+        }
+
+        /// retail `Drop_Item_Lootbag` 34.74 to 56.64 s: a piece of gear goes from the player into
+        /// its open bag and back on, a stack goes in, and Take All gives the rest
+        #[test]
+        fn the_open_bag_of_dropped_items_takes_and_gives_gear_and_stacks() {
+            const GIVEN: u32 = 2;
+            let mut world = world();
+            let bag = drop_and_open(&mut world);
+            let entity = world.by_connection[&connection(1)];
+            let potion = gear_of(&world)
+                .bag_item(0)
+                .map(|(_, item)| item.instance)
+                .expect("potions");
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::GiveItem {
+                    header: header(),
+                    container: own_container(),
+                    instance: potion,
+                    quantity: GIVEN,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).bag_count(POTION), POTIONS - GIVEN);
+            let shown = shown_instance(&world, POTION).expect("the potions show in the bag");
+            assert_ne!(shown, potion, "a new stack has an instance of its own");
+
+            let slot = nw_messages::paperdoll::slot::MAIN_HAND_OPTION_1;
+            let sword = gear_of(&world)
+                .worn_instance(slot)
+                .expect("a weapon in the hand");
+            let sword_id = gear_of(&world)
+                .worn_item(slot)
+                .expect("a weapon in the hand")
+                .to_owned();
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TradeUnequipItem {
+                    header: header(),
+                    container: own_container(),
+                    slot,
+                    instance: sword,
+                    quantity: 1,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).worn_item(slot), None);
+            let shown = shown_instance(&world, &sword_id).expect("the weapon shows in the bag");
+            world.item_call(
+                &connection(1),
+                ItemCallMsg::TradeEquipItem {
+                    header: header(),
+                    container: own_container(),
+                    slot,
+                    instance: shown,
+                    quantity: 1,
+                    flag: 0,
+                },
+                NOW,
+            );
+            assert_eq!(gear_of(&world).worn_item(slot), Some(sword_id.as_str()));
+            assert_eq!(
+                gear_of(&world).worn_instance(slot),
+                Some(sword),
+                "gear keeps its instance"
+            );
+            assert_eq!(shown_instance(&world, &sword_id), None);
+            assert_eq!(gear_of(&world).open_bag(), Some(bag), "still open");
+
+            assert!(world.take_all_open(entity, 1, NOW));
+            assert_eq!(gear_of(&world).bag_count(POTION), POTIONS);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
+        }
+
+        #[test]
+        fn a_dropped_stack_lies_in_a_bag_its_owner_opens_and_takes_back() {
+            let mut world = world();
+            let bag = drop_and_open(&mut world);
             let answers: Vec<Vec<u8>> = messages_to(&tick(&mut world, NOW).messages, 1)
                 .into_iter()
                 .filter_map(|message| match message {
@@ -1698,142 +2103,6 @@ mod tests {
             assert!(world.take_all_open(entity, 1, NOW));
             assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
             assert_eq!(gear_of(&world).open_bag(), None, "closed once emptied");
-        }
-
-        /// Player 1 drops its flint and opens the bag of it; the bag.
-        fn drop_and_open_flint(world: &mut SimWorld) -> [u8; RAW_ID_LEN] {
-            let flint = flint_instance(world);
-            world.item_call(
-                &connection(1),
-                ItemCallMsg::DropInventoryItems {
-                    header: header(),
-                    entries: vec![nw_messages::DropEntry {
-                        bag_slot: 1,
-                        instance: flint,
-                        extra: u32::MAX,
-                        quantity: 0,
-                    }],
-                },
-                NOW,
-            );
-            let bag = world
-                .world
-                .get::<Player>(world.by_connection[&connection(1)])
-                .and_then(|player| player.loot.dropped_bag())
-                .expect("tracked");
-            world.interact(
-                &connection(1),
-                InteractionRequest {
-                    target: bag,
-                    target_entity: nw_messages::facet_of_raw_id(&bag),
-                    interaction: INTERACTION,
-                    kind: OPEN_STORAGE_KIND,
-                    gatherable: None,
-                },
-                b"",
-                NOW,
-            );
-            assert_eq!(gear_of(world).open_bag(), Some(bag), "open");
-            bag
-        }
-
-        /// Undying (bags1): the Dropped Items view stays while its owner is at the bag (and the
-        /// bag waits, past its 180 s), closes when the owner walks beyond reach (the bag lies
-        /// shut, still the owner's), and closes when the bag goes.
-        #[test]
-        fn the_dropped_items_view_closes_when_its_owner_leaves_or_the_bag_goes() {
-            const LIFE_MS: u64 = 180_000;
-            let mut world = world();
-            let bag = drop_and_open_flint(&mut world);
-            tick(&mut world, NOW + 1);
-            tick(&mut world, NOW + LIFE_MS + 1);
-            assert_eq!(gear_of(&world).open_bag(), Some(bag), "kept while near");
-            assert!(world.bags.lying(&bag), "no end while open");
-            walk_to(&mut world, crate::world::loot_bag::LOOT_BAG_REACH_M + 5.0);
-            tick(&mut world, NOW + LIFE_MS + 2);
-            assert_eq!(gear_of(&world).open_bag(), None, "closed: walked away");
-            assert!(world.bags.takeable(&bag, 1).is_some(), "the bag lies shut");
-            walk_to(&mut world, 0.0);
-            world.interact(
-                &connection(1),
-                InteractionRequest {
-                    target: bag,
-                    target_entity: nw_messages::facet_of_raw_id(&bag),
-                    interaction: INTERACTION + 1,
-                    kind: OPEN_STORAGE_KIND,
-                    gatherable: None,
-                },
-                b"",
-                NOW + LIFE_MS + 3,
-            );
-            assert_eq!(gear_of(&world).open_bag(), Some(bag), "open again");
-            // Taken by the loot interaction while open: the view goes with it.
-            let entity = world.by_connection[&connection(1)];
-            world.take_loot_bag(
-                entity,
-                1,
-                InteractionRequest {
-                    target: bag,
-                    target_entity: nw_messages::facet_of_raw_id(&bag),
-                    interaction: INTERACTION + 2,
-                    kind: crate::world::LOOT_KIND,
-                    gatherable: None,
-                },
-                NOW + LIFE_MS + 4,
-            );
-            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS, "taken back");
-            tick(&mut world, NOW + LIFE_MS + 5);
-            assert_eq!(gear_of(&world).open_bag(), None, "closed: the bag was taken");
-        }
-
-        /// Undying (bags1): a bag stays in its owner's view to 52 m and comes back within
-        /// retail's 50 m, not out to the 100 m interest radius.
-        #[test]
-        fn a_dropped_bag_leaves_the_view_beyond_retails_range() {
-            use crate::world::loot_bag::{BAG_ENTER_M, BAG_ENTITY_BASE, BAG_LEAVE_M};
-            let mut world = world();
-            let bag = drop_and_open_flint(&mut world);
-            let entity = world.by_connection[&connection(1)];
-            let in_view = |world: &SimWorld| {
-                world
-                    .world
-                    .get::<Player>(entity)
-                    .is_some_and(|player| player.slots.assigned().contains_key(&BAG_ENTITY_BASE))
-            };
-            let mut now = NOW;
-            let mut at = |world: &mut SimWorld, x: f32| {
-                walk_to(world, x);
-                for _ in 0..3 {
-                    now += 100;
-                    tick(world, now);
-                }
-                in_view(world)
-            };
-            assert!(at(&mut world, 1.0), "at the bag");
-            assert!(at(&mut world, BAG_LEAVE_M - 1.0), "kept to 52 m");
-            assert!(!at(&mut world, BAG_LEAVE_M + 2.0), "left the view");
-            assert!(!at(&mut world, BAG_ENTER_M + 1.0), "not back yet");
-            assert!(at(&mut world, BAG_ENTER_M - 2.0), "back within 50 m");
-            assert!(world.bags.holds_bag(&bag));
-        }
-
-        /// Undying (bags1): the client's close of the view (2473) shuts the bag, so its life
-        /// runs again from the close and it ends 180 s later.
-        #[test]
-        fn a_closed_dropped_bag_ends_180_s_after_the_close() {
-            const LIFE_MS: u64 = 180_000;
-            let mut world = world();
-            let bag = drop_and_open_flint(&mut world);
-            let closed_at = NOW + 60_000;
-            tick(&mut world, closed_at);
-            let entity = world.by_connection[&connection(1)];
-            world.close_container(entity);
-            assert_eq!(gear_of(&world).open_bag(), None);
-            tick(&mut world, closed_at + LIFE_MS - 1);
-            assert!(world.bags.lying(&bag), "lies until 180 s after the close");
-            tick(&mut world, closed_at + LIFE_MS);
-            tick(&mut world, closed_at + LIFE_MS + 1);
-            assert!(!world.bags.holds_bag(&bag), "gone");
         }
 
         /// UI class number of `UI_Refining`, the class of the test flint.
@@ -1894,61 +2163,87 @@ mod tests {
             }
         }
 
-        /// Retail `Hivesellandbuyorder` record 3353: the accept of a settlement storage, header
-        /// and trailing id cut; the interactor state that followed it (component 26).
-        const RETAIL_STORAGE_ACCEPT: &str = "b325909b3cc6434f00000000000000004f43c63c9b9025b37308bd66f69e72351a01124075695f676c6f62616c5f73746f726167653fa1daea";
-
-        /// A settlement storage opens as retail's did: the same accept and the storage as
-        /// the player's interactor target.
+        /// Proof `quest-recheck/wire-2932-2938.md`, section 2: the own card lists each storage the
+        /// player used with its weight and stack count, and a deposit sends the storage's new ones
+        /// at the version of the container change (retail `Playthrough_Part_19` 112.498 s: 34 units
+        /// of `PotionHealthT5`, `Weight` 5, added 170 and one stack).
         #[test]
-        fn a_settlement_storage_opens_as_retail_did() {
-            use nw_messages::wire::BodyCodec;
-            const OUTPOST: u64 = 0xb325_909b_3cc6_434f;
-            let mut world = world_with_flint_rules();
+        fn the_own_card_lists_the_storage_loads_and_a_deposit_sends_its_change() {
+            const WEIGHT: f64 = 5.0;
+            const DEPOSITED: u32 = 34;
+            const DEPOSITED_WEIGHT: u32 = 170;
+            const ONE_STACK: u32 = 1;
+            let mut world = world_of(PlayerContent {
+                equip_loads: EquipLoads::new([(FLINT, Some(WEIGHT), None)], [], None),
+                ..PlayerContent::default()
+            });
             let entity = world.by_connection[&connection(1)];
-            let at = world
+            let added = world
                 .world
-                .get::<crate::world::Body>(entity)
-                .expect("body")
-                .motion
-                .position();
-            Arc::make_mut(&mut world.content).settlements =
-                crate::trading_post::Settlements::of(vec![crate::trading_post::Settlement {
-                    id: OUTPOST,
-                    x: at.x,
-                    y: at.y,
-                }]);
-            let retail = hex::decode(RETAIL_STORAGE_ACCEPT).expect("hex");
-            let mut target = [0; RAW_ID_LEN];
-            target.copy_from_slice(&retail[..16]);
-            let read = |at: usize| u64::from_be_bytes(retail[at..at + 8].try_into().expect("8"));
-            let request = InteractionRequest {
-                target,
-                target_entity: read(16),
-                interaction: read(24),
-                kind: OPEN_STORAGE_KIND,
-                gatherable: None,
+                .get_mut::<Player>(entity)
+                .and_then(|mut player| {
+                    let flint = kits().item(FLINT).cloned()?;
+                    player
+                        .gear
+                        .as_mut()
+                        .map(|gear| gear.add(&flint, DEPOSITED - FLINTS, ItemReason::GmGive))
+                });
+            assert_eq!(added, Some(true));
+            open_storage(&mut world);
+            tick(&mut world, NOW);
+            let storage_state = |world: &mut SimWorld, now: u64| {
+                let messages = tick(world, now).messages;
+                own_member_states(&messages, &connection(1))
+                    .into_iter()
+                    .find_map(|state| match state {
+                        MemberState::GlobalStorage(state)
+                            if state != GlobalStorageState::default() =>
+                        {
+                            Some(state)
+                        }
+                        _ => None,
+                    })
             };
-            let _ = std::mem::take(&mut world.combat_messages);
-            world.interact(&connection(1), request, b"@ui_global_storage", NOW);
-            let sent = std::mem::take(&mut world.combat_messages);
-            let accepts: Vec<String> = crate::world::tests::messages_for(&sent, &connection(1))
-                .into_iter()
-                .filter_map(|message| match message {
-                    ServerMessage::InteractionValidated(accept) => {
-                        let bytes = accept.encode().expect("encode");
-                        Some(hex::encode(&bytes[16..bytes.len() - 16]))
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(accepts, [RETAIL_STORAGE_ACCEPT]);
-            let player = world.world.get::<Player>(entity).expect("player");
+            let card_at = NOW + OWN_CARD_DELAY_MS;
+            let card = storage_state(&mut world, card_at).expect("with the own card");
+            let whole = |map: Option<StorageCounts>| match map {
+                Some(KeyedList::Full(list)) => list.elements,
+                other => panic!("a whole map: {other:?}"),
+            };
             assert!(
-                player
-                    .extra_members
-                    .contains(&crate::world::statics::interactor_target(request.target_entity)),
-                "the storage is the interactor target"
+                matches!(&card.storages, Some(KeyedList::Full(list)) if list.elements.is_empty()),
+                "the item map whole and empty"
+            );
+            assert_eq!(card.overflow, None, "the overflow count is never sent");
+            assert_eq!(
+                whole(card.weights),
+                [(STORAGE, 0)],
+                "an opened storage weighs 0"
+            );
+            assert_eq!(whole(card.slot_counts), [(STORAGE, 0)]);
+            deposit_flint(&mut world);
+            let change = storage_state(&mut world, card_at + crate::config::TICK_MS)
+                .expect("after the deposit");
+            let version = gear_of(&world).version();
+            let entry = |count| {
+                Some(KeyedList::Changes(vec![MapChange {
+                    key: STORAGE,
+                    version: Some(version),
+                    value: Some(count),
+                }]))
+            };
+            assert_eq!(
+                change,
+                GlobalStorageState {
+                    weights: entry(DEPOSITED_WEIGHT),
+                    slot_counts: entry(ONE_STACK),
+                    ..GlobalStorageState::default()
+                }
+            );
+            assert_eq!(
+                storage_state(&mut world, card_at + 2 * crate::config::TICK_MS),
+                None,
+                "sent once"
             );
         }
 
@@ -2076,6 +2371,69 @@ mod tests {
             );
         }
 
+        /// Retail `CTF04` 61.022 s: the interaction with itself that names loadout 9 got 5497
+        /// status 0 of loadout 9, then 3743 status 1 with no name; its repeat got a failed 5497
+        /// and 3743 status 2. Loadout 10 is one the player does not have.
+        #[test]
+        fn a_gear_set_interaction_puts_on_the_loadout_its_request_names() {
+            const OWN_BODY: [u8; RAW_ID_LEN] = [
+                0x32, 0xf1, 0xc7, 0xbf, 0x51, 0xd6, 0x31, 0xe1, 0x61, 0x79, 0x53, 0x62, 0xa2, 0x88,
+                0x27, 0xbf,
+            ];
+            const OWN_INTERACTION: u64 = 8_577_472_126_237_473_235;
+            const SAVED: u8 = 9;
+            let mut world = world();
+            let entity = world.by_connection[&connection(1)];
+            world.with_gear(entity, |gear, _| gear.save_to_loadout(SAVED, Vec::new()));
+            tick(&mut world, NOW);
+            for (gear_set, interaction, loadout_answer, answer) in [
+                (
+                    SAVED,
+                    OWN_INTERACTION,
+                    loadout_status::CHANGE_SUCCESS,
+                    GATHER_ACCEPTED,
+                ),
+                (
+                    SAVED + 1,
+                    OWN_INTERACTION + 1,
+                    loadout_status::CHANGE_FAILURE_INDEX,
+                    GATHER_BUSY,
+                ),
+            ] {
+                let request = InteractionRequest {
+                    target: OWN_BODY,
+                    target_entity: nw_messages::facet_of_raw_id(&OWN_BODY),
+                    interaction,
+                    kind: EQUIP_GEAR_SET_KIND,
+                    gatherable: None,
+                };
+                world.note_gear_set(&connection(1), Some(gear_set));
+                world.interact(&connection(1), request, NO_NAME, NOW);
+                let sent: Vec<ServerMessage> = messages_to(&tick(&mut world, NOW).messages, 1)
+                    .into_iter()
+                    .filter(|message| {
+                        matches!(
+                            message,
+                            ServerMessage::LoadoutStatus(_)
+                                | ServerMessage::InteractionValidated(_)
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    sent,
+                    [
+                        ServerMessage::LoadoutStatus(LoadoutStatusMsg::to(
+                            1,
+                            loadout_answer,
+                            gear_set
+                        )),
+                        gather_answer(1, request, answer, NO_NAME),
+                    ]
+                );
+            }
+            assert_eq!(gear_of(&world).loadout_swaps(), 1, "one switch");
+        }
+
         #[test]
         fn a_storage_chest_that_does_not_exist_is_refused_and_flagged() {
             const NO_CHEST: [u8; RAW_ID_LEN] = [7; RAW_ID_LEN];
@@ -2100,18 +2458,67 @@ mod tests {
             );
         }
 
-        #[test]
-        fn a_storage_seen_from_afar_moves_no_item() {
-            let mut world = world_with_flint_rules();
-            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+        /// Player 1 views storage chest `storage` from afar (1512).
+        fn view_from_afar(world: &mut SimWorld, storage: [u8; RAW_ID_LEN]) {
             world.item_call(
                 &connection(1),
                 ItemCallMsg::UpdateStorageSession {
                     header: header(),
-                    storage: STORAGE,
+                    storage,
                 },
                 NOW,
             );
+        }
+
+        /// Retail `storage_open_deposit_withdraw_transfer`: the storage opened near at 14.6 s
+        /// (3743) and no close came; after the 1512 to another town's storage at 92.4 s, the take
+        /// at 94.7 s took that storage's stack (its instance in the 92.5 s view) into the bag. The
+        /// player stood at the near chest's outpost all the time, as player 1 does here.
+        #[test]
+        fn a_storage_seen_from_afar_moves_items_while_one_is_open_near() {
+            let mut world = world_with_flint_rules();
+            open_storage(&mut world);
+            view_from_afar(&mut world, FAR_STORAGE);
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), 0);
+            let stored = |storage| {
+                gear_of(&world)
+                    .stored_items(storage)
+                    .map_or(0, |items| items.len())
+            };
+            assert_eq!(stored(&FAR_STORAGE), 1, "into the storage seen from afar");
+            assert_eq!(stored(&STORAGE), 0, "not into the one near");
+        }
+
+        #[test]
+        fn a_move_through_a_far_view_after_leaving_the_near_chest_is_refused_and_ends_it() {
+            let mut world = world_with_flint_rules();
+            open_storage(&mut world);
+            view_from_afar(&mut world, FAR_STORAGE);
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M + 1.0);
+            deposit_flint(&mut world);
+            assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS, "nothing stored");
+            assert_eq!(gear_of(&world).open_storage_id(), None, "the session ended");
+            let entity = world.by_connection[&connection(1)];
+            let character = world.world.get::<Player>(entity).expect("player").character;
+            let refusals: Vec<_> = world
+                .report_proof(character)
+                .refusals
+                .into_iter()
+                .map(|refusal| (refusal.source, refusal.reason))
+                .collect();
+            assert_eq!(
+                refusals,
+                [("storage".to_owned(), "out_of_reach".to_owned())],
+                "noted as the near open notes a chest out of reach"
+            );
+        }
+
+        #[test]
+        fn a_storage_seen_from_afar_with_none_open_near_moves_no_item() {
+            let mut world = world_with_flint_rules();
+            walk_to(&mut world, crate::trading_post::STORAGE_REACH_M * 10.0);
+            view_from_afar(&mut world, STORAGE);
             deposit_flint(&mut world);
             assert_eq!(gear_of(&world).bag_count(FLINT), FLINTS);
         }
@@ -2144,9 +2551,8 @@ mod tests {
         /// of no settlement's capital is still a chest that does not exist.
         #[test]
         fn a_zero_target_storage_request_opens_the_real_settlements_storage() {
-            use crate::trading_post::{
-                STORAGE_REACH_M, Settlements, is_settlement_slice, settlement_wire_id,
-            };
+            use crate::trading_post::{STORAGE_REACH_M, Settlements};
+            use nw_world::settlements::{is_settlement_slice, settlement_wire_id};
             const LEVEL: &str = "newworld_vitaeeterna";
             const SETTLEMENT_GUID: &str = "f7763200-249e-87c4-1784-526151dd3c56";
             const RETAIL_FACET: u64 = 0xe0f2_6061_7543_bb93;

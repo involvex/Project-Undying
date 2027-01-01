@@ -2,9 +2,8 @@
 //! The login ticket check and the registration response (M3 spec section 7; carrier captures note
 //! section 7).
 //!
-//! The ticket's signature is checked first, on a read of its record; then the ticket is taken one
-//! time from the queue store before any other check, so a ticket works at most once, also when a
-//! later check fails.
+//! The ticket is taken one time from the queue store before any other check, so a ticket works at
+//! most once, also when a later check fails.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -103,16 +102,6 @@ pub async fn check_ticket<Q: QueueStore>(
     claims: &TicketClaims,
     now_unix_seconds: i64,
 ) -> Result<EntryRecord, Refusal> {
-    // Undying (T383): the signature is checked on a read of the record before the take, so a
-    // client that knows only a ticket id cannot use the ticket up.
-    let peeked = store
-        .peek_entry(&claims.ticket_id)
-        .await
-        .map_err(|_| Refusal::StoreUnavailable)?
-        .ok_or(Refusal::UnknownTicket)?;
-    if !verify_entry(key, &peeked.claims(), &claims.signature) {
-        return Err(Refusal::BadSignature);
-    }
     let record = store
         .take_entry(&claims.ticket_id)
         .await
@@ -193,6 +182,8 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    use nw_bus::LayerWish;
+    use nw_login::layers::{LayerReport, LayerStore};
     use nw_login::queue::{QueueAction, QueueSettings, QueueStatus, QueueTime};
     use nw_login::signature::sign_entry;
     use nw_login::store::StoreError;
@@ -216,6 +207,29 @@ pub(crate) mod tests {
     pub(crate) struct Records {
         pub(crate) records: Arc<Mutex<HashMap<String, EntryRecord>>>,
         pub(crate) down: bool,
+    }
+
+    /// No layers and no wishes.
+    impl LayerStore for Records {
+        async fn set_layers(&self, _: Uuid, _: &[LayerReport], _: u64) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn layers(&self, _: Uuid) -> Result<Vec<LayerReport>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn set_wish(&self, _: Uuid, _: Uuid, _: &LayerWish) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn wish(&self, _: Uuid, _: Uuid) -> Result<LayerWish, StoreError> {
+            Ok(LayerWish::default())
+        }
+
+        async fn take_wish(&self, _: Uuid, _: Uuid) -> Result<LayerWish, StoreError> {
+            Ok(LayerWish::default())
+        }
     }
 
     impl QueueStore for Records {
@@ -242,13 +256,6 @@ pub(crate) mod tests {
                 return Err(StoreError::unavailable(std::io::Error::other("down")));
             }
             Ok(self.records.lock().expect("lock").remove(ticket_id))
-        }
-
-        async fn peek_entry(&self, ticket_id: &str) -> Result<Option<EntryRecord>, StoreError> {
-            if self.down {
-                return Err(StoreError::unavailable(std::io::Error::other("down")));
-            }
-            Ok(self.records.lock().expect("lock").get(ticket_id).cloned())
         }
     }
 
@@ -296,9 +303,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn each_check_refuses_its_case_and_the_ticket_is_gone() {
         let world = Uuid::new_v4();
-        // Undying (T383): a bad signature leaves the ticket
-        // (a_bad_signature_is_refused_and_leaves_the_ticket_to_its_owner).
+        let other_key = SigningKey::from_hex(OTHER_KEY_HEX).expect("other key");
         let cases = [
+            (
+                record(world, Uuid::new_v4()),
+                other_key,
+                world,
+                None,
+                NOW,
+                Refusal::BadSignature,
+            ),
             (
                 record(Uuid::new_v4(), Uuid::new_v4()),
                 test_signing_key(),
@@ -338,34 +352,6 @@ pub(crate) mod tests {
                 Err(Refusal::UnknownTicket)
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_bad_signature_is_refused_and_leaves_the_ticket_to_its_owner() {
-        let world = Uuid::new_v4();
-        let entry = record(world, Uuid::new_v4());
-        let (store, good) = setup(&entry, &test_signing_key());
-        let other_key = SigningKey::from_hex(OTHER_KEY_HEX).expect("other key");
-        let forged = TicketClaims {
-            signature: sign_entry(&other_key, &entry.claims()),
-            ..good.clone()
-        };
-        for _ in 0..2 {
-            assert_eq!(
-                check_ticket(&store, &test_signing_key(), world, &forged, NOW).await,
-                Err(Refusal::BadSignature)
-            );
-        }
-        assert_eq!(
-            check_ticket(&store, &test_signing_key(), world, &good, NOW).await,
-            Ok(entry),
-            "the owner still registers"
-        );
-        assert_eq!(
-            check_ticket(&store, &test_signing_key(), world, &good, NOW).await,
-            Err(Refusal::UnknownTicket),
-            "once"
-        );
     }
 
     #[tokio::test]

@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use nw_messages::FrameKey;
+use nw_messages::ClientKey;
 use nw_messages::fishing::{FishingState, StateTransition};
 
 use crate::record_walk::Mover;
@@ -46,11 +46,8 @@ const MAX_CASTS: u32 = 12;
 pub enum FishAct {
     /// Press the fishing key.
     FishingKey,
-    /// Hold the attack key.
-    Hold {
-        /// The first record of the hold: the key's press is in it too.
-        pressed: bool,
-    },
+    /// Hold the attack key down: the first record of a hold is the key's press.
+    Hold,
     /// Let the attack key go.
     LetGo,
     /// Turn the view by this many radians.
@@ -164,14 +161,14 @@ impl Angler {
                 acts.push(FishAct::LetGo);
                 self.enter(Stage::Flying, now);
             }
-            Stage::Charging => acts.push(FishAct::Hold { pressed: false }),
+            Stage::Charging => acts.push(FishAct::Hold),
             Stage::Reeling { holding: true } if waited >= REEL_HOLD => {
                 acts.push(FishAct::LetGo);
                 self.enter(Stage::Reeling { holding: false }, now);
             }
-            Stage::Reeling { holding: true } => acts.push(FishAct::Hold { pressed: false }),
+            Stage::Reeling { holding: true } => acts.push(FishAct::Hold),
             Stage::Reeling { holding: false } if waited >= REEL_REST => {
-                acts.push(FishAct::Hold { pressed: true });
+                acts.push(FishAct::Hold);
                 self.enter(Stage::Reeling { holding: true }, now);
             }
             Stage::Caught => return Err(FishEnd::Caught),
@@ -194,7 +191,7 @@ impl Angler {
                 self.cast(now, acts)?;
             }
             FishingState::FishingStarted => self.enter(Stage::Waiting, now),
-            FishingState::FishBiteWindowOpen => acts.push(FishAct::Hold { pressed: true }),
+            FishingState::FishBiteWindowOpen => acts.push(FishAct::Hold),
             FishingState::HookHit => {
                 // The hook's press ends; the line rests until the first reel.
                 acts.push(FishAct::LetGo);
@@ -236,7 +233,7 @@ impl Angler {
             return Err(FishEnd::GaveUp(format!("{MAX_CASTS} casts caught nothing")));
         }
         self.casts += 1;
-        acts.push(FishAct::Hold { pressed: true });
+        acts.push(FishAct::Hold);
         self.enter(Stage::Charging, now);
         Ok(())
     }
@@ -247,23 +244,16 @@ impl Angler {
     }
 }
 
-/// The attack key of a hold or let-go act `act` on `mover`: a hold's press goes in one frame and
-/// the held key in every frame until the let-go, whose release goes in one frame; other acts
-/// leave the key as it is. A hold act comes each tick of a charge, faster than the frames: one
-/// queued frame for each sent the release seconds late (runs8 2026-11-29: the server measured
-/// holds of 6.6 to 6.9 s for the bot's 1.5 s casts, and each cast fell 7 m away, on land).
+/// The attack key of a hold or let-go act `act` on `mover`: a hold holds the key down in every
+/// frame until the let-go (the mover sends its press, hold and release sets); other acts leave
+/// the key as it is. A hold act comes each tick of a charge, faster than the frames: a held key,
+/// not one queued frame for each act (runs8 2026-11-29: queued frames sent the release seconds
+/// late, the server measured holds of 6.6 to 6.9 s for the bot's 1.5 s casts, and each cast fell
+/// 7 m away, on land).
 pub fn attack_key(mover: &mut Mover, act: FishAct) {
     match act {
-        FishAct::Hold { pressed } => {
-            if pressed {
-                mover.press(&[&[FrameKey::AttackPress]]);
-            }
-            mover.hold(&[FrameKey::AttackHeld]);
-        }
-        FishAct::LetGo => {
-            mover.hold(&[]);
-            mover.press(&[&[FrameKey::AttackRelease]]);
-        }
+        FishAct::Hold => mover.hold(&[ClientKey::Attack]),
+        FishAct::LetGo => mover.hold(&[]),
         FishAct::FishingKey | FishAct::Turn(_) | FishAct::Acknowledge(_) => {}
     }
 }
@@ -273,10 +263,11 @@ mod tests {
     use super::*;
 
     /// A cast charged over ticks ten times as many as its frames lets go in the frame after the
-    /// let-go: the held key in each frame between.
+    /// let-go: the press in the first frame, the held key in each frame after it.
     #[test]
     fn a_charge_holds_the_key_and_lets_go_at_once() {
-        use crate::record_walk::{FRAME, InputDevice};
+        use crate::record_walk::FRAME;
+        use nw_messages::InputDevice;
         use nw_sim_core::Ground;
         use nw_sim_core::test_support::FlatGround;
         use std::sync::Arc;
@@ -289,11 +280,11 @@ mod tests {
             y: 10.0,
             z: 0.0,
         });
-        attack_key(&mut mover, FishAct::Hold { pressed: true });
+        attack_key(&mut mover, FishAct::Hold);
         let mut records = Vec::new();
         for frame in 0..CHARGE_FRAMES {
             for _ in 0..TICKS_PER_FRAME {
-                attack_key(&mut mover, FishAct::Hold { pressed: false });
+                attack_key(&mut mover, FishAct::Hold);
             }
             records.extend(
                 mover
@@ -308,8 +299,8 @@ mod tests {
                 .map(|input| input.records[0].clone()),
         );
         let last = records.len() - 1;
-        assert!(records[0].attack_pressed());
-        assert!(records[..last].iter().all(|record| record.attack_held()));
+        assert!(records[0].attack_pressed() && !records[0].attack_held());
+        assert!(records[1..last].iter().all(|record| record.attack_held()));
         assert!(records[last].attack_released() && !records[last].attack_held());
         assert!(!mover.pressing());
     }
@@ -337,11 +328,7 @@ mod tests {
         let mut seen = steps(&[StartedEquippingFishing, FishingEquipped]);
         assert_eq!(
             angler.tick(&seen, at(600)),
-            Ok(vec![
-                FishAct::Acknowledge(2),
-                FishAct::Hold { pressed: true },
-                FishAct::Hold { pressed: false }
-            ])
+            Ok(vec![FishAct::Acknowledge(2), FishAct::Hold, FishAct::Hold])
         );
         assert_eq!(
             angler.tick(&seen, at(600) + CAST_HOLD),
@@ -365,7 +352,7 @@ mod tests {
         next(&mut seen, FishingEnded);
         next(&mut seen, FishingEquipped);
         let acts = angler.tick(&seen, at(3_800)).expect("on");
-        assert!(acts.contains(&FishAct::Hold { pressed: true }));
+        assert!(acts.contains(&FishAct::Hold));
         angler.tick(&seen, at(3_800) + CAST_HOLD).expect("cast");
         for state in [
             CastStart,
@@ -379,18 +366,18 @@ mod tests {
         angler.tick(&seen, at(7_000)).expect("waits");
         next(&mut seen, FishBiteWindowOpen);
         let acts = angler.tick(&seen, at(19_000)).expect("bite");
-        assert!(acts.contains(&FishAct::Hold { pressed: true }), "the hook");
+        assert!(acts.contains(&FishAct::Hold), "the hook");
         next(&mut seen, HookHit);
         let acts = angler.tick(&seen, at(19_500)).expect("hooked");
         assert!(acts.contains(&FishAct::LetGo));
         assert_eq!(
             angler.tick(&seen, at(19_500) + REEL_REST),
-            Ok(vec![FishAct::Hold { pressed: true }]),
+            Ok(vec![FishAct::Hold]),
             "the first reel after the rest"
         );
         assert_eq!(
             angler.tick(&seen, at(19_600) + REEL_REST),
-            Ok(vec![FishAct::Hold { pressed: false }])
+            Ok(vec![FishAct::Hold])
         );
         assert_eq!(
             angler.tick(&seen, at(19_500) + REEL_REST + REEL_HOLD),

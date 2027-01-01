@@ -127,17 +127,12 @@ async fn walk(global: &PgPool, world_pool: &PgPool) {
     let credentials = serde_json::to_string(&PasswordCredentials {
         username: USERNAME.to_owned(),
         password: PASSWORD.to_owned(),
+        totp_code: None,
     })
     .expect("credentials");
-    let sign_up = serde_json::to_string(&nw_protocol::launcher_api::RegisterRequest {
-        username: USERNAME.to_owned(),
-        password: PASSWORD.to_owned(),
-        email: format!("{USERNAME}@example.org"),
-    })
-    .expect("sign-up");
     let _: LauncherSession = parse(
         "register",
-        call(&app, "POST", &login_host, REGISTER_PATH, None, &sign_up).await,
+        call(&app, "POST", &login_host, REGISTER_PATH, None, &credentials).await,
     );
     let session: LauncherSession = parse(
         "login",

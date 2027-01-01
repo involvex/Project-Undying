@@ -3,7 +3,6 @@
 
 use nw_common::config::ConfigError;
 use nw_content::ContainerError;
-use nw_content::breach_tiers::BreachTiersError;
 use nw_content::combat::CombatDataError;
 use nw_content::fill::FillError;
 use nw_design::DesignRunError;
@@ -18,13 +17,14 @@ use crate::combat::NwdbError;
 use crate::creature_animations::CreatureAnimationsError;
 use crate::dungeon_scripts::DungeonScriptsBuildError;
 use crate::effect_areas::EffectAreasBuildError;
-use crate::ftue_entities::FtueEntitiesError;
 use crate::level_doors::LevelDoorsBuildError;
 use crate::map_tiles::MapTilesError;
 use crate::mob_prefabs::MobPrefabsError;
 use crate::quest_volumes::QuestVolumesBuildError;
 use crate::roads::RoadsError;
 use crate::source::SourceError;
+use crate::territory_areas::TerritoryAreasBuildError;
+use crate::tutorial_entities::TutorialEntitiesError;
 use crate::water::WaterError;
 use crate::world::WorldBuildError;
 use nw_capture::CaptureError;
@@ -32,7 +32,7 @@ use nw_capture::CaptureError;
 /// Any error of a `content-tool` command.
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
-    /// A map tile cannot be decoded or written.
+    /// A map tile or an item icon cannot be decoded or written.
     #[error(transparent)]
     MapTiles(#[from] MapTilesError),
     /// The catacomb check cannot run.
@@ -44,12 +44,23 @@ pub enum ToolError {
     /// A catacombs tile does not read, or the tile file cannot be written.
     #[error(transparent)]
     CatacombTiles(#[from] nw_world::catacomb_tiles::CatacombTilesError),
+    /// The collision file of the catacombs level holds none of its tiles.
+    #[error(
+        "the collision file of the catacombs level holds no tile: run `content-tool catacomb-tiles`"
+    )]
+    NoTileSolids,
+    /// A way map does not write.
+    #[error(transparent)]
+    WayMap(#[from] nw_formats::way_map::WayMapError),
+    /// The town station table does not read.
+    #[error(transparent)]
+    TownStations(#[from] nw_content::town_stations::TownStationsError),
+    /// The dungeon script file cannot be read or written.
+    #[error(transparent)]
+    DungeonScriptFile(#[from] nw_world::dungeon_scripts::DungeonScriptsError),
     /// Reading the install failed.
     #[error(transparent)]
     Source(#[from] SourceError),
-    /// The emote text file cannot be written.
-    #[error(transparent)]
-    EmoteTexts(#[from] nw_content::emote_lines::EmoteTextError),
     /// A music chart cannot be read or the chart file written.
     #[error(transparent)]
     MusicCharts(#[from] nw_content::music_charts::MusicChartError),
@@ -77,15 +88,16 @@ pub enum ToolError {
     /// The store table cannot be written.
     #[error(transparent)]
     StoreTable(#[from] StoreTableError),
-    /// The leaderboard table cannot be written.
+    /// A service table (the leaderboard table, the territory names, the map cut) cannot be
+    /// read or written.
     #[error(transparent)]
-    LeaderboardTable(#[from] nw_content::leaderboard_table::LeaderboardTableError),
+    ServiceTable(#[from] nw_content::service_table::ServiceTableError),
+    /// The map cannot be cut into blocks.
+    #[error(transparent)]
+    MapCut(#[from] crate::map_cut::CutError),
     /// A water file cannot be built, written or read back.
     #[error(transparent)]
     Water(#[from] WaterError),
-    /// Undying (walk map file): the walk map file cannot be written or read back.
-    #[error("walk map: {0}")]
-    WalkMap(String),
     /// The dungeon script file cannot be built.
     #[error(transparent)]
     DungeonScripts(#[from] DungeonScriptsBuildError),
@@ -95,18 +107,122 @@ pub enum ToolError {
     /// The level doors file cannot be built.
     #[error(transparent)]
     LevelDoors(#[from] LevelDoorsBuildError),
+    /// The dungeon gates file cannot be read.
+    #[error(transparent)]
+    DungeonGateFile(#[from] nw_content::dungeon_gates::DungeonGatesError),
+    /// The level beams file cannot be written or read back.
+    #[error(transparent)]
+    LevelBeams(#[from] nw_content::level_beams::LevelBeamsError),
+    /// The loot locks file cannot be written.
+    #[error(transparent)]
+    LootLocks(#[from] nw_content::loot_locks::LootLocksError),
     /// The quest volume file cannot be built.
     #[error(transparent)]
     QuestVolumes(#[from] QuestVolumesBuildError),
-    /// The breach tiers file cannot be made.
+    /// The territory area file cannot be built.
     #[error(transparent)]
-    BreachTiers(#[from] BreachTiersError),
-    /// The realm data pack cannot be made or installed.
+    TerritoryAreas(#[from] TerritoryAreasBuildError),
+    /// A pak entry cannot be read.
     #[error(transparent)]
-    RealmPack(#[from] crate::realm_pack::PackError),
+    Pak(#[from] nw_formats::pak::PakError),
+    /// The territory area file cannot be read.
+    #[error(transparent)]
+    TerritoryAreaFile(#[from] nw_world::territory_areas::TerritoryAreasError),
+    /// The game paks hold no such entry.
+    #[error("the game paks have no {0}")]
+    MissingEntry(String),
+    /// No territory polygon holds a settlement.
+    #[error("no territory holds the settlement at {x}, {y}")]
+    SettlementTerritory {
+        /// East, m.
+        x: f32,
+        /// North, m.
+        y: f32,
+    },
+    /// A slice of a settlement lacks a part.
+    #[error("{path} has no {part}")]
+    SettlementSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A siege slice lacks a part.
+    #[error("{path} has no {part}")]
+    SiegeSlice {
+        /// The slice.
+        path: String,
+        /// What it lacks.
+        part: &'static str,
+    },
+    /// A component state cannot be written.
+    #[error(transparent)]
+    State(#[from] nw_messages::MessageError),
     /// The camp slice file cannot be written.
     #[error(transparent)]
     CampSlices(#[from] nw_world::camps::CampSlicesError),
+    /// The alias spawner file cannot be written.
+    #[error(transparent)]
+    AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
+    /// The spawner bucket file.
+    #[error(transparent)]
+    SpawnerBuckets(#[from] nw_world::spawner_buckets::SpawnerBucketsError),
+    /// A settlement station slice does not read.
+    #[error("{path}: {source}")]
+    StationSlice {
+        /// The station slice.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
+    /// A settlement station slice's building cannot be placed.
+    #[error(transparent)]
+    StationBuilding(#[from] nw_world::station_buildings::StationBuildingError),
+    /// The station building file cannot be written.
+    #[error(transparent)]
+    StationBuildings(#[from] nw_world::station_buildings::StationBuildingsError),
+    /// The alias asset of a spawner does not read.
+    #[error("{path}: {source}")]
+    AliasEntries {
+        /// The alias asset.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
+    /// No slice of this alias asset is in the catalog.
+    #[error("{0}: none of its slices is in the asset catalog")]
+    AliasWithoutSlices(String),
+    /// The entities of a slice do not read.
+    #[error("{path}: {source}")]
+    SliceScript {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: nw_world::level_script::LevelScriptError,
+    },
+    /// The named triggers of a slice do not read.
+    #[error("{path}: {source}")]
+    SliceTriggers {
+        /// The slice.
+        path: String,
+        /// Why.
+        source: nw_world::slice_triggers::SliceTriggerError,
+    },
+    /// Spell slices with a measured side that are not in the paks or lack its component.
+    #[error("measured sides without their spell slice: {}", .0.join(", "))]
+    MeasuredSpellSides(Vec<String>),
+    /// The interaction animation file cannot be written.
+    #[error(transparent)]
+    InteractionAnimations(#[from] nw_world::interaction_animations::InteractionAnimationsError),
+    /// The random encounter file cannot be written.
+    #[error(transparent)]
+    RandomEncounters(#[from] nw_world::random_encounters::RandomEncountersError),
+    /// The seasonal spawn group file cannot be written.
+    #[error(transparent)]
+    SeasonalSpawns(#[from] nw_world::seasonal_spawns::SeasonalSpawnsError),
+    /// The structure hit box file cannot be written.
+    #[error(transparent)]
+    StructureBoxes(#[from] nw_world::structure_boxes::StructureBoxesError),
     /// The claim plot file cannot be written.
     #[error(transparent)]
     ClaimPlots(#[from] nw_world::claim_plots::ClaimPlotsError),
@@ -147,9 +263,24 @@ pub enum ToolError {
     /// The player ability table cannot be written.
     #[error(transparent)]
     PlayerAbilities(#[from] nw_content::player_abilities::PlayerAbilitiesError),
+    /// The player Slayer table cannot be read or written, or the recipes file does not read.
+    #[error(transparent)]
+    PlayerSlayer(#[from] nw_content::player_slayer::PlayerSlayerError),
+    /// The recipes of the player's Slayer sequences cannot be read.
+    #[error(transparent)]
+    SlayerRecipes(#[from] crate::slayer_recipes::SlayerRecipesError),
+    /// The player script table cannot be read, written or listed.
+    #[error(transparent)]
+    PlayerScript(#[from] crate::player_script::PlayerScriptError),
+    /// The level script table cannot be written.
+    #[error(transparent)]
+    LevelScriptsTable(#[from] nw_content::level_scripts::LevelScriptsError),
+    /// The player script table file cannot be read.
+    #[error(transparent)]
+    PlayerScriptTable(#[from] nw_content::player_script::PlayerScriptError),
     /// The tutorial static entity scan failed.
     #[error(transparent)]
-    FtueEntities(#[from] FtueEntitiesError),
+    TutorialEntities(#[from] TutorialEntitiesError),
     /// The AI data build failed.
     #[error(transparent)]
     AiData(#[from] AiDataError),
@@ -168,6 +299,9 @@ pub enum ToolError {
     /// The command reads the game install, and none was given.
     #[error("this command reads the game install: set NW_GAME_DIR or pass --game-dir")]
     MissingGameDir,
+    /// The install is not the pinned build.
+    #[error(transparent)]
+    InstallBuild(#[from] crate::install_build::InstallBuildError),
     /// A step of `content build` reads the game install, its files are missing, and no install
     /// was given.
     #[error(
@@ -188,18 +322,19 @@ pub enum ToolError {
         /// Why.
         source: std::io::Error,
     },
+    /// The gameplay remote config of `player-builds` does not read.
+    #[error("{path}: {reason}")]
+    RemoteGameplay {
+        /// The file.
+        path: std::path::PathBuf,
+        /// Why.
+        reason: String,
+    },
     /// `content migrate` would move a file onto one that exists.
     #[error("content migrate: {path} exists already; nothing was moved")]
     MigrateTargetExists {
         /// The layout path that is taken.
         path: std::path::PathBuf,
-    },
-
-    /// Undying(T260): `check-tables` found errors in the content tables.
-    #[error("check-tables found {errors} errors")]
-    TableCheck {
-        /// Errors found.
-        errors: usize,
     },
     /// The capture check found decode failures.
     #[error("capture check found {count} decode failures")]
@@ -207,18 +342,10 @@ pub enum ToolError {
         /// Failures found.
         count: usize,
     },
-    /// The alias spawner file cannot be written.
-    #[error(transparent)]
-    AliasSpawners(#[from] nw_world::alias_spawners::AliasSpawnersError),
-    /// The alias asset of a spawner does not read.
-    #[error("{path}: {source}")]
-    AliasEntries {
-        /// The alias asset.
-        path: String,
-        /// Why.
-        source: nw_world::level_script::LevelScriptError,
+    /// `check-tables` found errors in the content tables.
+    #[error("check-tables found {errors} errors")]
+    TableCheck {
+        /// Errors found.
+        errors: usize,
     },
-    /// The random encounter file cannot be written.
-    #[error(transparent)]
-    RandomEncounters(#[from] nw_world::random_encounters::RandomEncountersError),
 }

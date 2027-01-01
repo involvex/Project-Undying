@@ -6,22 +6,25 @@
 //! client goes to the second with a game master teleport (`!tp`). Then it walks a route while
 //! the second watches, then sends one move that is far too long, which the world must refuse.
 //! Then the first logs in again at the position the world saved. The walk sends key or pad
-//! records as the game client does ([`RecordWalk`], [`crate::record_walk`]); the second client
-//! must see the first where its own body walked.
+//! records as the game client does ([`RecordWalk`], [`crate::record_walk`]); the server moves
+//! the first client's body by them, and the second client must see the first where the server
+//! told the first it walked.
 
 use std::cell::Cell;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nw_messages::{BodyCodec, ClientInputMsg, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition};
+use nw_messages::{
+    BodyCodec, ClientInputMsg, InputDevice, RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX, WorldPosition,
+};
 use nw_reflect::{LoginToken, REGISTRATION_STATUS_AUTHORIZED};
-use nw_sim_core::{Ground, Position};
+use nw_sim_core::Position;
 use reqwest::Client;
 use thiserror::Error;
 
+use crate::bot_error::BotError;
 use crate::play::{say_in_area, send_time_sync};
-use crate::record_walk::{InputDevice, RecordWalker};
+use crate::record_walk::RecordWalker;
 use crate::rep::{RepClient, RepError};
 use crate::route::Route;
 use crate::udp::{Hold, RepOutcome, RunError, run_rep_with};
@@ -75,16 +78,12 @@ pub struct PairSettings {
     pub registration_timeout: Duration,
 }
 
-/// A walk with input records instead of points: the device, and the level's ground and sea
-/// height the bot's own body walks on.
-#[derive(Clone)]
+/// A walk with input records instead of points: the device whose input the first client
+/// sends; the server moves its body by the records' keys.
+#[derive(Debug, Clone, Copy)]
 pub struct RecordWalk {
     /// The device whose input the first client sends.
     pub device: InputDevice,
-    /// The level's ground.
-    pub ground: Arc<dyn Ground + Send + Sync>,
-    /// The level's sea height, m.
-    pub sea_level_m: f32,
 }
 
 /// One registration and what the client saw.
@@ -123,19 +122,12 @@ pub struct PairReport {
     pub walk: Option<WalkStart>,
     /// When the second client got each new state of the first one, in order.
     pub walker_states: Vec<Instant>,
-    /// The first client's own body after each record of a [`RecordWalk`], from the start of the
-    /// walk; empty for a walk of points.
+    /// The places the server reported of the first client's body during a [`RecordWalk`], from
+    /// the start of the walk; empty for a walk of points.
     pub walked: Vec<WorldPosition>,
 }
 
-/// One named check and its result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Check {
-    /// What it checks.
-    pub name: &'static str,
-    /// Whether it passed.
-    pub passed: bool,
-}
+pub use client_bot::fleet::Check;
 
 /// A failed pair run.
 #[derive(Debug, Error)]
@@ -182,8 +174,8 @@ impl PairReport {
             .own_number()
             .map_or(&[][..], |number| self.second.view.track(number));
         let origin = self.walk.map(|walk| walk.origin);
-        // A walk of records went where the client's own body walked, not along the route's
-        // points at their times.
+        // A walk of records went where the server moved the client's body, not along the
+        // route's points at their times.
         let walked_route = origin.and_then(|origin| self.walked_route(origin));
         let route = if self.walked.is_empty() {
             Some(&self.route)
@@ -247,8 +239,8 @@ impl PairReport {
         ]
     }
 
-    /// The path of the first client's own body in a walk of records, from `origin`; `None` for a
-    /// walk of points or one too short for a path.
+    /// The path of the first client's body in a walk of records, as the server reported it to
+    /// the first client, from `origin`; `None` for a walk of points or one too short for a path.
     fn walked_route(&self, origin: WorldPosition) -> Option<Route> {
         let points = self
             .walked
@@ -328,7 +320,7 @@ pub async fn session_with(
     client: RepClient,
     hold: Duration,
     registration_timeout: Duration,
-    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), RepError>,
+    on_tick: impl FnMut(&mut RepClient, &mut RepOutcome, Duration) -> Result<(), BotError>,
 ) -> Result<Session, PairError> {
     let outcome = run_rep_with(
         gateway,
@@ -354,7 +346,7 @@ struct InGame {
 }
 
 impl InGame {
-    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), RepError> {
+    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), BotError> {
         for received in &outcome.messages[self.read..] {
             // A message that does not decode fails the run later, when the session is read.
             let _ = self.view.read(received);
@@ -379,7 +371,7 @@ struct Meeting {
 
 /// The first client during its walk: once in the game it goes to the second client with a
 /// teleport, then it follows its own position in the bundles and sends [`walk_offset`] from
-/// where it landed, every [`SEND_INTERVAL`], as the goal of its own body's next record. The far
+/// where it landed, every [`SEND_INTERVAL`], as the goal of its next record. The far
 /// move is records whose
 /// camera is `jump_m` east of the body (a client that puts itself far away), and the body stays
 /// at the end of the route.
@@ -393,7 +385,8 @@ struct Walker<'a> {
     start: Option<(WalkStart, Duration)>,
     last_sent: Option<Duration>,
     records: &'a RecordWalk,
-    /// Its own body, from the start of the walk.
+    /// Its walk, from the start of the walk: the records toward its goals from the places the
+    /// server reported.
     body: Option<RecordWalker>,
 }
 
@@ -406,7 +399,7 @@ struct Watcher<'a> {
 }
 
 impl Watcher<'_> {
-    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), RepError> {
+    fn tick(&mut self, client: &mut RepClient, outcome: &RepOutcome) -> Result<(), BotError> {
         self.in_game.tick(client, outcome)?;
         let view = &self.in_game.view;
         if self.in_game.in_game && self.meeting.place.get().is_none() {
@@ -468,7 +461,7 @@ impl Walker<'_> {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since_registration: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         self.in_game.tick(client, outcome)?;
         let view = &self.in_game.view;
         let (Some(number), Some(own)) = (view.own_number(), view.own_position()) else {
@@ -520,30 +513,23 @@ impl Walker<'_> {
         } else {
             goal
         };
-        let input = body
-            .frame(
-                goal,
-                SEND_INTERVAL.as_secs_f32(),
-                &*self.records.ground,
-                self.records.sea_level_m,
-            )
-            .map(|input| {
-                if jumping {
-                    camera_moved_east(input, self.jump_m)
-                } else {
-                    input
-                }
-            });
+        let input = body.frame(goal, SEND_INTERVAL.as_secs_f32()).map(|input| {
+            if jumping {
+                camera_moved_east(input, self.jump_m)
+            } else {
+                input
+            }
+        });
         let Some(input) = input else {
             return Ok(());
         };
         let body = input.encode()?;
-        client.send_message(
+        Ok(client.send_message(
             INPUT_CHANNEL,
             false,
             RECEIVE_INPUT_FROM_CLIENT_TYPE_INDEX,
             body,
-        )
+        )?)
     }
 }
 

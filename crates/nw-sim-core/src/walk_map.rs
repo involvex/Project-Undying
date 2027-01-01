@@ -13,14 +13,14 @@
 //! such a place walk out, so the map needs no other rule of its own there. The layer is off
 //! unless the sim's configuration turns it on.
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::movement::{Ground, Position};
-use crate::walk_map_file::WalkMapFile;
+use nw_content::measured::mob_body_radius_m;
+
+use crate::character::SWIM_DEPTH_M;
+use crate::movement::{CapsuleContact, ContactSolid, FloorPlane, Ground, Position};
 
 /// The distance between the points of the ground that the rule looks at around the feet (our
 /// engineering limit: half of the common body radius of 0.5 m).
@@ -46,74 +46,41 @@ pub const MOB_BODY: Body = Body {
     max_slope_deg: 50.0,
 };
 /// The side of a cell of the map that [`WalkMapGround`] keeps (the rule's own grid step).
-pub const CELL_M: f32 = RING_STEP_M;
+const CELL_M: f32 = RING_STEP_M;
 /// The height of one layer of kept cells: a bridge and the ground under it are two layers (our
 /// engineering limit: under the body height).
-pub const LAYER_M: f32 = 1.0;
-/// Undying (walk map file): the most floors [`cell_floor`] looks through, top down, for the
-/// floor of a layer (our engineering limit: a layer's band holds one or two floors).
-const MAX_LAYER_PROBES: usize = 4;
-/// Undying (walk map file): how far under a floor found the next look of [`cell_floor`] starts,
-/// m (our engineering limit: two floors this near are one).
-const PROBE_GAP_M: f32 = 0.05;
+const LAYER_M: f32 = 1.0;
+/// The most cells [`WalkMapGround`] keeps before it starts again (our engineering limit: about
+/// 100 MB of answers).
+const MAX_KEPT_CELLS: usize = 4_000_000;
 
-/// The walk map's body radius of each mob kind that retail shows wider than [`MOB_BODY`]'s
-/// (`walk_map_kinds.tsv`: the kind's creature slice asset, its moving retail places, the share
-/// of them on the map per radius, its radius). Measured 2026-11-29 by `mapcheck` over 1,220 retail
-/// ledgers (findings `2026-11-24-walk-map-phase0.md`, section 14): 379 kinds with 300 or more
-/// moving places, 177 of them wider (113 at 0.5 m, 36 at 0.75 m, 28 at 1 m). Live 2026-11-29
-/// 21:44:13: a `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in
-/// it; retail beetles of its kind keep 0.5 m (99.51 % of 4,283 moving places on the map of 0.5 m).
-const KIND_TABLE: &str = include_str!("walk_map_kinds.tsv");
-/// The columns of a [`KIND_TABLE`] line: the asset and the radius.
-const KIND_ASSET_COLUMN: usize = 0;
-const KIND_RADIUS_COLUMN: usize = 3;
-/// A comment line of [`KIND_TABLE`] starts so.
-const KIND_COMMENT: char = '#';
 /// The bytes of a creature slice asset.
 const ASSET_LEN: usize = 16;
-/// Hex digits per byte.
-const HEX_DIGITS: usize = 2;
-/// The base of a hex digit.
-const HEX_RADIX: u32 = 16;
-
-/// The kinds of [`KIND_TABLE`], read once.
-fn kind_radii() -> &'static HashMap<[u8; ASSET_LEN], f32> {
-    static KINDS: std::sync::OnceLock<HashMap<[u8; ASSET_LEN], f32>> = std::sync::OnceLock::new();
-    KINDS.get_or_init(|| {
-        KIND_TABLE
-            .lines()
-            .filter(|line| !line.starts_with(KIND_COMMENT) && !line.trim().is_empty())
-            .filter_map(|line| {
-                let columns: Vec<&str> = line.split('\t').collect();
-                let asset = asset_of(columns.get(KIND_ASSET_COLUMN)?)?;
-                let radius = columns.get(KIND_RADIUS_COLUMN)?.parse().ok()?;
-                Some((asset, radius))
-            })
-            .collect()
-    })
-}
-
-/// The asset of 32 hex digits `hex`.
-fn asset_of(hex: &str) -> Option<[u8; ASSET_LEN]> {
-    if hex.len() != ASSET_LEN * HEX_DIGITS {
-        return None;
-    }
-    let mut asset = [0; ASSET_LEN];
-    for (index, byte) in asset.iter_mut().enumerate() {
-        let digits = hex.get(index * HEX_DIGITS..(index + 1) * HEX_DIGITS)?;
-        *byte = u8::from_str_radix(digits, HEX_RADIX).ok()?;
-    }
-    Some(asset)
-}
-
 /// The walk map's body radius of a mob of creature slice asset `asset`, m: its kind's measured
-/// radius ([`KIND_TABLE`]), else [`MOB_BODY`]'s.
+/// radius ([`mob_body_radius_m`]), else [`MOB_BODY`]'s. Live 2026-11-29 21:44:13: a
+/// `Withered_Beetle` stood 0.4 m from the Preiddeu Farms gate wall, seen half in it; retail
+/// beetles of its kind keep 0.5 m (99.53 % of 4,460 moving places on the map of 0.5 m).
 pub fn kind_radius_m(asset: &[u8; ASSET_LEN]) -> f32 {
-    kind_radii()
-        .get(asset)
-        .copied()
-        .unwrap_or(MOB_BODY.radius_m)
+    mob_body_radius_m(asset).unwrap_or(MOB_BODY.radius_m)
+}
+
+/// What the walk map and the water ask of the body of a mob's kind.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KindBody {
+    /// The radius of its walk map ([`kind_radius_m`]).
+    pub radius_m: f32,
+    /// Deep water is no wall for it (`SWIM` in the `m_navAbilities` of its slice).
+    pub swims: bool,
+}
+
+/// A body of this radius that swims, as 1,082 of the 1,103 mob slices do.
+impl From<f32> for KindBody {
+    fn from(radius_m: f32) -> Self {
+        Self {
+            radius_m,
+            swims: true,
+        }
+    }
 }
 
 /// The size and the limits of the body that a map is for.
@@ -160,6 +127,9 @@ pub enum Refusal {
     Closed,
     /// A solid is over the feet below the body's height.
     LowRoof,
+    /// The body's middle is inside a closed solid ([`Ground::inside_solid`]): deep in a thick
+    /// mesh, where no face of the solid is near enough for the other checks to meet it.
+    InsideSolid,
     /// The ground has no floor at a point within the body's radius.
     NoFloorBeside,
     /// The floor at a point within the body's radius is higher or lower than a step and the
@@ -176,29 +146,17 @@ pub enum Refusal {
 ///
 /// The rule, in this order:
 /// 1. a floor is within [`ON_FLOOR_M`] of the feet, and the place is not closed for a mob;
-/// 2. no solid is over the feet from the step height to the body's height;
+/// 2. no solid is over the feet from the step height to the body's height, and the body's middle
+///    is inside no closed solid (live 2026-12-21: the floor under the Fire Cannon's 8 m wall is
+///    the terrain, and the lines of the other checks run wholly inside the wall's mesh, so a
+///    mob body 1.5 m deep in it stood; some retail mobs do live inside a rock, and no rule is
+///    known that tells them apart, walk map findings section 19);
 /// 3. at each point of [`ring`]: the ground has a floor; from the floor of the grid point one
 ///    step nearer the feet, that floor is no more than a step up or down, or the slope's rise
 ///    over that step when it is more; the point is not closed for a mob; and no solid stands on
 ///    the lines from the body's middle to the point at the step height and at the body's height
 ///    (both lines follow the floor, so a slope is no wall).
 pub fn stands(ground: &dyn Ground, feet: Position, body: &Body) -> Result<f32, Refusal> {
-    match stands_to(ground, feet, body)? {
-        (floor, None) => Ok(floor),
-        (_, Some((_, refusal))) => Err(refusal),
-    }
-}
-
-/// Undying (walk map file): [`stands`] for a body of `body` and every narrower one at once: `Err`
-/// with a refusal at the middle (one for every radius), else the floor and the first point of
-/// the ring that refuses, as its distance from the feet and its reason. The ring of a radius is
-/// the ring of a wider one up to that radius, in the same order, so a body of radius `r` stands
-/// when no point refuses or the first that does is farther than `r`.
-pub fn stands_to(
-    ground: &dyn Ground,
-    feet: Position,
-    body: &Body,
-) -> Result<(f32, Option<(f32, Refusal)>), Refusal> {
     let floor = ground
         .floor_at(feet.x, feet.y, feet.z)
         .filter(|floor| (feet.z - floor).abs() <= ON_FLOOR_M)
@@ -221,177 +179,41 @@ pub fn stands_to(
     {
         return Err(Refusal::LowRoof);
     }
+    if ground.inside_solid(at_height(middle, body.height_m / 2.0)) {
+        return Err(Refusal::InsideSolid);
+    }
     let rise_per_m = body.max_slope_deg.to_radians().tan();
     let mut floors: Vec<((i32, i32), f32)> = vec![((0, 0), floor)];
     for cell in ring(body.radius_m) {
-        let (dx, dy, distance) = offset_m(cell);
-        let refused = |refusal| Ok((floor, Some((distance, refusal))));
+        let (dx, dy, _) = offset_m(cell);
         let (x, y) = (feet.x + dx, feet.y + dy);
         let nearer = (cell.0 - cell.0.signum(), cell.1 - cell.1.signum());
         let from = floors
             .iter()
             .find(|(known, _)| *known == nearer)
             .map_or(floor, |(_, height)| *height);
-        let Some(beside) = ground.floor_at(x, y, from + body.step_m) else {
-            return refused(Refusal::NoFloorBeside);
-        };
+        let beside = ground
+            .floor_at(x, y, from + body.step_m)
+            .ok_or(Refusal::NoFloorBeside)?;
         let hop_m = offset_m((cell.0 - nearer.0, cell.1 - nearer.1)).2;
         if (beside - from).abs() > body.step_m.max(rise_per_m * hop_m) {
-            return refused(Refusal::Ledge);
+            return Err(Refusal::Ledge);
         }
         let point = Position { x, y, z: beside };
         if ground.no_stand(point) {
-            return refused(Refusal::ClosedBeside);
+            return Err(Refusal::ClosedBeside);
         }
         for height in [side_low, body.height_m] {
             if ground
                 .first_solid(at_height(middle, height), at_height(point, height))
                 .is_some()
             {
-                return refused(Refusal::Wall);
+                return Err(Refusal::Wall);
             }
         }
         floors.push((cell, beside));
     }
-    Ok((floor, None))
-}
-
-/// Undying (walk map file): the cell of the map of a body of radius `radius_m` whose feet are at
-/// `feet`: its column, row and height layer, and the radius, mm.
-pub fn cell_key(feet: Position, radius_m: f32) -> CellKey {
-    // Cells of a level of some kilometres.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "cells of a level of some kilometres"
-    )]
-    (
-        (feet.x / CELL_M).floor() as i32,
-        (feet.y / CELL_M).floor() as i32,
-        (feet.z / LAYER_M).round() as i32,
-        radius_mm(radius_m),
-    )
-}
-
-/// Undying (walk map file): a body radius as the map keys it, mm.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "a radius of a few metres"
-)]
-pub fn radius_mm(radius_m: f32) -> u32 {
-    (radius_m * MM_PER_M).round() as u32
-}
-
-/// Undying (walk map file): the middle of the cell of `column` and `row` (east, north), m.
-#[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
-pub fn cell_middle(column: i32, row: i32) -> (f32, f32) {
-    (
-        (column as f32 + HALF_CELL) * CELL_M,
-        (row as f32 + HALF_CELL) * CELL_M,
-    )
-}
-
-/// The middle of a cell, in cells from its corner.
-const HALF_CELL: f32 = 0.5;
-
-/// Undying (walk map file): the floor at (`x`, `y`) that the map judges for height layer
-/// `layer`: of the floors within half a layer and [`ON_FLOOR_M`] of the layer's height (the
-/// floors a body of that layer may stand on), the nearest to that height, the higher of two as
-/// near. They are found top down ([`Ground::floor_at`] gives the highest floor up to
-/// `FLOOR_SEARCH_ABOVE_M` over the feet), at most [`MAX_LAYER_PROBES`] of them. `None` when no
-/// floor is in that band.
-///
-/// The old map judged a cell at the feet of its first ask, so its answer hung on which mob asked
-/// first; this floor is the same for every ask of the layer, so the map's answers can be built
-/// ahead of time ([`crate::walk_map_file`]) and equal the live ones bit for bit.
-pub fn cell_floor(ground: &dyn Ground, x: f32, y: f32, layer: i32) -> Option<f32> {
-    // A layer of a level of some kilometres.
-    #[allow(clippy::cast_precision_loss, reason = "a layer of a level")]
-    let centre = layer as f32 * LAYER_M;
-    let reach = LAYER_M * HALF_CELL + ON_FLOOR_M;
-    let (low, high) = (centre - reach, centre + reach);
-    let mut probe = high - FLOOR_SEARCH_ABOVE_M;
-    let mut best: Option<f32> = None;
-    for _ in 0..MAX_LAYER_PROBES {
-        let Some(floor) = ground.floor_at(x, y, probe) else {
-            break;
-        };
-        if floor < low {
-            break;
-        }
-        if floor <= high && best.is_none_or(|known| (floor - centre).abs() < (known - centre).abs())
-        {
-            best = Some(floor);
-        }
-        let next = floor - PROBE_GAP_M - FLOOR_SEARCH_ABOVE_M;
-        if next >= probe {
-            break;
-        }
-        probe = next;
-    }
-    best
-}
-
-/// Undying (walk map file): how high over the feet [`Ground::floor_at`] finds a floor, m (the
-/// level ground's `FLOOR_SEARCH_ABOVE_M`).
-const FLOOR_SEARCH_ABOVE_M: f32 = nw_world::collision_index::FLOOR_SEARCH_ABOVE_M;
-
-/// Undying (walk map file): the map's answer for a body of `body` with its feet on `floor` at the
-/// middle (`x`, `y`) of a cell ([`stands`]).
-pub fn judge_on_floor(ground: &dyn Ground, x: f32, y: f32, floor: f32, body: &Body) -> CellAnswer {
-    match stands(ground, Position { x, y, z: floor }, body) {
-        Ok(_) => CellAnswer::Open,
-        Err(Refusal::NoFloor) => CellAnswer::AtFeet,
-        Err(_) => CellAnswer::Closed,
-    }
-}
-
-/// Undying (walk map file): [`judge_on_floor`] for a body of `body` at each radius of `radii_m`
-/// (none wider than `body`'s), in one walk of the widest ring ([`stands_to`]).
-pub fn judge_on_floor_radii(
-    ground: &dyn Ground,
-    x: f32,
-    y: f32,
-    floor: f32,
-    body: &Body,
-    radii_m: &[f32],
-) -> Vec<CellAnswer> {
-    let walked = stands_to(ground, Position { x, y, z: floor }, body);
-    radii_m
-        .iter()
-        .map(|&radius_m| match walked {
-            Ok((_, None)) => CellAnswer::Open,
-            Ok((_, Some((distance, _)))) if distance > radius_m => CellAnswer::Open,
-            Ok(_) => CellAnswer::Closed,
-            Err(Refusal::NoFloor) => CellAnswer::AtFeet,
-            Err(_) => CellAnswer::Closed,
-        })
-        .collect()
-}
-
-/// Undying (walk map file): the map's answer for the cell of `column` and `row` at height layer
-/// `layer` for a body of `body`: the rule at the cell's middle, on the layer's floor there
-/// ([`cell_floor`]); [`CellAnswer::AtFeet`] without one. The live map and the built file both
-/// judge by this.
-pub fn judge_cell(
-    ground: &dyn Ground,
-    column: i32,
-    row: i32,
-    layer: i32,
-    body: &Body,
-) -> CellAnswer {
-    let (x, y) = cell_middle(column, row);
-    cell_floor(ground, x, y, layer).map_or(CellAnswer::AtFeet, |floor| {
-        judge_on_floor(ground, x, y, floor, body)
-    })
-}
-
-/// Undying (walk map file): the map's asks answered by a built file since the start.
-static FROM_FILE: AtomicU64 = AtomicU64::new(0);
-
-/// Undying (walk map file): the map's asks answered by a built file since the start.
-pub fn walk_map_file_hits() -> u64 {
-    FROM_FILE.load(Ordering::Relaxed)
+    Ok(floor)
 }
 
 /// A ground with the walk map of `body` as one more reason why a mob may not stand at a place.
@@ -410,213 +232,26 @@ pub struct WalkMapGround<G> {
     ground: G,
     body: Body,
     enabled: bool,
-    cells: KeptCells,
-    /// Undying (walk map file): the map's answers built ahead of time for this level; a cell it
-    /// does not hold is judged live.
-    file: Option<Arc<WalkMapFile>>,
-    /// Undying (tail1): cells over a tick's judge budget, for the judge thread.
-    deferred: Mutex<Deferred>,
-    /// Undying (tail1): a judge thread runs for this map, so the tick may defer cells.
-    judged_off_tick: AtomicBool,
-}
-
-/// Undying (tail1): cells waiting for the judge thread, each once, with its body radius.
-#[derive(Debug, Default)]
-struct Deferred {
-    cells: Vec<(CellKey, f32)>,
-    waiting: HashSet<CellKey>,
-}
-
-/// Undying (tail1): the most cells waiting for the judge thread (our engineering limit; a cell
-/// over it is asked again later).
-const MAX_DEFERRED: usize = 100_000;
-/// Undying (tail1): the judge thread's sleep when no cell waits.
-const JUDGE_IDLE: Duration = Duration::from_millis(5);
-/// Undying (tail1): the cells the judge thread takes at once.
-const JUDGE_BATCH: usize = 256;
-
-thread_local! {
-    /// Undying (tail1): this thread's judge budget in the tick and the time it spent, ns.
-    static TICK_BUDGET: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
-}
-
-/// Undying (tail1): cells the tick left to the judge thread since the start.
-static DEFERRED: AtomicU64 = AtomicU64::new(0);
-
-/// Undying (tail1): cells the tick left to the judge thread since the start.
-pub fn walk_map_deferred() -> u64 {
-    DEFERRED.load(Ordering::Relaxed)
-}
-
-/// Undying (tail1): while it lives, this thread judges cells for at most `budget`; a map with a
-/// judge thread then answers as its ground alone and leaves the cell to that thread. Live
-/// 2026-12-05: a mob tick of up to 250 ms on the loop thread was mostly cell judging.
-#[derive(Debug)]
-pub struct TickBudget(Option<(u64, u64)>);
-
-impl TickBudget {
-    /// Starts a budget on this thread (`None`: no limit).
-    pub fn start(budget: Option<Duration>) -> Self {
-        let budget = budget.map(|b| (u64::try_from(b.as_nanos()).unwrap_or(u64::MAX), 0));
-        Self(TICK_BUDGET.with(|cell| cell.replace(budget)))
-    }
-}
-
-impl Drop for TickBudget {
-    fn drop(&mut self) {
-        TICK_BUDGET.with(|cell| cell.set(self.0));
-    }
-}
-
-fn over_budget() -> bool {
-    TICK_BUDGET.with(|cell| cell.get().is_some_and(|(budget, spent)| spent >= budget))
-}
-
-fn spend_budget(nanos: u64) {
-    TICK_BUDGET.with(|cell| {
-        if let Some((budget, spent)) = cell.get() {
-            cell.set(Some((budget, spent.saturating_add(nanos))));
-        }
-    });
-}
-
-/// Undying (mob cost): the walk map's work since the start, over every map of the process: cells
-/// asked, cells judged (not kept), the nanoseconds of those judgements, and how often a map
-/// forgot its kept cells.
-static ASKED: AtomicU64 = AtomicU64::new(0);
-static JUDGED: AtomicU64 = AtomicU64::new(0);
-static JUDGED_NANOS: AtomicU64 = AtomicU64::new(0);
-static FORGOT: AtomicU64 = AtomicU64::new(0);
-/// Undying (mob cost): asks of cells whose rule runs at the feet each time.
-static AT_FEET: AtomicU64 = AtomicU64::new(0);
-
-/// Undying (mob cost): the walk map's work since the start: (cells asked, cells judged,
-/// nanoseconds judging, times a map forgot its cells, asks judged at the feet).
-pub fn walk_map_work() -> (u64, u64, u64, u64, u64) {
-    (
-        ASKED.load(Ordering::Relaxed),
-        JUDGED.load(Ordering::Relaxed),
-        JUDGED_NANOS.load(Ordering::Relaxed),
-        FORGOT.load(Ordering::Relaxed),
-        AT_FEET.load(Ordering::Relaxed),
-    )
+    cells: RwLock<HashMap<CellKey, CellAnswer>>,
+    /// how often solids turned: an answer judged over the ones before is not kept
+    turns: AtomicU64,
 }
 
 /// A kept cell: its column, row and height layer, and the body radius it was judged for, mm.
-pub type CellKey = (i32, i32, i32, u32);
-
-/// Undying (mob cost): the side of a tile of kept cells, in cells (4 m).
-pub(crate) const TILE_CELLS: i32 = 16;
-/// The bytes of a tile: two bits for each of its cells.
-pub(crate) const TILE_BYTES: usize = (TILE_CELLS * TILE_CELLS / 4) as usize;
-/// The parts of the kept cells, each behind its own lock, so that the tick threads and the way
-/// search threads seldom wait on one another (our engineering limit).
-const KEPT_PARTS: usize = 16;
-/// The most tiles one part keeps before it forgets them (our engineering limit: with
-/// [`KEPT_PARTS`] parts, 64 million cells, 16 km² of one layer and body radius, in about 30 MB;
-/// the old map forgot all at 4 million cells and in spread play built them again and again).
-const MAX_TILES_PER_PART: usize = 16_384;
-
-/// A tile: its column, row, height layer and body radius (as [`CellKey`]).
-type TileKey = (i32, i32, i32, u32);
-
-/// Undying (mob cost): the kept answers of a walk map, two bits a cell in tiles of
-/// [`TILE_CELLS`] by [`TILE_CELLS`] cells, in [`KEPT_PARTS`] parts by the tile.
-#[derive(Debug)]
-struct KeptCells {
-    parts: Vec<RwLock<HashMap<TileKey, [u8; TILE_BYTES]>>>,
-}
-
-impl KeptCells {
-    fn new() -> Self {
-        Self {
-            parts: (0..KEPT_PARTS)
-                .map(|_| RwLock::new(HashMap::new()))
-                .collect(),
-        }
-    }
-
-    /// The tile of `cell`, its part and the place of the cell's bits in the tile.
-    fn place(
-        &self,
-        cell: CellKey,
-    ) -> (TileKey, &RwLock<HashMap<TileKey, [u8; TILE_BYTES]>>, usize) {
-        let tile = (
-            cell.0.div_euclid(TILE_CELLS),
-            cell.1.div_euclid(TILE_CELLS),
-            cell.2,
-            cell.3,
-        );
-        let (column, row) = (cell.0.rem_euclid(TILE_CELLS), cell.1.rem_euclid(TILE_CELLS));
-        // A small mix of the tile key to pick a part.
-        #[allow(
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "a hash of the key"
-        )]
-        let part = (tile.0.wrapping_mul(73_856_093)
-            ^ tile.1.wrapping_mul(19_349_663)
-            ^ tile.2.wrapping_mul(83_492_791)
-            ^ (tile.3 as i32)) as u32 as usize
-            % KEPT_PARTS;
-        #[allow(clippy::cast_sign_loss, reason = "within a tile")]
-        let index = (row * TILE_CELLS + column) as usize;
-        (tile, &self.parts[part], index)
-    }
-
-    fn get(&self, cell: CellKey) -> Option<CellAnswer> {
-        let (tile, part, index) = self.place(cell);
-        let bits = (part.read().ok()?.get(&tile)?[index / 4] >> ((index % 4) * 2)) & 0b11;
-        CellAnswer::from_bits(bits)
-    }
-
-    fn insert(&self, cell: CellKey, answer: CellAnswer) {
-        let (tile, part, index) = self.place(cell);
-        if let Ok(mut tiles) = part.write() {
-            if tiles.len() >= MAX_TILES_PER_PART && !tiles.contains_key(&tile) {
-                tiles.clear();
-                FORGOT.fetch_add(1, Ordering::Relaxed);
-            }
-            let bits = &mut tiles.entry(tile).or_insert([0; TILE_BYTES])[index / 4];
-            let shift = (index % 4) * 2;
-            *bits = (*bits & !(0b11 << shift)) | (answer.bits() << shift);
-        }
-    }
-}
+type CellKey = (i32, i32, i32, u32);
 
 /// Millimetres in a metre (a body radius in a cell key).
 const MM_PER_M: f32 = 1_000.0;
 
 /// The kept answer of the map for one cell and height layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CellAnswer {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellAnswer {
     /// A body stands at the cell's middle, or nothing stands under it at all.
     Open,
     /// The rule refuses the cell's middle.
     Closed,
     /// The cell's middle has no floor near the feet: the rule runs at the feet of each ask.
     AtFeet,
-}
-
-impl CellAnswer {
-    /// Its two bits in a tile (0: not kept).
-    pub const fn bits(self) -> u8 {
-        match self {
-            Self::Open => 1,
-            Self::Closed => 2,
-            Self::AtFeet => 3,
-        }
-    }
-
-    /// The answer of two bits of a tile (`None` for 0: not kept).
-    pub const fn from_bits(bits: u8) -> Option<Self> {
-        match bits {
-            1 => Some(Self::Open),
-            2 => Some(Self::Closed),
-            3 => Some(Self::AtFeet),
-            _ => None,
-        }
-    }
 }
 
 impl<G: Ground> WalkMapGround<G> {
@@ -626,26 +261,9 @@ impl<G: Ground> WalkMapGround<G> {
             ground,
             body,
             enabled,
-            cells: KeptCells::new(),
-            file: None,
-            deferred: Mutex::new(Deferred::default()),
-            judged_off_tick: AtomicBool::new(false),
+            cells: RwLock::new(HashMap::new()),
+            turns: AtomicU64::new(0),
         }
-    }
-
-    /// Undying (walk map file): the same map with the answers of `file`, built ahead of time
-    /// for this ground and body ([`crate::walk_map_file`]).
-    #[must_use]
-    pub fn with_file(self, file: Arc<WalkMapFile>) -> Self {
-        Self {
-            file: Some(file),
-            ..self
-        }
-    }
-
-    /// Undying (walk map file): the file of built answers it uses.
-    pub fn file(&self) -> Option<&WalkMapFile> {
-        self.file.as_deref()
     }
 
     /// The ground without the map.
@@ -653,39 +271,24 @@ impl<G: Ground> WalkMapGround<G> {
         &self.ground
     }
 
-    /// Judges `cell` for `body` and keeps the answer; returns it and the nanoseconds it took.
-    fn judge(&self, cell: CellKey, body: &Body) -> (CellAnswer, u64) {
-        let started = Instant::now();
-        let answer = judge_cell(&self.ground, cell.0, cell.1, cell.2, body);
-        self.cells.insert(cell, answer);
-        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        JUDGED.fetch_add(1, Ordering::Relaxed);
-        JUDGED_NANOS.fetch_add(nanos, Ordering::Relaxed);
-        (answer, nanos)
+    /// The cell of `feet` for a body of radius `radius_m`.
+    fn cell_of(feet: Position, radius_m: f32) -> CellKey {
+        // Cells of a level of some kilometres; a radius of a few metres.
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "cells of a level of some kilometres; a radius of a few metres"
+        )]
+        (
+            (feet.x / CELL_M).floor() as i32,
+            (feet.y / CELL_M).floor() as i32,
+            (feet.z / LAYER_M).round() as i32,
+            (radius_m * MM_PER_M).round() as u32,
+        )
     }
 
-    /// Undying (tail1): leaves `cell` to the judge thread.
-    fn defer(&self, cell: CellKey, radius_m: f32) {
-        DEFERRED.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut deferred) = self.deferred.lock()
-            && deferred.cells.len() < MAX_DEFERRED
-            && deferred.waiting.insert(cell)
-        {
-            deferred.cells.push((cell, radius_m));
-        }
-    }
-
-    /// Undying (tail1): up to `most` deferred cells, oldest first.
-    fn take_deferred(&self, most: usize) -> Vec<(CellKey, f32)> {
-        let Ok(mut deferred) = self.deferred.lock() else {
-            return Vec::new();
-        };
-        let most = most.min(deferred.cells.len());
-        let taken: Vec<_> = deferred.cells.drain(..most).collect();
-        for (cell, _) in &taken {
-            deferred.waiting.remove(cell);
-        }
-        taken
+    fn kept(&self, cell: CellKey) -> Option<CellAnswer> {
+        self.cells.read().ok()?.get(&cell).copied()
     }
 
     /// Whether the map closes the cell of `feet` for a body of radius `radius_m` (`false` where
@@ -695,72 +298,39 @@ impl<G: Ground> WalkMapGround<G> {
             radius_m,
             ..self.body
         };
-        let cell = cell_key(feet, radius_m);
-        ASKED.fetch_add(1, Ordering::Relaxed);
-        // Undying (walk map file): a built answer first, then a kept one, else the rule.
-        let built = self.file.as_ref().and_then(|file| file.get(cell));
-        if built.is_some() {
-            FROM_FILE.fetch_add(1, Ordering::Relaxed);
-        }
-        let answer = match built.or_else(|| self.cells.get(cell)) {
-            Some(answer) => answer,
-            None if self.judged_off_tick.load(Ordering::Relaxed) && over_budget() => {
-                // Undying (tail1): over the tick's budget: the ground's own rules this time.
-                self.defer(cell, radius_m);
-                return false;
+        let cell = Self::cell_of(feet, radius_m);
+        let answer = self.kept(cell).unwrap_or_else(|| {
+            let turns = self.turns.load(Ordering::Acquire);
+            // The middle of a cell of a level of some kilometres.
+            #[allow(clippy::cast_precision_loss, reason = "a cell of a level")]
+            let middle = Position {
+                x: (cell.0 as f32 + 0.5) * CELL_M,
+                y: (cell.1 as f32 + 0.5) * CELL_M,
+                z: feet.z,
+            };
+            let answer = match stands(&self.ground, middle, &body) {
+                Ok(_) => CellAnswer::Open,
+                Err(Refusal::NoFloor) => CellAnswer::AtFeet,
+                Err(_) => CellAnswer::Closed,
+            };
+            if let Ok(mut cells) = self.cells.write()
+                && self.turns.load(Ordering::Acquire) == turns
+            {
+                if cells.len() >= MAX_KEPT_CELLS {
+                    cells.clear();
+                }
+                cells.insert(cell, answer);
             }
-            None => {
-                let (answer, nanos) = self.judge(cell, &body);
-                spend_budget(nanos);
-                answer
-            }
-        };
+            answer
+        });
         match answer {
             CellAnswer::Open => false,
             CellAnswer::Closed => true,
-            CellAnswer::AtFeet => {
-                AT_FEET.fetch_add(1, Ordering::Relaxed);
-                !matches!(
-                    stands(&self.ground, feet, &body),
-                    Ok(_) | Err(Refusal::NoFloor)
-                )
-            }
+            CellAnswer::AtFeet => !matches!(
+                stands(&self.ground, feet, &body),
+                Ok(_) | Err(Refusal::NoFloor)
+            ),
         }
-    }
-}
-
-impl<G: Ground + Send + Sync + 'static> WalkMapGround<G> {
-    /// Undying (tail1): starts the thread that judges the cells a tick left over its budget
-    /// ([`TickBudget`]). It ends when the map is dropped.
-    ///
-    /// # Errors
-    ///
-    /// The system refused a thread; the tick then judges every cell itself.
-    pub fn judge_off_tick(map: &Arc<Self>) -> std::io::Result<()> {
-        let weak: Weak<Self> = Arc::downgrade(map);
-        std::thread::Builder::new()
-            .name("walk-judge".to_owned())
-            .spawn(move || {
-                while let Some(map) = weak.upgrade() {
-                    let cells = map.take_deferred(JUDGE_BATCH);
-                    if cells.is_empty() {
-                        drop(map);
-                        std::thread::sleep(JUDGE_IDLE);
-                        continue;
-                    }
-                    for (cell, radius_m) in cells {
-                        if map.cells.get(cell).is_none() {
-                            let body = Body {
-                                radius_m,
-                                ..map.body
-                            };
-                            map.judge(cell, &body);
-                        }
-                    }
-                }
-            })?;
-        map.judged_off_tick.store(true, Ordering::Relaxed);
-        Ok(())
     }
 }
 
@@ -785,6 +355,27 @@ impl<G: Ground> Ground for WalkMapGround<G> {
         self.ground.first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -793,8 +384,16 @@ impl<G: Ground> Ground for WalkMapGround<G> {
         self.ground.water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.ground.water_flags(x, y)
+    }
+
+    fn inside_solid(&self, at: Position) -> bool {
+        self.ground.inside_solid(at)
     }
 
     fn no_stand(&self, feet: Position) -> bool {
@@ -806,15 +405,42 @@ impl<G: Ground> Ground for WalkMapGround<G> {
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand(feet) || (self.enabled && self.closed_by_the_map(feet, radius_m))
+        // a kept cell answers alone, the ground is the slow part
+        let is_kept_closed =
+            self.enabled && self.kept(Self::cell_of(feet, radius_m)) == Some(CellAnswer::Closed);
+        is_kept_closed
+            || self.ground.no_stand(feet)
+            || (self.enabled && self.closed_by_the_map(feet, radius_m))
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.enabled && !self.ground.no_stand(feet) && self.closed_by_the_map(feet, radius_m)
+        self.enabled
+            // Most cells are kept and open: the ground, the slow part, is not asked there.
+            && self.kept(Self::cell_of(feet, radius_m)) != Some(CellAnswer::Open)
+            && !self.ground.no_stand(feet)
+            && self.closed_by_the_map(feet, radius_m)
     }
 
-    fn walk_radius_m(&self) -> f32 {
-        self.body.radius_m
+    /// Forgets each kept cell that a body of the cell's radius anywhere in it reaches into the
+    /// box from `min` to `max`: the rule judges it again on the next ask, over the solids that
+    /// stand now.
+    fn solids_changed(&self, min: [f32; 2], max: [f32; 2]) {
+        self.ground.solids_changed(min, max);
+        if let Ok(mut cells) = self.cells.write() {
+            self.turns.fetch_add(1, Ordering::Release);
+            cells.retain(|&(column, row, _, radius_mm), _| {
+                // Cells of a level of some kilometres; a radius of a few metres.
+                #[allow(clippy::cast_precision_loss, reason = "cells of a level")]
+                let (low, radius_m) = (
+                    [column as f32 * CELL_M, row as f32 * CELL_M],
+                    radius_mm as f32 / MM_PER_M,
+                );
+                let reaches = (0..2).all(|axis| {
+                    low[axis] - radius_m <= max[axis] && low[axis] + CELL_M + radius_m >= min[axis]
+                });
+                !reaches
+            });
+        }
     }
 }
 
@@ -853,6 +479,26 @@ impl Ground for OffMap<'_> {
         self.0.first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.0.capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.0.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.0.road_share(x, y)
     }
@@ -861,8 +507,16 @@ impl Ground for OffMap<'_> {
         self.0.water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.0.water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.0.water_flags(x, y)
+    }
+
+    fn inside_solid(&self, at: Position) -> bool {
+        self.0.inside_solid(at)
     }
 
     fn no_stand(&self, feet: Position) -> bool {
@@ -874,18 +528,38 @@ impl Ground for OffMap<'_> {
     }
 }
 
-/// A ground as a mob of one body radius has it: the walk map of `radius_m`
-/// ([`Ground::no_stand_sized`], [`kind_radius_m`]). Every other answer is the ground's own.
+/// No sea outside the water map.
+const NO_SEA_M: f32 = f32::NEG_INFINITY;
+
+/// A ground as a mob of one kind has it: the walk map of its body's radius
+/// ([`Ground::no_stand_sized`], [`kind_radius_m`]), and for a kind that does not swim no place in
+/// water deeper than [`SWIM_DEPTH_M`]. Every other answer is the ground's own.
+///
+/// The slices of 21 kinds (rabbits, turkeys, a fox) have no `SWIM`: retail showed 4,357 mobs of
+/// such kinds and none of them in water. Of the others 233 were deeper than a body swims, on the
+/// bed (713 recordings). The depth where the retail mesh ends for those 21 is Unknown.
 #[derive(Debug, Clone, Copy)]
 pub struct SizedGround<'a, G: ?Sized> {
     ground: &'a G,
-    radius_m: f32,
+    body: KindBody,
 }
 
 impl<'a, G: Ground + ?Sized> SizedGround<'a, G> {
-    /// `ground` for a body of radius `radius_m`.
-    pub const fn new(ground: &'a G, radius_m: f32) -> Self {
-        Self { ground, radius_m }
+    /// `ground` for `body`.
+    pub fn new(ground: &'a G, body: impl Into<KindBody>) -> Self {
+        Self {
+            ground,
+            body: body.into(),
+        }
+    }
+
+    /// Whether the water at `feet` closes the place for its body.
+    fn too_deep(&self, feet: Position) -> bool {
+        !self.body.swims
+            && self
+                .ground
+                .water_at_feet(feet, NO_SEA_M)
+                .is_some_and(|surface| surface - feet.z > SWIM_DEPTH_M)
     }
 }
 
@@ -910,6 +584,27 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
         self.ground.first_solid(from, to)
     }
 
+    fn capsule_contacts(
+        &self,
+        line: [Position; 2],
+        radius_m: f32,
+        reach_m: f32,
+        contacts: &mut Vec<CapsuleContact>,
+    ) {
+        self.ground
+            .capsule_contacts(line, radius_m, reach_m, contacts);
+    }
+
+    fn solid_top(
+        &self,
+        solid: ContactSolid,
+        over: Position,
+        behind: Position,
+        depth_m: f32,
+    ) -> Option<FloorPlane> {
+        self.ground.solid_top(solid, over, behind, depth_m)
+    }
+
     fn road_share(&self, x: f32, y: f32) -> f32 {
         self.ground.road_share(x, y)
     }
@@ -918,28 +613,32 @@ impl<G: Ground + ?Sized> Ground for SizedGround<'_, G> {
         self.ground.water_surface(x, y, sea_level_m)
     }
 
+    fn water_at_feet(&self, at: Position, sea_level_m: f32) -> Option<f32> {
+        self.ground.water_at_feet(at, sea_level_m)
+    }
+
     fn water_flags(&self, x: f32, y: f32) -> Option<u32> {
         self.ground.water_flags(x, y)
     }
 
+    fn inside_solid(&self, at: Position) -> bool {
+        self.ground.inside_solid(at)
+    }
+
     fn no_stand(&self, feet: Position) -> bool {
-        self.ground.no_stand_sized(feet, self.radius_m)
+        self.no_stand_sized(feet, self.body.radius_m)
     }
 
     fn closed_by_walk_map(&self, feet: Position) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, self.radius_m)
+        self.closed_by_walk_map_sized(feet, self.body.radius_m)
     }
 
     fn no_stand_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.no_stand_sized(feet, radius_m)
+        self.too_deep(feet) || self.ground.no_stand_sized(feet, radius_m)
     }
 
     fn closed_by_walk_map_sized(&self, feet: Position, radius_m: f32) -> bool {
-        self.ground.closed_by_walk_map_sized(feet, radius_m)
-    }
-
-    fn walk_radius_m(&self) -> f32 {
-        self.radius_m
+        !self.too_deep(feet) && self.ground.closed_by_walk_map_sized(feet, radius_m)
     }
 }
 
@@ -1046,34 +745,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cell_over_the_tick_budget_waits_for_the_judge_thread() {
-        const BRICKS_M: f32 = 0.9;
-        let beside = east(EDGE_EAST_M - 0.2);
-        let map = Arc::new(WalkMapGround::new(Block { rise: BRICKS_M }, MOB_BODY, true));
-        {
-            let _budget = TickBudget::start(Some(Duration::ZERO));
-            assert!(map.no_stand(beside), "no judge thread: the tick judges");
-        }
-        let other = Position {
-            y: HERE.y + 50.0,
-            ..beside
-        };
-        WalkMapGround::judge_off_tick(&map).expect("a thread");
-        {
-            let _budget = TickBudget::start(Some(Duration::ZERO));
-            assert!(map.no_stand(beside), "a kept answer needs no budget");
-            assert!(!map.no_stand(other), "over the budget: the ground alone");
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while map.cells.get(cell_key(other, MOB_BODY.radius_m)).is_none() {
-            assert!(Instant::now() < deadline, "the judge thread judged the cell");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _budget = TickBudget::start(Some(Duration::ZERO));
-        assert!(map.no_stand(other), "judged off the tick");
-    }
-
-    #[test]
     fn a_cell_cut_by_an_edge_is_judged_at_the_feet() {
         // Live 2026-11-29 21:41:36: a pig stood with its middle at the face of a fence whose top
         // is 1.07 m over the pen's floor; the middle of its cell was on that top.
@@ -1116,6 +787,56 @@ mod tests {
         );
     }
 
+    /// The bed of a lake over [`HERE`], with a rock on the bed east of [`EDGE_EAST_M`].
+    struct Bed;
+    impl Bed {
+        const DEEP_M: f32 = 5.0;
+    }
+    impl Ground for Bed {
+        fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z)
+        }
+
+        fn water_surface(&self, _: f32, _: f32, _: f32) -> Option<f32> {
+            Some(GROUND_Z + Self::DEEP_M)
+        }
+
+        fn no_stand(&self, feet: Position) -> bool {
+            feet.x - HERE.x >= EDGE_EAST_M
+        }
+    }
+
+    #[test]
+    fn deep_water_closes_a_place_only_for_a_kind_that_does_not_swim() {
+        let swimmer = KindBody::from(MOB_BODY.radius_m);
+        let walker = KindBody {
+            swims: false,
+            ..swimmer
+        };
+        let map = WalkMapGround::new(Bed, MOB_BODY, true);
+        let swims = SizedGround::new(&map, swimmer);
+        assert!(!swims.no_stand(HERE), "on the bed");
+        assert!(
+            swims.no_stand(east(EDGE_EAST_M + 1.0)),
+            "in the rock under water"
+        );
+        let walks = SizedGround::new(&map, walker);
+        assert!(walks.no_stand(HERE), "too deep");
+        let shallow = Position {
+            z: GROUND_Z + Bed::DEEP_M - SWIM_DEPTH_M / 2.0,
+            ..HERE
+        };
+        assert!(!walks.no_stand(shallow), "wading");
+        assert!(
+            SizedGround::new(&walks, MOB_BODY.radius_m).no_stand(HERE),
+            "the plain body of a walker does not swim"
+        );
+        // the map closes this place too, the water stays a wall without the map
+        let beside = east(EDGE_EAST_M - MOB_BODY.radius_m / 2.0);
+        assert!(swims.closed_by_walk_map(beside) && !walks.closed_by_walk_map(beside));
+        assert!(!OffMap(&swims).no_stand(beside) && OffMap(&walks).no_stand(beside));
+    }
+
     #[test]
     fn a_wider_body_keeps_farther_from_a_block() {
         const BRICKS_M: f32 = 0.9;
@@ -1143,25 +864,39 @@ mod tests {
     }
 
     #[test]
-    fn the_kind_table_reads_and_a_kind_without_a_measure_takes_the_default_radius() {
-        /// The kinds of the table file (its lines but the comments).
-        const KINDS: usize = 177;
+    fn a_measured_kind_is_wider_and_a_kind_without_a_measure_takes_the_default_radius() {
         /// The withered beetle's slice and its measured radius.
-        const BEETLE: &str = "513a1940e64c55d08f707dd04ffd9773";
+        const BEETLE: u128 = 0x513a_1940_e64c_55d0_8f70_7dd0_4ffd_9773;
         const BEETLE_M: f32 = 0.5;
         assert_eq!(kind_radius_m(&[0; ASSET_LEN]), MOB_BODY.radius_m);
-        assert_eq!(kind_radii().len(), KINDS);
         assert!(
-            kind_radii()
-                .values()
-                .all(|radius| *radius > MOB_BODY.radius_m),
+            nw_content::measured::MOB_BODY_RADII
+                .iter()
+                .all(|(_, radius)| *radius > MOB_BODY.radius_m),
             "only the wider kinds are listed"
         );
+        assert_eq!(kind_radius_m(&BEETLE.to_be_bytes()), BEETLE_M);
+    }
+
+    /// A thick closed solid whose faces are all far from a body deep in it: its floor is the
+    /// ground under it, and no line of the ring meets a face.
+    #[test]
+    fn a_body_deep_inside_a_closed_solid_is_not_on_the_map() {
+        const WALL_TOP_M: f32 = 8.0;
+        struct ThickWall;
+        impl Ground for ThickWall {
+            fn height_at(&self, _: f32, _: f32) -> Option<f32> {
+                Some(GROUND_Z)
+            }
+            fn inside_solid(&self, at: Position) -> bool {
+                at.x - HERE.x >= EDGE_EAST_M && at.z < GROUND_Z + WALL_TOP_M
+            }
+        }
+        assert_eq!(stands(&ThickWall, HERE, &BODY), Ok(GROUND_Z));
         assert_eq!(
-            kind_radius_m(&asset_of(BEETLE).expect("an asset")),
-            BEETLE_M
+            stands(&ThickWall, east(EDGE_EAST_M + 1.5), &BODY),
+            Err(Refusal::InsideSolid)
         );
-        assert_eq!(asset_of("0"), None);
     }
 
     #[test]

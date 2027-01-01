@@ -15,6 +15,8 @@
 use crate::appearance::PlayerIconData;
 use crate::combat::{read_string, write_string};
 use crate::facet::FacetHeader;
+use crate::platform_account::platform_account;
+use crate::social::players::ONLINE_STATE_ONLINE;
 use crate::wire::{BodyCodec, MessageError, RAW_ID_LEN, Reader, Writer};
 
 /// `SocialComponentServerFacet_RequestGetPlayers`.
@@ -30,14 +32,12 @@ pub const NO_GUILD: [u8; RAW_ID_LEN] = [0; RAW_ID_LEN];
 pub const NO_PLATFORM: i32 = -1;
 /// The presence byte of an entry without platform data.
 pub const NO_PLATFORM_PRESENCE: u8 = 0;
-/// The byte after the faction: 0 in all 350 retail entries of the first study; over all 1,217
-/// ledgers 0 or 1 (meaning Unknown).
+/// The byte after the faction: 0 in all 350 retail entries (meaning Unknown).
 pub const FACTION_TAIL: u8 = 0;
 /// The `u32` after the presence byte: 0 in all 350 retail entries (meaning Unknown).
 pub const PRESENCE_TAIL: u32 = 0;
-/// The last byte of an entry and the `u64` after it: 1 and 0 in all 350 retail entries of the
-/// first study; over all 1,217 ledgers the byte was 0 three times and the `u64` non-zero three
-/// times (meaning Unknown).
+/// The last byte of an entry and the `u64` after it: 1 and 0 in all 350 retail entries
+/// (meaning Unknown).
 pub const ENTRY_TAIL_FLAG: u8 = 1;
 /// See [`ENTRY_TAIL_FLAG`].
 pub const ENTRY_TAIL_VALUE: u64 = 0;
@@ -134,15 +134,29 @@ pub struct PlayerDataView {
     pub platform: i32,
     /// The platform user id (empty for none).
     pub platform_user: Vec<u8>,
-    /// The byte after the faction ([`FACTION_TAIL`] on most retail entries).
-    pub faction_tail: u8,
-    /// The byte after the platform user id ([`ENTRY_TAIL_FLAG`] on most retail entries).
-    pub tail_flag: u8,
-    /// The last `u64` ([`ENTRY_TAIL_VALUE`] on most retail entries).
-    pub tail_value: u64,
 }
 
 impl PlayerDataView {
+    /// This entry with the platform data of a player online on the viewer's world with the Steam
+    /// id `steam_id`: presence [`ONLINE_STATE_ONLINE`], platform 1 and the id as decimal text.
+    /// Retail sends platform data only with a presence of 1 or 2 (the 4128 online state; 21,394
+    /// of 21,497 entries with presence 0 have none), and the client drops the platform of a
+    /// presence 0 (`UpdatePlayerCacheIsOnline`, `FUN_143f019d0`). `None` (a player offline or
+    /// with no Steam id) keeps the entry without platform data.
+    #[must_use]
+    pub fn with_steam_id(self, steam_id: Option<u64>) -> Self {
+        if steam_id.is_none() {
+            return self;
+        }
+        let (platform, platform_user) = platform_account(steam_id);
+        Self {
+            presence: ONLINE_STATE_ONLINE,
+            platform: i32::from_be_bytes(platform.to_be_bytes()),
+            platform_user: platform_user.into_bytes(),
+            ..self
+        }
+    }
+
     fn read(reader: &mut Reader<'_>) -> Result<Self, MessageError> {
         let character = read_string(reader)?;
         let name = read_string(reader)?;
@@ -151,14 +165,14 @@ impl PlayerDataView {
         let guild = reader.raw_id()?;
         let level = reader.u32()?;
         let faction = reader.u8()?;
-        let faction_tail = reader.u8()?;
+        expect_u64(reader.u8()?.into(), FACTION_TAIL.into())?;
         let world = read_string(reader)?;
         let presence = reader.u8()?;
         expect_u64(reader.u32()?.into(), PRESENCE_TAIL.into())?;
         let platform = i32::from_be_bytes(reader.u32()?.to_be_bytes());
         let platform_user = read_string(reader)?;
-        let tail_flag = reader.u8()?;
-        let tail_value = reader.u64()?;
+        expect_u64(reader.u8()?.into(), ENTRY_TAIL_FLAG.into())?;
+        expect_u64(reader.u64()?, ENTRY_TAIL_VALUE)?;
         Ok(Self {
             character,
             name,
@@ -171,9 +185,6 @@ impl PlayerDataView {
             presence,
             platform,
             platform_user,
-            faction_tail,
-            tail_flag,
-            tail_value,
         })
     }
 
@@ -186,14 +197,14 @@ impl PlayerDataView {
             .bytes(&self.guild)
             .u32(self.level)
             .u8(self.faction)
-            .u8(self.faction_tail);
+            .u8(FACTION_TAIL);
         write_string(writer, &self.world)?;
         writer
             .u8(self.presence)
             .u32(PRESENCE_TAIL)
             .u32(u32::from_be_bytes(self.platform.to_be_bytes()));
         write_string(writer, &self.platform_user)?;
-        writer.u8(self.tail_flag).u64(self.tail_value);
+        writer.u8(ENTRY_TAIL_FLAG).u64(ENTRY_TAIL_VALUE);
         Ok(())
     }
 }
@@ -328,23 +339,39 @@ mod tests {
         assert_eq!(PlayerDataResponseMsg::decode(&body), Ok(answer));
     }
 
-    /// 65 of 15,334 retail answers (36 ledgers, `Hive_leaderboards` 11, `Hive_catacomes` 7) set
-    /// the byte after the faction to 1, the entry flag to 0 or the last `u64`; each walks to its
-    /// end with the same fields and writes back the same.
     #[test]
-    fn other_tail_values_read_and_write_back_and_a_long_request_is_refused() {
+    fn an_online_steam_player_has_presence_platform_1_and_its_decimal_id() {
+        /// A made-up Steam id (universe 0, which no real account has).
+        const STEAM_ID: u64 = 0x0010_0001_0000_0001;
+        let answer = PlayerDataResponseMsg::decode(&hex(ANSWER)).expect("decodes");
+        let player = answer.players[0].clone();
+        let none = PlayerDataView {
+            presence: NO_PLATFORM_PRESENCE,
+            platform: NO_PLATFORM,
+            platform_user: Vec::new(),
+            ..player
+        };
+        assert_eq!(none.clone().with_steam_id(None), none);
+        let steam = none.with_steam_id(Some(STEAM_ID));
+        assert_eq!(
+            (
+                steam.presence,
+                steam.platform,
+                steam.platform_user.as_slice()
+            ),
+            (1, 1, &b"4503603922337793"[..])
+        );
+    }
+
+    #[test]
+    fn an_unknown_tail_value_and_a_long_request_are_refused() {
         let mut body = hex(ANSWER);
         let last = body.len() - 1;
         body[last] = 1;
-        // Before the world (37), presence (1, 4), platform (4), user (18) and tail (9).
-        let faction_tail = body.len() - 9 - 18 - 4 - 4 - 1 - 37 - 1;
-        body[faction_tail] = 1;
-        let answer = PlayerDataResponseMsg::decode(&body).expect("decodes");
         assert_eq!(
-            (answer.players[0].faction_tail, answer.players[0].tail_value),
-            (1, 1)
+            PlayerDataResponseMsg::decode(&body),
+            Err(MessageError::RowsMismatch)
         );
-        assert_eq!(answer.encode().expect("encodes"), body);
         let mut writer = Writer::new();
         writer.bytes(&hex(REQUEST)[..2 * RAW_ID_LEN]);
         writer.wide_prefixed(MAX_REQUESTED_PLAYERS + 1);

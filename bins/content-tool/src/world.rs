@@ -9,40 +9,67 @@ use std::path::PathBuf;
 
 use nw_content::gathering::InstancedObject;
 use nw_content::ids::{gatherable_ids, lore_ids, npc_ids, vitals_ids};
-use nw_content::layout::{ContentLayout, RETAIL_WORLD};
-use nw_content::{ContainerError, ContentBundle};
+use nw_content::layout::{ContentLayout, OPEN_WORLD_LEVEL, RETAIL_WORLD};
+use nw_content::{ContainerError, ContentBundle, Tables};
 use nw_formats::asset_catalog::{
-    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, paths_of,
+    ASSET_CATALOG_ENTRY, AssetCatalogError, DYNAMIC_SLICE_EXTENSION, paths_of, slice_assets_in,
 };
 use nw_formats::azcs::{AzcsError, decode_azcs, is_azcs};
 use nw_formats::heightmap::{HeightmapError, parse_heightmap};
-use nw_formats::objectstream::{Element, ObjectStreamError, lowercase_crc32, parse_object_stream};
-use nw_world::capitals::parse_capitals_and_cookies;
-use nw_world::height::{VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
+use nw_formats::objectstream::{
+    Element, ObjectStreamError, UUID_SIZE, lowercase_crc32, parse_object_stream,
+};
+use nw_world::alias_spawners::SPAWN_ON_CAPITAL_M;
+use nw_world::area_levels::{AreaLevels, AreaPostfixes};
+use nw_world::capitals::{capital_asset, parse_capitals_and_cookies};
+use nw_world::child_slices::{
+    PlacedChild, PlacedGroup, SliceChildren, capital_placement, flat_copy_source_file, mob_groups,
+    on_spawns, placed_children, stand_groups,
+};
+use nw_world::height::{TerrainCookie, VERIFIED_MOUNTAIN_HEIGHTS, rescaled_sample};
 use nw_world::instanced_loot::{InstancedGather, instanced_object};
 use nw_world::interact_tags::{InteractTagged, TagOwner, interact_tags_of};
+use nw_world::level_script::{
+    AssetRef, DAMAGE_VOLUME_TYPE, GAME_RIGID_BODY_TYPE, LevelScriptError, SliceScript, SpawnLuck,
+    Transform, alias_slices, pak_path, slice_script,
+};
 use nw_world::metadata::{MetadataError, MetadataRecords, SkipCounts, read_metadata};
 use nw_world::records::{
-    HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi, WorldFile,
+    Capital, ChildSlice, HeightGrid, LevelInfo, PatrolPath, RecordCounts, Region, SpawnAi,
+    VitalsSpawn, WorldFile,
 };
-use nw_world::slice_data::{SliceDataError, SliceSpawners, SpawnedSlice};
+use nw_world::refresh_zones::set_refresh_zones;
+use nw_world::slice_data::{
+    GUID_LEN, MAX_SPAWN_DEPTH, SliceDataError, SliceSpawners, SpawnedSlice, distribution_gde_id,
+};
+use nw_world::spawner_mobs::{set_spawner_rules, spawner_mobs};
 use nw_world::spawner_slices::SpawnerSlice;
 use nw_world::stations::{CraftingStation, StationSlice};
 use nw_world::time_of_day::{
     TimeOfDayPoints, TimedHolder, TimedSlice, TimedSlicePath, points_under,
 };
-use nw_world::travel_slices::{HousingPlot, TeleporterSlice, plot_house_type};
+use nw_world::travel_slices::{
+    HousingPlot, RespawnPoint, SliceRespawnPoint, TeleporterSlice, plot_house_type,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::collision::{AssetKey, CHUNKS_EXTENSION, capital_asset, chunk_lists, chunk_placements};
-use crate::distribution::{DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution};
+use crate::ai_data::CHARACTER_COMPONENT_TYPE;
+use crate::collision::{AssetKey, CHUNKS_EXTENSION, chunk_lists, chunk_placements};
+use crate::creature_animations::read_entries;
+use crate::distribution::{
+    DISTRIBUTION_FILE, Distribution, DistributionError, parse_distribution, region_cell,
+    region_origin,
+};
+use crate::dungeon_scripts::position_of;
 use crate::error::ToolError;
 use crate::plant_gatherables::{
     PlantGatherables, PlantSlice, plant_points, plant_slice_keys, variation_gatherables,
 };
+use crate::refresh_zones::ZoneSlices;
 use crate::slice_meta::{slice_key, slice_pak_path};
 use crate::source::GameSource;
+use crate::war_forts::DAMAGE_VOLUME;
 
 /// Folder of the level data inside the paks.
 pub const LEVELS_PREFIX: &str = "sharedassets/coatlicue/";
@@ -54,10 +81,10 @@ const REGION_METADATA_FILE: &str = "region.metadata";
 const METADATA_EXTENSION: &str = ".metadata";
 const CAPITALS_EXTENSION: &str = ".capitals.json";
 /// Each region's list of the slices that slices spawn (GDE id note).
-const SLICE_DATA_FILE: &str = "region.slicedata";
+pub(crate) const SLICE_DATA_FILE: &str = "region.slicedata";
 const REGION_FOLDER_PREFIX: &str = "r_+";
 const REGION_FOLDER_SEPARATOR: &str = "_+";
-const PATH_SEPARATOR: char = '/';
+pub(crate) const PATH_SEPARATOR: char = '/';
 
 /// The files of one level, by path relative to the level folder.
 pub type LevelFiles = BTreeMap<String, Vec<u8>>;
@@ -78,6 +105,15 @@ struct Terrain {
 /// Error from building one world file. Paths are pak entry paths.
 #[derive(Debug, thiserror::Error)]
 pub enum WorldBuildError {
+    /// A slice or alias that a capital places does not read.
+    #[error("{path}: {source}")]
+    PlacedSlice {
+        /// Entry path.
+        path: String,
+        /// Reader error.
+        #[source]
+        source: LevelScriptError,
+    },
     /// The asset catalog cannot be read.
     #[error("asset catalog: {0}")]
     Catalog(#[from] AssetCatalogError),
@@ -344,11 +380,46 @@ fn level_distributions(
         .collect()
 }
 
+/// The GDE id of each plant that the distributions of `level` place, by the bits of its x and y:
+/// the world file's gather points of the plants ([`plant_points`]) have the same numbers. Two
+/// plants on one point give none: which of them is meant is then Unknown.
+///
+/// # Errors
+///
+/// Returns [`ToolError`] when an entry of the install cannot be read or is no distribution.
+pub fn plant_ids(
+    source: &GameSource,
+    level: &str,
+) -> Result<HashMap<[u32; 2], Option<u64>>, ToolError> {
+    let prefix = format!("{LEVELS_PREFIX}{level}{PATH_SEPARATOR}");
+    let mut files = LevelFiles::new();
+    source.for_each_entry(
+        |path| path.starts_with(&prefix) && path.ends_with(DISTRIBUTION_FILE),
+        |path, bytes| {
+            files.insert(path.trim_start_matches(prefix.as_str()).to_owned(), bytes);
+            Ok::<(), ToolError>(())
+        },
+    )?;
+    let mut ids = HashMap::new();
+    for (region, distribution) in level_distributions(level, &files)? {
+        let (Some(cell), Some(origin)) = (region_cell(&region), region_origin(&region)) else {
+            continue;
+        };
+        for (index, row) in (0..).zip(&distribution.rows) {
+            let place = [origin[0] + row.at[0], origin[1] + row.at[1]].map(f32::to_bits);
+            ids.entry(place)
+                .and_modify(|id| *id = None)
+                .or_insert_with(|| Some(distribution_gde_id(cell, index)));
+        }
+    }
+    Ok(ids)
+}
+
 /// The gatherables of the plant slices that `distributions` place, from their `.dynamicslice`
 /// files in `source`, with the variation rows of `tables`.
 fn plant_gatherables(
     source: &GameSource,
-    tables: &nw_content::Tables,
+    tables: &Tables,
     distributions: &[Vec<(String, Distribution)>],
 ) -> Result<PlantGatherables, ToolError> {
     let paths: HashSet<String> = plant_slice_keys(
@@ -374,6 +445,7 @@ fn plant_gatherables(
     Ok(PlantGatherables::build(
         slices,
         variation_gatherables(tables),
+        nw_content::gathering::GatherRadii::from_tables(tables),
     ))
 }
 
@@ -404,8 +476,16 @@ pub fn parse_region_folder(folder: &str) -> Option<(u32, u32)> {
     Some((x.parse().ok()?, y.parse().ok()?))
 }
 
-/// Builds the world of one level from its files (M1b spec section 6). The capitals' terrain
-/// cookies are put into the region heights ([`WorldFile::stamp_cookies`]).
+/// The region (x, y) of a file under a region folder (`regions/r_+XX_+YY/...`).
+fn region_of_path(path: &str) -> Option<(u32, u32)> {
+    path.strip_prefix(REGIONS_DIR)
+        .and_then(|rest| rest.split_once(PATH_SEPARATOR))
+        .and_then(|(folder, _)| parse_region_folder(folder))
+}
+
+/// Builds the world of one level from its files (M1b spec section 6). The terrain cookies of each
+/// region's capitals are stamped into that region's raw heights before they are rescaled
+/// ([`HeightGrid::stamp_cookies`]), as the client loads a region.
 pub fn build_level(
     level: &str,
     files: &LevelFiles,
@@ -413,6 +493,21 @@ pub fn build_level(
     let tracts: Tracts = parse_json(level, files, TRACTS_FILE)?;
     let terrain: Terrain = parse_json(level, files, TERRAIN_FILE)?;
     let has_terrain = VERIFIED_MOUNTAIN_HEIGHTS.contains(&terrain.mountain_height);
+    let mut capitals = Vec::new();
+    let mut cookies: HashMap<(u32, u32), Vec<TerrainCookie>> = HashMap::new();
+    for (path, bytes) in files
+        .iter()
+        .filter(|(path, _)| path.ends_with(CAPITALS_EXTENSION))
+    {
+        let read = parse_capitals_and_cookies(bytes).map_err(|source| WorldBuildError::Json {
+            path: entry_path(level, path),
+            source,
+        })?;
+        capitals.extend(read.capitals);
+        if let Some(region) = region_of_path(path) {
+            cookies.entry(region).or_default().extend(read.cookies);
+        }
+    }
     let mut regions = Vec::new();
     for (path, bytes) in files {
         let Some(folder) = path
@@ -437,12 +532,19 @@ pub fn build_level(
                     size: tracts.region_size,
                 });
             }
-            let samples = map
-                .samples
-                .into_iter()
-                .map(|raw| rescaled_sample(raw, terrain.mountain_height))
-                .collect();
-            Some(HeightGrid { samples })
+            let mut grid = HeightGrid {
+                samples: map.samples,
+            };
+            grid.stamp_cookies(
+                [x, y],
+                tracts.region_size as f32,
+                cookies.get(&(x, y)).map_or(&[], Vec::as_slice),
+                terrain.mountain_height,
+            );
+            for sample in &mut grid.samples {
+                *sample = rescaled_sample(*sample, terrain.mountain_height);
+            }
+            Some(grid)
         } else {
             None
         };
@@ -453,19 +555,6 @@ pub fn build_level(
     let mut skipped = SkipCounts::default();
     for path in metadata_paths(files) {
         read_metadata_file(level, path, &files[path], &mut records, &mut skipped)?;
-    }
-    let mut capitals = Vec::new();
-    let mut cookies = Vec::new();
-    for (path, bytes) in files
-        .iter()
-        .filter(|(path, _)| path.ends_with(CAPITALS_EXTENSION))
-    {
-        let read = parse_capitals_and_cookies(bytes).map_err(|source| WorldBuildError::Json {
-            path: entry_path(level, path),
-            source,
-        })?;
-        capitals.extend(read.capitals);
-        cookies.extend(read.cookies);
     }
     let mut spawners = SliceSpawners::default();
     for (path, bytes) in files
@@ -501,7 +590,6 @@ pub fn build_level(
         spawned,
         ..WorldFile::default()
     };
-    world.stamp_cookies(&cookies);
     world.fill_point_keys();
     Ok((world, skipped))
 }
@@ -533,6 +621,9 @@ pub fn run_world(
         .map(|(level, files)| level_distributions(level, files))
         .collect::<Result<Vec<_>, _>>()?;
     let plants = plant_gatherables(source, &bundle.tables, &distributions)?;
+    let levels_of_areas = area_levels(&bundle.tables);
+    let categories = area_postfixes(&bundle.tables);
+    let interaction_events = interaction_events(&bundle.tables);
     drop(bundle);
     for ((world, _), level_distributions) in built.iter_mut().zip(&distributions) {
         let points: Vec<_> = level_distributions
@@ -548,6 +639,7 @@ pub fn run_world(
         .collect();
     let mut stations = HashMap::new();
     let mut plots = HashMap::new();
+    let mut spawned_respawns = HashMap::new();
     let mut slice_tags = HashMap::new();
     let mut instanced_slices = HashMap::new();
     source.for_each_entry(
@@ -567,12 +659,17 @@ pub fn run_world(
             if let Some(house_type) = plot_house_type(&root) {
                 plots.insert(path.to_owned(), house_type);
             }
+            let points = SliceRespawnPoint::of(&root);
+            if !points.is_empty() {
+                spawned_respawns.insert(path.to_owned(), points);
+            }
             Ok::<(), ToolError>(())
         },
     )?;
     let catalog = asset_catalog(source)?;
     let CapitalSlices {
         teleporters,
+        respawn_points,
         spawners,
         interact_tags: capital_tags,
         instanced: instanced_capitals,
@@ -583,7 +680,22 @@ pub fn run_world(
         .map(|(level, files)| level_chunks(level, files))
         .collect::<Result<Vec<_>, _>>()?;
     let timed_assets = timed_by_asset(catalog.as_deref(), &built, &chunks, &timed)?;
+    let placed = PlacedSlices::read(source, &built, catalog.as_deref(), interaction_events)?;
+    let zone_slices = ZoneSlices::read(source)?;
     for ((world, _), chunks) in built.iter_mut().zip(&chunks) {
+        categories.clear_unknown(&mut world.vitals);
+        if world.level.name == OPEN_WORLD_LEVEL {
+            placed.leave_out_blasts(world);
+        }
+        placed.take_spawner_rules(world, &levels_of_areas);
+        placed.take_lucks(world);
+        world.refresh_zones = zone_slices.placed(placed.placed_capitals(world));
+        set_refresh_zones(&mut world.vitals, &world.refresh_zones);
+        if world.level.name == OPEN_WORLD_LEVEL {
+            let groups = placed.groups_of(world);
+            stand_groups(world, &groups);
+        }
+        world.child_slices = placed.on_spawns_of(world);
         world.time_of_day = time_of_day_points(world, chunks, &timed_assets, &timed);
         add_spawner_paths(world, &spawners);
         world.stations = stations_of(&world.spawned, &stations);
@@ -598,12 +710,60 @@ pub fn run_world(
                 Some(teleporters.get(&key)?.at(capital))
             })
             .collect();
+        world.respawn_points = level_respawn_points(world, &respawn_points, &spawned_respawns);
     }
     let known = &known;
     let reports = in_parallel(&built, |(world, skipped)| {
         write_level(world, skipped, layout, known)
     });
     Ok(reports.into_iter().collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The mob level of each area of `tables` that has one.
+pub(crate) fn area_levels(tables: &Tables) -> AreaLevels {
+    AreaLevels::of(
+        tables
+            .territory_definition
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| (row.territory_id, row.ai_variant_level_override)),
+    )
+}
+
+/// The category postfix of each area of `tables` that has one.
+pub(crate) fn area_postfixes(tables: &Tables) -> AreaPostfixes {
+    AreaPostfixes::of(
+        tables
+            .territory_definition
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| {
+                let postfix = row.ai_variant_vitals_category_postfix_override.as_deref();
+                (row.territory_id, postfix)
+            }),
+        tables
+            .vitals_category_data
+            .iter()
+            .flat_map(|table| &table.rows)
+            .map(|row| row.vitals_category_id.as_str()),
+    )
+}
+
+/// The slice that a gather of a placed variant sets off (`InteractionEvent` of the variation rows
+/// of `tables`), by the lower-case variant id.
+fn interaction_events(tables: &Tables) -> HashMap<String, String> {
+    tables
+        .variation_data
+        .iter()
+        .flat_map(|table| &table.rows)
+        .filter_map(|row| {
+            let slice = row
+                .interaction_event
+                .as_deref()
+                .filter(|slice| !slice.is_empty())?;
+            Some((row.variant_id.as_ref()?.to_lowercase(), pak_path(slice)))
+        })
+        .collect()
 }
 
 /// The pak path of the `.dynamicslice` of spawned slice `slice`.
@@ -616,6 +776,8 @@ fn slice_file(slice: &str) -> String {
 struct CapitalSlices {
     /// The teleporter slices.
     teleporters: HashMap<AssetKey, TeleporterSlice>,
+    /// The respawn points of the slices that hold any.
+    respawn_points: HashMap<AssetKey, Vec<SliceRespawnPoint>>,
     /// The spawner slices with waypoints.
     spawners: HashMap<AssetKey, SpawnerSlice>,
     /// The interact tags of the slices that hold any.
@@ -624,11 +786,17 @@ struct CapitalSlices {
     instanced: HashMap<AssetKey, InstancedObject>,
 }
 
-/// The largest difference on each axis between a spawner capital and its level vitals spawn, m
-/// (Observed: 0 on the beach's graze and patrol spawners; a float's rounding).
-const SPAWN_ON_CAPITAL_M: f32 = 0.01;
 /// The id of the path of a spawner capital: this prefix, then the capital's GUID.
 const SPAWNER_PATH_PREFIX: &str = "spawner:";
+
+/// Whether `spawn` stands on place `at` ([`SPAWN_ON_CAPITAL_M`] on each axis).
+fn stands_on(spawn: &VitalsSpawn, at: [f32; 3]) -> bool {
+    spawn
+        .position
+        .iter()
+        .zip(at)
+        .all(|(a, b)| (a - b).abs() <= SPAWN_ON_CAPITAL_M)
+}
 
 /// Gives each vitals spawn of `world` that stands on a spawner capital of `spawners` the path of
 /// its waypoints.
@@ -646,13 +814,7 @@ fn add_spawner_paths(world: &mut WorldFile, spawners: &HashMap<AssetKey, Spawner
         })
         .collect();
     for (id, at, path) in paths {
-        let Some(index) = world.vitals.iter().position(|spawn| {
-            spawn
-                .position
-                .iter()
-                .zip(at)
-                .all(|(a, b)| (a - b).abs() <= SPAWN_ON_CAPITAL_M)
-        }) else {
+        let Some(index) = world.vitals.iter().position(|spawn| stands_on(spawn, at)) else {
             continue;
         };
         world
@@ -661,6 +823,443 @@ fn add_spawner_paths(world: &mut WorldFile, spawners: &HashMap<AssetKey, Spawner
         world.vitals_ai[index].path = Some(id.clone());
         world.paths.insert(id, path);
     }
+}
+
+/// The alias asset suffix.
+const ALIAS_SUFFIX: &str = ".aliasasset";
+/// Two path separators: the slice name of an open world flat copy holds a doubled one.
+const DOUBLE_SEPARATOR: &str = "//";
+
+/// The slices the capitals of the levels place inside their own slices ([`ChildSlice`]).
+#[derive(Debug, Default)]
+struct PlacedSlices {
+    /// The pak path of each capital's slice, by its slice name and asset id text.
+    capital_paths: HashMap<(String, String), String>,
+    /// The source of each flat copy slice, by the copy's pak path.
+    sources: HashMap<String, String>,
+    /// The asset id of each slice of the catalog, by pak path.
+    assets: HashMap<String, AssetKey>,
+    /// The slices those slices place, followed down.
+    children: SliceChildren,
+    /// The same slices, each at the place of the spawner or the encounter stage that places it
+    /// ([`at_spawners`]).
+    listed: SliceChildren,
+    /// The vitals row of each blast among them ([`blast_row`]), by pak path.
+    blasts: HashMap<String, u32>,
+    /// The slice that a gather of a placed variant sets off ([`interaction_events`]).
+    interaction_events: HashMap<String, String>,
+    /// The spawners with a luck of each slice, by pak path.
+    lucks: HashMap<String, Vec<LuckySpawner>>,
+}
+
+/// A spawner of a mob with a luck, at its place in its slice.
+#[derive(Debug)]
+struct LuckySpawner {
+    /// The mob's vitals row.
+    row: u32,
+    at: Transform,
+    luck: SpawnLuck,
+}
+
+/// The spawners of `script` that name a mob and have a luck.
+fn lucky_spawners(script: &SliceScript) -> Vec<LuckySpawner> {
+    script
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            Some(LuckySpawner {
+                row: lowercase_crc32(&entity.variant.as_ref()?.vitals_id),
+                at: script.placement_of(entity.id),
+                luck: entity.spawn_luck()?,
+            })
+        })
+        .collect()
+}
+
+impl PlacedSlices {
+    /// The slices the capitals of `built` place, read from `source` and its asset catalog
+    /// `catalog` (none without one). A capital's slice is found by its asset id in the
+    /// catalog, else by its slice name: the catalog holds no open world flat copy.
+    /// `interaction_events`: the slices that a gather sets off, read with them.
+    fn read(
+        source: &GameSource,
+        built: &[(WorldFile, SkipCounts)],
+        catalog: Option<&[u8]>,
+        interaction_events: HashMap<String, String>,
+    ) -> Result<Self, ToolError> {
+        let Some(catalog) = catalog else {
+            return Ok(Self::default());
+        };
+        let assets = slice_assets_in(catalog, "").map_err(WorldBuildError::from)?;
+        let by_asset = paths_of(catalog, &capital_assets(built)).map_err(WorldBuildError::from)?;
+        let pak_slices = std::sync::Mutex::new(HashSet::new());
+        source.for_each_entry(
+            |path| {
+                if path.ends_with(DYNAMIC_SLICE_EXTENSION)
+                    && let Ok(mut slices) = pak_slices.lock()
+                {
+                    slices.insert(path.to_owned());
+                }
+                false
+            },
+            |_, _| Ok::<(), ToolError>(()),
+        )?;
+        let pak_slices = pak_slices.into_inner().unwrap_or_default();
+        let mut capital_paths = HashMap::new();
+        for capital in built.iter().flat_map(|(world, _)| &world.capitals) {
+            let key = (capital.slice_name.clone(), capital.slice_asset_id.clone());
+            if capital_paths.contains_key(&key) {
+                continue;
+            }
+            if let Some(path) = capital_slice_path(capital, &by_asset, &pak_slices) {
+                capital_paths.insert(key, path);
+            }
+        }
+        let mut by_file: HashMap<&str, Vec<&str>> = HashMap::new();
+        for path in pak_slices
+            .iter()
+            .filter(|path| flat_copy_source_file(path).is_none())
+        {
+            if let Some(file) = path.rsplit(PATH_SEPARATOR).next() {
+                by_file.entry(file).or_default().push(path);
+            }
+        }
+        let sources: HashMap<String, String> = capital_paths
+            .values()
+            .filter_map(|copy| {
+                let file = flat_copy_source_file(copy)?;
+                match by_file.get(file.as_str())?.as_slice() {
+                    [only] => Some((copy.clone(), (*only).to_owned())),
+                    _ => None,
+                }
+            })
+            .collect();
+        let roots: HashSet<String> = capital_paths
+            .values()
+            .chain(interaction_events.values())
+            .cloned()
+            .collect();
+        let catalog_paths: HashMap<[u8; GUID_LEN], String> = assets
+            .iter()
+            .map(|(path, key)| (key.0, path.clone()))
+            .collect();
+        let mut placed = Self {
+            capital_paths,
+            sources,
+            assets,
+            interaction_events,
+            ..Self::default()
+        };
+        placed.read_slices(source, roots, &catalog_paths)?;
+        Ok(placed)
+    }
+
+    /// Reads the slices and aliases that the slices `roots` place, from `source` down through
+    /// [`MAX_SPAWN_DEPTH`] levels of nesting (each alias one step more), each at its catalog
+    /// path ([`at_catalog_path`]).
+    fn read_slices(
+        &mut self,
+        source: &GameSource,
+        roots: HashSet<String>,
+        catalog_paths: &HashMap<[u8; GUID_LEN], String>,
+    ) -> Result<(), ToolError> {
+        let at_catalog_path = |asset| at_catalog_path(asset, catalog_paths);
+        let children_of = |script: &SliceScript| -> Vec<PlacedChild> {
+            placed_children(script)
+                .into_iter()
+                .map(|child| PlacedChild {
+                    slice: child.slice.map(at_catalog_path),
+                    alias: child.alias.map(at_catalog_path),
+                    ..child
+                })
+                .collect()
+        };
+        let mut known = roots.clone();
+        let mut wanted = roots;
+        for _ in 0..=2 * MAX_SPAWN_DEPTH {
+            if wanted.is_empty() {
+                break;
+            }
+            let mut next = HashSet::new();
+            for (path, bytes) in read_entries(source, &wanted)? {
+                let root = stream_of(&path, &bytes)?;
+                let read = |source| WorldBuildError::PlacedSlice {
+                    path: path.clone(),
+                    source,
+                };
+                if path.ends_with(ALIAS_SUFFIX) {
+                    let entries: Vec<_> = alias_slices(&root)
+                        .map_err(read)?
+                        .into_iter()
+                        .map(|entry| at_catalog_path(entry.slice))
+                        .collect();
+                    next.extend(SliceChildren::named_by([], &entries, &known));
+                    self.listed.aliases.insert(path.clone(), entries.clone());
+                    self.children.aliases.insert(path, entries);
+                } else {
+                    let script = slice_script(&root).map_err(read)?;
+                    if let Some(row) = blast_row(&script, &root) {
+                        self.blasts.insert(path.clone(), row);
+                    }
+                    let lucks = lucky_spawners(&script);
+                    if !lucks.is_empty() {
+                        self.lucks.insert(path.clone(), lucks);
+                    }
+                    let mobs = spawner_mobs(&script, &root);
+                    if !mobs.is_empty() {
+                        self.children.spawner_mobs.insert(path.clone(), mobs);
+                    }
+                    let groups = mob_groups(&script);
+                    if !groups.is_empty() {
+                        self.children.mob_groups.insert(path.clone(), groups);
+                    }
+                    let placed = children_of(&script);
+                    if placed.is_empty() {
+                        continue;
+                    }
+                    next.extend(SliceChildren::named_by(&placed, [], &known));
+                    self.listed
+                        .children
+                        .insert(path.clone(), children_of(&at_spawners(script)));
+                    self.children.children.insert(path, placed);
+                }
+            }
+            known.extend(next.iter().cloned());
+            wanted = next;
+        }
+        Ok(())
+    }
+
+    /// The placed slices of `world` that stand on one of its vitals spawns: each capital's
+    /// slices placed under it, the source of a flat copy capital on the capital's place, then
+    /// the slices of its `region.slicedata` ([`WorldFile::spawned`]) and the slice of each mob
+    /// group on the place of each of its mobs.
+    fn on_spawns_of(&self, world: &WorldFile) -> Vec<ChildSlice> {
+        let mut found = Vec::new();
+        for capital in &world.capitals {
+            let key = (capital.slice_name.clone(), capital.slice_asset_id.clone());
+            let Some(path) = self.capital_paths.get(&key) else {
+                continue;
+            };
+            if let Some(source) = self.sources.get(path)
+                && let Some(asset) = self.assets.get(source)
+            {
+                found.push(ChildSlice {
+                    slice: source.clone(),
+                    asset: asset.0,
+                    position: capital.position,
+                });
+            }
+            found.extend(
+                self.children
+                    .under(path, &capital_placement(capital))
+                    .into_iter()
+                    .map(|(asset, position)| ChildSlice {
+                        slice: asset.path,
+                        asset: asset.guid,
+                        position,
+                    }),
+            );
+        }
+        found.extend(world.spawned.iter().filter_map(|spawned| {
+            let slice = slice_file(&spawned.slice);
+            let asset = self.assets.get(&slice)?.0;
+            Some(ChildSlice {
+                slice,
+                asset,
+                position: spawned.position,
+            })
+        }));
+        found.extend(self.groups_of(world).into_iter().flat_map(|group| {
+            let PlacedGroup { places, slice, .. } = group;
+            places.into_iter().map(move |position| ChildSlice {
+                slice: slice.path.clone(),
+                asset: slice.guid,
+                position,
+            })
+        }));
+        on_spawns(found, &world.vitals)
+    }
+
+    /// Each capital of `world` whose slice is known: the slice's pak path and its placement.
+    fn placed_capitals<'a>(
+        &'a self,
+        world: &'a WorldFile,
+    ) -> impl Iterator<Item = (&'a str, Transform)> {
+        world.capitals.iter().filter_map(|capital| {
+            let key = (capital.slice_name.clone(), capital.slice_asset_id.clone());
+            let path = self.capital_paths.get(&key)?;
+            Some((path.as_str(), capital_placement(capital)))
+        })
+    }
+
+    /// The mob groups of the slices that the capitals of `world` place inside their own.
+    fn groups_of(&self, world: &WorldFile) -> Vec<PlacedGroup> {
+        self.placed_capitals(world)
+            .flat_map(|(path, placed)| self.children.groups_under(path, &placed))
+            .collect()
+    }
+
+    /// Gives each vitals spawn of `world` the rules of its spawner ([`set_spawner_rules`]).
+    fn take_spawner_rules(&self, world: &mut WorldFile, levels: &AreaLevels) {
+        let mobs: Vec<_> = self
+            .placed_capitals(world)
+            .flat_map(|(path, placed)| self.children.spawner_mobs_under(path, &placed))
+            .collect();
+        set_spawner_rules(&mut world.vitals, &mobs, levels);
+    }
+
+    /// Gives each vitals spawn of `world` the luck of its spawner, when the level places that
+    /// spawner itself. The luck of a mob of a random encounter's scene is in the scene
+    /// ([`nw_world::random_encounters::SceneMob::luck_percent`]).
+    ///
+    /// Observed (data, build 25810808): one such spawner, 1 % each hour by day, the elk
+    /// `Elk_Elemental_Named_00` at 6898 8965
+    /// (`randomencounter_actor_1wp_stand_mirageelemental_2457982245`).
+    fn take_lucks(&self, world: &mut WorldFile) {
+        let lucks: Vec<(u32, [f32; 3], SpawnLuck)> = self
+            .placed_capitals(world)
+            .flat_map(|(path, placed)| {
+                let spawners = self.lucks.get(path).into_iter().flatten();
+                spawners.map(move |spawner| {
+                    let at = position_of(&placed.then(&spawner.at));
+                    (spawner.row, at, spawner.luck)
+                })
+            })
+            .collect();
+        for (row, at, luck) in lucks {
+            for spawn in &mut world.vitals {
+                if spawn.vitals_id == row && stands_on(spawn, at) {
+                    spawn.luck = Some(luck);
+                }
+            }
+        }
+    }
+
+    /// Takes out of `world` each vitals spawn that is a blast ([`blast_row`]): the level lists a
+    /// blast's row at the place of the spawner or the encounter stage that places it, as it does
+    /// for a mob. The encounter that sets a blast off has the blast in its own script
+    /// ([`crate::dungeon_scripts`]).
+    ///
+    /// Observed (data, build 25810808): 6 spawns of the open world, all of the row
+    /// `Undead_Admiral_Brute_DG_Cutlass_00`: an arrow volley
+    /// (`varlaamlibrary_archervolley_single_01`), two `ai_helvan_cannonstorm`, a
+    /// `09a_s17_cannonfire` and two `rw_cannonrain_single`. Observed (retail captures): no card
+    /// at 5 of the 6 places, passed 11 times.
+    fn leave_out_blasts(&self, world: &mut WorldFile) {
+        let of_gathers = world.capitals.iter().filter_map(|capital| {
+            let variant = capital.variant_name.as_ref()?.to_lowercase();
+            let slice = self.interaction_events.get(&variant)?;
+            Some((slice.as_str(), capital_placement(capital)))
+        });
+        let blasts: Vec<(u32, [f32; 3])> = self
+            .placed_capitals(world)
+            .chain(of_gathers)
+            .flat_map(|(path, placed)| self.listed.under(path, &placed))
+            .filter_map(|(asset, position)| Some((*self.blasts.get(&asset.path)?, position)))
+            .collect();
+        let is_blast = |spawn: &VitalsSpawn| {
+            blasts
+                .iter()
+                .any(|(row, at)| spawn.vitals_id == *row && stands_on(spawn, *at))
+        };
+        let kept: Vec<bool> = world.vitals.iter().map(|spawn| !is_blast(spawn)).collect();
+        let mut keeps = kept.iter().copied();
+        world.vitals.retain(|_| keeps.next().unwrap_or(true));
+        let mut keeps = kept.iter().copied();
+        world.vitals_keys.retain(|_| keeps.next().unwrap_or(true));
+    }
+}
+
+/// The pak path of the slice of `capital`: by its asset id (`by_asset`, from the catalog), else
+/// its slice name as a pak path when `pak_slices` holds it.
+fn capital_slice_path(
+    capital: &Capital,
+    by_asset: &HashMap<AssetKey, String>,
+    pak_slices: &HashSet<String>,
+) -> Option<String> {
+    if let Some(path) = capital_asset(&capital.slice_asset_id)
+        .and_then(|key| by_asset.get(&key))
+        .filter(|path| path.ends_with(DYNAMIC_SLICE_EXTENSION))
+    {
+        return Some(path.clone());
+    }
+    let mut path = pak_path(&capital.slice_name).replace(DOUBLE_SEPARATOR, "/");
+    if !path.ends_with(DYNAMIC_SLICE_EXTENSION) {
+        path.push_str(DYNAMIC_SLICE_EXTENSION);
+    }
+    pak_slices.contains(&path).then_some(path)
+}
+
+/// `asset` at its path in the catalog (`catalog_paths`, by GUID), which can differ from the
+/// path a reference carries: the spawner that places the holdout world event names
+/// `slices/pois/ancient/design/enc_worldevent_holdout_setup.dynamicslice`, a slice the paks hold
+/// under `slices/pois/ancient/design/holdout/`. An asset the catalog lacks keeps its path.
+fn at_catalog_path(asset: AssetRef, catalog_paths: &HashMap<[u8; GUID_LEN], String>) -> AssetRef {
+    match catalog_paths.get(&asset.guid) {
+        Some(path) => AssetRef {
+            path: path.clone(),
+            ..asset
+        },
+        None => asset,
+    }
+}
+
+/// `script` with each of its spawners and encounter stages placing its slices at its own place, not
+/// at its locations: the level lists the vitals of a slice there. Observed (data, build 25810808):
+/// the volley of `varlaamlibrary_archervolley_single_spawngroup_01` is one spawn at its area
+/// spawner, not one at each location.
+fn at_spawners(mut script: SliceScript) -> SliceScript {
+    for entity in &mut script.entities {
+        if let Some(spawner) = &mut entity.spawner {
+            spawner.locations.clear();
+        }
+        if let Some(stage) = &mut entity.stage {
+            for spawn in &mut stage.spawns {
+                spawn.locations.clear();
+            }
+        }
+    }
+    script
+}
+
+/// The components that give a slice a body: something that stands, walks or takes a hit.
+/// The last is `LightweightCharacterComponent` (the client's class table).
+const BODY_TYPES: [[u8; UUID_SIZE]; 3] = [
+    GAME_RIGID_BODY_TYPE,
+    CHARACTER_COMPONENT_TYPE,
+    0xce3e_ae12_2063_41cb_908b_20d4_33a7_b91d_u128.to_be_bytes(),
+];
+/// The components that deal a slice's damage: `MomentaryOffenseComponent` and
+/// `OffenseCollisionComponent`.
+const DAMAGE_TYPES: [[u8; UUID_SIZE]; 2] = [DAMAGE_VOLUME_TYPE, DAMAGE_VOLUME];
+
+/// The vitals row of the slice `script` with root `root` when the slice is a blast and no mob: a
+/// timeline that deals damage, with no body ([`BODY_TYPES`]) and no behaviour tree. Its vitals
+/// only give the damage its strength (`m_getWeaponGearScoreDataFromVitals`).
+///
+/// Observed (data, build 25810808): of the 505 slices with a vitals row that stand on a spawn of
+/// the open world, 4 are blasts ([`PlacedSlices::leave_out_blasts`]). The nearest others are the
+/// scorpion nest `totem_scorpion_nest_sm` (it has a rigid body), the `frozenwind` lasers (a
+/// character) and the falling axes of the catacombs (no timeline; retail showed their cards).
+fn blast_row(script: &SliceScript, root: &Element) -> Option<u32> {
+    let row = lowercase_crc32(script.creature_vitals()?);
+    let has = |types: &[[u8; UUID_SIZE]]| holds_type(root, types);
+    let has_timeline = script
+        .entities
+        .iter()
+        .any(|entity| !entity.timeline_layers.is_empty());
+    let acts = script.entities.iter().any(|entity| entity.acts);
+    (has_timeline && has(&DAMAGE_TYPES) && !has(&BODY_TYPES) && !acts).then_some(row)
+}
+
+/// Whether `element` or an element under it is of one of `types`.
+fn holds_type(element: &Element, types: &[[u8; UUID_SIZE]]) -> bool {
+    types.contains(&element.type_id)
+        || element
+            .children
+            .iter()
+            .any(|child| holds_type(child, types))
 }
 
 /// The asset catalog of `source`; `None` when the paks hold none.
@@ -708,6 +1307,10 @@ fn capital_slices(
             let root = stream_of(path, &bytes)?;
             if let Some(teleporter) = TeleporterSlice::of(&root) {
                 slices.teleporters.insert(keys_by_path[path], teleporter);
+            }
+            let points = SliceRespawnPoint::of(&root);
+            if !points.is_empty() {
+                slices.respawn_points.insert(keys_by_path[path], points);
             }
             if let Some(spawner) = SpawnerSlice::of(&root) {
                 slices.spawners.insert(keys_by_path[path], spawner);
@@ -812,10 +1415,16 @@ fn time_of_day_points(
         .collect();
     slices.sort_by(|a, b| a.slice.cmp(&b.slice));
     TimeOfDayPoints {
-        vitals: points_under(&holders, world.vitals.iter().map(|spawn| spawn.position)),
+        vitals: points_under(
+            &holders,
+            world
+                .vitals
+                .iter()
+                .map(|spawn| (spawn.position, Some(spawn.vitals_id))),
+        ),
         gatherables: points_under(
             &holders,
-            world.gatherables.iter().map(|point| point.position),
+            world.gatherables.iter().map(|point| (point.position, None)),
         ),
         slices,
     }
@@ -866,6 +1475,30 @@ fn instanced_gathers(
         })
     });
     capitals.chain(spawned).collect()
+}
+
+/// The respawn points of `world`: those of its capitals' slices (`capitals`, by slice asset id),
+/// then those of its spawned slices (`spawned`, by pak path).
+fn level_respawn_points(
+    world: &WorldFile,
+    capitals: &HashMap<AssetKey, Vec<SliceRespawnPoint>>,
+    spawned: &HashMap<String, Vec<SliceRespawnPoint>>,
+) -> Vec<RespawnPoint> {
+    let of_capitals = world.capitals.iter().flat_map(|capital| {
+        capital_asset(&capital.slice_asset_id)
+            .and_then(|key| capitals.get(&key))
+            .into_iter()
+            .flatten()
+            .filter_map(|point| point.at_capital(capital))
+    });
+    let of_spawned = world.spawned.iter().flat_map(|slice| {
+        spawned
+            .get(&slice_file(&slice.slice))
+            .into_iter()
+            .flatten()
+            .filter_map(|point| point.at_spawned(slice))
+    });
+    of_capitals.chain(of_spawned).collect()
 }
 
 /// The spawned slices whose `.dynamicslice` is a house plot of `plots` (house type by pak path).
@@ -1059,6 +1692,7 @@ mod tests {
     use nw_world::height::HEIGHT_UNITS_PER_METRE;
     use nw_world::instanced_loot::POI_LOOT;
     use nw_world::metadata::*;
+    use nw_world::spawner_mobs::SpawnerMob;
 
     use super::*;
 
@@ -1519,7 +2153,8 @@ mod tests {
     fn a_capitals_cookie_sets_the_built_terrain_height() {
         const COOKIE_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "a",
             "worldPosition": {"x": 2100, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
-            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0},
+            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
             "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
         const COOKIE_HEIGHT: f32 = 10.0;
         let mut files = terrain_level();
@@ -1530,6 +2165,46 @@ mod tests {
             world.height_at(2050.0, 10.0),
             Some((f64::from(RAW_HEIGHT) / HEIGHT_UNITS_PER_METRE) as f32)
         );
+    }
+
+    #[test]
+    fn overlapping_cookies_blend_one_after_another_from_the_lowest() {
+        // The higher cookie comes first in the file; the client sorts by height. Both have no
+        // noise. At the small cookie, the wide one sets 10 m in full, then the small one blends
+        // half way to 20 m: 15 m. The strongest weight alone would give 10 m.
+        const OVERLAPPING_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "small",
+            "worldPosition": {"x": 2100, "y": 100, "z": 20}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 3.0, "outerRadius": 10.0, "maxHeightBlend": 0.5,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}, {"id": "wide",
+            "worldPosition": {"x": 2110, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 30.0, "outerRadius": 40.0, "maxHeightBlend": 1.0,
+                "edgeNoise": 0.0, "edgeNoiseFeatureSize": 8.0, "groundNoiseScale": 0.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
+        const BLENDED_HEIGHT: f32 = 15.0;
+        let mut files = terrain_level();
+        files.insert(CAPITALS_FILE.to_owned(), OVERLAPPING_CAPITALS.to_vec());
+        let (world, _) = build_level(LEVEL, &files).unwrap();
+        assert_eq!(world.height_at(2100.0, 100.0), Some(BLENDED_HEIGHT));
+    }
+
+    #[test]
+    fn a_cookie_without_noise_keys_takes_the_client_noise() {
+        // Missing keys read as edgeNoise 0.5 and groundNoiseScale 0.5: inside the inner radius
+        // the height is the cookie's height plus a ground noise of at most half a metre either
+        // way, not the cookie's height alone.
+        const PLAIN_CAPITALS: &[u8] = br#"{"Capitals": [{"id": "a",
+            "worldPosition": {"x": 2100, "y": 100, "z": 10}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1},
+            "cookie": {"innerRadius": 5.0, "outerRadius": 20.0, "maxHeightBlend": 1.0},
+            "sliceName": "<PLOT>", "sliceAssetId": "b"}]}"#;
+        const COOKIE_HEIGHT: f32 = 10.0;
+        const MOST_GROUND_NOISE_M: f32 = 0.5;
+        let mut files = terrain_level();
+        files.insert(CAPITALS_FILE.to_owned(), PLAIN_CAPITALS.to_vec());
+        let (world, _) = build_level(LEVEL, &files).unwrap();
+        let height = world.height_at(2100.0, 100.0).unwrap();
+        assert_ne!(height, COOKIE_HEIGHT);
+        assert!((height - COOKIE_HEIGHT).abs() <= MOST_GROUND_NOISE_M);
     }
 
     #[test]
@@ -1664,5 +2339,410 @@ mod tests {
             ..KnownIds::default()
         };
         assert_eq!(known.unmatched(&world), UnmatchedIds::default());
+    }
+
+    #[test]
+    fn a_capitals_slice_is_found_by_asset_else_by_its_slice_name() {
+        const SPAWNER: &str = "coatgen/2cca4f68/pointspawner_1wp_stand_4009040866.dynamicslice";
+        const BEAM: &str = "slices/dungeon/beam.dynamicslice";
+        let asset = "{0F0F0F0F-0F0F-0F0F-0F0F-0F0F0F0F0F0F}:2";
+        let key = capital_asset(asset).expect("asset id");
+        let capital = |slice_name: &str, slice_asset_id: &str| Capital {
+            slice_name: slice_name.to_owned(),
+            slice_asset_id: slice_asset_id.to_owned(),
+            ..Capital::default()
+        };
+        let by_asset = HashMap::from([(key, BEAM.to_owned())]);
+        let pak_slices = HashSet::from([SPAWNER.to_owned()]);
+        let path = |capital: &Capital| capital_slice_path(capital, &by_asset, &pak_slices);
+        assert_eq!(
+            path(&capital("Slices\\Other", asset)).as_deref(),
+            Some(BEAM)
+        );
+        assert_eq!(
+            path(&capital(
+                "CoatGen\\\\2cca4f68\\PointSpawner_1wp_Stand_4009040866",
+                "{00000000-0000-0000-0000-000000000000}:0"
+            ))
+            .as_deref(),
+            Some(SPAWNER)
+        );
+        assert_eq!(path(&capital("CoatGen\\gone", "b")), None);
+    }
+
+    #[test]
+    fn the_placed_slices_on_a_spawn_are_the_copy_source_the_children_then_the_spawned() {
+        use nw_world::child_slices::PlacedChild;
+
+        const COPY: &str = "coatgen/3f2a/fire_oilseep_sm_1234567890.dynamicslice";
+        const SOURCE: &str = "slices/hazards/fire_oilseep_sm.dynamicslice";
+        const AXE: &str = "slices/hazards/axe_impact.dynamicslice";
+        const SPAWNED: &str = "slices/pois/tower_laser";
+        const PLACE: [f32; 3] = [10.0, 20.0, 3.0];
+        const AXE_PLACE: [f32; 3] = [12.0, 20.0, 3.0];
+        let key = |byte: u8| ([byte; nw_world::slice_data::GUID_LEN], 2);
+        let capital = Capital {
+            position: PLACE,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            slice_name: "copy".to_owned(),
+            slice_asset_id: "a".to_owned(),
+            ..Capital::default()
+        };
+        let placed = PlacedSlices {
+            capital_paths: HashMap::from([(("copy".to_owned(), "a".to_owned()), COPY.to_owned())]),
+            sources: HashMap::from([(COPY.to_owned(), SOURCE.to_owned())]),
+            assets: HashMap::from([(SOURCE.to_owned(), key(1)), (slice_file(SPAWNED), key(3))]),
+            children: SliceChildren {
+                children: HashMap::from([(
+                    COPY.to_owned(),
+                    vec![PlacedChild {
+                        at: Transform {
+                            translation: [2.0, 0.0, 0.0],
+                            ..Transform::default()
+                        },
+                        slice: Some(AssetRef {
+                            guid: key(2).0,
+                            path: AXE.to_owned(),
+                        }),
+                        alias: None,
+                    }],
+                )]),
+                ..SliceChildren::default()
+            },
+            ..PlacedSlices::default()
+        };
+        let spawn = |position| nw_world::records::VitalsSpawn {
+            position,
+            ..nw_world::records::VitalsSpawn::default()
+        };
+        let world = WorldFile {
+            vitals: vec![spawn(PLACE), spawn(AXE_PLACE)],
+            capitals: vec![capital],
+            spawned: vec![SpawnedSlice {
+                slice: SPAWNED.to_owned(),
+                position: PLACE,
+                ..SpawnedSlice::default()
+            }],
+            ..WorldFile::default()
+        };
+        let child = |slice: String, byte: u8, position| ChildSlice {
+            slice,
+            asset: key(byte).0,
+            position,
+        };
+        assert_eq!(
+            placed.on_spawns_of(&world),
+            vec![
+                child(SOURCE.to_owned(), 1, PLACE),
+                child(AXE.to_owned(), 2, AXE_PLACE),
+                child(slice_file(SPAWNED), 3, PLACE),
+            ]
+        );
+    }
+
+    /// The row of the 6 blasts of the open world.
+    const BLAST_ROW: &str = "Undead_Admiral_Brute_DG_Cutlass_00";
+
+    /// `varlaamlibrary_archervolley_single_01`: vitals, a timeline and a damage sphere. A nest
+    /// (`totem_scorpion_nest_sm`) has a rigid body too, a mob a tree, and a falling axe no
+    /// timeline.
+    #[test]
+    fn a_slice_is_a_blast_with_a_timeline_and_damage_and_no_body_or_tree() {
+        use nw_world::level_script::ScriptEntity;
+
+        let volley = ScriptEntity {
+            creature_vitals: Some(BLAST_ROW.to_owned()),
+            timeline_layers: vec![([1; UUID_SIZE], 1)],
+            ..ScriptEntity::default()
+        };
+        let slice = |entity: ScriptEntity| SliceScript {
+            entities: vec![entity],
+        };
+        let root_of = |types: &[[u8; UUID_SIZE]]| {
+            let component = |type_id: &[u8; UUID_SIZE]| Element {
+                type_id: *type_id,
+                ..Element::default()
+            };
+            Element::with_children(0, types.iter().map(component).collect())
+        };
+        let row = Some(lowercase_crc32(BLAST_ROW));
+        let [body, character, light_character] = BODY_TYPES;
+
+        for damage in DAMAGE_TYPES {
+            assert_eq!(blast_row(&slice(volley.clone()), &root_of(&[damage])), row);
+        }
+        assert_eq!(blast_row(&slice(volley.clone()), &root_of(&[])), None);
+        for body in [body, character, light_character] {
+            let root = root_of(&[DAMAGE_VOLUME_TYPE, body]);
+            assert_eq!(blast_row(&slice(volley.clone()), &root), None);
+        }
+        let root = root_of(&[DAMAGE_VOLUME_TYPE]);
+        let mob = ScriptEntity {
+            acts: true,
+            ..volley.clone()
+        };
+        assert_eq!(blast_row(&slice(mob), &root), None);
+        let axe = ScriptEntity {
+            timeline_layers: Vec::new(),
+            ..volley.clone()
+        };
+        assert_eq!(blast_row(&slice(axe), &root), None);
+        let rowless = ScriptEntity {
+            creature_vitals: None,
+            ..volley
+        };
+        assert_eq!(blast_row(&slice(rowless), &root), None);
+    }
+
+    /// The volley's spawn group places it at the locations of an area spawner, and the level
+    /// lists it at the spawner; `09a_s17_cannonfire` comes from the encounter that a gather of
+    /// the variant `09A_S17_Cannon` sets off.
+    #[test]
+    fn a_level_loses_the_blasts_and_keeps_every_mob() {
+        use nw_world::level_script::{ScriptEntity, Spawner};
+
+        const GROUP: &str = "slices/dunwood/archervolley_single_spawngroup_01.dynamicslice";
+        const VOLLEY: &str = "slices/dunwood/archervolley_single_01.dynamicslice";
+        const EVENT: &str = "slices/firstlight/enc_defense_09a_s17.dynamicslice";
+        const CANNON: &str = "slices/firstlight/09a_s17_cannonfire.dynamicslice";
+        const GROUP_PLACE: [f32; 3] = [3394.0, 5606.0, 276.0];
+        const QUEST_PLACE: [f32; 3] = [8516.0, 1164.75, 226.0];
+        const LOCATION: u64 = 2;
+        let asset = |path: &str| AssetRef {
+            guid: [1; GUID_LEN],
+            path: path.to_owned(),
+        };
+        let group = SliceScript {
+            entities: vec![
+                ScriptEntity {
+                    id: 1,
+                    spawner: Some(Spawner {
+                        slice: Some(asset(VOLLEY)),
+                        locations: vec![LOCATION],
+                        ..Spawner::default()
+                    }),
+                    ..ScriptEntity::default()
+                },
+                ScriptEntity {
+                    id: LOCATION,
+                    local: Transform {
+                        translation: [7.0, 0.0, 0.0],
+                        ..Transform::default()
+                    },
+                    ..ScriptEntity::default()
+                },
+            ],
+        };
+        let cannon = PlacedChild {
+            at: Transform::default(),
+            slice: Some(asset(CANNON)),
+            alias: None,
+        };
+        let row = lowercase_crc32(BLAST_ROW);
+        let placed = PlacedSlices {
+            capital_paths: HashMap::from([(
+                ("group".to_owned(), "a".to_owned()),
+                GROUP.to_owned(),
+            )]),
+            listed: SliceChildren {
+                children: HashMap::from([
+                    (GROUP.to_owned(), placed_children(&at_spawners(group))),
+                    (EVENT.to_owned(), vec![cannon]),
+                ]),
+                ..SliceChildren::default()
+            },
+            blasts: HashMap::from([(VOLLEY.to_owned(), row), (CANNON.to_owned(), row)]),
+            interaction_events: HashMap::from([("09a_s17_cannon".to_owned(), EVENT.to_owned())]),
+            ..PlacedSlices::default()
+        };
+        let capital = |slice: &str, variant: Option<&str>, position| Capital {
+            slice_name: slice.to_owned(),
+            slice_asset_id: "a".to_owned(),
+            variant_name: variant.map(str::to_owned),
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            ..Capital::default()
+        };
+        let spawn = |vitals_id, position| VitalsSpawn {
+            vitals_id,
+            position,
+            ..VitalsSpawn::default()
+        };
+        let boss_place = [GROUP_PLACE[0] + 1.0, GROUP_PLACE[1], GROUP_PLACE[2]];
+        let mobs = [
+            spawn(row + 1, GROUP_PLACE),
+            spawn(row, boss_place),
+            spawn(row + 1, QUEST_PLACE),
+        ];
+        let mut world = WorldFile {
+            capitals: vec![
+                capital("group", None, GROUP_PLACE),
+                capital("Master_Quest", Some("09A_S17_Cannon"), QUEST_PLACE),
+            ],
+            vitals: vec![
+                spawn(row, GROUP_PLACE),
+                mobs[0].clone(),
+                mobs[1].clone(),
+                spawn(row, QUEST_PLACE),
+                mobs[2].clone(),
+            ],
+            ..WorldFile::default()
+        };
+        world.fill_point_keys();
+        let keys = world.vitals_keys.clone();
+
+        placed.leave_out_blasts(&mut world);
+
+        assert_eq!(world.vitals, mobs);
+        assert_eq!(
+            world.vitals_keys,
+            [1, 2, 4].map(|index: usize| keys[index].clone())
+        );
+    }
+
+    #[test]
+    fn a_spawn_of_a_spawner_with_the_switch_takes_the_level_of_its_area() {
+        const COPY: &str = "coatgen/3f2a/pointspawner_1wp_stand_1.dynamicslice";
+        const PLACE: [f32; 3] = [5510.0, 7707.0, 40.0];
+        const ROW: u32 = 7;
+        const AREA: u16 = 9178;
+        let placed = PlacedSlices {
+            capital_paths: HashMap::from([(("copy".to_owned(), "a".to_owned()), COPY.to_owned())]),
+            children: SliceChildren {
+                spawner_mobs: HashMap::from([(
+                    COPY.to_owned(),
+                    vec![SpawnerMob {
+                        row: ROW,
+                        at: Transform::default(),
+                        takes_area_level: true,
+                        respawn: None,
+                    }],
+                )]),
+                ..SliceChildren::default()
+            },
+            ..PlacedSlices::default()
+        };
+        let spawn = |vitals_id| nw_world::records::VitalsSpawn {
+            vitals_id,
+            level: 60,
+            position: PLACE,
+            territory_ids: vec![AREA],
+            ..nw_world::records::VitalsSpawn::default()
+        };
+        let mut world = WorldFile {
+            vitals: vec![spawn(ROW), spawn(ROW + 1)],
+            capitals: vec![Capital {
+                position: PLACE,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                slice_name: "copy".to_owned(),
+                slice_asset_id: "a".to_owned(),
+                ..Capital::default()
+            }],
+            ..WorldFile::default()
+        };
+
+        placed.take_spawner_rules(&mut world, &AreaLevels::of([(AREA.into(), Some(63))]));
+
+        let levels: Vec<u32> = world.vitals.iter().map(|spawn| spawn.level).collect();
+        assert_eq!(levels, [63, 60]);
+    }
+
+    /// The mirage elk of Brimstone Sands: `randomencounter_actor_1wp_stand_mirageelemental` has a
+    /// luck of 1 % and an hour between two throws.
+    #[test]
+    fn only_the_mob_of_a_placed_spawner_with_a_luck_takes_the_luck() {
+        use nw_world::level_script::{ScriptEntity, SpawnerKind, SpawnerRules, VitalsVariant};
+
+        const ELK: &str = "Elk_Elemental_Named_00";
+        const COPY: &str =
+            "coatgen/eeeef17e/randomencounter_actor_1wp_stand_mirageelemental.dynamicslice";
+        const PLACE: [f32; 3] = [6898.0, 8965.0, 100.0];
+        const LUCK: SpawnLuck = SpawnLuck {
+            percent: 1.0,
+            again_s: 3_600.0,
+        };
+        let script = |luck_percent, cools_down_after_failed_constraint| SliceScript {
+            entities: vec![ScriptEntity {
+                variant: Some(VitalsVariant {
+                    vitals_id: ELK.to_owned(),
+                    ..VitalsVariant::default()
+                }),
+                rules: Some(SpawnerRules {
+                    kind: SpawnerKind::Point,
+                    live_count: 0,
+                    respawn_s: [LUCK.again_s; 2],
+                    spawn_on_enable: true,
+                    respawn_after_death: false,
+                    maintain_population: false,
+                }),
+                luck_percent,
+                cools_down_after_failed_constraint,
+                ..ScriptEntity::default()
+            }],
+        };
+        assert!(lucky_spawners(&script(None, true)).is_empty(), "no luck");
+        assert!(
+            lucky_spawners(&script(Some(100.0), true)).is_empty(),
+            "always there"
+        );
+        assert!(
+            lucky_spawners(&script(Some(LUCK.percent), false)).is_empty(),
+            "the file does not say when it throws again"
+        );
+        let placed = PlacedSlices {
+            capital_paths: HashMap::from([(("copy".to_owned(), "a".to_owned()), COPY.to_owned())]),
+            lucks: HashMap::from([(
+                COPY.to_owned(),
+                lucky_spawners(&script(Some(LUCK.percent), true)),
+            )]),
+            ..PlacedSlices::default()
+        };
+        let row = lowercase_crc32(ELK);
+        let spawn = |vitals_id, position| VitalsSpawn {
+            vitals_id,
+            position,
+            ..VitalsSpawn::default()
+        };
+        let mut world = WorldFile {
+            capitals: vec![Capital {
+                position: PLACE,
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                slice_name: "copy".to_owned(),
+                slice_asset_id: "a".to_owned(),
+                ..Capital::default()
+            }],
+            vitals: vec![
+                spawn(row, PLACE),
+                spawn(row + 1, PLACE),
+                spawn(row, [PLACE[0] + 5.0, PLACE[1], PLACE[2]]),
+            ],
+            ..WorldFile::default()
+        };
+
+        placed.take_lucks(&mut world);
+
+        let lucks: Vec<_> = world.vitals.iter().map(|spawn| spawn.luck).collect();
+        assert_eq!(lucks, [Some(LUCK), None, None]);
+    }
+
+    #[test]
+    fn a_placed_slice_is_read_at_its_catalog_path() {
+        const MOVED: &str =
+            "slices/pois/ancient/design/holdout/enc_worldevent_holdout_setup.dynamicslice";
+        let reference = |path: &str, byte: u8| AssetRef {
+            guid: [byte; GUID_LEN],
+            path: path.to_owned(),
+        };
+        let catalog_paths = HashMap::from([([1; GUID_LEN], MOVED.to_owned())]);
+        let named = "slices/pois/ancient/design/enc_worldevent_holdout_setup.dynamicslice";
+        assert_eq!(
+            at_catalog_path(reference(named, 1), &catalog_paths),
+            reference(MOVED, 1)
+        );
+        assert_eq!(
+            at_catalog_path(reference(named, 2), &catalog_paths),
+            reference(named, 2),
+            "an asset the catalog lacks"
+        );
     }
 }

@@ -1,0 +1,33 @@
+[package]
+name = "retail-bot"
+version = "0.1.0"
+description = "Plays recorded retail client messages to the server as they were sent and judges the server's answers against retail's."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+nw-capture.workspace = true
+nw-carrier.workspace = true
+nw-common.workspace = true
+nw-dtls.workspace = true
+nw-messages.workspace = true
+nw-reflect.workspace = true
+nw-rep-client.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+nw-capture = { workspace = true, features = ["test-util"] }
+nw-rep-client = { workspace = true, features = ["test-util"] }
+
+[features]
+# Tests on the retail capture ledgers of local-data/captures (NW_CAPTURES_DIR).
+local-data = ["nw-rep-client/local-data"]
+
+[lints]
+workspace = true

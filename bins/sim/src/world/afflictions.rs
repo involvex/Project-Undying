@@ -265,68 +265,6 @@ pub(super) struct AfflictionMeters {
 }
 
 impl AfflictionMeters {
-    /// Undying: the meters and tick runs a sim border carries (server ms cross as they are).
-    pub(super) fn carried(&self) -> nw_bus::CarriedAfflictions {
-        nw_bus::CarriedAfflictions {
-            meters: self
-                .meters
-                .iter()
-                .map(|meter| {
-                    let (phase, until_ms) = match meter.phase {
-                        Phase::Holding { until_ms } => (0, until_ms),
-                        Phase::Draining => (1, 0),
-                        Phase::Afflicted => (2, 0),
-                    };
-                    nw_bus::CarriedMeter {
-                        kind: meter.kind,
-                        int_id: meter.int_id,
-                        top: meter.top,
-                        value: meter.value,
-                        since_ms: meter.since_ms,
-                        phase,
-                        until_ms,
-                        effect_added: meter.effect_added,
-                    }
-                })
-                .collect(),
-            runs: self.runs.iter().map(|run| (run.effect, run.next_ms)).collect(),
-            sends: self.sends,
-        }
-    }
-
-    /// Undying: the taker's meters from `carried`; its client gets the lists again.
-    pub(super) fn continued(carried: &nw_bus::CarriedAfflictions) -> Self {
-        Self {
-            meters: carried
-                .meters
-                .iter()
-                .map(|meter| Meter {
-                    kind: meter.kind,
-                    int_id: meter.int_id,
-                    top: meter.top,
-                    value: meter.value,
-                    since_ms: meter.since_ms,
-                    phase: match meter.phase {
-                        0 => Phase::Holding {
-                            until_ms: meter.until_ms,
-                        },
-                        1 => Phase::Draining,
-                        _ => Phase::Afflicted,
-                    },
-                    effect_added: meter.effect_added,
-                })
-                .collect(),
-            runs: carried
-                .runs
-                .iter()
-                .map(|&(effect, next_ms)| TickRun { effect, next_ms })
-                .collect(),
-            sends: carried.sends,
-            changed: !carried.meters.is_empty(),
-            ..Self::default()
-        }
-    }
-
     /// The lists of the next own state, once after a change: every meter's line, and the cold
     /// items when they differ from what the client holds.
     pub(super) fn take_lists(&mut self) -> Option<AfflictionLists> {
@@ -678,9 +616,10 @@ impl SimWorld {
         self.watch_afflictions(entity);
     }
 
-    /// One affliction tick of every player: a death ends its meters; the watched effects that
-    /// another part of the server applied start; the held effects' ticks fall due; the meters
-    /// move on; a full meter whose effect ended goes.
+    /// One affliction tick of every player: a death ends its meters, death's door does not
+    /// (Observed: `NH-MSQ-9`, `MSQ18`, `MSQ20`: the list empties with the dead head); the watched
+    /// effects that another part of the server applied start; the held effects' ticks fall due;
+    /// the meters move on; a full meter whose effect ended goes.
     pub(super) fn tick_afflictions(&mut self) {
         let content = std::sync::Arc::clone(&self.content);
         let rules = &content.afflictions;
@@ -692,7 +631,7 @@ impl SimWorld {
             .world
             .query::<(Entity, &Player, &Vitals)>()
             .iter(&self.world)
-            .map(|(entity, _, vitals)| (entity, vitals.health.is_dead()))
+            .map(|(entity, _, vitals)| (entity, vitals.is_dead()))
             .collect();
         for (entity, dead) in players {
             if dead {
@@ -866,6 +805,11 @@ impl SimWorld {
     fn add_affliction_effect(&mut self, entity: Entity, id: &str, depth: u8) {
         let crc = lowercase_crc32(id);
         let held = self.held_chain_effects(entity);
+        let ticks_on = self.holds_effect(entity, crc)
+            && self
+                .world
+                .get::<Player>(entity)
+                .is_some_and(|player| player.afflictions.runs.iter().any(|run| run.effect == crc));
         let now_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         let added = self
@@ -887,7 +831,10 @@ impl SimWorld {
         for equipped in content.afflictions.equipped_by(crc) {
             self.add_affliction_effect(entity, equipped, depth);
         }
-        self.start_affliction_tick(entity, crc);
+        // one more application keeps the beat of the held one
+        if !ticks_on {
+            self.start_affliction_tick(entity, crc);
+        }
         self.effect_applied(entity, crc, &held, depth);
     }
 
@@ -930,13 +877,17 @@ impl SimWorld {
                 let Some(tick) = rules.tick(run.effect) else {
                     return false;
                 };
+                if !effects.holds(run.effect) {
+                    return false;
+                }
                 let ends_ms = effects.ends_ms(run.effect);
                 loop {
-                    if !effects.holds(run.effect) || ends_ms.is_some_and(|end| run.next_ms > end) {
-                        return false;
-                    }
+                    // one more application can move the end past a beat to come
                     if run.next_ms > now_ms {
                         return true;
+                    }
+                    if ends_ms.is_some_and(|end| run.next_ms > end) {
+                        return false;
                     }
                     due.extend(tick.gains.iter().map(|gain| (run.next_ms, *gain)));
                     if tick.period_ms == 0 {
@@ -1080,10 +1031,11 @@ pub(super) mod tests {
     const BLIGHT_FULL_MS: u64 = 180_000;
     /// Retail curse meter: item 5, resistance 60, full for 0.89 s, no gain while full.
     const CURSE_ID: u8 = 5;
-    /// A hit adds 2 at 0.1 s (a light load); the potion takes 20 a second for 10 s.
+    /// A hit adds 2 after 0.75 s (a light load); the potion takes 20 a second for 10 s.
     const HIT_GAIN: f32 = 2.0;
-    const HIT_FIRST_MS: u64 = 100;
     const HIT_PERIOD_MS: u64 = 750;
+    /// its row has a `DelayInitialTick`
+    const HIT_FIRST_MS: u64 = HIT_PERIOD_MS;
     const ABSORB_FALL: f32 = -20.0;
     const ABSORB_PERIOD_MS: u64 = 1_000;
     /// Hits that fill the meter: 20 x 2 = 40.
@@ -1317,7 +1269,14 @@ pub(super) mod tests {
         ]
         .iter()
         .map(|id| effect_row(id, -1.0))
-        .chain(timed.iter().map(|(id, duration)| effect_row(id, *duration)))
+        .chain(
+            timed
+                .iter()
+                .map(|(id, duration)| nw_content::generated::StatusEffectData {
+                    refresh_duration: (*id == APPLY).then_some(false),
+                    ..effect_row(id, *duration)
+                }),
+        )
         .collect();
         content.status_effects = StatusEffectRules::from_tables(&nw_content::Tables {
             status_effect_data: vec![nw_content::table::Table {
@@ -1376,6 +1335,7 @@ pub(super) mod tests {
     fn at(world: &mut SimWorld, ms: u64) {
         world.server_ms = ms;
         world.tick_afflictions();
+        world.tick_status_effects(ms);
     }
 
     fn hot_items(lists: &AfflictionLists) -> Vec<(u8, HotLong)> {
@@ -1467,10 +1427,51 @@ pub(super) mod tests {
         // The 0.75 s effect has no second tick.
         at(&mut world, start + HIT_FIRST_MS + HIT_PERIOD_MS);
         assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
+        let second = world.server_ms;
         world.erosion_hit_taken(entity);
-        at(&mut world, start + 2 * HIT_PERIOD_MS);
+        at(&mut world, second + HIT_FIRST_MS);
         let lists = take(&mut world, entity).expect("second gain");
         assert_eq!(lists.cold, None, "the cold item is shown already");
+    }
+
+    #[test]
+    fn a_second_hit_keeps_the_beat_of_the_first() {
+        let (mut world, entity) = world();
+        world.erosion_joined(entity);
+        let start = world.server_ms;
+        world.erosion_hit_taken(entity);
+        at(&mut world, start + HIT_FIRST_MS / 2);
+        world.erosion_hit_taken(entity);
+        assert_eq!(value(&world, entity, EROSION), 0.0);
+        at(&mut world, start + HIT_FIRST_MS);
+        assert_eq!(value(&world, entity, EROSION), HIT_GAIN);
+    }
+
+    /// game data: `RefreshDuration` of `Catacombs_ApplyErosion` is false, so a hit in its 0.75 s
+    /// moves nothing, and the first hit after it starts it anew
+    #[test]
+    fn hits_without_a_break_gain_once_in_each_run_of_the_effect() {
+        const HIT_EVERY_MS: u64 = 500;
+        const STEP_MS: usize = 250;
+        const GAINS_MS: [u64; 3] = [750, 1_750, 2_750];
+        let (mut world, entity) = world();
+        world.erosion_joined(entity);
+        let start = world.server_ms;
+        let mut before = 0.0;
+        let mut gains = Vec::new();
+        for since_ms in (0..=3_000).step_by(STEP_MS) {
+            at(&mut world, start + since_ms);
+            let now = value(&world, entity, EROSION);
+            if now > before {
+                assert_eq!(now - before, HIT_GAIN);
+                gains.push(since_ms);
+                before = now;
+            }
+            if since_ms % HIT_EVERY_MS == 0 {
+                world.erosion_hit_taken(entity);
+            }
+        }
+        assert_eq!(gains, GAINS_MS);
     }
 
     #[test]
@@ -1849,7 +1850,7 @@ pub(super) mod tests {
     fn a_gas_area_gives_its_effect_again_and_its_blight_keeps_its_beat() {
         use nw_world::collision::{Geometry, IDENTITY_AFFINE};
         use nw_world::dungeon_scripts::Detector;
-        use nw_world::effect_areas::{AreaRules, EffectArea};
+        use nw_world::effect_areas::{AreaRules, AreaTargets, EffectArea};
         /// A sphere around the whole test world, metres.
         const WIDE_M: f32 = 100_000.0;
         const STEP_MS: u64 = 100;
@@ -1867,6 +1868,9 @@ pub(super) mod tests {
                 initial_delay_ms: DELAY_MS,
                 reapply_ms: DELAY_MS,
             },
+            targets: AreaTargets::All,
+            plays: None,
+            boxed: false,
         };
         std::sync::Arc::make_mut(&mut world.content)
             .effect_areas
@@ -1903,43 +1907,5 @@ pub(super) mod tests {
             .clear();
         world.tick_effect_areas();
         assert!(holds(&world, entity, GAS), "the gas's effect stays");
-    }
-
-    /// Undying: a sim border carries the meters, their phases and the tick runs.
-    #[test]
-    fn a_crossing_keeps_the_meters_as_they_were() {
-        let old = AfflictionMeters {
-            meters: vec![
-                Meter {
-                    kind: 7,
-                    int_id: 2,
-                    top: 100.0,
-                    value: 40.0,
-                    since_ms: 5_000,
-                    phase: Phase::Holding { until_ms: 9_000 },
-                    effect_added: false,
-                },
-                Meter {
-                    kind: 8,
-                    int_id: 3,
-                    top: 100.0,
-                    value: 100.0,
-                    since_ms: 6_000,
-                    phase: Phase::Afflicted,
-                    effect_added: true,
-                },
-            ],
-            runs: vec![TickRun {
-                effect: 11,
-                next_ms: 7_000,
-            }],
-            sends: 4,
-            ..AfflictionMeters::default()
-        };
-        let new = AfflictionMeters::continued(&old.carried());
-        assert_eq!(new.meters, old.meters);
-        assert_eq!(new.runs, old.runs);
-        assert_eq!(new.sends, old.sends);
-        assert!(new.changed, "its client gets the lists again");
     }
 }

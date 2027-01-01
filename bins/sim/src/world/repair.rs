@@ -70,7 +70,6 @@ impl SimWorld {
             |item_id: &str| item_class.is_some_and(|class| content.is_of_ui_class(item_id, class));
         let repairable = |item_id: &str| rolls.item(item_id).is_some_and(|row| row.repairable);
         let parts_progression = content.progression.categorical(REPAIR_PARTS_PROGRESSION);
-        let rate = self.combat.rates.repair_cost;
         let Some(mut player) = self.world.get_mut::<Player>(entity) else {
             return;
         };
@@ -104,7 +103,6 @@ impl SimWorld {
                 coins: total.coins.saturating_add(cost.coins),
                 parts: total.parts.saturating_add(cost.parts),
             });
-        let cost = scaled_cost(cost, rate);
         let parts_held = parts_progression.map_or(0, |parts| player.masteries.experience(parts));
         if player.coins < cost.coins || parts_held < cost.parts {
             tracing::debug!(
@@ -183,8 +181,8 @@ impl SimWorld {
         }
     }
 
-    /// Player `entity` completed a gather of `gatherable`: the tool in its tradeskill's slot
-    /// wears by the gather cost when durability loss is on.
+    /// Player `entity` completed a gather of `gatherable`: the tool in its tool slot
+    /// ([`super::gathering::tool_slot`]) wears by the gather cost when durability loss is on.
     pub(super) fn wear_tool(&mut self, entity: Entity, gatherable: &Gatherable) {
         let Some(slot_id) = super::gathering::tool_slot(gatherable) else {
             return;
@@ -223,26 +221,11 @@ impl SimWorld {
     }
 }
 
-/// Undying (T079): `cost` times the server's repair cost rate `rate`, rounded up so a cut rate
-/// still costs something; 0 makes it free.
-fn scaled_cost(cost: RepairCost, rate: f64) -> RepairCost {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "a repair of a few thousand coins at a rate of at least 0"
-    )]
-    let scale = |value: f64| (value * rate.max(0.0)).ceil() as u64;
-    RepairCost {
-        coins: scale(cost.coins as f64),
-        parts: u32::try_from(scale(f64::from(cost.parts))).unwrap_or(u32::MAX),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use nw_content::deaths_door::DeathsDoorRules;
     use nw_content::gameplay_config::GameplayConfig;
     use nw_content::item_repair::GearScoreUpgrades;
     use nw_content::item_rolls::{ItemRollRow, ItemRolls};
@@ -253,6 +236,7 @@ mod tests {
     use nw_messages::{FacetHeader, ItemRef, ItemRepairMsg};
 
     use super::*;
+    use crate::mobs::mob_entity;
     use crate::player_content::PlayerContent;
     use crate::world::gear::Gear;
     use crate::world::gear::tests::{BACKSTORY, CHARACTER, FLINT, SWORD, kits};
@@ -442,24 +426,27 @@ mod tests {
         assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 1);
     }
 
-    /// Undying (T079): a repair cost rate of 0 repairs for nothing; 2 costs twice the coins.
+    /// A mob or a player puts player 1 down, and it gives up: the wear is that of the killer.
     #[test]
-    fn the_repair_cost_rate_scales_the_coins_and_parts() {
-        let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
-        world.combat.rates.repair_cost = 0.0;
-        world.wear_at_death(entity, false);
-        let repair_all = ItemRepairMsg::RepairAllEquipment { header: header() };
-        world.repair_call(&connection(1), repair_all);
-        assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
-        assert_eq!(player(&world, entity).coins, 0, "no coins needed");
-        assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS);
-        world.combat.rates.repair_cost = 2.0;
-        world.wear_at_death(entity, false);
-        world.world.get_mut::<Player>(entity).expect("player").coins = 10;
-        world.repair_call(&connection(1), repair_all);
-        assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
-        assert_eq!(player(&world, entity).coins, 6, "twice the 2 coins");
-        assert_eq!(balance(&world, entity, REPAIR_PARTS_PROGRESSION), PARTS - 2);
+    fn a_give_up_wears_by_who_put_the_player_down() {
+        const FOE: u64 = 2;
+        const LETHAL: u32 = 100_000;
+        const NOW: u64 = 10_000;
+        const DOOR: (u64, u64) = (120_000, 1_000);
+        // ceil(375 × 0.12), and 0.4 of it by a player.
+        for (killer, lost) in [(mob_entity(0), 45), (FOE, 18), (1, 45)] {
+            let (mut world, entity) = world(REPAIR_PARTS_PROGRESSION, PARTS);
+            Arc::make_mut(&mut world.content).deaths_door = DeathsDoorRules::new(DOOR, &[], None);
+            join(&mut world, FOE, 2.0);
+            world.apply_hit(1, killer, LETHAL, 0, NOW);
+            assert_eq!(sword_durability(&world, entity), Some(SWORD_DURABILITY));
+            assert!(world.give_up_deaths_door(entity, 1, NOW + 1));
+            assert_eq!(
+                sword_durability(&world, entity),
+                Some(SWORD_DURABILITY - lost),
+                "killer {killer}"
+            );
+        }
     }
 
     #[test]

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Generic invites between two players of this sim (economy note
-//! `local-data/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade` activity, which
-//! starts a player trade when the invited player accepts, and the `Duel` activity, which starts
-//! a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`, the
-//! CRC-32 of `duel`, then 3406).
+//! `blighted-emu-research/notes/scratch-work/run15/economy/REPORT.md`, section 4): the `Trade`
+//! activity, which starts a player trade when the invited player accepts, and the `Duel` activity,
+//! which starts a duel ([`super::duel`]; retail `duel_capture`: 3404 with the activity `9bb4a762`,
+//! the CRC-32 of `duel`, then 3406).
 //!
 //! The invite (3404) names the invited character. When both players play here, have no other
 //! invite or trade, and stand within the activity's `MaxDistance`, the invite goes into the
@@ -15,37 +15,84 @@
 //! [`end::ELIGIBILITY_FAILED`] to the caller (retail: 1 to an accept that failed). An invite
 //! that runs out is cleared at the next economy round.
 //!
-//! Undying (T060): the `Shard` activity goes to another sim ([`super::shard_invites`]). The
-//! musical performance is not served here: its invite is refused with [`end::SYSTEM_ERROR`].
+//! The invite and the accept check the activity's entry rules ([`InviteActivity`]) on both
+//! players: the lowest level, no sanctuary when the row allows none, not in a game mode the row
+//! lists, and not in water of a depth the row lists (Observed: the client's `Duel` row; the
+//! client's own checks name each refusal, `genericinvitecommon.luac`). Inferred: retail refuses
+//! such a call with the same 2454. Observed: the client's check of an invite (`FUN_1433c2850`,
+//! refusal 13) takes the depth over the feet (`FUN_146a0eee0`), which is `Deep` from
+//! [`nw_sim_core::footing::DEEP_DEPTH_M`]. A swimmer floats higher than that, so a duel is open to it.
+//!
+//! A duel invite with the group forward type ([`GROUP_FORWARD`]) starts a group duel: each
+//! side is its player and that player's group mates here that pass the entry rules and stand
+//! within the activity's distance of it ([`super::duel`]).
+//!
+//! The other activities (musical performance, shard) are not served here: their invite is
+//! refused with [`end::SYSTEM_ERROR`].
+//!
+//! A player can turn off the invites of an activity in the client's options: the client sends
+//! the activities that are off when it enters the world (227) and each change (3407). An invite
+//! to such a player is refused with [`end::ELIGIBILITY_FAILED`] (Inferred: the client's text for
+//! [`end::PARTICIPANT_BLOCKED`] is about blocked and muted players). So is an invite to a player
+//! whose streamer mode (4142, which the sim reads on its way to the social service) blocks trade
+//! ([`STREAMER_MODE_TRADE`]) or duel ([`STREAMER_MODE_DUEL`]) invites (Inferred: the generic
+//! invite end values have no streamer reason).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy_ecs::entity::Entity;
+use nw_bus::ConnectionRef;
 use nw_messages::generic_invite::{
-    GENERIC_INVITE_COMPONENT, GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall,
-    InviteDetails, InviteExpiry, InviteFailedMsg, InviteParticipant, NO_PLATFORM, end,
+    GENERIC_INVITE_STATE_KEY, GenericInviteState, InviteCall, InviteDetails, InviteExpiry,
+    InviteFailedMsg, InviteParticipant, end, invite_header,
+};
+use nw_messages::platform_account::platform_account;
+use nw_messages::social::players::{
+    STREAMER_MODE_DUEL, STREAMER_MODE_LEN, STREAMER_MODE_TRADE, streamer_mode_blocks,
 };
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{BundleMember, EconomyMessage, FacetHeader, MemberState, ServerMessage};
+use nw_messages::{BundleMember, EconomyMessage, MemberState, ServerMessage};
+use nw_sim_core::WaterDepth;
 use uuid::Uuid;
 
-use super::duel::DUEL_MODE;
-use super::shard_invites::SHARD_ACTIVITY;
+use super::attack::Vitals;
+use super::duel::{DUEL_MODE, MAX_TEAM_SIZE};
 use super::{Body, Player, SimWorld, send_now};
+use crate::invite_rules::InviteActivity;
 
 /// The activities this sim serves (`GenericInvites` `ActivityCrc`).
 const TRADE_ACTIVITY: &str = "Trade";
-const SERVED_ACTIVITIES: [&str; 3] = [TRADE_ACTIVITY, DUEL_MODE, SHARD_ACTIVITY];
+const SERVED_ACTIVITIES: [&str; 2] = [TRADE_ACTIVITY, DUEL_MODE];
+/// The forward type of a group invite (`eForwardType_Group`). Inferred: 2, the value after
+/// `eForwardType_Solo`'s 1 (Observed: 1 in 5 of 5 retail duel invites, each a lone duel).
+const GROUP_FORWARD: u8 = 2;
 /// Nanoseconds per millisecond: the expiry is server nanoseconds since 2000-01-01.
 const NS_PER_MS: u64 = 1_000_000;
 /// The activity of a failure that names no invite.
 const NO_ACTIVITY: u32 = 0;
+/// The names of the client's `WaterDepth` enum (`FUN_142c55fb0`: 0 to 3).
+const NO_WATER: &str = "None";
+const VERY_SHALLOW_WATER: &str = "VeryShallow";
+const SHALLOW_WATER: &str = "Shallow";
+const DEEP_WATER: &str = "Deep";
+
+/// the `WaterDepth` name of water `feet_depth_m` over the feet
+fn water_depth_name(feet_depth_m: f32) -> &'static str {
+    match WaterDepth::of(feet_depth_m) {
+        WaterDepth::None => NO_WATER,
+        WaterDepth::VeryShallow => VERY_SHALLOW_WATER,
+        WaterDepth::Shallow => SHALLOW_WATER,
+        WaterDepth::Deep => DEEP_WATER,
+    }
+}
 
 /// One invite that waits for its answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingInvite {
     /// The CRC-32 of the lowercase activity.
     activity: u32,
+    /// The forward type of the invite.
+    forward: u8,
     /// The inviter's number and entity.
     inviter: (u64, Entity),
     /// The invited player's number and entity.
@@ -59,6 +106,10 @@ struct PendingInvite {
 pub(super) struct Invites {
     /// The waiting invites by id.
     pending: HashMap<[u8; RAW_ID_LEN], PendingInvite>,
+    /// The activities whose invites each player (by number) turned off.
+    disabled: HashMap<u64, HashSet<u32>>,
+    /// Each player's (by number) last streamer-mode settings.
+    streamer_modes: HashMap<u64, [u8; STREAMER_MODE_LEN]>,
 }
 
 impl Invites {
@@ -68,6 +119,25 @@ impl Invites {
             .iter()
             .find(|(_, invite)| invite.inviter.0 == number || invite.invitee.0 == number)
             .map(|(id, _)| *id)
+    }
+
+    /// Whether player `number` turned off the invites of `activity`.
+    fn turned_off(&self, number: u64, activity: u32) -> bool {
+        self.disabled
+            .get(&number)
+            .is_some_and(|activities| activities.contains(&activity))
+    }
+
+    /// Whether the streamer mode of player `number` blocks invites of the activity `name`.
+    fn streamer_blocks(&self, number: u64, name: &str) -> bool {
+        let category = if name.eq_ignore_ascii_case(TRADE_ACTIVITY) {
+            STREAMER_MODE_TRADE
+        } else {
+            STREAMER_MODE_DUEL
+        };
+        self.streamer_modes
+            .get(&number)
+            .is_some_and(|settings| streamer_mode_blocks(*settings, category))
     }
 }
 
@@ -84,43 +154,52 @@ impl SimWorld {
                 target,
                 ..
             } => {
-                // Undying: every invite call, to follow a real client's flow.
-                tracing::debug!(
-                    player = number,
-                    activity,
-                    forward,
-                    target = %String::from_utf8_lossy(target),
-                    "invite call"
-                );
-                if let Err((reason, why)) =
-                    self.send_invite(entity, number, *activity, *forward, target)
-                {
-                    tracing::info!(player = number, activity, reason, why, "invite refused");
+                if let Err(reason) = self.send_invite(entity, number, *activity, *forward, target) {
+                    tracing::info!(player = number, reason, "invite refused");
                     self.invite_failed(entity, number, *activity, reason);
                 }
             }
-            InviteCall::Reply { accept, .. } => {
-                tracing::debug!(player = number, accept, "invite reply");
-                self.reply_to_invite(entity, number, *accept);
+            InviteCall::Reply { accept, .. } => self.reply_to_invite(entity, number, *accept),
+            InviteCall::SyncDisabledOptions { activities, .. } => {
+                // The client sends eight keys a message, so each message adds to the set.
+                self.economy
+                    .invites
+                    .disabled
+                    .entry(number)
+                    .or_default()
+                    .extend(activities.iter().copied());
+            }
+            InviteCall::OptionChanged {
+                activity, enabled, ..
+            } => {
+                let activities = self.economy.invites.disabled.entry(number).or_default();
+                if *enabled {
+                    activities.remove(activity);
+                } else {
+                    activities.insert(*activity);
+                }
             }
         }
     }
 
-    /// Undying: what keeps player `number` from an invite: another invite, a trade or a duel.
-    pub(super) fn busy_with(&self, number: u64) -> Option<&'static str> {
-        if self.economy.invites.of(number).is_some() || self.shard_invites.has(number) {
-            Some("an open invite")
-        } else if self.trading(number) {
-            Some("a trade")
-        } else if self.duels.dueling(number) {
-            Some("a duel")
-        } else {
-            None
-        }
+    /// Keeps the streamer-mode `settings` (4142) of the player of `connection` (module doc).
+    pub fn note_streamer_mode(
+        &mut self,
+        connection: &ConnectionRef,
+        settings: [u8; STREAMER_MODE_LEN],
+    ) {
+        let Some(number) = self
+            .by_connection
+            .get(connection)
+            .and_then(|entity| self.world.get::<Player>(*entity))
+            .map(|player| player.number)
+        else {
+            return;
+        };
+        self.economy.invites.streamer_modes.insert(number, settings);
     }
 
     /// Player `number` (`entity`) invites the character of UUID text `target` to `activity`.
-    /// Undying: a refusal names its check for the log.
     fn send_invite(
         &mut self,
         entity: Entity,
@@ -128,8 +207,7 @@ impl SimWorld {
         activity: u32,
         forward: u8,
         target: &[u8],
-    ) -> Result<(), (u32, &'static str)> {
-        const NOT_ELIGIBLE: u32 = end::ELIGIBILITY_FAILED;
+    ) -> Result<(), u32> {
         let rules = self
             .content
             .invites
@@ -139,23 +217,14 @@ impl SimWorld {
                     .iter()
                     .any(|served| rules.name.eq_ignore_ascii_case(served))
             })
-            .ok_or((end::SYSTEM_ERROR, "activity not served"))?;
+            .cloned()
+            .ok_or(end::SYSTEM_ERROR)?;
         let (duration_ms, max_distance_m) = (rules.duration_ms, rules.max_distance_m);
-        let shard = rules.name.eq_ignore_ascii_case(SHARD_ACTIVITY);
+        let name = rules.name.clone();
         let character = std::str::from_utf8(target)
             .ok()
             .and_then(|text| Uuid::parse_str(text).ok())
-            .ok_or((NOT_ELIGIBLE, "target is not a character id"))?;
-        // Undying (T060): a shard invite goes to another sim ([`super::shard_invites`]).
-        if shard {
-            return self.send_shard_invite(
-                (entity, number),
-                activity,
-                forward,
-                character,
-                duration_ms,
-            );
-        }
+            .ok_or(end::ELIGIBILITY_FAILED)?;
         let (invitee, invitee_number) = self
             .by_connection
             .values()
@@ -163,38 +232,38 @@ impl SimWorld {
                 let player = self.world.get::<Player>(*other)?;
                 (player.character == character).then_some((*other, player.number))
             })
-            .ok_or((NOT_ELIGIBLE, "target not on this sim"))?;
-        if invitee_number == number {
-            return Err((NOT_ELIGIBLE, "self invite"));
-        }
-        // Undying: a trade whose window never opened (nothing offered or locked on either side)
-        // must not block every later invite: the inviter's new invite ends it.
-        if self.end_idle_trade(number) {
-            tracing::info!(player = number, "idle trade ended by a new invite");
-        }
-        if let Some(why) = self.busy_with(number) {
-            tracing::info!(player = number, busy = why, "inviter busy");
-            return Err((NOT_ELIGIBLE, "inviter busy"));
-        }
-        if let Some(why) = self.busy_with(invitee_number) {
-            tracing::info!(player = invitee_number, busy = why, "invitee busy");
-            return Err((NOT_ELIGIBLE, "invitee busy"));
+            .ok_or(end::ELIGIBILITY_FAILED)?;
+        let busy = |world: &Self, number| {
+            world.economy.invites.of(number).is_some()
+                || world.trading(number)
+                || world.duels.dueling(number)
+        };
+        if invitee_number == number
+            || busy(self, number)
+            || busy(self, invitee_number)
+            || !self.may_take_part(entity, &rules)
+            || !self.may_take_part(invitee, &rules)
+            || self.economy.invites.turned_off(invitee_number, activity)
+            || self.economy.invites.streamer_blocks(invitee_number, &name)
+        {
+            return Err(end::ELIGIBILITY_FAILED);
         }
         if !self.within(entity, invitee, max_distance_m) {
-            tracing::info!(player = number, max_distance_m, "invitee too far");
-            return Err((NOT_ELIGIBLE, "invitee too far"));
+            return Err(end::ELIGIBILITY_FAILED);
         }
-        let inviter_character = self
+        let (inviter_character, inviter_steam_id) = self
             .world
             .get::<Player>(entity)
-            .map(|player| player.character)
-            .ok_or((NOT_ELIGIBLE, "inviter gone"))?;
+            .map(|player| (player.character, player.steam_id))
+            .ok_or(end::ELIGIBILITY_FAILED)?;
+        let (platform, platform_id) = platform_account(inviter_steam_id);
         let id = *Uuid::new_v4().as_bytes();
         let expires_ms = self.server_ms.saturating_add(duration_ms);
         self.economy.invites.pending.insert(
             id,
             PendingInvite {
                 activity,
+                forward,
                 inviter: (number, entity),
                 invitee: (invitee_number, invitee),
                 expires_ms,
@@ -207,8 +276,8 @@ impl SimWorld {
                 forward,
                 participants: vec![InviteParticipant {
                     character: *inviter_character.as_bytes(),
-                    platform: NO_PLATFORM,
-                    platform_id: Vec::new(),
+                    platform,
+                    platform_id: platform_id.into_bytes(),
                 }],
                 expiry: InviteExpiry {
                     word: 0,
@@ -229,10 +298,6 @@ impl SimWorld {
 
     /// Player `number` (`entity`) answers the invite it got.
     fn reply_to_invite(&mut self, entity: Entity, number: u64, accept: bool) {
-        // Undying (T060): an invite of another sim's player to its shard.
-        if self.reply_to_shard_invite(entity, number, accept) {
-            return;
-        }
         let found = self
             .economy
             .invites
@@ -241,7 +306,6 @@ impl SimWorld {
             .find(|(_, invite)| invite.invitee.0 == number)
             .map(|(id, invite)| (*id, *invite));
         let Some((id, invite)) = found else {
-            tracing::info!(player = number, accept, "invite reply without an open invite");
             if accept {
                 // No invite waits for this player: the activity is unknown, so none is named.
                 self.invite_failed(entity, number, NO_ACTIVITY, end::ELIGIBILITY_FAILED);
@@ -250,20 +314,12 @@ impl SimWorld {
         };
         self.drop_invite(id);
         if invite.expires_ms <= self.server_ms {
-            tracing::info!(player = number, accept, "invite reply after the invite ran out");
             if accept {
                 self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
             }
             return;
         }
         let (inviter_number, inviter) = invite.inviter;
-        tracing::info!(
-            inviter = inviter_number,
-            invitee = number,
-            activity = invite.activity,
-            accept,
-            "invite answered"
-        );
         if !accept {
             self.invite_failed(
                 inviter,
@@ -273,17 +329,29 @@ impl SimWorld {
             );
             return;
         }
-        let rules = self.content.invites.activity(invite.activity);
-        let max_distance_m = rules.map_or(0.0, |rules| rules.max_distance_m);
-        let duel = rules.is_some_and(|rules| rules.name.eq_ignore_ascii_case(DUEL_MODE));
-        let started = self.within(inviter, entity, max_distance_m)
-            && if duel {
-                self.start_duel(inviter, entity)
+        let rules = self.content.invites.activity(invite.activity).cloned();
+        let started = rules.is_some_and(|rules| {
+            let max_distance_m = rules.max_distance_m;
+            let duel = rules.name.eq_ignore_ascii_case(DUEL_MODE);
+            if !self.within(inviter, entity, max_distance_m)
+                || !self.may_take_part(inviter, &rules)
+                || !self.may_take_part(entity, &rules)
+            {
+                return false;
+            }
+            if !duel {
+                return self.start_trade(inviter, entity);
+            }
+            let teams = if invite.forward == GROUP_FORWARD {
+                let first = self.duel_side(inviter, &rules, &[entity]);
+                let second = self.duel_side(entity, &rules, &first);
+                [first, second]
             } else {
-                self.start_trade(inviter, entity)
+                [vec![inviter], vec![entity]]
             };
+            self.start_duel(teams)
+        });
         if !started {
-            tracing::info!(player = number, duel, "accepted invite did not start");
             self.invite_failed(entity, number, invite.activity, end::ELIGIBILITY_FAILED);
         }
     }
@@ -302,15 +370,14 @@ impl SimWorld {
         for id in expired {
             self.drop_invite(id);
         }
-        self.expire_shard_invites();
     }
 
-    /// Player `number` left: its invite ends.
+    /// Player `number` left: its invite ends, and its options are forgotten.
     pub(super) fn invites_left(&mut self, number: u64) {
+        self.economy.invites.disabled.remove(&number);
         if let Some(id) = self.economy.invites.of(number) {
             self.drop_invite(id);
         }
-        self.shard_invites_left(number);
     }
 
     /// Ends invite `id` without its activity: both states are cleared.
@@ -319,6 +386,72 @@ impl SimWorld {
             self.put_invite_state(invite.inviter.1, GenericInviteState::cleared());
             self.put_invite_state(invite.invitee.1, GenericInviteState::cleared());
         }
+    }
+
+    /// Whether player `entity` passes the entry rules of `rules`: its shown level is at least
+    /// the lowest one, it is out of a sanctuary unless the row allows one, this sim does not
+    /// run a game mode the row lists, and the water at its feet is of no depth the row lists.
+    fn may_take_part(&self, entity: Entity, rules: &InviteActivity) -> bool {
+        let Some(player) = self.world.get::<Player>(entity) else {
+            return false;
+        };
+        let level = self.content.progression.shown_level_of(player.experience);
+        let game_mode_allowed = self
+            .instance_run
+            .as_ref()
+            .is_none_or(|run| !rules.disallows_game_mode(run.game_mode()));
+        level >= rules.min_level
+            && (rules.allow_in_sanctuary || !player.pvp_wait.in_sanctuary())
+            && game_mode_allowed
+            && !rules.disallows_water_depth(self.water_depth_of(entity))
+    }
+
+    /// the `WaterDepth` name of the water at the feet of player `entity`
+    fn water_depth_of(&self, entity: Entity) -> &'static str {
+        self.over_player_ground(entity, |ground, at, sea_level_m| {
+            ground
+                .water_surface(at.x, at.y, sea_level_m)
+                .map(|surface_m| surface_m - at.z)
+        })
+        .flatten()
+        .map_or(NO_WATER, water_depth_name)
+    }
+
+    /// The side of player `leader` in a group duel of `rules`: the leader, then its group
+    /// mates here that are not in `taken`, stand, duel with no one, pass the entry rules and
+    /// stand within the activity's distance of it, by player number; at most
+    /// [`MAX_TEAM_SIZE`].
+    fn duel_side(&self, leader: Entity, rules: &InviteActivity, taken: &[Entity]) -> Vec<Entity> {
+        let Some(group) = self
+            .world
+            .get::<Player>(leader)
+            .and_then(|player| player.social.group())
+        else {
+            return vec![leader];
+        };
+        let mut mates: Vec<(u64, Entity)> = self
+            .by_connection
+            .values()
+            .filter_map(|mate| {
+                let player = self.world.get::<Player>(*mate)?;
+                let joins = *mate != leader
+                    && !taken.contains(mate)
+                    && player.social.group() == Some(group)
+                    && !self.duels.dueling(player.number)
+                    && self
+                        .world
+                        .get::<Vitals>(*mate)
+                        .is_some_and(|vitals| !vitals.fallen())
+                    && self.may_take_part(*mate, rules)
+                    && self.within(leader, *mate, rules.max_distance_m);
+                joins.then_some((player.number, *mate))
+            })
+            .collect();
+        mates.sort_unstable_by_key(|(number, _)| *number);
+        std::iter::once(leader)
+            .chain(mates.into_iter().map(|(_, mate)| mate))
+            .take(MAX_TEAM_SIZE)
+            .collect()
     }
 
     /// Whether players `first` and `second` stand within `max_m` of each other on the ground.
@@ -334,7 +467,7 @@ impl SimWorld {
         }
     }
 
-    pub(super) fn put_invite_state(&mut self, entity: Entity, state: GenericInviteState) {
+    fn put_invite_state(&mut self, entity: Entity, state: GenericInviteState) {
         if let Some(mut player) = self.world.get_mut::<Player>(entity) {
             player.extra_members.push(BundleMember {
                 component: GENERIC_INVITE_STATE_KEY,
@@ -344,13 +477,7 @@ impl SimWorld {
     }
 
     /// Tells player `number` (`entity`) that its invite to `activity` failed for `reason`.
-    pub(super) fn invite_failed(
-        &mut self,
-        entity: Entity,
-        number: u64,
-        activity: u32,
-        reason: u32,
-    ) {
+    fn invite_failed(&mut self, entity: Entity, number: u64, activity: u32, reason: u32) {
         let Some(connection) = self
             .world
             .get::<Player>(entity)
@@ -359,7 +486,7 @@ impl SimWorld {
             return;
         };
         let failed = ServerMessage::Economy(EconomyMessage::InviteFailed(InviteFailedMsg {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, number),
+            header: invite_header(number),
             activity,
             reason,
         }));
@@ -372,47 +499,111 @@ mod tests {
     use std::sync::Arc;
 
     use nw_messages::p2p_trade::TradeMessage;
+    use nw_sim_core::character::SWIM_DEPTH_M;
+    use nw_sim_core::footing::DEEP_DEPTH_M;
 
     use super::*;
-    use crate::invite_rules::{InviteActivity, InviteRules};
+    use crate::invite_rules::InviteRules;
     use crate::player_content::PlayerContent;
-    use crate::world::tests::{NOW, SERVER_TIME, admit_at, messages_to, world_with_spawns};
+    use crate::trading_post::{Settlement, Settlements};
+    use crate::world::social_states::tests::join_group;
+    use crate::world::tests::{
+        MANY, NOW, SERVER_TIME, admit_at, messages_to, settings, world_with_spawns_in,
+    };
 
     const INVITER: u64 = 1;
     const INVITEE: u64 = 2;
+    /// The group mates of the group duel test: the inviter's, then the invited player's.
+    const INVITER_MATE: u64 = 3;
+    const INVITEE_MATE: u64 = 4;
+    /// A group mate of the inviter too far from it to join its side.
+    const FAR_MATE: u64 = 5;
+    /// The ids of the inviter's group and of the invited player's.
+    const INVITER_GROUP: u128 = 11;
+    const INVITEE_GROUP: u128 = 12;
     /// The CRC-32 of `trade` and of `duel`.
     const TRADE: u32 = 0x7e1a_4366;
     const DUEL: u32 = 0x9bb4_a762;
     /// The client's `Trade` row.
     const TRADE_SECONDS_MS: u64 = 10_000;
     const TRADE_DISTANCE_M: f32 = 10.0;
+    /// The client's `Duel` row.
+    const DUEL_SECONDS_MS: u64 = 10_000;
+    const DUEL_DISTANCE_M: f32 = 20.0;
+    /// The shown level of a new test player (no experience, no level table).
+    const NEW_PLAYER_LEVEL: u32 = 1;
     /// Retail forward type.
     const FORWARD: u8 = 1;
     const NEAR_X: f32 = 1.0;
     const FAR_X: f32 = 50.0;
+    /// The id of the test settlement, a sanctuary at the origin.
+    const SETTLEMENT: u64 = 1;
+
+    /// The client's `Trade` row.
+    fn trade_row() -> InviteActivity {
+        InviteActivity {
+            name: TRADE_ACTIVITY.to_owned(),
+            duration_ms: TRADE_SECONDS_MS,
+            max_distance_m: TRADE_DISTANCE_M,
+            allow_in_sanctuary: true,
+            ..InviteActivity::default()
+        }
+    }
+
+    /// The client's `Duel` row with the lowest level `min_level`.
+    fn duel_row(min_level: u32) -> InviteActivity {
+        InviteActivity {
+            name: DUEL_MODE.to_owned(),
+            duration_ms: DUEL_SECONDS_MS,
+            max_distance_m: DUEL_DISTANCE_M,
+            min_level,
+            allow_in_sanctuary: false,
+            disallowed_game_modes: vec![DUEL_MODE.to_owned()],
+            disallowed_water_depths: vec![DEEP_WATER.to_owned()],
+        }
+    }
+
+    /// A world with the rules `rows` and the players `places` (number, x).
+    fn players(rows: Vec<InviteActivity>, places: &[(u64, f32)]) -> SimWorld {
+        let cap = u32::try_from(places.len()).expect("a few players");
+        let mut world = world_with_spawns_in(settings(MANY, cap), Vec::new());
+        world.content = Arc::new(PlayerContent {
+            invites: InviteRules::of(rows),
+            ..PlayerContent::default()
+        });
+        for (number, at) in places {
+            world
+                .admit(&admit_at(*number, *at, true), NOW, SERVER_TIME)
+                .expect("admit");
+        }
+        world
+    }
 
     /// A world with the trade rules, the inviter at x 0 and the invited player at `x`.
     fn two_players(x: f32) -> (SimWorld, Entity, Entity) {
-        let mut world = world_with_spawns(Vec::new());
-        world.content = Arc::new(PlayerContent {
-            invites: InviteRules::of([InviteActivity {
-                name: TRADE_ACTIVITY.to_owned(),
-                duration_ms: TRADE_SECONDS_MS,
-                max_distance_m: TRADE_DISTANCE_M,
-            }]),
-            ..PlayerContent::default()
-        });
-        for (number, at) in [(INVITER, 0.0), (INVITEE, x)] {
-            world
-                .admit(&admit_at(number, at, true), NOW, SERVER_TIME)
-                .expect("admit");
-        }
+        let mut world = players(vec![trade_row()], &[(INVITER, 0.0), (INVITEE, x)]);
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        (world, inviter, invitee)
+    }
+
+    /// A world with the duel rule of the lowest level `min_level` and two players near.
+    fn two_duelists(min_level: u32) -> (SimWorld, Entity, Entity) {
+        let mut world = players(
+            vec![duel_row(min_level)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
         let inviter = world.player_by_number(INVITER).expect("inviter");
         let invitee = world.player_by_number(INVITEE).expect("invitee");
         (world, inviter, invitee)
     }
 
     fn invite(world: &mut SimWorld, from: Entity, to: Entity, activity: u32) {
+        invite_as(world, from, to, activity, FORWARD);
+    }
+
+    /// Player `from` invites player `to` to `activity` with the forward type `forward`.
+    fn invite_as(world: &mut SimWorld, from: Entity, to: Entity, activity: u32, forward: u8) {
         let target = world
             .world
             .get::<Player>(to)
@@ -422,9 +613,9 @@ mod tests {
             .to_string()
             .into_bytes();
         let call = InviteCall::Send {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITER),
+            header: invite_header(INVITER),
             activity,
-            forward: FORWARD,
+            forward,
             target,
         };
         world.invite_call(from, &call);
@@ -432,7 +623,7 @@ mod tests {
 
     fn reply(world: &mut SimWorld, from: Entity, accept: bool) {
         let call = InviteCall::Reply {
-            header: FacetHeader::of(GENERIC_INVITE_COMPONENT, INVITEE),
+            header: invite_header(INVITEE),
             accept,
         };
         world.invite_call(from, &call);
@@ -478,7 +669,11 @@ mod tests {
             .expect("player")
             .character;
         assert_eq!(details.participants[0].character, *inviter_id.as_bytes());
-        assert_eq!(details.participants[0].platform, NO_PLATFORM);
+        assert_eq!(
+            details.participants[0].platform,
+            nw_messages::platform_account::NO_PLATFORM_TYPE,
+            "a player with no Steam id"
+        );
         assert_eq!(
             details.expiry.since_2000_ns,
             (world.server_ms + TRADE_SECONDS_MS) * NS_PER_MS
@@ -529,18 +724,54 @@ mod tests {
         assert_eq!(failures(&mut world, INVITER), vec![end::SYSTEM_ERROR]);
     }
 
-    /// Undying: an accepted trade that saw no offer does not block the next invite.
     #[test]
-    fn a_new_invite_ends_an_idle_trade() {
+    fn a_player_that_turned_off_an_activity_gets_no_invite_of_it() {
         let (mut world, inviter, invitee) = two_players(NEAR_X);
+        let header = invite_header(INVITEE);
+        let sync = InviteCall::SyncDisabledOptions {
+            header,
+            activities: vec![DUEL, TRADE],
+        };
+        world.invite_call(invitee, &sync);
         invite(&mut world, inviter, invitee, TRADE);
-        reply(&mut world, invitee, true);
-        assert!(world.trading(INVITER) && world.trading(INVITEE));
-        world.take_messages();
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
+        let on = InviteCall::OptionChanged {
+            header,
+            activity: TRADE,
+            enabled: true,
+        };
+        world.invite_call(invitee, &on);
         invite(&mut world, inviter, invitee, TRADE);
-        assert!(!world.trading(INVITER) && !world.trading(INVITEE));
         assert!(failures(&mut world, INVITER).is_empty());
-        assert!(world.economy.invites.of(INVITEE).is_some());
+        assert_eq!(invite_states(&world, invitee).len(), 1, "the invite");
+    }
+
+    #[test]
+    fn a_streamer_blocking_trade_invites_gets_no_trade_invite() {
+        use nw_messages::social::players::STREAMER_MODE_MAIN;
+
+        let (mut world, inviter, invitee) = two_players(NEAR_X);
+        let connection = world
+            .by_connection
+            .iter()
+            .find(|(_, entity)| **entity == invitee)
+            .map(|(connection, _)| connection.clone())
+            .expect("the invitee's connection");
+        let streamer = |bits: u16| bits.to_le_bytes();
+        world.note_streamer_mode(
+            &connection,
+            streamer(STREAMER_MODE_MAIN | STREAMER_MODE_TRADE),
+        );
+        invite(&mut world, inviter, invitee, TRADE);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        world.note_streamer_mode(
+            &connection,
+            streamer(STREAMER_MODE_MAIN | STREAMER_MODE_DUEL),
+        );
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty(), "duel bit only");
+        assert_eq!(invite_states(&world, invitee).len(), 1, "the invite");
     }
 
     #[test]
@@ -555,5 +786,116 @@ mod tests {
         );
         reply(&mut world, invitee, true);
         assert_eq!(failures(&mut world, INVITEE), vec![end::ELIGIBILITY_FAILED]);
+    }
+
+    /// The `Duel` row's `MinLevel` (10 in the client's data): a player below it can neither
+    /// invite nor be invited.
+    #[test]
+    fn a_duel_invite_below_the_lowest_level_is_refused() {
+        let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL + 1);
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
+        let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL);
+        invite(&mut world, inviter, invitee, DUEL);
+        reply(&mut world, invitee, true);
+        assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+    }
+
+    /// The `Duel` row's `AllowInSanctuary` false (client tip: no duel in a settlement); the
+    /// `Trade` row allows a sanctuary.
+    #[test]
+    fn a_duel_invite_in_a_sanctuary_is_refused_and_a_trade_is_not() {
+        let mut world = players(
+            vec![trade_row(), duel_row(NEW_PLAYER_LEVEL)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
+        Arc::make_mut(&mut world.content).settlements = Settlements::of(vec![Settlement {
+            id: SETTLEMENT,
+            x: 0.0,
+            y: 0.0,
+        }]);
+        world.tick_pvp_flags(NOW);
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert!(!invite_states(&world, invitee).is_empty());
+    }
+
+    /// the sea stands `depth_m` over the feet of player `entity`
+    fn put_under_water(world: &mut SimWorld, entity: Entity, depth_m: f32) {
+        let body = world.world.get::<Body>(entity).expect("body");
+        world.settings.ocean_level_m = body.motion.position().z + depth_m;
+    }
+
+    /// the `Duel` row's `DisallowedWaterDepths` is `Deep` and the `Trade` row lists none
+    #[test]
+    fn a_duel_invite_in_deep_water_is_refused_and_a_trade_is_not() {
+        let mut world = players(
+            vec![trade_row(), duel_row(NEW_PLAYER_LEVEL)],
+            &[(INVITER, 0.0), (INVITEE, NEAR_X)],
+        );
+        let inviter = world.player_by_number(INVITER).expect("inviter");
+        let invitee = world.player_by_number(INVITEE).expect("invitee");
+        put_under_water(&mut world, inviter, DEEP_DEPTH_M + 0.1);
+        invite(&mut world, inviter, invitee, DUEL);
+        assert_eq!(failures(&mut world, INVITER), vec![end::ELIGIBILITY_FAILED]);
+        assert!(invite_states(&world, invitee).is_empty());
+        invite(&mut world, inviter, invitee, TRADE);
+        assert!(failures(&mut world, INVITER).is_empty());
+        assert!(!invite_states(&world, invitee).is_empty());
+    }
+
+    /// the client's depth of a wader and of a floating swimmer is `Shallow`
+    #[test]
+    fn a_wader_and_a_swimmer_can_duel() {
+        for depth_m in [1.3, SWIM_DEPTH_M] {
+            let (mut world, inviter, invitee) = two_duelists(NEW_PLAYER_LEVEL);
+            put_under_water(&mut world, inviter, depth_m);
+            invite(&mut world, inviter, invitee, DUEL);
+            assert!(failures(&mut world, INVITER).is_empty(), "{depth_m} m");
+            reply(&mut world, invitee, true);
+            assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+        }
+    }
+
+    /// A group duel: each side is its player and its group mates near it; a solo invite
+    /// between the same players is a duel of the two.
+    #[test]
+    fn a_group_duel_invite_puts_each_group_on_a_side() {
+        for (forward, joined) in [(GROUP_FORWARD, true), (FORWARD, false)] {
+            let mut world = players(
+                vec![duel_row(NEW_PLAYER_LEVEL)],
+                &[
+                    (INVITER, 0.0),
+                    (INVITEE, NEAR_X),
+                    (INVITER_MATE, -NEAR_X),
+                    (INVITEE_MATE, NEAR_X * 2.0),
+                    (FAR_MATE, FAR_X),
+                ],
+            );
+            for (number, group) in [
+                (INVITER, INVITER_GROUP),
+                (INVITER_MATE, INVITER_GROUP),
+                (FAR_MATE, INVITER_GROUP),
+                (INVITEE, INVITEE_GROUP),
+                (INVITEE_MATE, INVITEE_GROUP),
+            ] {
+                let entity = world.player_by_number(number).expect("player");
+                let character = world.world.get::<Player>(entity).expect("player").character;
+                join_group(&mut world, character, group);
+            }
+            let inviter = world.player_by_number(INVITER).expect("inviter");
+            let invitee = world.player_by_number(INVITEE).expect("invitee");
+            invite_as(&mut world, inviter, invitee, DUEL, forward);
+            reply(&mut world, invitee, true);
+            assert!(world.duels.dueling(INVITER) && world.duels.dueling(INVITEE));
+            assert_eq!(world.duels.dueling(INVITER_MATE), joined);
+            assert_eq!(world.duels.dueling(INVITEE_MATE), joined);
+            assert!(!world.duels.dueling(FAR_MATE), "too far from its leader");
+        }
     }
 }

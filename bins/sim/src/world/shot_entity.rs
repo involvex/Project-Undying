@@ -22,7 +22,9 @@
 //! effect of a weapon with a gem (the default effect is sent).
 
 use bevy_ecs::entity::Entity;
-use nw_content::shot_entities::ShotEntity;
+use nw_content::passive_abilities::Trigger;
+use nw_content::shot_entities::{ShotChange, ShotEntity, ShotSource};
+use nw_content::status_effects::RowKey;
 use nw_content::town_props::ASSET_ID_LEN;
 use nw_messages::facet::facet_entity;
 use nw_messages::projectile_state::{
@@ -36,22 +38,29 @@ use nw_messages::{
 use nw_sim_core::Position;
 
 use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
+use super::hit_shape::MetVolume;
+use super::passives::NO_OTHER;
 use super::projectile::{AimLine, muzzle_of};
 use super::{Player, SimWorld};
 
 /// The namespace of the `GdeRef`s of shot entities ("shotenty").
 const SHOT_ENTITY_NAMESPACE: u64 = 0x7368_6f74_656e_7479;
 /// How long after the card the time anchor goes out (Observed: 65 to 85 ms; two ticks).
-const TIME_ANCHOR_MS: u64 = 66;
+pub(super) const TIME_ANCHOR_MS: u64 = 66;
 /// How long after its end (a hit, or the end of its flight) the entity leaves the views
 /// (Observed: the slice's lifetime plus 1.0 s in every slice).
 pub(super) const AFTER_END_MS: u64 = 1_000;
-/// The hit volume a hit on a player or a mob names (`collidedWithHitVolumeIndex`, and the
-/// 2720 result byte of a turret shot). The sim does not know the target's hit volumes, so it
-/// sends retail's most common value (Observed: 0 in 21,158 of the 65,265 first hits of player
-/// shots on mobs, 11,018 held no volume; 791 of the 1,377 indexed 2720 results of the 12
-/// ledgers with 2720).
-pub(super) const BODY_HIT_VOLUME: u8 = 0;
+/// The hit volume a hit on a player, or on a mob without hit volumes, names: retail's most common
+/// one (Observed: 0 in 21,158 of the 65,265 first hits of player shots on mobs, 11,018 held no
+/// volume; 791 of the 1,377 indexed 2720 results of the 12 ledgers with 2720).
+const BODY_HIT_VOLUME: u8 = 0;
+
+/// The `collidedWithHitVolumeIndex` of a hit on a body whose hit volume `met` it met, and the
+/// 2720 result byte of a turret shot on it: the place of the volume in the creature's list
+/// (Observed: the index of 9,744 of 10,746 retail shots names the volume of their hit).
+pub(super) fn volume_index(met: Option<MetVolume>) -> u8 {
+    met.map_or(BODY_HIT_VOLUME, |met| met.index)
+}
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
 /// Microseconds per millisecond.
@@ -85,6 +94,8 @@ pub(super) struct LiveShot {
     component: u64,
     /// When its time anchor goes out, and the anchor; `None` once it went.
     anchor: Option<(u64, u64)>,
+    /// when it starts to fall after its anchor, ms, sent with it
+    falls_after_ms: Option<u16>,
     /// How long it stays after a hit, ms.
     stuck_ms: u64,
     /// When it leaves the views.
@@ -131,12 +142,15 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
                 velocity: change.velocity.or(state.velocity),
                 gravity_override: change.gravity_override.or(state.gravity_override),
                 time_anchor_us: change.time_anchor_us.or(state.time_anchor_us),
+                accel_ms: change.accel_ms.or(state.accel_ms),
+                bounce_ms: change.bounce_ms.or(state.bounce_ms),
                 collided_with: change.collided_with.or(state.collided_with),
                 hit_volume: change.hit_volume.or(state.hit_volume),
                 flags: change.flags.or(state.flags),
                 owner: change.owner.or(state.owner),
                 ranged_attack: change.ranged_attack.or(state.ranged_attack),
                 weapon_effect: change.weapon_effect.or(state.weapon_effect),
+                thrown_weapon: change.thrown_weapon.or(state.thrown_weapon),
                 damage_table: change.damage_table.or(state.damage_table),
                 damage_row: change.damage_row.or(state.damage_row),
             };
@@ -145,17 +159,26 @@ fn merge_state(members: &mut [BundleMember], change: ProjectileState) {
 }
 
 impl SimWorld {
-    /// Spawns the entity of a shot of the damage row `damage_id` that player `shooter` fires
-    /// from `from` along `aim` at `now_ms`; gives its slot key. `None` for a row without an
-    /// entity in the table (a hit scan, a row no retail capture shows).
+    /// Spawns the entity of the shot that `source` of player `shooter` fires from `from` along
+    /// `aim` at `now_ms`, whose hit has damage row `damage_id`; gives its slot key. `None` for a
+    /// shot without an entity in the table (a hit scan). Its state names the damage row and the
+    /// attack that the shooter's abilities put in place of its own.
     pub(super) fn spawn_shot_entity(
         &mut self,
         shooter: Entity,
-        damage_id: &str,
+        (source, damage_id): (ShotSource<'_>, Option<&str>),
         (from, aim): (Position, AimLine),
         now_ms: u64,
     ) -> Option<u64> {
-        let shot: ShotEntity = *self.content.shot_entities.of(damage_id)?;
+        let row = damage_id
+            .and_then(|id| self.combat.data.attack(id))
+            .map(|row| RowKey::of(&row.table, &row.damage_id));
+        let mods = self.passive_hit_mods(shooter, NO_OTHER, &[Trigger::Hit], row, now_ms);
+        let change = ShotChange {
+            attack: mods.attack.as_deref(),
+            damage_row: mods.row.as_deref(),
+        };
+        let shot: ShotEntity = self.content.shot_entities.of(source, change)?;
         let owner = facet_entity(self.world.get::<Player>(shooter)?.number);
         // The shot leaves the middle of the shooter's body ([`AimLine::of`]).
         let muzzle = muzzle_of(from);
@@ -189,15 +212,15 @@ impl SimWorld {
         spawn: ProjectileSpawn,
         now_ms: u64,
     ) -> Option<(u64, [u8; RAW_ID_LEN])> {
-        self.spawn_projectile_with(spawn, Vec::new(), now_ms)
+        self.spawn_projectile_with(spawn, |_| Vec::new(), now_ms)
     }
 
-    /// [`SimWorld::spawn_projectile`] with the other states of its slice, `others` (a mob
-    /// projectile's ownership, [`super::mob_shot`]).
+    /// [`SimWorld::spawn_projectile`] with the other states of its slice, `others` by its
+    /// `GdeRef` (a mob projectile's ownership, [`super::mob_shot`]).
     pub(super) fn spawn_projectile_with(
         &mut self,
         spawn: ProjectileSpawn,
-        others: Vec<BundleMember>,
+        others: impl FnOnce([u8; RAW_ID_LEN]) -> Vec<BundleMember>,
         now_ms: u64,
     ) -> Option<(u64, [u8; RAW_ID_LEN])> {
         let muzzle = spawn.muzzle;
@@ -234,8 +257,9 @@ impl SimWorld {
             }
             // Retail: the members in component order (the grenadier bomb's ownership on 1
             // before its projectile state on 2, newchar-retail-2026-09-18 802.637 s).
-            members.extend(others);
+            members.extend(others(gde_ref));
             members.push(state_member(spawn.component, state));
+            members.sort_by_key(|member| member.component);
             Station {
                 gde_ref,
                 position: muzzle,
@@ -251,6 +275,7 @@ impl SimWorld {
                 now_ms.saturating_add(TIME_ANCHOR_MS),
                 self.server_ms.saturating_mul(US_PER_MS),
             )),
+            falls_after_ms: None,
             stuck_ms: spawn.stuck_ms,
             until_ms: now_ms
                 .saturating_add(spawn.flying_ms)
@@ -296,6 +321,7 @@ impl SimWorld {
             number,
             component: CARD_COMPONENT,
             anchor: None,
+            falls_after_ms: None,
             stuck_ms: 0,
             until_ms: now_ms.saturating_add(lasting_ms),
         });
@@ -304,8 +330,14 @@ impl SimWorld {
 
     /// The shot entity of slot key `number` hit the entity `target` (a mob's or a player's
     /// number) at `at` at `now_ms`: its state names the hit, and it stays its stuck lifetime.
-    pub(super) fn shot_entity_hit(&mut self, number: u64, target: u64, at: Position, now_ms: u64) {
-        self.shot_entity_impact(number, Some(target), at, now_ms);
+    pub(super) fn shot_entity_hit(
+        &mut self,
+        number: u64,
+        (target, volume): (u64, Option<MetVolume>),
+        at: Position,
+        now_ms: u64,
+    ) {
+        self.shot_entity_impact(number, Some((target, volume)), at, now_ms);
     }
 
     /// The shot entity of slot key `number` ended its flight at `at` at `now_ms`: on the entity
@@ -315,11 +347,12 @@ impl SimWorld {
     pub(super) fn shot_entity_impact(
         &mut self,
         number: u64,
-        target: Option<u64>,
+        target: Option<(u64, Option<MetVolume>)>,
         at: Position,
         now_ms: u64,
     ) {
-        let collided = target.map(|target| (facet_entity(target), Some(BODY_HIT_VOLUME)));
+        let collided =
+            target.map(|(target, volume)| (facet_entity(target), Some(volume_index(volume))));
         self.shot_entity_collided(number, collided, at, now_ms);
     }
 
@@ -373,6 +406,53 @@ impl SimWorld {
         );
     }
 
+    /// The shot of slot key `number` starts to fall `falls_after_ms` after its time anchor,
+    /// which names that too.
+    pub(super) fn shot_entity_falls_after(&mut self, number: u64, falls_after_ms: u64) {
+        if let Some(live) = self
+            .live_shots
+            .iter_mut()
+            .find(|live| live.number == number)
+        {
+            live.falls_after_ms = Some(u16::try_from(falls_after_ms).unwrap_or(u16::MAX));
+        }
+    }
+
+    /// The shot entity of slot key `number` bounced at `at` and goes on at `velocity`,
+    /// `since_ms` after its time anchor.
+    pub(super) fn shot_entity_bounced(
+        &mut self,
+        number: u64,
+        (at, velocity): (Position, [f32; 3]),
+        since_ms: u64,
+    ) {
+        let Some(component) = self
+            .live_shots
+            .iter()
+            .find(|live| live.number == number)
+            .map(|live| live.component)
+        else {
+            return;
+        };
+        let bounce = ProjectileState {
+            position: WorldPosition::from_metres(at.x, at.y, at.z),
+            velocity: Some(velocity),
+            bounce_ms: Some(u16::try_from(since_ms).unwrap_or(u16::MAX)),
+            ..ProjectileState::default()
+        };
+        self.stations.change_camp(
+            number,
+            |members| merge_state(members, bounce),
+            vec![state_member(component, bounce)],
+        );
+    }
+
+    /// the shot entity of slot key `number` leaves the views at once
+    pub(super) fn end_shot_entity(&mut self, number: u64) {
+        self.live_shots.retain(|live| live.number != number);
+        self.stations.remove_camp(number);
+    }
+
     /// Sends the time anchors that are due at `now_ms` and takes away the shot entities whose
     /// time is over; counts the tick off the state changes that go out.
     pub(super) fn tick_shot_entities(&mut self, now_ms: u64) {
@@ -389,6 +469,7 @@ impl SimWorld {
                 shot.anchor = None;
                 let anchor = ProjectileState {
                     time_anchor_us: Some(anchor_us),
+                    accel_ms: shot.falls_after_ms,
                     ..ProjectileState::default()
                 };
                 self.stations.change_camp(

@@ -60,18 +60,24 @@ path_tolerance_m = 1.0
 # How many bots run, at most 17576.
 bots = 1000
 # The start_positions of config/world-director.toml, in metres east and north. Each bot crosses
-# the x of the start nearest to where it appears.
+# the x of the start nearest to where it appears. Put each start on a sim border. New characters
+# appear at the director's starts, so run the director with these starts and use new swarm
+# names: a bot that appears farther than lane_spread_m + swing_m from every start fails the run.
 starts_m = [[11132.5, 7305.9]]
 # The receive and send buffer of each bot socket, in bytes. Linux caps it at net.core.rmem_max
 # and net.core.wmem_max.
 udp_buffer_bytes = 4194304
-# The bot names: accounts bot00000, bot00001, ... and characters Swarmaaa, Swarmaab, ...
+# The bot names: accounts walker00000, walker00001, ... and characters Walkeraaa, Walkeraab, ...
 # Character names may hold letters only. The bots make their accounts on the first run, one
 # login each, so raise login_fail_limit of config/edge.toml for that run.
-account_prefix = "bot"
-character_prefix = "Swarm"
+account_prefix = "walker"
+character_prefix = "Walker"
 # How many new bots start each second.
 bots_per_second = 50
+# The archetype that each new bot character picks. It gives the starter kit. The pick is made
+# only when the character is made: a bot character made without it keeps no kit, so give the
+# bots new names to get new characters.
+backstory = "Archetype_Soldier"
 # The lanes spread this many metres north and south of the start.
 lane_spread_m = 150.0
 # Each bot walks this many metres east and west of the start line.
@@ -97,18 +103,6 @@ metrics_urls = ["http://127.0.0.1:9102/metrics"]
 client_build_config = "config/client-build.toml"
 # The open-world level.
 level = "newworld_vitaeeterna"
-# Undying (T353): spread = true sends bot n to start n (counting round starts_m) with the GM
-# command !tp before it walks (its account needs the game master rank; a bot whose !tp brings it
-# nowhere in 15 s walks where it stands). Left out: off.
-# spread = true
-# Undying (T359): god = true makes each bot send the GM command !god on once it is in the world
-# and again after each respawn, so mobs do not kill it (its account needs the game master rank).
-# A dead bot asks to respawn either way. Left out: off.
-god = false
-# Undying (T389): way_search = false makes the swarm and hunt bots walk without the way search
-# around solids: they walk straight and take detours when they stall. The search was 93 % of the
-# bot client's CPU in a pile run (perf lab 2026-12-03). Left out: on.
-# way_search = false
 
 # hunt: bots walk to the nearest mob they see, stop in reach and attack it. A bot that dies asks
 # to respawn. The sockets, the walking speed and the ground come from [swarm].
@@ -123,10 +117,14 @@ god = false
 bots = 30
 # The bot names. Use other names than [swarm], because a swarm run leaves its bots in another
 # place.
-account_prefix = "hunter"
-character_prefix = "Hunter"
+account_prefix = "fighter"
+character_prefix = "Fighter"
 # How many new bots start each second.
 bots_per_second = 10
+# The archetype that each new bot character picks. It gives the starter kit. The pick is made
+# only when the character is made: a bot character made without it keeps no kit, so give the
+# bots new names to get new characters.
+backstory = "Archetype_Soldier"
 # The hunt starts, in metres east and north. While it sees no mob, bot n waits on a ring of 8 m
 # around start number n (counting round the list).
 starts_m = [[11132.5, 7305.9]]
@@ -144,11 +142,6 @@ duration_seconds = 120
 max_bundle_gap_ms = 250
 # The metrics page of every sim.
 metrics_urls = ["http://127.0.0.1:9102/metrics"]
-# Undying (T353): a load test may lift the 30 bots per start: max_bots_per_start = 0 is no limit.
-# Left out: 30.
-# max_bots_per_start = 0
-# Undying (T353): spread = true sends bot n to start n with !tp before it hunts (as in [swarm]).
-# spread = true
 
 # gather: bots pick an archetype (and its starter kit), walk to the gathering nodes near the
 # place they appear, and gather each node until it is used up. They use only the nodes of the
@@ -161,7 +154,8 @@ metrics_urls = ["http://127.0.0.1:9102/metrics"]
 [gather]
 # How many bots run.
 bots = 30
-# The bot names. Use other names than [swarm] and [hunt]: these characters pick an archetype.
+# The bot names. Use other names than [swarm] and [hunt], because their runs leave their bots
+# in other places.
 account_prefix = "gatherer"
 character_prefix = "Gatherer"
 # How many new bots start each second.

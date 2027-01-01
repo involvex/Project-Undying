@@ -9,7 +9,8 @@
 //! `NW_CTF_002_Wide` matches), `CTF04` (`NW_CTF_003_Long` 1.591 to 770.235) and
 //! `CTF_QueueAndJoin_PickUpSpeedHealthAndFlagThenDied` (written `CTF_QJ` below, `NW_CTF_003_Long`
 //! 44.731 to 351.480). The client's game mode script `CaptureTheFlagData` (`FUN_146b45bd0` to
-//! `FUN_146b586c0`; findings in `local-data/notes/2026-11-12-big-systems-plan.md`).
+//! `FUN_146b586c0`; findings in `local-data/findings/2026-11-15-wars-and-game-modes.md`
+//! section 10).
 //!
 //! Observed:
 //!
@@ -68,15 +69,10 @@
 //!   touch takes the power-up away and gives `CTF_PowerUp_Speed`, `_Damage` or `_Health`; a new
 //!   one stands there 30 s later (31 of 31 respawns of `CTF04` and `CTF02` at 29.9 to 30.0 s).
 //! - Jump pads (`FUN_146b4c340`): a touch gives `CTF_JumpPad_Long`, `_High` or `_Super`, or the
-//!   `CTF_Carrier_JumpPad_*` effect to a flag carrier.
+//!   `CTF_Carrier_JumpPad_*` effect to a flag carrier. The held effect scales the player's next
+//!   jump as an open world pad's does.
 //! - Participant flags `03ca61080000`; affiliations own team (kind 0) and other team (kind 4);
 //!   statuses 3, `0x20` ready, `0x04` dead.
-//! - A reconnect 30.2 s after a 271 kick in the pregame went back into the match (`CTF_QJ`
-//!   171.834 s: the 1635 of `NW_CTF_003_Long`, the participant state with the same team, 16
-//!   participants with 16 distinct character ids); a second one, 44.9 s after a kick in the
-//!   running match, went to the open world with a queue bar of the mode (351.480 s), as one of
-//!   16 Outpost Rush reconnects did ([`super::outpost_rush`]). What decides it is Unknown, so a
-//!   participant here keeps its entry until the match's end.
 //! - The end tick gives each player its team's end event (`CaptureTheFlag_T4` to the winners,
 //!   `_T2` to the losers; amounts in [`nw_content::game_mode_rewards`]), and 0.1 s later every
 //!   participant's affiliations are empty (`CTF03` 494.317, `CTF04` 754.504).
@@ -108,6 +104,7 @@ use nw_messages::components::InteractState;
 use nw_messages::facet::facet_entity;
 use nw_messages::game_mode_participant::PARTICIPANT_FLAGS_LEN;
 use nw_messages::game_mode_state::{GameModeState, Keyed};
+use nw_messages::gde::asset_guid;
 use nw_messages::list_delta::{ListChange, ReplicatedList};
 use nw_messages::spell_state::SpellState;
 use nw_messages::wire::RAW_ID_LEN;
@@ -116,6 +113,7 @@ use nw_messages::{
     RotationComponent, Scale, ServerMessage, WorldPosition,
 };
 use nw_sim_core::Position;
+use nw_world::ctf_maps::{BLUE_PICKUP, LONG_FLAG_BASES, RED_PICKUP, TEAMS, WIDE_FLAG_BASES};
 
 use super::arena_match::{
     CLEANUP_TIMER, GAME_MODE_TIMEOUT, GAME_MODE_TIMEOUT_MS, LEAVER_PENALTY_NS, OVERTIME_TIMER,
@@ -232,8 +230,6 @@ const FLAG_INTERACTION_STATUS: u8 = 2;
 const DEAD_BIT: u8 = 0x04;
 /// The participant flags of the whole match (Observed).
 const MATCH_FLAGS: [u8; PARTICIPANT_FLAGS_LEN] = [0x03, 0xca, 0x61, 0x08, 0x00, 0x00];
-/// The teams of a match.
-const TEAMS: usize = 2;
 /// The components of the level entities (Observed).
 const GAME_MODE_COMPONENT: u64 = 1;
 const OWNERSHIP_COMPONENT: u64 = 1;
@@ -255,45 +251,23 @@ const PLAIN_POTENCY: f64 = 1.0;
 const MATCH_NAMESPACE: u64 = 0x6374_666d_6174_6368;
 const LEVEL_NAMESPACE: u64 = 0x6374_666c_6576_656c;
 
-/// The asset id of a slice from its 32 hex digits.
-const fn asset(hex: &str) -> [u8; RAW_ID_LEN] {
-    const fn nibble(digit: u8) -> u8 {
-        match digit {
-            b'0'..=b'9' => digit - b'0',
-            b'a'..=b'f' => digit - b'a' + 10,
-            _ => panic!("not a hex digit"),
-        }
-    }
-    let digits = hex.as_bytes();
-    let mut id = [0; RAW_ID_LEN];
-    let mut index = 0;
-    while index < RAW_ID_LEN {
-        id[index] = nibble(digits[2 * index]) << 4 | nibble(digits[2 * index + 1]);
-        index += 1;
-    }
-    id
-}
-
-/// The slices (Observed, the client's asset catalog).
-const RED_PICKUP: [u8; RAW_ID_LEN] = asset("224cb695559250a0b2d6cf05065a841b");
-const BLUE_PICKUP: [u8; RAW_ID_LEN] = asset("67019cab42325497856db759e7ab1da1");
-/// The slice assets of the flags that a player takes: team 0's red flag, team 1's blue flag.
-pub const FLAG_PICKUP_ASSETS: [[u8; RAW_ID_LEN]; TEAMS] = [RED_PICKUP, BLUE_PICKUP];
-const RED_CARRIED: [u8; RAW_ID_LEN] = asset("096ef9d6e08d5a5da73031982aa36239");
-const BLUE_CARRIED: [u8; RAW_ID_LEN] = asset("f3ce2d3f2855501aba6dd01bf04406f0");
-const RED_GHOST: [u8; RAW_ID_LEN] = asset("585238f486245e14a530ebae7b4cac26");
-const BLUE_GHOST: [u8; RAW_ID_LEN] = asset("e52c15df262c51aeac802ab71b09862a");
-const PLATFORM: [u8; RAW_ID_LEN] = asset("2a454578ba3e5c3e9e758930d5f5a860");
-const CELEBRATION: [u8; RAW_ID_LEN] = asset("3d8a18ae5965584399a108152a122a00");
-const SPAWN_POINTS: [u8; RAW_ID_LEN] = asset("29e2f26f23a4505b873026cff4c52ed6");
-const SPEED: [u8; RAW_ID_LEN] = asset("26a2edb1416256f8b91f05c4d8d1e705");
-const DAMAGE: [u8; RAW_ID_LEN] = asset("79460361555c5c73bc9ddb8dc3885d5e");
-const HEALING: [u8; RAW_ID_LEN] = asset("393471c8fd795472b9c29a71696c4909");
-const PAD_LONG: [u8; RAW_ID_LEN] = asset("ad454ca148f9553aa5021d8af33c9b87");
-const PAD_HIGH: [u8; RAW_ID_LEN] = asset("fdafa3ae8ccb5be6bea4f8ea5fe1ead5");
-const PAD_SUPER: [u8; RAW_ID_LEN] = asset("2a4831df88bf55febf2197b7ccf40e11");
-const LONG_BARRIERS: [u8; RAW_ID_LEN] = asset("34b89afb057f5edba9294d3b5857ea09");
-const WIDE_BARRIERS: [u8; RAW_ID_LEN] = asset("42fc3c158ef850aeac8a3981d85b1039");
+/// The slices (Observed, the client's asset catalog); the flags a player takes are
+/// [`nw_world::ctf_maps::FLAG_PICKUP_ASSETS`].
+const RED_CARRIED: [u8; RAW_ID_LEN] = asset_guid("096ef9d6e08d5a5da73031982aa36239");
+const BLUE_CARRIED: [u8; RAW_ID_LEN] = asset_guid("f3ce2d3f2855501aba6dd01bf04406f0");
+const RED_GHOST: [u8; RAW_ID_LEN] = asset_guid("585238f486245e14a530ebae7b4cac26");
+const BLUE_GHOST: [u8; RAW_ID_LEN] = asset_guid("e52c15df262c51aeac802ab71b09862a");
+const PLATFORM: [u8; RAW_ID_LEN] = asset_guid("2a454578ba3e5c3e9e758930d5f5a860");
+const CELEBRATION: [u8; RAW_ID_LEN] = asset_guid("3d8a18ae5965584399a108152a122a00");
+const SPAWN_POINTS: [u8; RAW_ID_LEN] = asset_guid("29e2f26f23a4505b873026cff4c52ed6");
+const SPEED: [u8; RAW_ID_LEN] = asset_guid("26a2edb1416256f8b91f05c4d8d1e705");
+const DAMAGE: [u8; RAW_ID_LEN] = asset_guid("79460361555c5c73bc9ddb8dc3885d5e");
+const HEALING: [u8; RAW_ID_LEN] = asset_guid("393471c8fd795472b9c29a71696c4909");
+const PAD_LONG: [u8; RAW_ID_LEN] = asset_guid("ad454ca148f9553aa5021d8af33c9b87");
+const PAD_HIGH: [u8; RAW_ID_LEN] = asset_guid("fdafa3ae8ccb5be6bea4f8ea5fe1ead5");
+const PAD_SUPER: [u8; RAW_ID_LEN] = asset_guid("2a4831df88bf55febf2197b7ccf40e11");
+const LONG_BARRIERS: [u8; RAW_ID_LEN] = asset_guid("34b89afb057f5edba9294d3b5857ea09");
+const WIDE_BARRIERS: [u8; RAW_ID_LEN] = asset_guid("42fc3c158ef850aeac8a3981d85b1039");
 
 /// The flag carrier effects of the red and the blue flag; the carried flag's spell is the same
 /// id (Observed: spell `15bc550c` = `GM_CTF_RedFlag`, `CTF_QJ` 255.038).
@@ -444,14 +418,6 @@ const LONG_BARRIER_SCALE: Scale = Scale::PerAxis {
     values: [16384, 16384, 15360],
 };
 
-/// The flag bases of each capture the flag map, team 0's then team 1's, in [`CTF_MAPS`] order:
-/// each base is its team's dropzone, where a bot that plays a match takes and brings flags.
-pub fn flag_bases() -> impl Iterator<Item = [[f32; 3]; TEAMS]> {
-    CTF_MAPS
-        .iter()
-        .map(|map| map.flag_bases.map(|base| [base.x, base.y, base.z()]))
-}
-
 const CTF_MAPS: [CtfMap; 2] = [
     CtfMap {
         folder: "nw_ctf_003_long",
@@ -489,18 +455,7 @@ const CTF_MAPS: [CtfMap; 2] = [
                 Some(turn([Z, Z, V(64418)], false)),
             ),
         ],
-        flag_bases: [
-            WorldPosition {
-                x: 1079.281,
-                y: 1_082.619_8,
-                z_raw: 9010,
-            },
-            WorldPosition {
-                x: 1_014.424_3,
-                y: 970.193_36,
-                z_raw: 9010,
-            },
-        ],
+        flag_bases: LONG_FLAG_BASES,
         platforms: &[
             placed(
                 [1_014.424_3, 970.193_36],
@@ -698,18 +653,7 @@ const CTF_MAPS: [CtfMap; 2] = [
                 Some(turn([Z, Z, V(55937)], false)),
             ),
         ],
-        flag_bases: [
-            WorldPosition {
-                x: 854.254,
-                y: 1_248.616_7,
-                z_raw: 5588,
-            },
-            WorldPosition {
-                x: 854.129_46,
-                y: 1_127.817_9,
-                z_raw: 5588,
-            },
-        ],
+        flag_bases: WIDE_FLAG_BASES,
         platforms: &[
             placed(
                 [854.129_46, 1_127.817_9],
@@ -2005,7 +1949,6 @@ impl SimWorld {
         if state != ENDED
             && let Some(team) = absent
             && (running.both_teams_seen || (state == PREGAME && now_ms >= ends_ms))
-            && !self.solo_test_match()
         {
             self.end_capture_the_flag(Some(1 - team));
             return;
@@ -2432,81 +2375,9 @@ impl SimWorld {
         self.exit_instance(entity);
     }
 
-    /// A player of the match leaves the sim (a logout or a lost connection): a flag it carries
-    /// goes back to its base, and it stays a participant of its team with no queue bar for its
-    /// reconnect ([`Self::rejoin_capture_the_flag`]).
+    /// A player of the match leaves the sim (a logout or a lost connection).
     pub(super) fn capture_the_flag_left_sim(&mut self, entity: Entity) {
-        let carried = self
-            .arena_matches
-            .capture_the_flag
-            .as_ref()
-            .and_then(|running| {
-                running
-                    .flags
-                    .iter()
-                    .position(|flag| flag.carrier() == Some(entity))
-            });
-        if let Some(team) = carried {
-            self.flag_home(team, RETURN_BUFFER_MS);
-            self.send_ctf_state();
-        }
-    }
-
-    /// Player `entity` came back with no seat (a reconnect, module doc): it takes its old
-    /// participant's entry, team and place and gets the match again. `false` when its character
-    /// played no part in the match.
-    pub(super) fn rejoin_capture_the_flag(&mut self, entity: Entity) -> bool {
-        let Some((number, character, eligible)) = self.world.get::<Player>(entity).map(|player| {
-            (
-                player.number,
-                *player.character.as_bytes(),
-                player.arena.queue_eligible().to_vec(),
-            )
-        }) else {
-            return false;
-        };
-        let server_ms = self.server_ms;
-        let phase = self.instance_run.as_ref().map_or(0, |run| run.phase());
-        let Some(running) = self.arena_matches.capture_the_flag.as_mut() else {
-            return false;
-        };
-        let Some(participant) = running
-            .participants
-            .iter_mut()
-            .find(|participant| participant.character == character)
-        else {
-            return false;
-        };
-        participant.number = number;
-        participant.entity = entity;
-        let team = participant.team;
-        let version = running.next_version();
-        let lists = participant_lists(&running.participants, version, true);
-        running.list_version += 1;
-        let list_version = running.list_version;
-        let entry = MatchEntry {
-            gde_ref: running.gde_ref,
-            mode: running.crc,
-            map: running.map.map_crc,
-            phase,
-            flags: MATCH_FLAGS,
-            team,
-            list_version,
-            eligible,
-        };
-        let ended = running.state == ENDED;
-        let mode_entity = running.entity;
-        self.change_game_mode_state(mode_entity, lists);
-        self.put_match_joined(entity, entry, server_ms);
-        if !ended {
-            self.put_affiliations(entity, list_version, team_affiliations(team));
-        }
-        tracing::info!(
-            player = number,
-            team,
-            "player came back to the capture the flag match"
-        );
-        true
+        self.drop_ctf_participant(entity);
     }
 
     /// Gives player `entity` the status effect `id` (a power-up, a jump pad or a flag).
@@ -2743,7 +2614,6 @@ mod tests {
                     game_mode: mode.id.clone(),
                     phase: PHASE,
                     return_level: "newworld_vitaeeterna".to_owned(),
-                    return_layer: 1,
                     return_position: StoredPoint::default(),
                     activated_ns: 1,
                     mutation_difficulty: None,
@@ -2926,43 +2796,6 @@ mod tests {
         assert_eq!(match_state.layout.folder, "nw_ctf_002_wide");
         assert_eq!(match_state.barriers.len(), 6);
         assert_eq!(match_state.power_ups.len(), 10);
-    }
-
-    #[test]
-    fn a_lost_carrier_gives_the_flag_back_and_its_reconnect_takes_its_entry_again() {
-        const BACK: u64 = 45;
-        let mut world = started();
-        let now = START_MS + PREGAME_MS;
-        assert!(touch_flag(&mut world, BLUE_PLAYER, RED));
-        let blue = world.player_by_number(BLUE_PLAYER).expect("player");
-        let character = world.world.get::<Player>(blue).expect("player").character;
-        let link = crate::world::siege_structures::tests::connection_of(&world, blue);
-        let departure = world.leave(&link).expect("departure");
-        let bars = departure
-            .progression
-            .map(|progression| progression.arena.queue_eligible)
-            .unwrap_or_default();
-        assert!(bars.is_empty(), "a lost connection is no leave");
-        assert_eq!(running(&world).flags[RED].place, FlagPlace::Base);
-        tick_at(&mut world, now + 1);
-        assert_eq!(running(&world).state, RUNNING, "team 1 keeps its away player");
-        let mut admit = crate::world::outpost_rush::tests::reconnect_admit(
-            BACK,
-            character,
-            &capture_the_flag().id,
-        );
-        if let Some(stay) = admit.progression.arena.stay.as_mut() {
-            stay.instance = Uuid::from_u128(INSTANCE);
-            stay.phase = PHASE;
-        }
-        world.admit(&admit, NOW, now + 2).expect("admit");
-        let match_state = running(&world);
-        assert_eq!(match_state.participants.len(), 2, "no second entry");
-        assert_eq!(
-            match_state.raid_seat_of(BACK).map(|(raid, _)| raid),
-            Some(match_state.raids[1]),
-            "the same team"
-        );
     }
 
     #[test]

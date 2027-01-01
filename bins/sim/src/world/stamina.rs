@@ -9,35 +9,45 @@
 //! block key is held (newchar-retail: `cur` stayed 54.79 from 418195 to 421256 with block held).
 //! Raising a block costs nothing (no `cur` drop at the block starts at 410572 and 418156,
 //! although `StaminaData` lists `Block` 10). Attacks, sprinting and swimming cost nothing;
-//! `winded`, `max` and the rates never change.
+//! `max` and `multMax` never change. `multRegen` is the regen multiple of the held effects, and
+//! `winded` counts the seconds of an exhaustion down ([`Stamina::tick`]).
 //!
 //! [`Stamina::tick`] runs once per server tick; [`Stamina::take_change`] gives the children
 //! that changed since the last bundle, as retail sends them: `cur` and `regen` at a spend, `regen`
 //! alone while the delay runs, `cur` alone while it grows.
 
+use std::time::Duration;
+
 use nw_messages::StaminaState;
 
 /// Full stamina of a player (vitals row `Player`, `StaminaBaseMax`).
-const MAX_STAMINA: f32 = 100.0;
-/// The stamina a dodge on land takes (`StaminaData` `Dodge`; retail 42 of 42 land dodges).
-pub(super) const DODGE_STAMINA: f32 = 45.0;
-/// The stamina a dash in the water takes (`StaminaData` `Swim_Dash`; retail 3 of 3).
-pub(super) const SWIM_DASH_STAMINA: f32 = 50.0;
-/// A dodge needs more stamina than this (`playeractions_dodge.actionlist`, action `Dodge`:
-/// `IfStaminaValue ComparisonValue="0.0" ComparisonType="GreaterThan"`).
-const DODGE_MIN_STAMINA: f32 = 0.0;
+pub(super) const MAX_STAMINA: f32 = 100.0;
+/// A spend that leaves the stamina at or below this exhausts the player
+/// (`playeractions_global.actionlist`, action `Exhausted`: `IfStaminaValue ComparisonValue="0.00"
+/// ComparisonValueIsPercentage="true" ComparisonType="LessThanOrEqual"`); it stays exhausted until
+/// the stamina is full again (its deactivation `ComparisonValue="1.00"` `Equal`).
+const EXHAUSTED_AT_STAMINA: f32 = 0.0;
 /// The regen delay after a spend (vitals row `Player`, `StaminaRegenDelay` 1 s).
 const REGEN_DELAY_MS: u64 = 1_000;
 /// The regen delay that a blocked hit's first message shows: one tick of the delay is gone
 /// (retail `regen` 0.9667 in the first message of all 10 blocked hits).
 const BLOCKED_DELAY_MS: u64 = 967;
-/// When a land dodge starts the regen delay again, after the press (retail: +501 to +581 ms in
-/// 40 of 42 dodges).
-const DODGE_RESTART_MS: u64 = 500;
 /// Stamina that regen gives per second (retail: 1.111 per 33 ms tick, 1.6665 per 50 ms tick).
 const REGEN_PER_SECOND: f32 = 100.0 / 3.0;
 /// Milliseconds per second.
 const MS_PER_SECOND: f32 = 1_000.0;
+/// Stamina that regen gives per second while a script asks for the rate of a block
+/// (`m_blockRegenRate` 10, `m_blockRegenRateIsPercentage` off, `slices/player.dynamicslice`;
+/// `FUN_14676ccf0` takes it in place of `m_regenRate` 33.33).
+const BLOCK_REGEN_PER_SECOND: f32 = 10.0;
+/// The regen multiple with no effect that changes it (`multRegen` of the first state).
+const PLAIN_REGEN_SCALE: f32 = 1.0;
+/// How long `winded` counts down after a spend that exhausts the player. Observed (component 42
+/// of 60 open world ledgers): every one of the 100 exhaustions sent `cur` 0 with `winded` 2.0,
+/// which then fell by 1/30 a 33 ms tick to 0 (`CATACOMBS6`, 136.121 s to 138.125 s). Inferred:
+/// the sum of the vitals row `Player`'s `StaminaFullyDepletedDelay` (1 s) and
+/// `StaminaRegenDelayOnEmpty` (1 s).
+const WINDED_MS: u64 = 2_000;
 
 /// What a blocked hit does to the guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,24 +56,6 @@ pub(super) enum Guard {
     Held,
     /// The hit took the last stamina: the guard breaks.
     Broken,
-}
-
-/// What a dodge press does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Dodge {
-    /// A roll on land.
-    Roll,
-    /// A dash in the water: no second start of the delay.
-    SwimDash,
-}
-
-impl Dodge {
-    const fn cost(self) -> f32 {
-        match self {
-            Self::Roll => DODGE_STAMINA,
-            Self::SwimDash => SWIM_DASH_STAMINA,
-        }
-    }
 }
 
 /// A player's stamina and what of it the client does not know yet.
@@ -80,9 +72,20 @@ pub(super) struct Stamina {
     regen_starting: bool,
     /// The block key is held: no regen.
     block_held: bool,
+    /// The script's stops of the regen that run ([`Stamina::script_regen`]).
+    regen_stops: i32,
+    /// The script's asks for the regen rate of a block ([`Stamina::script_block_rate`]).
+    block_rates: i32,
     /// A hit reaction that started while the player blocked holds the regen until then
     /// (`DisableStaminaRegen` of the `Reaction` action, [`Stamina::hold_regen_until`]).
     regen_held_until_ms: Option<u64>,
+    /// A spend took the stamina to [`EXHAUSTED_AT_STAMINA`] and it is not full again yet: the
+    /// player is exhausted and does not dodge.
+    exhausted: bool,
+    /// The regen multiple the client has (`multRegen`).
+    regen_scale: f32,
+    /// What is left of the exhaustion's `winded` countdown.
+    winded_ms: u64,
     /// The children that changed since the last [`Stamina::take_change`].
     change: StaminaState,
 }
@@ -96,7 +99,12 @@ impl Default for Stamina {
             last_tick_ms: None,
             regen_starting: false,
             block_held: false,
+            regen_stops: 0,
+            block_rates: 0,
             regen_held_until_ms: None,
+            exhausted: false,
+            regen_scale: PLAIN_REGEN_SCALE,
+            winded_ms: 0,
             change: StaminaState::default(),
         }
     }
@@ -117,38 +125,6 @@ impl Stamina {
         }
     }
 
-    /// Undying: what a sim border crossing carries of it at `now_ms` ([`nw_bus::CrossingState`]).
-    pub(super) fn carried(&self, now_ms: u64) -> nw_bus::CarriedStamina {
-        nw_bus::CarriedStamina {
-            current: self.cur,
-            delay_ms: self.delay_ms,
-            restart_in_ms: self.restart_at_ms.map(|at| at.saturating_sub(now_ms)),
-            regen_starting: self.regen_starting,
-            block_held: self.block_held,
-            regen_held_ms: self
-                .regen_held_until_ms
-                .map(|until| until.saturating_sub(now_ms)),
-        }
-    }
-
-    /// Undying: the stamina a crossing carried, going on at `now_ms`: its delay and holds run
-    /// on, and its client is told nothing (it has it). [`Stamina::restored`] started the regen at
-    /// once and sent `cur` again.
-    pub(super) fn continued(carried: &nw_bus::CarriedStamina, now_ms: u64) -> Self {
-        Self {
-            cur: carried.current.clamp(0.0, MAX_STAMINA),
-            delay_ms: carried.delay_ms,
-            restart_at_ms: carried.restart_in_ms.map(|left| now_ms.saturating_add(left)),
-            last_tick_ms: Some(now_ms),
-            regen_starting: carried.regen_starting,
-            block_held: carried.block_held,
-            regen_held_until_ms: carried
-                .regen_held_ms
-                .map(|left| now_ms.saturating_add(left)),
-            change: StaminaState::default(),
-        }
-    }
-
     /// The stamina now.
     pub(super) const fn current(&self) -> f32 {
         self.cur
@@ -165,20 +141,6 @@ impl Stamina {
         f64::from(self.cur / MAX_STAMINA)
     }
 
-    /// A dodge press at `now_ms`: while the stamina is above [`DODGE_MIN_STAMINA`] it takes its
-    /// stamina, at most all of it, and gives `true`; else it gives `false` and changes nothing.
-    /// The action list also refuses a dodge while the `Exhausted` condition holds; when the
-    /// client sets it is Unknown, so it is not checked here.
-    pub(super) fn dodge(&mut self, dodge: Dodge, now_ms: u64) -> bool {
-        if self.cur <= DODGE_MIN_STAMINA {
-            return false;
-        }
-        self.spend(dodge.cost().min(self.cur), REGEN_DELAY_MS);
-        self.restart_at_ms =
-            (dodge == Dodge::Roll).then(|| now_ms.saturating_add(DODGE_RESTART_MS));
-        true
-    }
-
     /// A mob hit on the blocking player takes `loss`, at most all the stamina; the hit that
     /// takes the last of it breaks the guard (newchar-retail 422387: `cur` 24.265 to 0).
     pub(super) fn blocked_hit(&mut self, loss: f32) -> Guard {
@@ -187,9 +149,45 @@ impl Stamina {
         if broken { Guard::Broken } else { Guard::Held }
     }
 
-    /// Whether the block key is held (the newest input).
-    pub(super) const fn hold_block(&mut self, held: bool) {
-        self.block_held = held;
+    /// A step of the script pays `cost`, at most all the stamina; with no stamina left it pays
+    /// nothing (`FUN_1468a2660`, `FUN_14694b160`).
+    pub(super) fn pay(&mut self, cost: f32) {
+        if self.cur > 0.0 {
+            self.spend(cost.min(self.cur), REGEN_DELAY_MS);
+        }
+    }
+
+    /// A step of the script stops the regen or lets it run again. The client counts the stops
+    /// (`FUN_14692bf70`: +1 and -1). The end of the last one starts the delay again: Inferred
+    /// from the second start of a dodge's delay and from the start at the end of a block.
+    pub(super) fn script_regen(&mut self, runs: bool) {
+        let stopped = self.regen_stops > 0;
+        self.regen_stops += if runs { -1 } else { 1 };
+        if stopped && self.regen_stops <= 0 {
+            self.block_released();
+        }
+    }
+
+    /// The script asks for the regen rate of a block, or no longer. The client counts the asks
+    /// (`0x14692def0`: +1 and -1).
+    pub(super) const fn script_block_rate(&mut self, on: bool) {
+        self.block_rates += if on { 1 } else { -1 };
+    }
+
+    /// The script that stopped the regen is gone, and its stops and its asks for the rate of a
+    /// block with it: the delay starts again.
+    pub(super) fn drop_script_stops(&mut self) {
+        self.block_rates = 0;
+        if std::mem::take(&mut self.regen_stops) > 0 {
+            self.block_released();
+        }
+    }
+
+    /// A step of the script sets the seconds until the stamina comes back.
+    pub(super) fn script_delay(&mut self, delay: Duration) {
+        self.delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.regen_starting = self.delay_ms == 0;
+        self.change.regen = Some(seconds(self.delay_ms));
     }
 
     /// A used consumable gives `amount` (its status effect's `Stamina`), at most to the max.
@@ -198,6 +196,14 @@ impl Stamina {
         if gained > self.cur {
             self.cur = gained;
             self.change.cur = Some(self.cur);
+            self.note_full();
+        }
+    }
+
+    /// A full stamina ends the exhaustion.
+    fn note_full(&mut self) {
+        if self.cur >= MAX_STAMINA {
+            self.exhausted = false;
         }
     }
 
@@ -217,6 +223,11 @@ impl Stamina {
 
     fn spend(&mut self, amount: f32, delay_ms: u64) {
         self.cur -= amount;
+        if self.cur <= EXHAUSTED_AT_STAMINA {
+            self.exhausted = true;
+            self.winded_ms = WINDED_MS;
+            self.change.winded = Some(seconds(self.winded_ms));
+        }
         self.delay_ms = delay_ms;
         self.regen_starting = false;
         self.change.cur = Some(self.cur);
@@ -224,12 +235,23 @@ impl Stamina {
     }
 
     /// One server tick at `now_ms`: the second start of a dodge's delay, the delay counting down,
-    /// or regen at `regen_scale` times the plain rate (the held effects' `StaminaRate`).
+    /// or regen at `regen_scale` times the plain rate (the held effects' `StaminaRate`). A new
+    /// `regen_scale` goes to the client as `multRegen`. Retail (ledger `98_m_01_combatprowess`,
+    /// component 42): `multRegen` 1.2 in 23 states and 1.0 in 20; client data: the effect
+    /// `Attack_Regen_Bonus` holds `StaminaRate` 0.2.
     pub(super) fn tick(&mut self, now_ms: u64, regen_scale: f32) {
+        if (regen_scale - self.regen_scale).abs() > f32::EPSILON {
+            self.regen_scale = regen_scale;
+            self.change.mult_regen = Some(regen_scale);
+        }
         let elapsed_ms = self
             .last_tick_ms
             .map_or(0, |last| now_ms.saturating_sub(last));
         self.last_tick_ms = Some(now_ms);
+        if self.winded_ms > 0 && elapsed_ms > 0 {
+            self.winded_ms = self.winded_ms.saturating_sub(elapsed_ms);
+            self.change.winded = Some(seconds(self.winded_ms));
+        }
         if self.restart_at_ms.is_some_and(|at| now_ms >= at) {
             self.restart_at_ms = None;
             self.block_released();
@@ -248,11 +270,17 @@ impl Stamina {
             return;
         }
         self.regen_held_until_ms = None;
-        if self.cur < MAX_STAMINA && !self.block_held {
+        if self.cur < MAX_STAMINA && !self.block_held && self.regen_stops <= 0 {
+            let per_second = if self.block_rates > 0 {
+                BLOCK_REGEN_PER_SECOND
+            } else {
+                REGEN_PER_SECOND
+            };
             #[allow(clippy::cast_precision_loss, reason = "a tick is a few ms")]
-            let step = REGEN_PER_SECOND * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
+            let step = per_second * regen_scale * elapsed_ms as f32 / MS_PER_SECOND;
             self.cur = (self.cur + step).min(MAX_STAMINA);
             self.change.cur = Some(self.cur);
+            self.note_full();
             // Retail sends `regen` 0 once more with the first step.
             if std::mem::take(&mut self.regen_starting) {
                 self.change.regen = Some(0.0);
@@ -267,7 +295,10 @@ impl Stamina {
     }
 }
 
-#[allow(clippy::cast_precision_loss, reason = "the delay is at most a second")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the delay is at most a few seconds"
+)]
 fn seconds(ms: u64) -> f32 {
     ms as f32 / MS_PER_SECOND
 }
@@ -318,98 +349,112 @@ mod tests {
         assert!(stamina.current() > held, "it grows again after the hold");
     }
 
+    /// Two stops need two ends; the last end starts the delay again.
     #[test]
-    fn a_land_dodge_takes_45_and_starts_the_delay_twice() {
+    fn the_script_s_stops_of_the_regen_count() {
+        const COST: f32 = 40.0;
         let mut stamina = Stamina::default();
-        stamina.tick(NOW, PLAIN_REGEN);
-        assert!(stamina.dodge(Dodge::Roll, NOW));
+        stamina.script_regen(false);
+        stamina.script_regen(false);
+        stamina.pay(COST);
+        let now = run(&mut stamina, NOW, NOW + 2 * REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST);
+        stamina.script_regen(true);
+        let now = run(&mut stamina, now, now + 2 * REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST, "one stop is left");
+        stamina.script_regen(true);
+        assert_eq!(stamina.take_change(), change(None, Some(1.0)));
+        let now = run(&mut stamina, now, now + REGEN_DELAY_MS);
+        assert_eq!(stamina.current(), MAX_STAMINA - COST, "the delay");
+        run(&mut stamina, now, now + REGEN_DELAY_MS);
+        assert!(stamina.current() > MAX_STAMINA - COST);
+    }
+
+    /// The regen runs at the rate of a block while the script asks for it.
+    #[test]
+    fn the_script_asks_for_the_regen_rate_of_a_block() {
+        const COST: f32 = 80.0;
+        let gained = |asks: bool| {
+            let mut stamina = Stamina::default();
+            stamina.pay(COST);
+            stamina.script_block_rate(true);
+            stamina.script_block_rate(asks);
+            if !asks {
+                assert_eq!(stamina.block_rates, 0);
+            }
+            run(&mut stamina, NOW, NOW + 2 * REGEN_DELAY_MS);
+            stamina.current() - (MAX_STAMINA - COST)
+        };
+        let (plain, blocking) = (gained(false), gained(true));
+        assert!(plain > 0.0);
+        let expected = plain * BLOCK_REGEN_PER_SECOND / REGEN_PER_SECOND;
+        assert!((blocking - expected).abs() < CLOSE, "{blocking} of {plain}");
+    }
+
+    /// Retail (`CATACOMBS6`, component 42, 136.121 s): the exhausting spend sends `cur` 0 and
+    /// `winded` 2.0, then `winded` falls each tick to 0 and stops.
+    #[test]
+    fn an_exhausting_spend_sends_winded_and_counts_it_down() {
+        let mut stamina = Stamina::default();
+        stamina.blocked_hit(MAX_STAMINA);
+        let first = stamina.take_change().expect("the spend");
         assert_eq!(
-            stamina.take_change(),
-            change(Some(55.0), Some(1.0)),
-            "retail 01 09"
+            (first.cur, first.winded),
+            (Some(0.0), Some(seconds(WINDED_MS)))
         );
+        stamina.tick(NOW, PLAIN_REGEN);
+        stamina.take_change();
         stamina.tick(NOW + TICK, PLAIN_REGEN);
-        assert_eq!(
-            stamina.take_change(),
-            change(None, Some(0.967)),
-            "retail 01 08"
-        );
-        let now = run(&mut stamina, NOW + 2 * TICK, NOW + DODGE_RESTART_MS);
-        stamina.tick(now, PLAIN_REGEN);
-        assert_eq!(
-            stamina.take_change(),
-            change(None, Some(1.0)),
-            "the second start"
-        );
-        let now = run(&mut stamina, now + TICK, now + REGEN_DELAY_MS);
-        assert_eq!(stamina.current(), 55.0, "no regen during the delay");
-        stamina.tick(now, PLAIN_REGEN);
-        assert_eq!(
-            stamina.take_change(),
-            change(None, Some(0.0)),
-            "retail 01 08 0"
-        );
-        stamina.tick(now + TICK, PLAIN_REGEN);
-        let first = stamina.take_change().expect("first step");
-        assert_eq!(first.regen, Some(0.0), "retail 01 09 cur 0");
-        assert!((first.cur.expect("cur") - 56.1).abs() < CLOSE);
-        stamina.tick(now + 2 * TICK, PLAIN_REGEN);
-        assert_eq!(stamina.take_change().and_then(|state| state.regen), None);
-        run(&mut stamina, now + 3 * TICK, now + 3 * MS_PER_SECOND as u64);
-        assert_eq!(stamina.current(), MAX_STAMINA, "full and no higher");
-        stamina.tick(now + 4 * MS_PER_SECOND as u64, PLAIN_REGEN);
-        assert_eq!(stamina.take_change(), None, "nothing to send when full");
-    }
-
-    #[test]
-    fn an_exhaust_effect_slows_the_regen_by_its_stamina_rate() {
-        const EXHAUSTED: f32 = 0.85;
-        let mut plain = Stamina::default();
-        let mut exhausted = Stamina::default();
-        for stamina in [&mut plain, &mut exhausted] {
-            stamina.tick(NOW, PLAIN_REGEN);
-            assert!(stamina.dodge(Dodge::Roll, NOW));
-        }
-        let after_delay = NOW + DODGE_RESTART_MS + REGEN_DELAY_MS + 2 * TICK;
-        let end = after_delay + MS_PER_SECOND as u64;
-        let mut now = NOW + TICK;
-        while now < end {
-            plain.tick(now, PLAIN_REGEN);
-            exhausted.tick(now, EXHAUSTED);
-            now += TICK;
-        }
-        let gained = |stamina: &Stamina| stamina.current() - (MAX_STAMINA - DODGE_STAMINA);
-        assert!(gained(&plain) > 0.0);
-        assert!((gained(&exhausted) - gained(&plain) * EXHAUSTED).abs() < CLOSE);
-    }
-
-    #[test]
-    fn a_swim_dash_takes_50_and_starts_the_delay_once() {
-        let mut stamina = Stamina::default();
-        stamina.tick(NOW, PLAIN_REGEN);
-        assert!(stamina.dodge(Dodge::SwimDash, NOW));
-        assert_eq!(stamina.take_change(), change(Some(50.0), Some(1.0)));
-        let now = run(&mut stamina, NOW + TICK, NOW + REGEN_DELAY_MS + TICK);
-        stamina.tick(now, PLAIN_REGEN);
-        assert!(stamina.current() > 50.0, "regen runs after one delay only");
-    }
-
-    #[test]
-    fn a_dodge_needs_stamina_above_zero_and_takes_at_most_all() {
-        let mut stamina = Stamina::default();
-        stamina.tick(NOW, PLAIN_REGEN);
-        assert!(stamina.dodge(Dodge::Roll, NOW));
-        stamina.take_change();
-        assert!(stamina.dodge(Dodge::Roll, NOW + TICK), "55 is enough");
-        stamina.take_change();
+        let winded = stamina.take_change().and_then(|change| change.winded);
         assert!(
-            stamina.dodge(Dodge::Roll, NOW + 2 * TICK),
-            "10 is above zero too"
+            winded.is_some_and(|winded| (winded - seconds(WINDED_MS - TICK)).abs() < CLOSE),
+            "{winded:?}"
         );
-        assert_eq!(stamina.take_change(), change(Some(0.0), Some(1.0)));
-        assert!(!stamina.dodge(Dodge::Roll, NOW + 3 * TICK), "0 is not");
-        assert_eq!(stamina.take_change(), None);
-        assert_eq!(stamina.current(), 0.0);
+        let end = run(&mut stamina, NOW + 2 * TICK, NOW + WINDED_MS);
+        stamina.tick(end, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change().and_then(|change| change.winded),
+            Some(0.0),
+            "it ends at 0"
+        );
+        stamina.tick(end + TICK, PLAIN_REGEN);
+        assert_eq!(stamina.take_change().and_then(|change| change.winded), None);
+        let mut held = Stamina::default();
+        held.blocked_hit(MAX_STAMINA / 2.0);
+        assert_eq!(
+            held.take_change().and_then(|change| change.winded),
+            None,
+            "not exhausted"
+        );
+    }
+
+    #[test]
+    fn a_new_regen_multiple_goes_to_the_client_once() {
+        /// `Attack_Regen_Bonus` (`StaminaRate` 0.2) held.
+        const BONUS_SCALE: f32 = 1.2;
+        let mut stamina = Stamina::default();
+        stamina.tick(NOW, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change(),
+            None,
+            "the plain multiple is the first state's"
+        );
+        stamina.tick(NOW + TICK, BONUS_SCALE);
+        assert_eq!(
+            stamina.take_change(),
+            Some(StaminaState {
+                mult_regen: Some(BONUS_SCALE),
+                ..StaminaState::default()
+            })
+        );
+        stamina.tick(NOW + 2 * TICK, BONUS_SCALE);
+        assert_eq!(stamina.take_change(), None, "sent once");
+        stamina.tick(NOW + 3 * TICK, PLAIN_REGEN);
+        assert_eq!(
+            stamina.take_change().and_then(|change| change.mult_regen),
+            Some(PLAIN_REGEN),
+            "the bonus ends"
+        );
     }
 
     #[test]
@@ -433,50 +478,5 @@ mod tests {
             change(None, Some(1.0)),
             "retail 01 08 3f800000"
         );
-    }
-
-    #[test]
-    fn no_regen_runs_while_the_block_key_is_held() {
-        // Retail newchar: `cur` stayed 54.79 from 418195 to 421256 with block held.
-        let mut stamina = Stamina::default();
-        stamina.tick(NOW, PLAIN_REGEN);
-        stamina.blocked_hit(45.0);
-        stamina.hold_block(true);
-        let now = run(&mut stamina, NOW + TICK, NOW + 3 * REGEN_DELAY_MS);
-        assert_eq!(stamina.current(), 55.0, "held: no regen");
-        stamina.hold_block(false);
-        stamina.block_released();
-        run(&mut stamina, now, now + 2 * REGEN_DELAY_MS);
-        assert!(
-            stamina.current() > 55.0,
-            "regen after the release and its delay"
-        );
-    }
-
-    /// Undying: a crossing carries the stamina, its delay and the second start of a dodge's
-    /// delay to another sim clock; nothing goes to the client, and the delay runs on.
-    #[test]
-    fn a_crossing_keeps_the_stamina_and_its_delays() {
-        const OTHER_CLOCK: u64 = 900_000;
-        let mut old = Stamina::default();
-        old.tick(NOW, PLAIN_REGEN);
-        assert!(old.dodge(Dodge::Roll, NOW));
-        old.take_change();
-        old.tick(NOW + TICK, PLAIN_REGEN);
-        old.take_change();
-        let mut new = Stamina::continued(&old.carried(NOW + TICK), OTHER_CLOCK);
-        assert_eq!(new.current(), 55.0);
-        assert_eq!(new.take_change(), None, "the client has it");
-        // The dodge's second start comes at the same time after the press on the new clock.
-        let restart = OTHER_CLOCK + DODGE_RESTART_MS - TICK;
-        let now = run(&mut new, OTHER_CLOCK, restart);
-        new.tick(now, PLAIN_REGEN);
-        assert_eq!(new.take_change(), change(None, Some(1.0)), "the second start");
-        assert_eq!(new.current(), 55.0, "no regen in the delay");
-        let mut held = Stamina::default();
-        held.hold_block(true);
-        held.hold_regen_until(NOW + 500);
-        let carried = held.carried(NOW);
-        assert!(carried.block_held && carried.regen_held_ms == Some(500));
     }
 }

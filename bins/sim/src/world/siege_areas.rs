@@ -51,8 +51,8 @@
 //! the dropper's turn and its timers 4, 15 and 4 s; `invasion` 96.256 s: the horn's area on the
 //! horn with its 1 s timer). A timer that ends completes (185.773 s, the 4 s timers), and the
 //! area goes when its longest timer ends (196.771 s, 15.0 s after it opened). A damage volume
-//! (the barrel's) hits every foe in its radius when it opens and every `m_damageRate` while it
-//! lasts; an explosion (the shell's) hits once when it opens; an area cast (the horn's) gives
+//! (the barrel's) hits every foe in its radius when it opens and every `m_damageRate` until a
+//! timer of its slice turns it off (the barrel's after 4 s of its 15); an explosion (the shell's) hits once when it opens; an area cast (the horn's) gives
 //! its status effects to the players of its side in its radius when it opens. A hit takes the
 //! slice's `m_baseDamage` times the row's coefficient, on a player less its worn armor's share
 //! against the row's damage category, with the row's damage type as its 3601 item tag
@@ -135,9 +135,7 @@ use super::crafting::{CARD_COMPONENT, Station, dynamic_ref};
 use super::gates::merge_members;
 use super::shot_entity::ProjectileSpawn;
 use super::siege_structures::{NO_INTERACTORS, StructureBody, StructureRun, spawn_members};
-use super::turrets::{
-    ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED, turret_ownership,
-};
+use super::turrets::{ShotTarget, TurretHost, TurretRun, USE_ACCEPTED, USE_REFUSED};
 use super::war_fight::replace_member;
 use super::{Player, SimWorld, gather_answer, send_now, unix_ns};
 use crate::combat::{AttackOutcome, AttackRefusal};
@@ -306,6 +304,8 @@ pub(crate) struct AreaRun {
     ends_ms: u64,
     /// Sim ms of a lasting area's next hit.
     next_hit_ms: Option<u64>,
+    /// Sim ms its damage ends.
+    hurts_until_ms: u64,
     timers: Vec<RunningTimer>,
 }
 
@@ -353,10 +353,7 @@ fn completed_member(component: u64) -> BundleMember {
 /// The resting ownership of a level structure (module doc, **Level structures**): no company,
 /// no owner, rule [`LEVEL_PERMISSION_RULE`], raid 0, faction 0.
 pub(super) fn level_ownership() -> OwnershipState {
-    OwnershipState {
-        permission_rule: Some(LEVEL_PERMISSION_RULE),
-        ..turret_ownership(&nw_messages::ClaimOwner::NONE)
-    }
+    OwnershipState::unowned(LEVEL_PERMISSION_RULE)
 }
 
 /// The turn of `structure`: the rotation of its retail place member.
@@ -400,7 +397,7 @@ pub(super) fn apply_ownership_change(members: &mut [BundleMember], change: &Bund
 }
 
 /// Whether a body of `capsule` at `at` stands in a sphere of `radius_m` around `centre`.
-fn within(centre: Position, radius_m: f32, at: Position, capsule: Capsule) -> bool {
+pub(super) fn within(centre: Position, radius_m: f32, at: Position, capsule: Capsule) -> bool {
     centre.horizontal_distance(at) <= radius_m + capsule.radius_m
         && centre.z >= at.z - radius_m
         && centre.z <= at.z + capsule.height_m + radius_m
@@ -1049,12 +1046,19 @@ impl SimWorld {
                 members,
             }
         });
+        let lasts = |ms: u64| now_ms.saturating_add(ms);
+        let ends_ms = lasts(area.life_ms());
         let mut run = AreaRun {
             number,
             area: area.clone(),
             source,
             centre,
-            ends_ms: now_ms.saturating_add(area.life_ms()),
+            ends_ms,
+            hurts_until_ms: area
+                .damage
+                .as_ref()
+                .and_then(AreaDamage::until_ms)
+                .map_or(ends_ms, lasts),
             next_hit_ms: area.damage.as_ref().map(|_| now_ms),
             timers: area
                 .timers
@@ -1063,7 +1067,7 @@ impl SimWorld {
                 .map(|timer| RunningTimer::of(timer, now_ms))
                 .collect(),
         };
-        self.give_area_effects(&run, now_ms);
+        self.give_area_effects(&run);
         if self.tick_area(&mut run, now_ms, outcomes) {
             uses.areas.push(run);
         }
@@ -1077,6 +1081,9 @@ impl SimWorld {
         now_ms: u64,
         outcomes: &mut Vec<Result<AttackOutcome, AttackRefusal>>,
     ) -> bool {
+        if !run.area.once && now_ms >= run.hurts_until_ms {
+            run.next_hit_ms = None;
+        }
         if run.next_hit_ms.is_some_and(|at| now_ms >= at) && now_ms <= run.ends_ms {
             self.area_hits(run, now_ms, outcomes);
             run.next_hit_ms = match &run.area.damage {
@@ -1151,10 +1158,11 @@ impl SimWorld {
     }
 
     /// The status effects of `run` on the living players of its side in its radius.
-    fn give_area_effects(&mut self, run: &AreaRun, now_ms: u64) {
+    fn give_area_effects(&mut self, run: &AreaRun) {
         if run.area.effects.is_empty() {
             return;
         }
+        let server_ms = self.server_ms;
         let content = std::sync::Arc::clone(&self.content);
         for entity in self.players_within(run.centre, run.area.radius_m) {
             if self.turret_side(entity) != Some(run.source.side) {
@@ -1167,7 +1175,7 @@ impl SimWorld {
                         id,
                         EFFECT_POTENCY,
                         run.source.number,
-                        now_ms,
+                        server_ms,
                     );
                 }
             }
@@ -1334,6 +1342,8 @@ mod tests {
     const HORN_AREA_MS: u64 = 1_000;
     /// `BaseDuration` of `HornOfResilience_T2`.
     const HORN_EFFECT_S: f64 = 10.0;
+    const HORN_EFFECT_MS: u64 = 10_000;
+    const LIVE_SERVER_MS: u64 = 849_398_400_000;
 
     fn structures() -> serde_json::Value {
         serde_json::json!([
@@ -1357,19 +1367,19 @@ mod tests {
              "template": null, "trigger": facet(TRIGGER), "use_timers": [],
              "drop": {"projectile": {"asset": BARREL_ASSET, "component": 2, "ranged_attack": 531,
                       "damage_table_crc": 81017683, "row_index": 17}, "ownership_component": 1, "gravity_mps2": 13.0,
-                      "spawner_facet": facet(SPAWNER), "pour": {"component": POUR_COMPONENT, "delay_s": 0.3}},
+                      "spawner_facet": facet(SPAWNER), "pour": {"component": POUR_COMPONENT, "delay_s": 0.3, "on_open": true}},
              "area": {"asset": BARREL_AREA_ASSET, "ownership_component": 3, "position_component": 1,
-                      "timers": [{"component": 4, "delay_s": 4.0}, {"component": 5, "delay_s": 15.0}, {"component": 6, "delay_s": 4.0}],
+                      "timers": [{"component": 4, "delay_s": 4.0, "on_open": true}, {"component": 5, "delay_s": 15.0, "on_open": true}, {"component": 6, "delay_s": 4.0, "on_open": true}],
                       "radius_m": 5.0, "once": false,
-                      "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5},
+                      "damage": {"table": "DamageTable_Structures", "row": "FireBarrelDropper_DoT", "base_damage": 1200, "rate_s": 0.5, "until_s": 4.0},
                       "effects": []}},
             {"asset": HORN_ASSET, "slice": "slices/structures/siege/support/support_t2_hornofresilience.dynamicslice",
              "template": null, "trigger": facet(TRIGGER),
-             "use_timers": [{"component": 17, "delay_s": 7.0}, {"component": 18, "delay_s": 7.0},
-                            {"component": 19, "delay_s": 10.0}, {"component": 20, "delay_s": 90.0}],
+             "use_timers": [{"component": 17, "delay_s": 7.0, "on_open": true}, {"component": 18, "delay_s": 7.0, "on_open": true},
+                            {"component": 19, "delay_s": 10.0, "on_open": true}, {"component": 20, "delay_s": 90.0, "on_open": true}],
              "drop": null,
              "area": {"asset": HORN_AREA_ASSET, "ownership_component": 1, "position_component": 2,
-                      "timers": [{"component": 3, "delay_s": 1.0}], "radius_m": 40.0, "once": true, "damage": null,
+                      "timers": [{"component": 3, "delay_s": 1.0, "on_open": true}], "radius_m": 40.0, "once": true, "damage": null,
                       "effects": [HORN_EFFECT]}}
         ])
     }
@@ -1610,7 +1620,14 @@ mod tests {
             Some(cooldown),
             "its cards keep the cooldown"
         );
+        let next_hit_ms = |world: &SimWorld| {
+            let fight = world.war_fight().expect("fight");
+            fight.uses.areas.first().expect("area").next_hit_ms
+        };
+        world.tick_turrets(drop.land_ms + SHORT_TIMER_MS - 1);
+        assert!(next_hit_ms(&world).is_some(), "it burns");
         world.tick_turrets(drop.land_ms + SHORT_TIMER_MS);
+        assert_eq!(next_hit_ms(&world), None, "it burned out");
         assert_eq!(
             timer_of(&members(&world, area.number), 4).completed,
             Some(true)
@@ -1699,7 +1716,8 @@ mod tests {
     #[test]
     fn a_horn_blow_gives_its_side_the_effect_and_waits_for_its_longest_timer() {
         let (mut world, entity) = use_world();
-        let server_ms = world.server_ms;
+        let server_ms = LIVE_SERVER_MS;
+        world.server_ms = server_ms;
         // The player stands 5 m from the horn, within its area's 40 m.
         let near = Position {
             x: 13_675.0,
@@ -1739,6 +1757,8 @@ mod tests {
         );
         assert!(content_holds_effect(&world), "the data has the effect");
         let effect = lowercase_crc32(HORN_EFFECT);
+        world.server_ms = server_ms + HORN_EFFECT_MS - 1;
+        world.tick_status_effects(NOW + 1);
         assert!(
             world
                 .world
@@ -1904,12 +1924,14 @@ mod tests {
             row: "BombTurret_Explosion".to_owned(),
             base_damage: 5_265,
             rate_s: 5.0,
+            until_s: None,
         };
         assert_eq!(area_hit_amount(&damage, 0.5), 2_633);
         assert_eq!(damage.rate_ms(), 5_000);
         let body = Capsule {
             radius_m: 0.5,
             height_m: 2.0,
+            half_line_m: crate::mobs::UPRIGHT,
         };
         let centre = Position {
             x: 0.0,
@@ -1975,6 +1997,7 @@ mod tests {
             row: "FireBarrelDropper_DoT".to_owned(),
             base_damage: 1_200,
             rate_s: 0.5,
+            until_s: None,
         };
         let barrel_hit = area_hit_health(&barrel, 1.325) * BARREL_KEPT;
         assert!(
@@ -1986,6 +2009,7 @@ mod tests {
             row: "BombTurret_Explosion".to_owned(),
             base_damage: 4_388,
             rate_s: 5.0,
+            until_s: None,
         };
         let shell_hit = area_hit_health(&shell, 1.2) * SHELL_KEPT;
         assert!(

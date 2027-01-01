@@ -29,7 +29,7 @@
 use nw_ai::brain::{Brain, Command, MotionOutcome, Runtime, Slot, World};
 use nw_ai::data::{AiData, Grid};
 use nw_ai::keys::EngineKey;
-use nw_ai::node::{EntityQueryParams, NodeKind, PositionType, SelectPositionParams, TrackerParams};
+use nw_ai::node::{EntityQueryParams, NodeKind, PositionType, SelectPositionParams};
 use nw_ai::value::{Blackboard, NameId, Value};
 
 use crate::ai_trace::{AiTrace, MobTrace};
@@ -142,12 +142,12 @@ impl World for ReplayWorld {
         })
     }
 
-    fn has_status_effect(&self, _effect: &str) -> bool {
-        false
+    fn effect_stacks(&self, _effect: &str) -> u32 {
+        0
     }
 
-    fn has_status_category(&self, _category: &str) -> bool {
-        false
+    fn category_stacks(&self, _category: &str) -> u32 {
+        0
     }
 
     fn position(&self, of: PositionType) -> Option<[f32; 3]> {
@@ -161,8 +161,8 @@ impl World for ReplayWorld {
         }
     }
 
-    fn action_targets(&self, _params: &TrackerParams) -> u32 {
-        1
+    fn finds_targets(&self) -> bool {
+        true
     }
 
     fn entity_query(&self, _params: &EntityQueryParams, _board: &dyn Blackboard) -> bool {
@@ -184,6 +184,10 @@ impl World for ReplayWorld {
     }
 
     fn line_of_sight(&self, _from: [f32; 3], _to: [f32; 3]) -> bool {
+        true
+    }
+
+    fn open_above(&self, _from: [f32; 3], _height_m: f32) -> bool {
         true
     }
 
@@ -456,6 +460,8 @@ pub fn sim_replay(
     use sim::mobs::{Mobs, VitalsSpawn, mob_entity};
 
     const PLAYER: u64 = 1;
+    // the power level of a light hit, as in the tests of the reactions
+    const LIGHT_HIT_LEVEL: u32 = 2;
     const SIM_CONFIG: &str = "config/sim.toml";
     const MS_PER_S: f32 = 1_000.0;
     let (start_ms, end_ms) = span_ms;
@@ -507,7 +513,12 @@ pub fn sim_replay(
     let combat_data =
         std::sync::Arc::new(CombatData::build(source, &CombatRows::default()).expect("rows"));
     let config = sim::config::load_sim_config(&repo_root().join(SIM_CONFIG)).expect("sim config");
-    let combat = config.combat_settings(combat_data, vec![spawn].into(), ai);
+    let combat = config.combat_settings(
+        combat_data,
+        vec![spawn].into(),
+        ai,
+        sim::combat::test_support::test_scripts(),
+    );
     let mut mobs = Mobs::new(combat.spawns.clone(), &combat);
     mobs.set_cells(|_| true);
     let entity = mob_entity(0);
@@ -532,13 +543,14 @@ pub fn sim_replay(
                 y: py,
                 z: pz,
             },
+            facing: None,
         };
         for (at, length_ms) in reactions
             .iter()
             .filter(|(at, _)| (now.saturating_sub(TICK_MS) + 1..=now).contains(at))
         {
             mobs.hurt(entity, PLAYER, seen.position, 1, *at);
-            mobs.react(entity, now, *length_ms);
+            mobs.react(entity, now, (*length_ms, LIGHT_HIT_LEVEL));
         }
         mobs.tick(&[seen], now, &Unmapped, 1);
         let here = mobs.get(entity).expect("mob").position;
@@ -606,7 +618,6 @@ mod tests {
 
     use super::*;
     use crate::ai_trace::{read_creatures, trace_ledger};
-    use crate::ftue_entities::read_ledger;
 
     /// The retail capture of a new character's tutorial and beach (2026-09-18).
     const LEDGER: &str = "local-data/captures/own/newchar-retail-2026-09-18/ledger.bin";
@@ -644,7 +655,7 @@ mod tests {
         let layout = repo_layout();
         let data = AiData::load(&layout).expect("run `content-tool ai-data` first");
         let creatures = read_creatures(&layout.file(CREATURE_ANIMATIONS)).expect("creature table");
-        let ledger = read_ledger(&repo().join(LEDGER)).expect("ledger");
+        let ledger = std::fs::read(repo().join(LEDGER)).expect("ledger");
         (data, trace_ledger(&ledger, &creatures))
     }
 
@@ -724,9 +735,10 @@ mod tests {
     /// The boar's run: `RunToTarget` at most 7 m/s (slice `boar`; retail 6.96 m/s).
     const RUN_MAX_MPS: f32 = 7.0;
     const SPEED_SLACK_MPS: f32 = 0.05;
-    /// The gore is done 1,404 ms after its start (46 frames at 30 fps over speed 0.85, less its
-    /// 0.4 s completion offset); retail's next entries came 1,465 and 1,498 ms after it.
-    const GORE_DONE_MS: u64 = 1_404;
+    /// Retail's next entries came 1,465 and 1,498 ms after the start of a gore. The gore itself is
+    /// done at 1,404 ms (46 frames at 30 fps over speed 0.85, less its 0.4 s completion offset), so
+    /// they came 61 and 94 ms after its end.
+    const RETAIL_GORE_MS: [u64; 2] = [1_465, 1_498];
     /// The retail turns lasted 1,632 and 1,683 ms.
     const RETAIL_TURN_MS: [u64; 2] = [1_632, 1_683];
     const TURN: &str = "Combat_Turn";
@@ -770,7 +782,10 @@ mod tests {
                     assert!(after_run || start.distance_m <= CLOSE_BAND_M, "{start:?}");
                     if let Some(next) = next {
                         let lasted = next.time_ms - start.time_ms;
-                        assert!(lasted.abs_diff(GORE_DONE_MS) <= 2 * TICK_MS, "{lasted}");
+                        let near = RETAIL_GORE_MS
+                            .iter()
+                            .any(|retail| lasted.abs_diff(*retail) <= 2 * TICK_MS);
+                        assert!(near, "gore {lasted} ms");
                     }
                 }
                 if start.fragment == TURN

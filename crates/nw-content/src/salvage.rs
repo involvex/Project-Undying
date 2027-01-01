@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What the salvage of an item gives (salvage note in
-//! `local-data/scratch-work/run15/craft/REPORT.md`): the client's `InitiateSalvage` (1733) and
-//! `SalvageItemsInInventory` (6188) name bag items, and the server takes each and grants:
+//! `blighted-emu-research/notes/scratch-work/run15/craft/REPORT.md`): the client's
+//! `InitiateSalvage` (1733) and `SalvageItemsInInventory` (6188) name bag items, and the server
+//! takes each and grants:
 //!
 //! - its `SalvageGameEventID`'s reward (`SalvageCoinGrantT2`: 25 coins);
 //! - its `SalvageAchievement`: a schematic (`Schematic_ShatterslashT4`) sets the achievement
@@ -60,11 +61,17 @@ pub struct SalvageRule {
 }
 
 impl SalvageRule {
-    /// The loot levels of one of these items with gear score `gear_score`.
-    pub fn levels(&self, gear_score: u32) -> SalvageLevels {
+    /// The loot levels of one of these items with gear score `gear_score` and the rarity
+    /// `own_rarity` of its own perks ([`crate::perks::rarity`]): its rarity is the higher of
+    /// that and its `ForceRarity`. Observed (`javelindata_loottables_salvage`): each tier table
+    /// picks a table per rarity by `SalvageItemRarity`; a dropped item has no `ForceRarity`, so
+    /// the forced rarity alone salvaged every drop as a common one, and a tier table with no
+    /// common row gave nothing (live 2026-12-12: `LightFeet_RevelerT3` and
+    /// `MediumChest_Lost1T3`).
+    pub fn levels(&self, gear_score: u32, own_rarity: u32) -> SalvageLevels {
         SalvageLevels {
             tier: self.tier,
-            rarity: self.rarity,
+            rarity: self.rarity.max(own_rarity),
             gear_score,
         }
     }
@@ -205,6 +212,29 @@ impl Salvage {
     pub fn of(&self, item: &str) -> Option<&SalvageRule> {
         self.by_item.get(&item.to_lowercase())
     }
+
+    /// The lowercase id of an item whose salvage sets achievement `achievement` (any case): its
+    /// `SalvageAchievement` (the sheet `Waltz_Guitar_Part1_Page1` sets
+    /// `MP_Waltz_Guitar_Part1_Page1`), or its `SalvageGameEventID` when `event_sets` says that
+    /// event's grant sets it (the box `MountItem_MountReward_Box_1` fires
+    /// `Reward_MountReward_Box_1`, whose `AchievementId` is `AwardAchievement_Mount_Horse_1`). Of
+    /// several, the lowest id.
+    pub fn item_setting(
+        &self,
+        achievement: &str,
+        event_sets: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        self.by_item
+            .iter()
+            .filter(|(_, rule)| {
+                rule.achievement
+                    .as_deref()
+                    .is_some_and(|set| set.eq_ignore_ascii_case(achievement))
+                    || rule.event.as_deref().is_some_and(&event_sets)
+            })
+            .map(|(item, _)| item.as_str())
+            .min()
+    }
 }
 
 #[cfg(test)]
@@ -291,16 +321,24 @@ mod tests {
         );
         assert_eq!(feet.event.as_deref(), Some("SalvageCoinGrantT2"));
         assert_eq!(
-            feet.levels(155),
+            feet.levels(155, 0),
             SalvageLevels {
                 tier: 2,
                 rarity: 0,
                 gear_score: 155
             }
         );
+        // A drop that rolled perks salvages at their rarity.
+        const OWN_RARITY: u32 = 2;
+        assert_eq!(feet.levels(155, OWN_RARITY).rarity, OWN_RARITY);
         assert!(feet.returned().is_empty(), "a table gives no recipe items");
         let vault = salvage.of("ConcealedVaultLVL30").expect("vault");
         assert_eq!(vault.rarity, 1);
+        assert_eq!(
+            vault.levels(0, 0).rarity,
+            1,
+            "a forced rarity stays over a lower own one"
+        );
         assert_eq!(
             vault.source,
             Some(SalvageSource::Table("ConcealedVault".to_owned()))
@@ -339,5 +377,23 @@ mod tests {
         assert_eq!(schematic.source, None, "a schematic gives no items");
         let chest = salvage.of("SoldierArchetypeChest_Upgrade").expect("chest");
         assert_eq!(chest.achievement, None);
+    }
+
+    #[test]
+    fn the_item_whose_salvage_sets_an_achievement_is_found_by_it() {
+        let salvage = salvage();
+        let no_event = |_: &str| false;
+        assert_eq!(
+            salvage.item_setting("SHATTERSLASHT4", no_event),
+            Some("schematic_shatterslasht4"),
+            "its own salvage achievement"
+        );
+        let juniper = |event: &str| event.eq_ignore_ascii_case("EventBagofJuniperBerriesLVL30");
+        assert_eq!(
+            salvage.item_setting("Event_Achievement", juniper),
+            Some("concealedvaultlvl30"),
+            "its salvage event sets it"
+        );
+        assert_eq!(salvage.item_setting("Unknown", no_event), None);
     }
 }

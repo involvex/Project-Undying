@@ -15,20 +15,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nw_messages::wire::RAW_ID_LEN;
-use nw_messages::{Bit8, WorldPosition};
+use nw_messages::{Bit8, InputDevice, WorldPosition};
 use nw_reflect::REGISTRATION_STATUS_AUTHORIZED;
 use nw_sim_core::{Ground, Position};
 use reqwest::Client;
 use tokio::sync::watch;
 
+use crate::bot_error::BotError;
 use crate::fleet::{
     BOTS_CONNECTED, BOTS_REGISTERED, BUNDLES_STEADY, BundleClock, FleetBot, FleetRun,
     FleetSettings, NewBot, NewClient, error_kinds, run_fleet,
 };
 use crate::hunt::{planar, send_input};
 use crate::pair::{Check, SEND_INTERVAL};
-use crate::record_walk::{InputDevice, InteractionEnd, Mover, WalkGround};
-use crate::rep::{RepClient, RepError};
+use crate::record_walk::{InteractionEnd, Mover, WalkGround};
+use crate::rep::RepClient;
 use crate::udp::RepOutcome;
 use crate::view::{CombatView, InteractionAnswer};
 
@@ -181,7 +182,7 @@ impl Gatherer {
     }
 
     /// What to do `since` the registration, with the last own place the server sent `own`, the
-    /// bot's own body `body` (its walk) and the server's answers to the bot's interactions since
+    /// bot's body `body` (the server's place its walk took) and the server's answers to the bot's interactions since
     /// the last step.
     pub fn step(
         &mut self,
@@ -544,7 +545,7 @@ fn sum_kinds<'a>(each: impl Iterator<Item = &'a BTreeMap<u32, u64>>) -> BTreeMap
 struct GatherBot {
     gatherer: Gatherer,
     ground: Arc<dyn Ground + Send + Sync>,
-    /// Its own body: every input record ([`Mover`]).
+    /// Its walk: every input record ([`Mover`]), from the server's places of its body.
     mover: Mover,
     /// The interaction its mover sends now.
     sending: Option<u64>,
@@ -563,7 +564,7 @@ impl FleetBot for GatherBot {
         client: &mut RepClient,
         outcome: &mut RepOutcome,
         since: Duration,
-    ) -> Result<(), RepError> {
+    ) -> Result<(), BotError> {
         let bundles_before = self.view.bundles();
         for received in outcome.messages.drain(..) {
             match self.view.read(&received) {

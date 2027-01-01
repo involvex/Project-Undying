@@ -33,26 +33,46 @@
 //! table also holds objects a stage spawns that no player gathers (the holdout's solid door and
 //! door animation; their checks are in `world_event_doors.rs`): they stand until a stage or the
 //! encounter's end takes them away.
+//!
+//! The world lasers stand as start objects too ([`EncounterObjects::stand_level_beams`], the
+//! level beams file [`nw_content::level_beams`]): a level card of the capital's id, the states
+//! retail sends, and a tree of their own ([`super::mob_beams`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use nw_content::dungeon_gates::EntityComponent;
+use nw_content::level_beams::LevelBeams;
 use nw_content::mob_prefabs::PrefabPlace;
-use nw_content::town_props::TownProps;
+use nw_content::slice_signals::{SliceSignals, StageSignals};
+use nw_content::spell_slices::SliceMark;
+use nw_content::town_props::{GatheredSpawn, TownProp, TownProps};
+use nw_messages::arena::{KEY_ARENA_STATE_TYPE_INDEX, KeyArenaState};
+use nw_messages::encounter_state::{
+    History, MANAGER_CLASS, SPAWN_TAG_CLASS, STAGE_CLASS, STATUS_NOT_STARTED, manager_body,
+    spawn_tag_body,
+};
+use nw_messages::entity_ids::{gde_ref_of, phased_gde_ref};
 use nw_messages::keyed_list::KeyedList;
-use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, WorldPosition};
+use nw_messages::position::{PositionInTheWorldReplicatedState, Rotation, Scale, WorldPosition};
 use nw_messages::timeline_state::{TIMELINE_TYPE_INDEX, TimelineState};
 use nw_messages::{
-    AssetId, BundleGroup, BundleMember, DYNAMIC_SLICE_SUB_ID, DelayedEventState, FullList,
-    GdeMetadataReplicatedState, InteractState, MemberState, OBJECTIVES_TYPE_INDEX, ObjectiveRecord,
-    ObjectivesState, PlacementObstructionState, Reader, ReplicatedList, TaskEntry, TaskKey,
-    TaskWireState, VitalsData, VitalsSlot0, VitalsState, Writer,
+    AssetId, BundleGroup, BundleMember, DYNAMIC_SLICE_SUB_ID, DelayedEventState,
+    FIRST_DAMAGE_FLAGS, FullList, GdeMetadataReplicatedState, InteractState, MemberState,
+    OBJECTIVES_TYPE_INDEX, ObjectiveRecord, ObjectivesState, PlacementObstructionState, Reader,
+    ReplicatedList, TaskEntry, TaskKey, TaskWireState, VitalsData, VitalsSlot0, VitalsState,
+    Writer,
 };
 use nw_sim_core::Position;
-use nw_world::dungeon_scripts::{Encounter, EncounterTasks};
+use nw_world::capitals::capital_of_facet;
+use nw_world::cocoons::{LARGE_COCOON, SCORPION_NEST, SMALL_COCOON};
+use nw_world::dungeon_scripts::{Arena, Encounter, EncounterTasks, TargetSlice};
 
-use crate::player_content::MobLook;
+use crate::login::OPEN_WORLD_PHASE_ID;
+use crate::mobs::{Capsule, PlacedObject, SpawnMark, UPRIGHT, turned_off};
+use crate::player_content::{MobLook, lore_title_key};
 
+use super::camps::put_member;
 use super::crafting::{CARD_COMPONENT, dynamic_ref};
 use super::dungeon_script::{
     EVENT_ACTIVATE, EVENT_DEACTIVATE, EVENT_TRIGGER, ObjectivePhase, TaskRun,
@@ -61,94 +81,36 @@ use super::gates::{merge_members, seconds_ms, timeline_member};
 use super::slots::Slot;
 use super::unix_ns;
 
+mod cocoons;
+pub(super) mod object_hits;
+mod object_scripts;
+mod object_solids;
+mod waiting_scenes;
+
+use object_hits::OBJECT_BODY;
+use object_scripts::{ScriptRun, ScriptStart};
+
 /// The entity numbers of the encounter roots start here.
 pub(super) const ENCOUNTER_ROOT_ENTITY_BASE: u64 = 1 << 43;
 /// The entity numbers of the encounters' start objects start here.
 pub(super) const ENCOUNTER_OBJECT_ENTITY_BASE: u64 = 1 << 44;
+/// two objects of a slice this near each other are one, metres: the same entity of their encounter
+/// placed twice, but for the rounding
+const SAME_PLACE_M: f32 = 0.1;
 /// Names the ids this server makes for start objects.
 const OBJECT_NAMESPACE: u64 = 0x656e_636f_626a_6563;
 /// Names the ids this server makes for encounter roots.
 const ROOT_NAMESPACE: u64 = 0x656e_636f_756e_7472;
 /// `MB::PositionInTheWorldReplicatedState`.
 const POSITION_CLASS: u64 = 13;
-/// `MB::EncounterManagerComponentReplicatedState`.
-pub(super) const MANAGER_CLASS: u64 = 6786;
-/// `MB::EncounterComponentReplicatedState`.
-pub(super) const STAGE_CLASS: u64 = 2133;
-/// The slot byte and child mask of a manager or stage state.
-const STATE_HEAD: [u8; 2] = [0x01, 0x01];
-/// `eEncounterStatus_Uninitialized`.
-pub(super) const STATUS_UNINITIALIZED: u32 = 0;
-/// `eEncounterStatus_NotStarted`.
-pub(super) const STATUS_NOT_STARTED: u32 = 1;
-/// `eEncounterStatus_InProgress`.
-pub(super) const STATUS_IN_PROGRESS: u32 = 2;
-/// `eEncounterStatus_Succeeded`.
-pub(super) const STATUS_SUCCEEDED: u32 = 3;
-/// `eEncounterStatus_Failed`.
-pub(super) const STATUS_FAILED: u32 = 4;
-/// The most entries a stage history keeps (Observed: the corrupted breach ledgers of
-/// 2026-10-28 send histories of up to 10 entries, the longest from sequence 150 to 159: the
-/// stage's newest 10, as a ring).
-const MAX_HISTORY: usize = 10;
 /// The entity event changes a root keeps for its viewers (Inferred: a viewer catches up within a
 /// tick; a stage sends at most a few at once).
 const MAX_EVENT_CHANGES: usize = 16;
 /// The completion of a delayed event (retail `0583310103000001`: no delay left, completed).
-const DELAY_DONE: DelayedEventState = DelayedEventState {
+pub(super) const DELAY_DONE: DelayedEventState = DelayedEventState {
     total_delay_s: Some(0.0),
     completed: Some(true),
 };
-
-/// The status history of one stage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct History {
-    /// Its entries, oldest first: (sequence, status).
-    entries: Vec<(u32, u32)>,
-    /// The sequence of the next entry.
-    next: u32,
-}
-
-impl Default for History {
-    fn default() -> Self {
-        Self {
-            entries: vec![(0, STATUS_UNINITIALIZED), (1, STATUS_NOT_STARTED)],
-            next: 2,
-        }
-    }
-}
-
-impl History {
-    /// Its newest status.
-    pub(super) fn status(&self) -> u32 {
-        self.entries
-            .last()
-            .map_or(STATUS_UNINITIALIZED, |entry| entry.1)
-    }
-
-    /// Adds `status` when it is not the newest; `true` when it changed.
-    pub(super) fn set(&mut self, status: u32) -> bool {
-        if self.status() == status {
-            return false;
-        }
-        self.entries.push((self.next, status));
-        self.next += 1;
-        if self.entries.len() > MAX_HISTORY {
-            self.entries.remove(0);
-        }
-        true
-    }
-
-    pub(super) fn body(&self) -> Vec<u8> {
-        let mut body = STATE_HEAD.to_vec();
-        body.push(u8::try_from(self.entries.len()).unwrap_or(u8::MAX));
-        for (sequence, status) in &self.entries {
-            body.extend_from_slice(&sequence.to_be_bytes());
-            body.extend_from_slice(&status.to_be_bytes());
-        }
-        body
-    }
-}
 
 /// The root group of one encounter.
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +134,29 @@ struct Root {
     /// Its objective member (3857), when the encounter has tasks and its slice an objectives
     /// component.
     objective: Option<RootObjective>,
+    /// Its key arena, for the root of one.
+    arena: Option<RootArena>,
+    /// the networked tags of its slice, and where they stand
+    tags: Vec<String>,
+    tag_at: Position,
+    yaw_rad: f32,
+    /// the objects of its encounter's marks, while it shows
+    marks: Vec<u64>,
+    /// what the signals of the trees do in its slice
+    signals: Option<Arc<SliceSignals>>,
+    /// what its slice brings for the stages of its encounter
+    brings: Option<Arc<StageSignals>>,
+}
+
+/// what a step of its encounter did to a root
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootStep {
+    /// it shows from now on
+    Came,
+    /// it stands, and its encounter waits to start again
+    Anew,
+    /// neither
+    Same,
 }
 
 /// The objective of an encounter's root (encounter objectives note): the task tree of the
@@ -186,8 +171,7 @@ struct RootObjective {
     /// The component number of the root's objectives component.
     component: u64,
     tasks: EncounterTasks,
-    /// The objective id, `PoI<name>[<entity id>]` (client `FUN_143a2f6b0`; Inferred: the
-    /// encounter's name and the root's entity number, retail uses its runtime id).
+    /// The objective id ([`objective_id`]).
     objective: u32,
     /// The encounter's index, for the instance numbers.
     encounter: usize,
@@ -230,21 +214,33 @@ const OBJECTIVE_COUNT_BITS: u32 = 20;
 /// The progress of a done task that does not count, and of a done container.
 const DONE_PROGRESS: u32 = 1;
 
+/// The objective id of the root whose card names facet entity `facet`: the lower-case CRC-32
+/// of `PoI` + the root entity's name + `[<entity id>]` (client `FUN_143a2f6b0`: `"[%llu]"` of
+/// the entity id, Observed). The client names a root it got from the server with an empty name
+/// and the facet entity of its card. Observed (3 retail roots, their 3857 objective record):
+/// Helvan's event `poi[16827792533653510248]` 0x41cf42c4 (a shared retail capture, 6.376 s),
+/// the holdout `poi[13272490889916979144]` 0x5d5de770 (`99a_msq_01b_learnsoulwardens`) and the
+/// stronghold siren `poi[8276886751297730654]` 0xe9903c40 (`Playthrough_Part_18`). An id the
+/// client did not make names no objective of its own: the event panel showed no name and no
+/// task text (live 2026-12-30, Discord thread 1584192305479286834).
+pub(super) fn objective_id(facet: u64) -> u32 {
+    nw_formats::objectstream::lowercase_crc32(&format!("{OBJECTIVE_ID_PREFIX}[{facet}]"))
+}
+
+/// The facet entity that the card among `members` names.
+fn card_facet(members: &[BundleMember]) -> Option<u64> {
+    members.iter().find_map(|member| match &member.state {
+        MemberState::GdeMetadata(card) => card.gde_ref.as_ref().map(nw_messages::facet_of_raw_id),
+        _ => None,
+    })
+}
+
 impl RootObjective {
-    fn new(
-        component: u64,
-        tasks: EncounterTasks,
-        name: &str,
-        number: u64,
-        encounter: usize,
-    ) -> Self {
-        let objective = nw_formats::objectstream::lowercase_crc32(&format!(
-            "{OBJECTIVE_ID_PREFIX}{name}[{number}]"
-        ));
+    fn new(component: u64, tasks: EncounterTasks, facet: u64, encounter: usize) -> Self {
         Self {
             component,
             tasks,
-            objective,
+            objective: objective_id(facet),
             encounter,
             made: 0,
             live: None,
@@ -472,21 +468,118 @@ enum DueChange {
     DelayDone { component: u64 },
 }
 
-impl Root {
-    /// The highest version of its timeline states (one counter per entity, Inferred).
-    fn timeline_version(&self) -> u64 {
-        self.members
-            .iter()
-            .filter_map(|member| match &member.state {
-                MemberState::Recorded { class, body } if *class == TIMELINE_TYPE_INDEX => {
-                    TimelineState::read(&mut Reader::new(body)).ok()?.version()
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or_default()
-    }
+/// The key arena part of a root.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RootArena {
+    /// The component of its state.
+    component: u64,
+    /// The component of its interact.
+    interact: u64,
+    state: KeyArenaState,
+    /// It waits for a key: its interact is on (Inferred: `m_useItemInteractAvailableEntity`).
+    waits: bool,
+}
 
+impl RootArena {
+    fn members(&self) -> [BundleMember; 2] {
+        [
+            recorded(
+                self.component,
+                KEY_ARENA_STATE_TYPE_INDEX,
+                self.state.encode(),
+            ),
+            BundleMember {
+                component: self.interact,
+                state: MemberState::Interact(InteractState {
+                    enabled: Some(self.waits),
+                    has_interactors: None,
+                }),
+            },
+        ]
+    }
+}
+
+/// What the client knows of an encounter's root.
+struct RootLayout {
+    /// Its card, its place and its other states that do not follow the encounter.
+    members: Vec<BundleMember>,
+    manager: u64,
+    /// The component of each stage, in stage order.
+    stages: Vec<u64>,
+}
+
+/// The layout of a key arena's root: a capital of the level, so its card names the capital and no
+/// slice, and the client has its place (Observed: the level's droppers and expedition entrances).
+fn arena_layout(arena: &Arena) -> RootLayout {
+    RootLayout {
+        members: vec![BundleMember {
+            component: CARD_COMPONENT,
+            state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
+                asset: None,
+                gde_ref: Some(gde_ref_of(arena.capital)),
+            }),
+        }],
+        manager: arena.manager,
+        stages: arena.stages.clone(),
+    }
+}
+
+/// The layout of the root of the encounter `index` that stands at `at`, turned by `half_yaw`
+/// (radians), from its slice's retail group `row`; `None` when the group shows no manager.
+fn mined_layout(row: &TownProp, index: usize, at: [f32; 3], half_yaw: f32) -> Option<RootLayout> {
+    let states = row_members(&row.members)?;
+    let class_of = |member: &BundleMember| member.state.type_index();
+    let manager = states
+        .iter()
+        .find(|member| class_of(member) == MANAGER_CLASS)?
+        .component;
+    let mut stages: Vec<u64> = states
+        .iter()
+        .filter(|member| class_of(member) == STAGE_CLASS)
+        .map(|member| member.component)
+        .collect();
+    stages.sort_unstable();
+    let members = std::iter::once(card(row.asset, dynamic_ref(ROOT_NAMESPACE, index)))
+        .chain(
+            states
+                .into_iter()
+                .filter_map(|member| match class_of(&member) {
+                    // A mined objectives member is a frozen retail body (another instance, accept
+                    // time and tasks): the root's live objective replaces it.
+                    MANAGER_CLASS | STAGE_CLASS | OBJECTIVES_TYPE_INDEX => None,
+                    POSITION_CLASS => Some(place_member(member.component, at, half_yaw)),
+                    _ => Some(member),
+                }),
+        )
+        .collect();
+    Some(RootLayout {
+        members,
+        manager,
+        stages,
+    })
+}
+
+/// The highest version of the timeline states of `members`, those of one entity (one counter per
+/// entity, Inferred).
+pub(super) fn timeline_version(members: &[BundleMember]) -> u64 {
+    members
+        .iter()
+        .filter_map(|member| match &member.state {
+            MemberState::Recorded { class, body } if *class == TIMELINE_TYPE_INDEX => {
+                TimelineState::read(&mut Reader::new(body)).ok()?.version()
+            }
+            _ => None,
+        })
+        .max()
+        .unwrap_or_default()
+}
+
+/// the signals of `row`, when it has some
+fn signals_of(row: &TownProp) -> Option<Arc<SliceSignals>> {
+    (!row.signals.is_empty()).then(|| Arc::new(row.signals.clone()))
+}
+
+impl Root {
     /// `member` changes: a new viewer gets it in the spawn group, a viewer that has the root
     /// gets it once.
     fn change(&mut self, member: BundleMember) {
@@ -500,7 +593,7 @@ impl Root {
 
     /// Its timeline `component` starts or ends (`length_s` given) at its next version.
     fn play(&mut self, component: u64, length_s: Option<f32>) {
-        let version = self.timeline_version() + 1;
+        let version = timeline_version(&self.members) + 1;
         let state = match length_s {
             Some(length_s) => TimelineState::end(version, length_s),
             None => TimelineState::start(version),
@@ -518,7 +611,7 @@ impl Root {
         )
     }
 
-    /// The manager, the stages and the objective (once made) of the root.
+    /// The manager, the stages, the objective (once made) and the key arena of the root.
     fn state_members(&self) -> impl Iterator<Item = BundleMember> + '_ {
         std::iter::once(self.manager_member())
             .chain(
@@ -528,10 +621,22 @@ impl Root {
                     .map(|(component, history)| recorded(*component, STAGE_CLASS, history.body())),
             )
             .chain(self.objective.as_ref().and_then(RootObjective::member))
+            .chain(self.arena.iter().flat_map(RootArena::members))
     }
 }
 
 /// The card of slice `asset` with id `gde_ref`.
+/// The card of a level entity: no asset, the `GdeRef` `gde_ref` of its capital.
+fn level_card(gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> BundleMember {
+    BundleMember {
+        component: CARD_COMPONENT,
+        state: MemberState::GdeMetadata(GdeMetadataReplicatedState {
+            asset: None,
+            gde_ref: Some(gde_ref),
+        }),
+    }
+}
+
 pub(super) fn card(asset: [u8; 16], gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> BundleMember {
     BundleMember {
         component: CARD_COMPONENT,
@@ -548,17 +653,22 @@ pub(super) fn card(asset: [u8; 16], gde_ref: [u8; nw_messages::RAW_ID_LEN]) -> B
 /// The position state of component `component` at `at`, turned by `half_yaw` (radians, half
 /// the yaw).
 pub(super) fn place_member(component: u64, at: [f32; 3], half_yaw: f32) -> BundleMember {
+    turned_member(component, at, yaw_turn(half_yaw))
+}
+
+/// The turn about the up axis by `half_yaw` (radians, half the yaw), a quaternion x, y, z, w.
+fn yaw_turn(half_yaw: f32) -> [f32; 4] {
+    [0.0, 0.0, half_yaw.sin(), half_yaw.cos()]
+}
+
+/// The position state of component `component` at `at`, with the quaternion `turn`.
+pub(super) fn turned_member(component: u64, at: [f32; 3], turn: [f32; 4]) -> BundleMember {
     let [x, y, z] = at;
     BundleMember {
         component,
         state: MemberState::Position(PositionInTheWorldReplicatedState {
             position: WorldPosition::from_metres(x, y, z),
-            rotation: Some(Rotation::of_quaternion([
-                0.0,
-                0.0,
-                half_yaw.sin(),
-                half_yaw.cos(),
-            ])),
+            rotation: Some(Rotation::of_quaternion(turn)),
             scale: None,
         }),
     }
@@ -571,13 +681,6 @@ fn row_members(members: &[Vec<u8>]) -> Option<Vec<BundleMember>> {
         .map(|bytes| BundleMember::read_from(bytes).map(|(member, _)| member))
         .collect::<Result<Vec<_>, _>>()
         .ok()
-}
-
-/// The encounter manager state body of `status` (`01 01 status:u32`).
-pub(super) fn manager_body(status: u32) -> Vec<u8> {
-    let mut body = STATE_HEAD.to_vec();
-    body.extend_from_slice(&status.to_be_bytes());
-    body
 }
 
 pub(super) fn recorded(component: u64, class: u64, body: Vec<u8>) -> BundleMember {
@@ -608,55 +711,29 @@ impl EncounterRoots {
             .collect();
         let mut roots = Self::default();
         for (index, encounter) in encounters.iter().enumerate() {
-            let Some(row) = by_slice.get(encounter.slice.as_str()) else {
-                continue;
+            let yaw_rad = encounter.yaw_deg.to_radians();
+            let half_yaw = yaw_rad / 2.0;
+            let row = by_slice.get(encounter.slice.as_str());
+            let layout = match &encounter.arena {
+                Some(arena) => Some(arena_layout(arena)),
+                None => row.and_then(|row| mined_layout(row, index, encounter.position, half_yaw)),
             };
-            let Some(states) = row_members(&row.members) else {
-                continue;
-            };
-            let class_of = |member: &BundleMember| member.state.type_index();
-            let Some(manager_component) = states
-                .iter()
-                .find(|member| class_of(member) == MANAGER_CLASS)
-                .map(|member| member.component)
+            let Some(RootLayout {
+                members,
+                manager: manager_component,
+                stages: stage_components,
+            }) = layout.filter(|layout| layout.stages.len() == encounter.stages.len())
             else {
                 continue;
             };
-            let mut stage_components: Vec<u64> = states
-                .iter()
-                .filter(|member| class_of(member) == STAGE_CLASS)
-                .map(|member| member.component)
-                .collect();
-            stage_components.sort_unstable();
-            if stage_components.len() != encounter.stages.len() {
-                continue;
-            }
             let [x, y, z] = encounter.position;
             let position = Position { x, y, z };
-            let half_yaw = encounter.yaw_deg.to_radians() / 2.0;
-            let members = std::iter::once(card(row.asset, dynamic_ref(ROOT_NAMESPACE, index)))
-                .chain(
-                    states
-                        .into_iter()
-                        .filter_map(|member| match class_of(&member) {
-                            // A mined objectives member is a frozen retail body (another
-                            // instance, accept time and tasks): the root's live objective
-                            // replaces it.
-                            MANAGER_CLASS | STAGE_CLASS | OBJECTIVES_TYPE_INDEX => None,
-                            POSITION_CLASS => {
-                                Some(place_member(member.component, encounter.position, half_yaw))
-                            }
-                            _ => Some(member),
-                        }),
-                )
-                .collect();
-            let number =
-                ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(roots.roots.len()).unwrap_or_default();
             let objective = encounter
                 .objectives_component
                 .zip(encounter.objective_tasks())
-                .map(|(component, tasks)| {
-                    RootObjective::new(component, tasks, &encounter.name, number, index)
+                .zip(card_facet(&members))
+                .map(|((component, tasks), facet)| {
+                    RootObjective::new(component, tasks, facet, index)
                 });
             roots.by_encounter.insert(index, roots.roots.len());
             roots.roots.push(Root {
@@ -671,6 +748,22 @@ impl EncounterRoots {
                 version: 0,
                 changes: Vec::new(),
                 objective,
+                arena: encounter.arena.as_ref().map(|arena| RootArena {
+                    component: arena.component,
+                    interact: arena.interact_component,
+                    state: KeyArenaState::default(),
+                    waits: false,
+                }),
+                tags: row.map_or_else(Vec::new, |row| row.nw_tags.clone()),
+                tag_at: row
+                    .and_then(|row| row.tag_off)
+                    .map_or(position, |off| turned_off(position, yaw_rad, off)),
+                yaw_rad,
+                marks: Vec::new(),
+                signals: row.and_then(|row| signals_of(row)),
+                brings: row
+                    .filter(|row| !row.stages.is_empty())
+                    .map(|row| Arc::new(row.stages.clone())),
             });
         }
         roots
@@ -681,23 +774,27 @@ impl EncounterRoots {
         self.roots.len()
     }
 
-    /// Undying (loop3): whether encounter `encounter` has a root: [`Self::set`] and
-    /// [`Self::set_objective`] change nothing for one without.
-    pub(super) fn has(&self, encounter: usize) -> bool {
-        self.by_encounter
-            .get(&encounter)
-            .is_some_and(|index| *index < self.roots.len())
-    }
-
     /// Encounter `encounter` is `manager` and its stages `stages`, and this sim owns it
-    /// (`owned`); a change goes to the players who see its root.
-    pub(super) fn set(&mut self, encounter: usize, owned: bool, manager: u32, stages: &[u32]) {
+    /// (`owned`); a change goes to the players who see its root
+    pub(super) fn set(
+        &mut self,
+        encounter: usize,
+        owned: bool,
+        manager: u32,
+        stages: &[u32],
+    ) -> RootStep {
         let Some(root) = self
             .by_encounter
             .get(&encounter)
             .and_then(|index| self.roots.get_mut(*index))
         else {
-            return;
+            return RootStep::Same;
+        };
+        let waits_again = root.manager != STATUS_NOT_STARTED && manager == STATUS_NOT_STARTED;
+        let step = match (owned, root.shown) {
+            (true, false) => RootStep::Came,
+            (true, true) if waits_again => RootStep::Anew,
+            _ => RootStep::Same,
         };
         let mut changed = root.shown != owned || root.manager != manager;
         root.shown = owned;
@@ -706,6 +803,130 @@ impl EncounterRoots {
             changed |= history.set(*status);
         }
         if changed {
+            root.version += 1;
+        }
+        step
+    }
+
+    /// the root of encounter `encounter`, while it shows, and what its slice brings for the stages
+    pub(super) fn stages_of(&self, encounter: usize) -> Option<(u64, Arc<StageSignals>)> {
+        let index = *self.by_encounter.get(&encounter)?;
+        let number = ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(index).ok()?;
+        Some((number, self.shown(number)?.brings.clone()?))
+    }
+
+    /// the root of encounter `encounter`, the place and the turn of its tags, and the tags, which
+    /// the trees of the mobs read
+    pub(super) fn tree_look(&self, encounter: usize) -> Option<(u64, (Position, f32), &[String])> {
+        let index = *self.by_encounter.get(&encounter)?;
+        let root = self.roots.get(index)?;
+        let number = ENCOUNTER_ROOT_ENTITY_BASE + u64::try_from(index).ok()?;
+        Some((number, (root.tag_at, root.yaw_rad), &root.tags))
+    }
+
+    /// `marks` are the objects of the marks of encounter `encounter`; those it had before
+    pub(super) fn swap_marks(&mut self, encounter: usize, marks: Vec<u64>) -> Vec<u64> {
+        let root = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index));
+        root.map_or_else(Vec::new, |root| std::mem::replace(&mut root.marks, marks))
+    }
+
+    /// root `number`, while it shows
+    fn shown(&self, number: u64) -> Option<&Root> {
+        let index = number.checked_sub(ENCOUNTER_ROOT_ENTITY_BASE)?;
+        let root = self.roots.get(usize::try_from(index).ok()?)?;
+        root.shown.then_some(root)
+    }
+
+    /// The encounter and goal id of each shown root with a goal: the id is the facet entity of
+    /// the root's card, which retail lists in the `objectivePoiEntityIds` of a player in the
+    /// event's ring (capture 20261202-153729-574).
+    pub(super) fn goal_ids(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.roots
+            .iter()
+            .filter(|root| root.shown && root.objective.is_some())
+            .filter_map(|root| Some((root.encounter, card_facet(&root.members)?)))
+    }
+
+    /// whether root `number` shows and has tags
+    pub(super) fn is_tree_place(&self, number: u64) -> bool {
+        self.shown(number).is_some_and(|root| !root.tags.is_empty())
+    }
+
+    /// whether `number` is one of a root
+    pub(super) fn is_root(number: u64) -> bool {
+        (ENCOUNTER_ROOT_ENTITY_BASE..ENCOUNTER_OBJECT_ENTITY_BASE).contains(&number)
+    }
+
+    /// where root `number` stands and its turn, while it shows
+    pub(super) fn place_of(&self, number: u64) -> Option<(Position, f32)> {
+        self.shown(number).map(|root| (root.position, root.yaw_rad))
+    }
+
+    /// what the signals do in the slice of root `number`
+    pub(super) fn signals_of(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        self.shown(number)?.signals.clone()
+    }
+
+    /// the members of root `number` that are not its encounter's
+    pub(super) fn members(&self, number: u64) -> Option<&[BundleMember]> {
+        self.shown(number).map(|root| root.members.as_slice())
+    }
+
+    /// the delayed events of `states` run or are done in root `number`. Observed (retail, the
+    /// leviathan, 5 of 5 recordings): the timelines `WaterLevel_UP` and `WaterLevel_DOWN` of a
+    /// root play and no state of them goes out
+    pub(super) fn change_timers(&mut self, number: u64, states: Vec<BundleMember>) {
+        let index = number
+            .checked_sub(ENCOUNTER_ROOT_ENTITY_BASE)
+            .and_then(|index| usize::try_from(index).ok());
+        let Some(root) = index.and_then(|index| self.roots.get_mut(index)) else {
+            return;
+        };
+        for state in states {
+            if matches!(state.state, MemberState::DelayedEvent(_)) {
+                root.change(state);
+            }
+        }
+    }
+
+    /// The root of encounter `encounter` tells the difficulty it runs at, when its slice has the
+    /// spawn settings for it. An encounter keeps its difficulty while its root shows
+    /// ([`super::dungeon_script::DungeonRun::set_breach_levels`]).
+    pub(super) fn set_difficulty(&mut self, encounter: usize, difficulty: u32) {
+        let Some(root) = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index))
+        else {
+            return;
+        };
+        for member in &mut root.members {
+            if let MemberState::Recorded { class, body } = &mut member.state
+                && *class == SPAWN_TAG_CLASS
+            {
+                *body = spawn_tag_body(difficulty);
+            }
+        }
+    }
+
+    /// The key arena of encounter `encounter` has state `state` and waits for a key (`waits`); a
+    /// change goes to the players who see its root. A stage keeps the start it had first.
+    pub(super) fn set_arena(&mut self, encounter: usize, state: KeyArenaState, waits: bool) {
+        let Some(root) = self
+            .by_encounter
+            .get(&encounter)
+            .and_then(|index| self.roots.get_mut(*index))
+        else {
+            return;
+        };
+        if let Some(arena) = &mut root.arena
+            && (arena.state.active, arena.state.stage, arena.waits)
+                != (state.active, state.stage, waits)
+        {
+            (arena.state, arena.waits) = (state, waits);
             root.version += 1;
         }
     }
@@ -731,6 +952,14 @@ impl EncounterRoots {
         let phase = phase(&objective.tasks);
         if objective.step(phase) {
             root.version += 1;
+            tracing::debug!(
+                encounter,
+                component = objective.component,
+                version = objective.version,
+                start_times_version = objective.versions.start_times,
+                start_times = ?objective.start_times,
+                "encounter objective out"
+            );
         }
     }
 
@@ -755,18 +984,21 @@ impl EncounterRoots {
                     EntityComponent::Timeline {
                         component,
                         length_s,
+                        loops,
                     },
                     EVENT_ACTIVATE,
                 ) => {
                     root.play(component, None);
-                    self.due.push((
-                        now_ms.saturating_add(seconds_ms(length_s)),
-                        index,
-                        DueChange::TimelineEnd {
-                            component,
-                            length_s,
-                        },
-                    ));
+                    if !loops {
+                        self.due.push((
+                            now_ms.saturating_add(seconds_ms(length_s)),
+                            index,
+                            DueChange::TimelineEnd {
+                                component,
+                                length_s,
+                            },
+                        ));
+                    }
                 }
                 (EntityComponent::DelayedEvent { component, delay_s }, EVENT_TRIGGER) => {
                     root.change(BundleMember {
@@ -888,11 +1120,43 @@ struct ObjectKind {
     interact: Option<u64>,
     /// How it takes hits and breaks, for a slice of [`DEFENDED_OBJECTS`].
     defended: Option<Defended>,
+    /// The title of the lore note that a player reads on it.
+    lore_title: Option<String>,
+    /// The networked tags of its slice, by which the trees of the mobs find it.
+    nw_tags: Vec<String>,
+    /// where the tagged entity stands off the object's middle
+    tag_off: Option<[f32; 3]>,
+    /// what the signals of the trees do in its slice
+    signals: Option<Arc<SliceSignals>>,
+    /// the places where its tree spawns
+    marks: Vec<SliceMark>,
 }
 
-/// A start object slice that the mobs of its encounter attack, and that breaks: the
-/// `AIObjectiveMajor` tag of its slice (the AI's attack objective, `Attack_Objective_Pos` of
-/// `Base_ObjectiveBehaviors`), with a vitals component and an `AIDamageableStructure` body.
+/// A delayed event of a start object that starts when the object breaks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BreakEvent {
+    /// Its component.
+    component: u64,
+    /// Its delay from the break, seconds.
+    delay_s: f32,
+}
+
+/// Who hits a start object that takes hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObjectFoe {
+    /// The mobs of its encounter ([`EncounterObjects::defended_place`]).
+    Mobs,
+    /// The players ([`object_hits`]).
+    Players,
+}
+
+/// A start object slice that takes hits and breaks: its vitals lose the hits' health, and at 0
+/// its delayed events start; each one's completion goes out at its end and the object goes in
+/// the tick after the last one.
+///
+/// The supplies: the mobs of their encounter attack them (the `AIObjectiveMajor` tag of the
+/// slice: the AI's attack objective, `Attack_Objective_Pos` of `Base_ObjectiveBehaviors`), with
+/// a vitals component and an `AIDamageableStructure` body.
 ///
 /// Observed (a shared retail capture of the Preiddeu Farms defence, record time 1781615888 s
 /// on, two runs of `Wave 01 - Defend Three Destructible Supplies`): the three supplies come at
@@ -905,48 +1169,394 @@ struct ObjectKind {
 /// tick after it (676.287 s). The stage counts a broken supply when it goes: its task count
 /// rose at 676.302 s and 721.700 s, and the wave failed with the third one's stop (741.585 s,
 /// its health 0 at 738.582 s).
+///
+/// The explosive barrels of the gimmick spawn groups ([`super::seasonal_spawns`]): the players
+/// hit them.
+///
+/// Observed (own retail capture of 2026-11-30, the pirate shore camp of Monarch's Bluffs; 27
+/// cards of `gimmick_static_pirate_explosive_barrel_10_12mb06`, asset `0fe19e4f...`): a barrel
+/// comes with its card, its place on component 3, the same vitals state on components 1, 8 and
+/// 9 (48 of 48 health, level 10, vitals id `Explosive_Barrel_10_12MB06`), damage receivers on 2
+/// and 7 and delayed events on 4 and 6, not started (3648112.299 s at 6852.78, 2314.38). One
+/// hit of the player broke each of 10 barrels: the vitals of components 1 and 8 (not 9) sent 0
+/// health, the dead head of their life block with the block's own time and `healthChangeFlags`
+/// 3 (`010f010d 00000000 01 ... ff 03`), event 6 started with 3 s and event 4 with 3.5 s
+/// (3648140.120 s, 50 ms after the hit's 2071). Event 6's completion came 2.997 to 3.000 s
+/// later (3648143.117 s), event 4's 3.499 to 3.500 s later (3648211.866 s, 3648276.630 s; in
+/// the other breaks the slot stopped in its tick), and the slot stopped 17 to 34 ms after that
+/// (3648143.617 s, 3648211.883 s, 3648276.664 s). The barrel
+/// `gimmick_static_pirate_explosive_barrel_6_12mb01` (asset `e676147d...`; a shared retail
+/// capture of a Monarch's Bluffs play, card at 3547.324 s) has the same vitals on components 1,
+/// 8, 9 and 10 (30 health, level 6) and delayed events on 4 and 5; its break sent the vitals of
+/// 1 and 8, event 5 with 3 s and event 4 with 3.5 s (3913.244 s), their completions 3.002 s and
+/// 3.503 s later, and its slot stopped at 3916.782 s.
+///
+/// Inferred: a first hit that breaks a supply carries `healthChangeFlags` 3 too, as the
+/// barrel's.
+///
+/// The spider cocoons ([`cocoons`]): the players hit them.
+///
+/// Observed (retail captures of the dunwood quests, 500 cards): a cocoon comes with 94 of 947
+/// health (`HealthInitial` 0.1 of its vitals row `Gimmick_Normal`) at level 65, delayed events 7
+/// to 11 not started and event 12 done. Observed (22 breaks): the vitals send 0 health with the
+/// dead head and `healthChangeFlags` 3, events 7, 8, 10 and 11 start with 0.1 s and event 9 with
+/// 600 s; the slot stops 17 to 34 ms after event 9's completion.
+///
+/// The scorpion nests (`totem_scorpion_nest_sm`, [`cocoons`]): the players hit them.
+///
+/// Observed (a retail capture of a Brimstone Sands hunt, 72 cards): a whole nest comes with 27 of 27
+/// health at level 63, delayed event 6 done and 11 to 15 not started. Observed (the same, 28
+/// breaks): the vitals send 0 health with the dead head and `healthChangeFlags` 3, events 11 and
+/// 14 start with 0.6 s, event 12 with 0.7 s and event 13 with 4 s, event 15 does not start; the
+/// slot stops 14 to 35 ms after event 13's completion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DefendedKind {
     /// The slice.
     slice: &'static str,
-    /// The delay of its delayed event at its break, seconds.
-    break_delay_s: f32,
+    /// The vitals components that send its health; the first one's retail state gives its
+    /// first health, its level and its vitals id.
+    vitals: &'static [u64],
+    /// The health of its card, for a slice whose object does not come with its whole health.
+    first_health: Option<f32>,
+    /// Its delayed events that are done at its card.
+    done_at_card: &'static [u64],
+    /// Other things of the level have its vitals row too.
+    shares_row: bool,
+    /// Its delayed events that start at its break, in the order of their ends. Without one its
+    /// slice says what its break does, and it stays until that ends it or who brought it goes.
+    break_events: &'static [BreakEvent],
+    /// Its body stays from its break until its card goes.
+    solid_when_broken: bool,
+    /// Who hits it.
+    foe: ObjectFoe,
+    /// The body that a hit meets.
+    body: Capsule,
 }
 
-/// The start objects that the mobs of their encounter attack.
-const DEFENDED_OBJECTS: [DefendedKind; 1] = [DefendedKind {
-    slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
-    break_delay_s: 3.0,
-}];
+impl DefendedKind {
+    /// The rules of a start object of `slice`, when it takes hits.
+    fn of(slice: &str) -> Option<&'static Self> {
+        DEFENDED_OBJECTS.iter().find(|kind| kind.slice == slice)
+    }
 
-/// How a defended start object takes hits and breaks: the components of its vitals and its
-/// delayed event, its first health and level (its slice's retail vitals) and its break delay.
+    /// Puts its first health and its done events into `members`, its slice's first states.
+    fn at_card(&self, members: &mut [BundleMember]) {
+        for member in members {
+            match &mut member.state {
+                MemberState::Vitals(VitalsState {
+                    slot_0: Some(first),
+                    ..
+                }) if self.vitals.contains(&member.component) => {
+                    first.health_amount = self.first_health.or(first.health_amount);
+                }
+                MemberState::DelayedEvent(state)
+                    if self.done_at_card.contains(&member.component) =>
+                {
+                    *state = DELAY_DONE;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The health of a cocoon's card.
+const COCOON_FIRST_HEALTH: f32 = 94.0;
+/// The delayed event of a cocoon that is done at its card.
+const COCOON_DONE_AT_CARD: &[u64] = &[12];
+/// A cocoon's delayed events that start at its break.
+const COCOON_BREAK_EVENTS: &[BreakEvent] = &[
+    BreakEvent {
+        component: 7,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 8,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 10,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 11,
+        delay_s: 0.1,
+    },
+    BreakEvent {
+        component: 9,
+        delay_s: 600.0,
+    },
+];
+
+/// The delayed event of a scorpion nest that is done at its card.
+const NEST_DONE_AT_CARD: &[u64] = &[6];
+/// A scorpion nest's delayed events that start at its break.
+const NEST_BREAK_EVENTS: &[BreakEvent] = &[
+    BreakEvent {
+        component: 11,
+        delay_s: 0.6,
+    },
+    BreakEvent {
+        component: 14,
+        delay_s: 0.6,
+    },
+    BreakEvent {
+        component: 12,
+        delay_s: 0.7,
+    },
+    BreakEvent {
+        component: 13,
+        delay_s: 4.0,
+    },
+];
+
+/// the eyes on the arms of the leviathan. they hang on the arm ([`Hang`]), and what their break
+/// does stands in their slice ([`SliceSignals::broken`]).
+///
+/// Observed (404, 367, 744, 953 and 1028): a dead eye stays, shut, until its arm goes.
+const LEVIATHAN_EYE: &str =
+    "slices/characters/spellslices/corrupted_leviathan/corruptedleviathan_eyeball.dynamicslice";
+/// the hit volume of an eye (`Head`), a weak point and a tissue: 1 m around a middle 1 m up
+const EYE_BODY: Capsule = Capsule {
+    radius_m: 1.0,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+
+/// the mine of the restless priest.
+///
+/// Observed (893): 3,238 health at level 45; it went 515 ms after the hit that broke it
+/// (1792949833275).
+const DOOM_MINE: &str = "slices/characters/spellslices/corrupted_priest_doom_mine.dynamicslice";
+/// the weak points of the ice boss.
+///
+/// Observed (889): the third kind has 16,298 health at level 67.
+const WEAK_POINT: &str = "slices/characters/spellslices/ice_torso_boss_weakpoint.dynamicslice";
+const WEAK_POINT_3: &str =
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_3.dynamicslice";
+const WEAK_POINT_4: &str =
+    "slices/characters/spellslices/seasons/season_04/ice_torso_boss_weakpoint_4.dynamicslice";
+/// the tissues of Fulgoris.
+///
+/// Observed: 946 health at level 40, 10,433 at 75 in the catacombs. an active one went 1,016 ms
+/// after its break (1006 at 1792785532403), an unstable one 933 ms after (1790421242504).
+const ACTIVE_TISSUE: &str = "slices/characters/spellslices/fulgoris_active_tissue.dynamicslice";
+const UNSTABLE_TISSUE: &str = "slices/characters/spellslices/fulgoris_unstable_tissue.dynamicslice";
+const CATACOMBS_ACTIVE_TISSUE: &str =
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_active_tissue.dynamicslice";
+const CATACOMBS_UNSTABLE_TISSUE: &str =
+    "slices/characters/catacombsboss/fulgoris/catacombs_fulgoris_unstable_tissue.dynamicslice";
+
+/// the mine of an acolyte and the tombstone of the cryptkeeper.
+///
+/// Observed: 51 to 108 health at level 45 to 75, and 2,449 at 60. they went 0.65 to 1.15 s and 0.53
+/// to 0.72 s after their health was 0
+const CORRUPTION_MINE: &str = "slices/characters/corruption_mine.dynamicslice";
+const TOMBSTONE: &str = "slices/characters/cryptkeeper_tombstone_minion.dynamicslice";
+/// their hit volume (`HitVolumes`): 0.5 m around a line from 0.5 to 1.5 m up
+const MINE_BODY: Capsule = Capsule {
+    radius_m: 0.5,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+/// the shields around a mage and a spriggan and the orb of the ice boss
+const ARCANE_SHIELD: &str = "slices/characters/auras/mage_arcane_shield.dynamicslice";
+const SPRIGGAN_SHIELD: &str = "slices/characters/sprigganshield.dynamicslice";
+const ARCANE_ORB: &str = "slices/characters/spellslices/torso_boss_arcane_orb.dynamicslice";
+/// their volume (`BossShield`): 2.5 m around a middle 1.25 m up
+const SHIELD_BODY: Capsule = Capsule {
+    radius_m: 2.5,
+    height_m: 3.75,
+    half_line_m: UPRIGHT,
+};
+/// the one of the orb (`TorsoBossOrb`): 2.5 m around its place
+const ORB_BODY: Capsule = Capsule {
+    height_m: 2.5,
+    ..SHIELD_BODY
+};
+/// the box of the jesters.
+///
+/// Observed: 116 health at level 80; 74 of 147 were broken
+const PRANKSTER: &str = "slices/characters/expeditions/isleofnight/jester_encounter/twinjesters_originalprankster.dynamicslice";
+/// 0.7 m to each side
+const PRANKSTER_BODY: Capsule = Capsule {
+    radius_m: 0.7,
+    ..OBJECT_BODY
+};
+/// the ice that the frozen halves of the dragon come from
+const FROZEN_SPAWNER: &str = "slices/characters/icedragon_frozenspawner.dynamicslice";
+const FROZEN_SPAWNER_2: &str = "slices/characters/icedragon_frozenspawner_v2.dynamicslice";
+/// 0.5 by 1.5 m to the sides and 2 m high, as a round body
+const FROZEN_SPAWNER_BODY: Capsule = Capsule {
+    radius_m: 1.0,
+    height_m: 2.0,
+    half_line_m: UPRIGHT,
+};
+/// the root of the mammoth of First Light. those of the open world have no body that a player hits
+const EARTH_ROOT: &str = "slices/characters/expeditions/firstlight/mammoth_earth_root.dynamicslice";
+const EARTH_ROOT_BODY: Capsule = Capsule {
+    radius_m: 1.3,
+    height_m: 3.65,
+    half_line_m: UPRIGHT,
+};
+
+/// a thing of a boss that players break, whose slice says what that does
+const fn broken_by_players(slice: &'static str, body: Capsule) -> DefendedKind {
+    DefendedKind {
+        slice,
+        vitals: &[1],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[],
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+        body,
+    }
+}
+
+/// The start objects that take hits and break.
+const DEFENDED_OBJECTS: [DefendedKind; 24] = [
+    DefendedKind {
+        slice: "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice",
+        vitals: &[1],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[BreakEvent {
+            component: 5,
+            delay_s: 3.0,
+        }],
+        solid_when_broken: false,
+        foe: ObjectFoe::Mobs,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_10_12mb06.dynamicslice",
+        vitals: &[1, 8],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[
+            BreakEvent {
+                component: 6,
+                delay_s: 3.0,
+            },
+            BreakEvent {
+                component: 4,
+                delay_s: 3.5,
+            },
+        ],
+        solid_when_broken: true,
+        foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: "slices/worldevents/universal/gimmicks/explosivebarrel/gimmick_static_pirate_explosive_barrel_6_12mb01.dynamicslice",
+        vitals: &[1, 8],
+        first_health: None,
+        done_at_card: &[],
+        shares_row: false,
+        break_events: &[
+            BreakEvent {
+                component: 5,
+                delay_s: 3.0,
+            },
+            BreakEvent {
+                component: 4,
+                delay_s: 3.5,
+            },
+        ],
+        solid_when_broken: true,
+        foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: SMALL_COCOON,
+        vitals: &[1],
+        first_health: Some(COCOON_FIRST_HEALTH),
+        done_at_card: COCOON_DONE_AT_CARD,
+        shares_row: true,
+        break_events: COCOON_BREAK_EVENTS,
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: LARGE_COCOON,
+        vitals: &[1],
+        first_health: Some(COCOON_FIRST_HEALTH),
+        done_at_card: COCOON_DONE_AT_CARD,
+        shares_row: true,
+        break_events: COCOON_BREAK_EVENTS,
+        solid_when_broken: false,
+        foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    DefendedKind {
+        slice: SCORPION_NEST,
+        vitals: &[1],
+        first_health: None,
+        done_at_card: NEST_DONE_AT_CARD,
+        shares_row: true,
+        break_events: NEST_BREAK_EVENTS,
+        solid_when_broken: true,
+        foe: ObjectFoe::Players,
+        body: OBJECT_BODY,
+    },
+    broken_by_players(LEVIATHAN_EYE, EYE_BODY),
+    broken_by_players(WEAK_POINT, EYE_BODY),
+    broken_by_players(WEAK_POINT_3, EYE_BODY),
+    broken_by_players(WEAK_POINT_4, EYE_BODY),
+    broken_by_players(ACTIVE_TISSUE, EYE_BODY),
+    broken_by_players(UNSTABLE_TISSUE, EYE_BODY),
+    broken_by_players(CATACOMBS_ACTIVE_TISSUE, EYE_BODY),
+    broken_by_players(CATACOMBS_UNSTABLE_TISSUE, EYE_BODY),
+    broken_by_players(DOOM_MINE, OBJECT_BODY),
+    broken_by_players(CORRUPTION_MINE, MINE_BODY),
+    broken_by_players(TOMBSTONE, MINE_BODY),
+    broken_by_players(ARCANE_SHIELD, SHIELD_BODY),
+    broken_by_players(SPRIGGAN_SHIELD, SHIELD_BODY),
+    broken_by_players(ARCANE_ORB, ORB_BODY),
+    broken_by_players(PRANKSTER, PRANKSTER_BODY),
+    broken_by_players(FROZEN_SPAWNER, FROZEN_SPAWNER_BODY),
+    broken_by_players(FROZEN_SPAWNER_2, FROZEN_SPAWNER_BODY),
+    broken_by_players(EARTH_ROOT, EARTH_ROOT_BODY),
+];
+
+/// How a start object that takes hits does so: its kind, and the first health, the level and
+/// the vitals id of its slice's retail vitals.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Defended {
-    vitals: u64,
-    delayed_event: u64,
+    kind: &'static DefendedKind,
     health: u32,
     level: u32,
-    break_delay_s: f32,
+    vitals_id: Option<u32>,
 }
 
 impl Defended {
-    /// The defence of a start object of `slice` with `members`, for a slice of
-    /// [`DEFENDED_OBJECTS`] whose members hold its vitals with health and level and its delayed
-    /// event.
+    /// The rules of a start object of `slice` with `members`, for a slice of
+    /// [`DEFENDED_OBJECTS`] whose members hold its vitals with health and level and its break
+    /// events.
     fn of(slice: &str, members: &[BundleMember]) -> Option<Self> {
-        let kind = DEFENDED_OBJECTS.iter().find(|kind| kind.slice == slice)?;
-        let (vitals, first) = members.iter().find_map(|member| match &member.state {
+        let kind = DefendedKind::of(slice)?;
+        let vitals = *kind.vitals.first()?;
+        let first = members.iter().find_map(|member| match &member.state {
             MemberState::Vitals(VitalsState {
                 slot_0: Some(first),
                 ..
-            }) => Some((member.component, first)),
+            }) if member.component == vitals => Some(first),
             _ => None,
         })?;
-        let delayed_event = members
-            .iter()
-            .find(|member| matches!(member.state, MemberState::DelayedEvent(_)))?
-            .component;
+        let has_events = kind.break_events.iter().all(|event| {
+            members.iter().any(|member| {
+                member.component == event.component
+                    && matches!(member.state, MemberState::DelayedEvent(_))
+            })
+        });
+        if !has_events {
+            return None;
+        }
         // A health of a few thousand points.
         #[allow(
             clippy::cast_possible_truncation,
@@ -955,11 +1565,10 @@ impl Defended {
         )]
         let health = first.health_amount?.max(0.0).round() as u32;
         Some(Self {
-            vitals,
-            delayed_event,
+            kind,
             health,
             level: first.vitals_level?,
-            break_delay_s: kind.break_delay_s,
+            vitals_id: first.vitals_id,
         })
     }
 }
@@ -971,14 +1580,23 @@ struct DefendedRun {
     health: u32,
     /// It took a hit (the first one sends `healthChangeFlags`).
     hit: bool,
-    /// It broke: it goes when its delayed event ends.
-    broken: bool,
-    /// Its delayed event's completion went out: it goes in the next tick.
-    completed: bool,
+    /// When it broke: it goes after its break events end.
+    broken_at_ms: Option<u64>,
+    /// How many of its break events sent their completion: it goes in the tick after the last.
+    completed: usize,
+}
+
+/// how an object hangs on a joint of the mob that brought it
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Hang {
+    /// the mob
+    pub(super) bringer: u64,
+    /// the middle of its body in the frame of the mob, metres
+    pub(super) off: [f32; 3],
 }
 
 /// A start object that a gather does not remove at once: the gather empties it and starts its
-/// delayed event, and the object goes when the event's delay ends.
+/// delayed event, and the object goes when the event's delay ends, or in the next tick.
 ///
 /// Observed (retail `99a_msq_01b_learnsoulwardens`, the holdout glyph): at the gather's end
 /// (242.570 s) the server sends the glyph's gatherable controller `Depleted` (c3 `010108`), its
@@ -986,6 +1604,15 @@ struct DefendedRun {
 /// whole delay, 3 s (c6 `01014200`); the glyph's slot stops 3.015 s later (245.585 s), in the tick
 /// that ends the encounter's `Interact` stage. The glyph's spawn group has no interact member, so
 /// the table names its component.
+///
+/// Observed (retail `FFA_CursedStashAndEliteDoubloonCache` and
+/// `FFA_LootCursedHoardsAndGetGoldenCoconut`, the cursed doubloon chests of the free-for-all
+/// zone): at the gather's end the server sends the chest's gatherable controller `Depleted` (c3
+/// `010108`) and its delayed event with a delay of 1 s (`01013c00`: c5 of the small chest at
+/// 108.871 s, c4 of the large one at 266.523 s), and no change of its interact state; the chest's
+/// slot stops in the next tick (108.886 s, 266.541 s). Neither card has an interact member: the
+/// gather's start counts its gatherer on c4 of the small chest (`04b22d010200000001` at
+/// 103.773 s) and on c5 of the large one.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GatherVanish {
     /// The start object's slice.
@@ -994,17 +1621,45 @@ struct GatherVanish {
     interact: u64,
     /// Its delayed event's delay, seconds.
     delay_s: f32,
+    /// The gather's end turns its interact state off ([`GATHERED_INTERACT`]).
+    interact_off: bool,
+    /// It goes at its delayed event's end; else in the tick after the gather's end.
+    waits_for_delay: bool,
 }
 
+/// The delay of a cursed doubloon chest's delayed event at its gather's end ([`GatherVanish`]).
+const CURSED_CHEST_DELAY_S: f32 = 1.0;
+/// How long an object that does not wait for its delayed event stays after its gather's end:
+/// no time, so the next tick ([`EncounterObjects::tick`] runs before the gathers end) removes it.
+const GONE_NEXT_TICK_MS: u64 = 0;
+
 /// The start objects whose gather a retail capture shows ending this way.
-const GATHER_VANISHES: [GatherVanish; 1] = [GatherVanish {
-    slice: "slices/pois/ancient/design/holdout/worldevent_holdout_interactobject_master.dynamicslice",
-    interact: 4,
-    delay_s: 3.0,
-}];
+const GATHER_VANISHES: [GatherVanish; 3] = [
+    GatherVanish {
+        slice: "slices/pois/ancient/design/holdout/worldevent_holdout_interactobject_master.dynamicslice",
+        interact: 4,
+        delay_s: 3.0,
+        interact_off: true,
+        waits_for_delay: true,
+    },
+    GatherVanish {
+        slice: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp.dynamicslice",
+        interact: 4,
+        delay_s: CURSED_CHEST_DELAY_S,
+        interact_off: false,
+        waits_for_delay: false,
+    },
+    GatherVanish {
+        slice: "slices/worldevents/cutlasskeys/master_lootcontainer_pvp_large.dynamicslice",
+        interact: 5,
+        delay_s: CURSED_CHEST_DELAY_S,
+        interact_off: false,
+        waits_for_delay: false,
+    },
+];
 
 /// The interact state of a gathered start object (Observed: the holdout glyph at 242.570 s).
-const GATHERED_INTERACT: InteractState = InteractState {
+pub(super) const GATHERED_INTERACT: InteractState = InteractState {
     enabled: Some(false),
     has_interactors: Some(0),
 };
@@ -1013,7 +1668,7 @@ const GATHERED_INTERACT: InteractState = InteractState {
 /// alone (Observed: the holdout glyph c4 `010200000001` at 240.569 s, the gather's start; the
 /// interact states of 513 ledgers count the players who gather a gatherable, as a change of
 /// `HasInteractors` alone at each start and each stop).
-const GATHERING_INTERACT: InteractState = InteractState {
+pub(super) const GATHERING_INTERACT: InteractState = InteractState {
     enabled: None,
     has_interactors: Some(1),
 };
@@ -1021,7 +1676,7 @@ const GATHERING_INTERACT: InteractState = InteractState {
 /// The interact change of a start object whose gather stopped undone or emptied it to stay: no
 /// interactor (Observed: `HasInteractors` 1 then 0 on 222 retail gatherable slots; the
 /// `CATACOMBS5` chest c3 `010200000001` at 156.081 s and `010200000000` at 157.079 s).
-const STOPPED_INTERACT: InteractState = InteractState {
+pub(super) const STOPPED_INTERACT: InteractState = InteractState {
     enabled: None,
     has_interactors: Some(0),
 };
@@ -1033,9 +1688,14 @@ struct StartObject {
     slice: String,
     gde_ref: [u8; nw_messages::RAW_ID_LEN],
     position: Position,
+    /// its turn about the up axis
+    yaw_rad: f32,
     members: Vec<BundleMember>,
     /// Bumped by each change of its states after its spawn.
     version: u32,
+    /// for a slice with signals: the last version that every viewer got. its later changes go out
+    /// as one, as a gather and a signal can change it in one tick
+    settled: Option<u32>,
     /// It was gathered and stays, empty ([`EncounterObjects::deplete`]).
     depleted: bool,
     /// How a gather ends it, when it is not at once.
@@ -1048,9 +1708,63 @@ struct StartObject {
     defended: Option<DefendedRun>,
     /// The states its last change set, as a viewer that holds its slot gets them.
     changed: Vec<BundleMember>,
+    /// Where it is in its own script, for a slice that plays one ([`object_scripts`]).
+    script: Option<ScriptRun>,
+    /// what it hangs on, and where the middle of its body is now
+    hangs: Option<(Hang, Position)>,
 }
 
 impl StartObject {
+    /// the change that comes next is its last one, or joins those that no viewer got yet
+    fn begin_change(&mut self) {
+        if self.settled.is_none_or(|settled| settled == self.version) {
+            self.changed.clear();
+        }
+    }
+
+    /// Whether it is a whole object that takes the hits of `foe`.
+    fn takes_hits_of(&self, foe: ObjectFoe) -> bool {
+        self.defended
+            .is_some_and(|run| run.broken_at_ms.is_none() && run.rules.kind.foe == foe)
+    }
+
+    /// whether it takes hits and goes some time after its break
+    fn breaks_in_time(&self) -> bool {
+        self.defended
+            .is_some_and(|run| !run.rules.kind.break_events.is_empty())
+    }
+
+    /// the body that a player's hit meets, and where its foot is; `None` for one that takes none
+    fn target(&self) -> Option<(Position, Capsule)> {
+        let run = self
+            .defended
+            .filter(|_| self.takes_hits_of(ObjectFoe::Players))?;
+        let body = run.rules.kind.body;
+        let foot = self.hangs.map_or(self.position, |(_, middle)| Position {
+            z: middle.z - body.height_m / 2.0,
+            ..middle
+        });
+        Some((foot, body))
+    }
+
+    /// The changes of its script that are due by `now_ms` go out as one change. Whether it
+    /// stays: some scripted objects go in the tick after their last change.
+    fn plays(&mut self, now_ms: u64) -> bool {
+        let Some(run) = &mut self.script else {
+            return true;
+        };
+        if run.takes_object() {
+            return false;
+        }
+        let changes = run.due(now_ms, &mut self.members);
+        if !changes.is_empty() {
+            self.begin_change();
+            self.changed.extend(changes);
+            self.version += 1;
+        }
+        true
+    }
+
     /// Its interact state takes the set children of `change` (the whole state stays for a new
     /// viewer) and `change` joins its last change; nothing for a slice without an interact
     /// state.
@@ -1089,35 +1803,37 @@ impl StartObject {
         if self.interact.is_none() {
             return;
         }
-        self.changed.clear();
+        self.begin_change();
         self.set_interact(change);
         self.version += 1;
     }
 
-    /// Its whole vitals state (what a new viewer gets) takes `change`'s health, and its
-    /// `vitalsData` when `change` sets one; `change` is its last change.
-    fn vitals_change(&mut self, component: u64, change: VitalsState) {
-        if let Some(BundleMember {
-            state:
-                MemberState::Vitals(VitalsState {
-                    slot_0: Some(whole),
-                    ..
-                }),
-            ..
-        }) = self
-            .members
-            .iter_mut()
-            .find(|member| member.component == component)
-            && let Some(changed) = &change.slot_0
-        {
-            whole.health_amount = changed.health_amount.or(whole.health_amount);
-            whole.vitals_data = changed.vitals_data.or(whole.vitals_data);
+    /// Its whole vitals states of `components` (what a new viewer gets) take `change`'s health,
+    /// and its `vitalsData` when `change` sets one; `change` on each of them is its last change.
+    fn vitals_change(&mut self, components: &[u64], change: &VitalsState) {
+        self.begin_change();
+        for component in components {
+            if let Some(BundleMember {
+                state:
+                    MemberState::Vitals(VitalsState {
+                        slot_0: Some(whole),
+                        ..
+                    }),
+                ..
+            }) = self
+                .members
+                .iter_mut()
+                .find(|member| member.component == *component)
+                && let Some(changed) = &change.slot_0
+            {
+                whole.health_amount = changed.health_amount.or(whole.health_amount);
+                whole.vitals_data = changed.vitals_data.or(whole.vitals_data);
+            }
+            self.changed.push(BundleMember {
+                component: *component,
+                state: MemberState::Vitals(change.clone()),
+            });
         }
-        self.changed.clear();
-        self.changed.push(BundleMember {
-            component,
-            state: MemberState::Vitals(change),
-        });
     }
 
     /// Its delayed event state, whole and as a change, is `state`.
@@ -1139,12 +1855,12 @@ impl StartObject {
     /// its health goes down (the first hit with `healthChangeFlags`); at 0 it breaks
     /// ([`Self::break_down`]). Whether it took the hit.
     fn take_hit(&mut self, amount: u32, now_ms: u64) -> bool {
-        let Some(mut run) = self.defended.filter(|run| !run.broken) else {
+        let Some(mut run) = self.defended.filter(|run| run.broken_at_ms.is_none()) else {
             return false;
         };
         let health = run.health.saturating_sub(amount);
         if health == 0 {
-            self.break_down(now_ms);
+            self.break_down(now_ms, !run.hit);
             return true;
         }
         let change = if run.hit {
@@ -1155,65 +1871,82 @@ impl StartObject {
         run.health = health;
         run.hit = true;
         self.defended = Some(run);
-        self.vitals_change(run.rules.vitals, change);
+        self.vitals_change(run.rules.kind.vitals, &change);
         self.version += 1;
         true
     }
 
     /// It breaks at `now_ms`, when it is a defended object that has not broken: its health goes
-    /// to 0 with the dead head of its life block (the block keeps its time), its delayed event
-    /// starts with its break delay, and it goes when the delay ends ([`EncounterObjects::tick`]).
-    fn break_down(&mut self, now_ms: u64) {
-        let Some(mut run) = self.defended.filter(|run| !run.broken) else {
+    /// to 0 with the dead head of its life block (the block keeps its time), with
+    /// `healthChangeFlags` when its `first_hit` broke it, its break events start with their
+    /// delays, and it goes after they end ([`EncounterObjects::tick`]).
+    fn break_down(&mut self, now_ms: u64, first_hit: bool) {
+        let Some(mut run) = self.defended.filter(|run| run.broken_at_ms.is_none()) else {
             return;
         };
+        let kind = run.rules.kind;
         let life = self.members.iter().find_map(|member| match &member.state {
             MemberState::Vitals(VitalsState {
                 slot_0: Some(whole),
                 ..
-            }) if member.component == run.rules.vitals => whole.vitals_data,
+            }) if kind.vitals.first() == Some(&member.component) => whole.vitals_data,
             _ => None,
         });
         let change = VitalsState {
             slot_0: Some(VitalsSlot0 {
                 health_amount: Some(0.0),
                 vitals_data: life.map(VitalsData::broken),
+                health_change_flags: first_hit.then_some(FIRST_DAMAGE_FLAGS),
                 ..VitalsSlot0::default()
             }),
             slot_1: None,
         };
         run.health = 0;
-        run.broken = true;
+        run.broken_at_ms = Some(now_ms);
         self.defended = Some(run);
-        self.vitals_change(run.rules.vitals, change);
-        self.delayed_event_change(
-            run.rules.delayed_event,
-            DelayedEventState {
-                total_delay_s: Some(run.rules.break_delay_s),
-                completed: None,
-            },
-        );
+        self.vitals_change(kind.vitals, &change);
+        for event in kind.break_events {
+            self.delayed_event_change(
+                event.component,
+                DelayedEventState {
+                    total_delay_s: Some(event.delay_s),
+                    completed: None,
+                },
+            );
+        }
         self.version += 1;
-        self.vanish_at_ms = Some(now_ms.saturating_add(seconds_ms(run.rules.break_delay_s)));
     }
 
     /// Whether it stays at `now_ms`: a gathered object goes when its delayed event ends; a broken
-    /// defended object then sends the event's completion and goes in the next tick.
+    /// defended object sends the completion of each break event at its end and goes in the tick
+    /// after the last one; one without break events stays.
     fn stays_at(&mut self, now_ms: u64) -> bool {
-        if self
-            .vanish_at_ms
-            .is_none_or(|vanish_at_ms| now_ms < vanish_at_ms)
-        {
-            return true;
-        }
-        let Some(mut run) = self.defended.filter(|run| run.broken && !run.completed) else {
+        let Some((mut run, broken_at_ms)) =
+            self.defended.and_then(|run| Some((run, run.broken_at_ms?)))
+        else {
+            return self
+                .vanish_at_ms
+                .is_none_or(|vanish_at_ms| now_ms < vanish_at_ms);
+        };
+        let Some(waiting) = run.rules.kind.break_events.get(run.completed..) else {
             return false;
         };
-        run.completed = true;
-        self.defended = Some(run);
-        self.changed.clear();
-        self.delayed_event_change(run.rules.delayed_event, DELAY_DONE);
-        self.version += 1;
+        if waiting.is_empty() {
+            return run.rules.kind.break_events.is_empty();
+        }
+        let due = waiting
+            .iter()
+            .take_while(|event| now_ms >= broken_at_ms.saturating_add(seconds_ms(event.delay_s)))
+            .count();
+        if due > 0 {
+            self.begin_change();
+            for event in &waiting[..due] {
+                self.delayed_event_change(event.component, DELAY_DONE);
+            }
+            run.completed += due;
+            self.defended = Some(run);
+            self.version += 1;
+        }
         true
     }
 }
@@ -1230,13 +1963,29 @@ const STANDING_GATHERABLE_STATE: u8 = 4;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct EncounterObjects {
     kinds: HashMap<String, ObjectKind>,
+    /// what the own triggers of the creatures do in their slices, by asset
+    creatures: HashMap<[u8; 16], Arc<SliceSignals>>,
+    /// what gathering a level object brings out, by its capital
+    gathered: HashMap<u64, Vec<GatheredSpawn>>,
     /// The objects standing, by entity number.
     objects: HashMap<u64, StartObject>,
+    /// The solids of those that stand ([`object_solids`]).
+    solids: object_solids::ObjectSolids,
     /// The objects spawned so far: each gets its own number and id.
     spawned: u64,
     /// The server time of the last tick (ms since 2000-01-01): the life block of a defended
     /// object that spawns.
     server_ms: u64,
+    /// The sim time of the last tick: the start of a scripted object's script.
+    now_ms: u64,
+    /// The cocoons and nests as this sim runs them, in the order of the content's.
+    cocoons: Vec<cocoons::CocoonRun>,
+    /// The scenes of the content that a player woke, by index ([`waiting_scenes`]).
+    awake_scenes: HashSet<usize>,
+    /// The lore reads of the objects' notes: (object number, player number, interaction id).
+    reads: Vec<(u64, u64, u64)>,
+    /// The numbers of the world lasers ([`Self::stand_level_beams`]).
+    level_beams: Vec<u64>,
 }
 
 impl EncounterObjects {
@@ -1246,7 +1995,13 @@ impl EncounterObjects {
             .iter()
             .filter_map(|row| {
                 let slice = row.slice.clone()?;
-                let members = row_members(&row.members)?;
+                let mut members = row_members(&row.members)?;
+                if let Some(script) = object_scripts::script_of(&slice, ScriptStart::Card) {
+                    script.at_card(&mut members);
+                }
+                if let Some(kind) = DefendedKind::of(&slice) {
+                    kind.at_card(&mut members);
+                }
                 let vanish = GATHER_VANISHES
                     .iter()
                     .find(|vanish| vanish.slice == slice)
@@ -1265,14 +2020,99 @@ impl EncounterObjects {
                         vanish,
                         interact,
                         defended,
+                        lore_title: row.lore_title.clone(),
+                        nw_tags: row.nw_tags.clone(),
+                        tag_off: row.tag_off,
+                        signals: signals_of(row),
+                        marks: row.marks.clone(),
                     },
                 ))
             })
             .collect();
+        let creatures = table
+            .creatures()
+            .iter()
+            .map(|creature| (creature.asset, Arc::new(creature.signals.clone())))
+            .collect();
+        let mut gathered: HashMap<u64, Vec<GatheredSpawn>> = HashMap::new();
+        for spawn in table.gathered() {
+            gathered
+                .entry(spawn.capital)
+                .or_default()
+                .push(spawn.clone());
+        }
         Self {
             kinds,
+            creatures,
+            gathered,
             ..Self::default()
         }
+    }
+
+    /// The variation row the card of slice `slice` names; `None` for a slice without a variation
+    /// member.
+    #[cfg(all(test, feature = "local-data"))]
+    pub(super) fn variation_row(&self, slice: &str) -> Option<u16> {
+        self.kinds
+            .get(slice)?
+            .members
+            .iter()
+            .find_map(|member| match &member.state {
+                MemberState::Recorded { class, body }
+                    if *class == nw_messages::variation_state::VARIATION_TYPE_INDEX =>
+                {
+                    nw_messages::variation_state::variation_row(body)
+                }
+                _ => None,
+            })
+    }
+
+    /// The asset of slice `slice` and its networked tags, which the trees of the mobs read, with
+    /// their place for an object at `at`, turned `yaw_rad`.
+    pub(super) fn tree_look(
+        &self,
+        slice: &str,
+        at: Position,
+        yaw_rad: f32,
+    ) -> Option<([u8; 16], &[String], Position)> {
+        self.kinds.get(slice).map(|kind| {
+            let tag_at = kind.tag_off.map_or(at, |off| turned_off(at, yaw_rad, off));
+            (kind.asset, &kind.nw_tags[..], tag_at)
+        })
+    }
+
+    /// where the tree of an object of slice `slice` at `place` spawns
+    pub(super) fn marks_of(&self, slice: &str, place: (Position, f32)) -> Vec<SpawnMark> {
+        let marks = self.kinds.get(slice).map_or(&[][..], |kind| &kind.marks);
+        marks
+            .iter()
+            .map(|mark| SpawnMark::of(mark, place))
+            .collect()
+    }
+
+    /// Where standing start object `number` is, with the vitals id and level of its card.
+    pub(super) fn vitals_source(&self, number: u64) -> Option<(Position, u32, u32)> {
+        let object = self.objects.get(&number)?;
+        object.members.iter().find_map(|member| {
+            let MemberState::Vitals(VitalsState {
+                slot_0: Some(first),
+                ..
+            }) = &member.state
+            else {
+                return None;
+            };
+            Some((object.position, first.vitals_id?, first.vitals_level?))
+        })
+    }
+
+    /// Whether slice `slice` is an object that runs an encounter of its own: its card has a
+    /// manager.
+    pub(super) fn is_encounter(&self, slice: &str) -> bool {
+        self.kinds.get(slice).is_some_and(|kind| {
+            kind.members.iter().any(|member| {
+                matches!(member.state, MemberState::Recorded { class, .. } if class == MANAGER_CLASS)
+            })
+        })
     }
 
     /// Makes slice `slice` a start object that shows as the retail object look `look` (its card,
@@ -1290,7 +2130,7 @@ impl EncounterObjects {
         if let PrefabPlace::Position(component) = look.place {
             members.push(BundleMember {
                 component,
-                state: MemberState::Position(look.position.unwrap_or_default()),
+                state: MemberState::Position(PositionInTheWorldReplicatedState::default()),
             });
         }
         members.sort_by_key(|member| member.component);
@@ -1306,6 +2146,11 @@ impl EncounterObjects {
                 vanish: None,
                 interact,
                 defended: None,
+                lore_title: None,
+                nw_tags: Vec::new(),
+                tag_off: None,
+                signals: None,
+                marks: Vec::new(),
             },
         );
     }
@@ -1313,6 +2158,107 @@ impl EncounterObjects {
     /// Spawns a start object of slice `slice` at `at`, turned `yaw_deg` about the up axis; its
     /// entity number, or `None` for a slice that is no start object of the table.
     pub(super) fn spawn(&mut self, slice: &str, at: [f32; 3], yaw_deg: f32) -> Option<u64> {
+        self.spawn_turned(slice, at, yaw_turn(yaw_deg.to_radians() / 2.0))
+    }
+
+    /// the level object `gde_ref` was harvested: what that brings out stands until `until_ms`,
+    /// when the object grows back, or until its own slice removes it
+    /// ([`GatheredSpawn::gone_s`], Observed: a Brimstone Sands glyph page 10 s after its spawn)
+    pub(super) fn bring_gathered(
+        &mut self,
+        gde_ref: &[u8; nw_messages::RAW_ID_LEN],
+        until_ms: u64,
+    ) {
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(gde_ref));
+        let now_ms = self.now_ms;
+        for brought in self.gathered.get(&capital).cloned().unwrap_or_default() {
+            if let Some(object) = self
+                .spawn_turned(&brought.slice, brought.at, brought.turn)
+                .and_then(|number| self.objects.get_mut(&number))
+            {
+                let gone_ms = brought
+                    .gone_s
+                    .map(|gone_s| now_ms.saturating_add(seconds_ms(gone_s)));
+                object.vanish_at_ms =
+                    Some(gone_ms.map_or(until_ms, |gone_ms| gone_ms.min(until_ms)));
+            }
+        }
+    }
+
+    /// Stands each beam object capital of `beams` (the world lasers): a level card of the
+    /// capital's id in the shared open world's phase, then the file's states. Returns each for the
+    /// trees: its number, slice asset and place. A capital whose asset or states do not read is
+    /// left out.
+    ///
+    /// Observed (capture `99a_msq_09_gethaft`, 159.096 and 167.137 s): the card of each laser
+    /// capital has no asset and the `GdeRef` of the capital's id and the phase of its sector, and
+    /// the card has no position member. Inferred: the phase is that of our one open-world phase
+    /// ([`OPEN_WORLD_PHASE_ID`]), with which the client names its own level entities.
+    pub(super) fn stand_level_beams(&mut self, beams: &LevelBeams) -> Vec<PlacedObject> {
+        let mut placed = Vec::new();
+        for beam in &beams.beams {
+            let read = beam.asset_id().zip(beam.member_bytes());
+            let Some((asset, members)) =
+                read.and_then(|(asset, bytes)| Some((asset, row_members(&bytes)?)))
+            else {
+                tracing::warn!(capital = beam.capital, "a level beam does not read");
+                continue;
+            };
+            let number = ENCOUNTER_OBJECT_ENTITY_BASE + self.spawned;
+            self.spawned += 1;
+            let gde_ref = phased_gde_ref(beam.capital, OPEN_WORLD_PHASE_ID);
+            let [x, y, z] = beam.position;
+            let [_, _, turn_z, turn_w] = beam.rotation;
+            let object = StartObject {
+                slice: beam.slice.clone(),
+                gde_ref,
+                position: Position { x, y, z },
+                yaw_rad: 2.0 * turn_z.atan2(turn_w),
+                members: std::iter::once(level_card(gde_ref))
+                    .chain(members)
+                    .collect(),
+                version: 0,
+                settled: None,
+                depleted: false,
+                vanish: None,
+                vanish_at_ms: None,
+                interact: None,
+                defended: None,
+                changed: Vec::new(),
+                script: None,
+                hangs: None,
+            };
+            placed.push(PlacedObject {
+                entity: number,
+                asset,
+                at: object.position,
+                yaw_rad: object.yaw_rad,
+                tags: Vec::new(),
+                owner: None,
+                marks: Vec::new(),
+            });
+            self.objects.insert(number, object);
+            self.level_beams.push(number);
+        }
+        placed
+    }
+
+    /// These objects, with the world lasers of `old` as they stand there, at their numbers: a
+    /// new build of the start objects keeps the level's own ([`Self::stand_level_beams`]).
+    pub(super) fn with_level_beams_of(mut self, old: &Self) -> Self {
+        for number in &old.level_beams {
+            if let Some(object) = old.objects.get(number) {
+                self.objects.insert(*number, object.clone());
+                let next = number - ENCOUNTER_OBJECT_ENTITY_BASE + 1;
+                self.spawned = self.spawned.max(next);
+            }
+        }
+        self.level_beams.clone_from(&old.level_beams);
+        self
+    }
+
+    /// [`Self::spawn`] with the quaternion `turn` (x, y, z, w).
+    fn spawn_turned(&mut self, slice: &str, at: [f32; 3], turn: [f32; 4]) -> Option<u64> {
         let kind = self.kinds.get(slice)?;
         let index = usize::try_from(self.spawned).ok()?;
         let number = ENCOUNTER_OBJECT_ENTITY_BASE + self.spawned;
@@ -1322,14 +2268,7 @@ impl EncounterObjects {
         let members = std::iter::once(card(kind.asset, gde_ref))
             .chain(kind.members.iter().map(|member| match &member.state {
                 state if state.type_index() == POSITION_CLASS => {
-                    let mut placed = place_member(member.component, at, yaw_deg.to_radians() / 2.0);
-                    // The kind's scale stays (a retail object card's).
-                    if let (MemberState::Position(kept), MemberState::Position(place)) =
-                        (state, &mut placed.state)
-                    {
-                        place.scale = kept.scale;
-                    }
-                    placed
+                    turned_member(member.component, at, turn)
                 }
                 // A defended object's life block starts at its spawn (Inferred: as a creature's
                 // first state, [`VitalsData::alive_since`]; retail's block named a time 5.7 s
@@ -1351,14 +2290,17 @@ impl EncounterObjects {
             }))
             .collect();
         let [x, y, z] = at;
+        let [_, _, turn_z, turn_w] = turn;
         self.objects.insert(
             number,
             StartObject {
                 slice: slice.to_owned(),
                 gde_ref,
                 position: Position { x, y, z },
+                yaw_rad: 2.0 * turn_z.atan2(turn_w),
                 members,
                 version: 0,
+                settled: kind.signals.is_some().then_some(0),
                 depleted: false,
                 vanish: kind.vanish,
                 vanish_at_ms: None,
@@ -1367,13 +2309,90 @@ impl EncounterObjects {
                     rules,
                     health: rules.health,
                     hit: false,
-                    broken: false,
-                    completed: false,
+                    broken_at_ms: None,
+                    completed: 0,
                 }),
                 changed: Vec::new(),
+                script: object_scripts::script_of(slice, ScriptStart::Card)
+                    .map(|script| ScriptRun::new(script, self.now_ms)),
+                hangs: None,
             },
         );
         Some(number)
+    }
+
+    /// new object `number` is `factor` as large as its slice.
+    ///
+    /// Observed (581, 655 and 917): the target of the fire naga's vent has the per-axis form
+    pub(super) fn set_scale(&mut self, number: u64, factor: f32) {
+        let object = self.objects.get_mut(&number);
+        for member in object.into_iter().flat_map(|object| &mut object.members) {
+            if let MemberState::Position(state) = &mut member.state {
+                state.scale = Some(Scale::per_axis([factor; 3]));
+            }
+        }
+    }
+
+    /// new object `number` stands with the vitals row `vitals_id` at `level` with `health`.
+    ///
+    /// Observed (404): the eyes have the level of the arm that brings them, 70, where their own row
+    /// says 48
+    pub(super) fn raise(&mut self, number: u64, (vitals_id, level): (u32, u32), health: u32) {
+        let Some(object) = self.objects.get_mut(&number) else {
+            return;
+        };
+        // Health of a few hundred thousand: f32 holds it.
+        let amount = health as f32;
+        for member in &mut object.members {
+            if let MemberState::Vitals(VitalsState {
+                slot_0: Some(first),
+                ..
+            }) = &mut member.state
+            {
+                first.vitals_id = Some(vitals_id);
+                first.vitals_level = Some(level);
+                first.health_amount = Some(amount);
+                first.health_max = first.health_max.map(|_| amount);
+                let short = u16::try_from(health).unwrap_or(u16::MAX);
+                first.max_health = first.max_health.map(|_| short);
+            }
+        }
+        if let Some(run) = &mut object.defended {
+            (run.rules.level, run.rules.health, run.health) = (level, health, health);
+            run.rules.vitals_id = Some(vitals_id);
+        }
+    }
+
+    /// object `number` hangs on a mob as `hang` says, with the middle of its body at `at` now
+    pub(super) fn hang(&mut self, number: u64, hang: Hang, at: Position) {
+        if let Some(object) = self.objects.get_mut(&number) {
+            object.hangs = Some((hang, at));
+        }
+    }
+
+    /// the bodies of the objects that hang go with their mobs; `place_of` gives where one hangs now
+    pub(super) fn move_hung(&mut self, place_of: impl Fn(&Hang) -> Option<Position>) {
+        for object in self.objects.values_mut() {
+            if let Some((hang, at)) = &mut object.hangs
+                && let Some(now) = place_of(hang)
+            {
+                *at = now;
+            }
+        }
+    }
+
+    /// whether a hit changed object `number`
+    pub(super) fn was_hurt(&self, number: u64) -> bool {
+        let object = self.objects.get(&number);
+        let run = object.and_then(|object| object.defended);
+        run.is_some_and(|run| run.hit || run.broken_at_ms.is_some())
+    }
+
+    /// whether the slice of object `number` says what its break does
+    pub(super) fn breaks_as_its_slice_says(&self, number: u64) -> bool {
+        self.objects
+            .get(&number)
+            .is_some_and(|object| object.defended.is_some() && !object.breaks_in_time())
     }
 
     /// Start object `number` was gathered but stays, emptied: its gatherable controller state
@@ -1387,7 +2406,7 @@ impl EncounterObjects {
         else {
             return false;
         };
-        object.changed.clear();
+        object.begin_change();
         for member in &mut object.members {
             if let MemberState::GatherableController(state) = &mut member.state {
                 state.gatherable_state = Some(DEPLETED_GATHERABLE_STATE);
@@ -1411,7 +2430,7 @@ impl EncounterObjects {
         else {
             return false;
         };
-        object.changed.clear();
+        object.begin_change();
         for member in &mut object.members {
             if let MemberState::GatherableController(state) = &mut member.state {
                 state.gatherable_state = Some(STANDING_GATHERABLE_STATE);
@@ -1475,27 +2494,45 @@ impl EncounterObjects {
         }
     }
 
-    /// A player's gather of start object `number` ended at `now_ms`: an object of
-    /// [`GATHER_VANISHES`] is emptied, its interact state goes off and its delayed event starts
-    /// (it goes at the event's end, [`Self::tick`]); any other goes now.
+    /// A player's gather of start object `number` ended at `now_ms`: one with a gather script
+    /// ([`ScriptStart::Gather`]) starts it and stays until its last event. An object of
+    /// [`GATHER_VANISHES`] is emptied, its delayed event starts and its interact state goes off
+    /// when its row says so (it goes at the event's end or in the next tick, [`Self::tick`]);
+    /// one with loot of its own for every player stays and counts no interactor; any other goes
+    /// now, as does an emptied one gathered again (unless its gather script runs).
     pub(super) fn gathered(&mut self, number: u64, now_ms: u64) {
         let Some(object) = self.objects.get_mut(&number) else {
             return;
         };
-        let Some(vanish) = object.vanish.filter(|_| !object.depleted) else {
+        if object.is_instanced() {
+            object.interact_change(STOPPED_INTERACT);
+            return;
+        }
+        // A script its gather started runs on; any other emptied object goes now.
+        if object.depleted
+            && object
+                .script
+                .as_ref()
+                .is_some_and(ScriptRun::started_by_gather)
+        {
+            return;
+        }
+        let script = object_scripts::script_of(&object.slice, ScriptStart::Gather)
+            .map(|script| ScriptRun::new(script, now_ms));
+        if object.depleted || (script.is_none() && object.vanish.is_none()) {
             self.objects.remove(&number);
             return;
-        };
-        object.changed.clear();
+        }
+        object.begin_change();
         let StartObject {
             members, changed, ..
         } = object;
         for member in members.iter_mut() {
-            match &mut member.state {
-                MemberState::GatherableController(state) => {
+            match (&mut member.state, object.vanish) {
+                (MemberState::GatherableController(state), _) => {
                     state.gatherable_state = Some(DEPLETED_GATHERABLE_STATE);
                 }
-                MemberState::DelayedEvent(state) => {
+                (MemberState::DelayedEvent(state), Some(vanish)) => {
                     *state = DelayedEventState {
                         total_delay_s: Some(vanish.delay_s),
                         completed: None,
@@ -1505,22 +2542,101 @@ impl EncounterObjects {
             }
             changed.push(member.clone());
         }
-        object.set_interact(GATHERED_INTERACT);
+        if let Some(mut run) = script {
+            changed.extend(run.due(now_ms, members));
+            object.script = Some(run);
+            object.set_interact(GATHERED_INTERACT);
+        } else if let Some(vanish) = object.vanish {
+            if vanish.interact_off {
+                object.set_interact(GATHERED_INTERACT);
+            }
+            let stays_ms = if vanish.waits_for_delay {
+                seconds_ms(vanish.delay_s)
+            } else {
+                GONE_NEXT_TICK_MS
+            };
+            object.vanish_at_ms = Some(now_ms.saturating_add(stays_ms));
+        }
         object.changed.sort_by_key(|member| member.component);
         object.depleted = true;
         object.version += 1;
-        object.vanish_at_ms = Some(now_ms.saturating_add(seconds_ms(vanish.delay_s)));
     }
 
     /// The gathered start objects whose delayed event ended by `now_ms` go, and the broken
-    /// defended ones send its completion and go in the next tick ([`StartObject::stays_at`]).
-    /// `server_ms` is the server time of the tick.
+    /// defended ones send their completions and go in the tick after the last
+    /// ([`StartObject::stays_at`]);
+    /// the scripted ones send their due changes, and some go after their last
+    /// ([`StartObject::plays`]). `server_ms` is the server time of the tick.
     pub(super) fn tick(&mut self, now_ms: u64, server_ms: u64) {
         self.server_ms = server_ms;
-        self.objects.retain(|_, object| object.stays_at(now_ms));
+        self.now_ms = now_ms;
+        self.objects
+            .retain(|_, object| object.stays_at(now_ms) && object.plays(now_ms));
     }
 
-    /// A mob's hit of `amount` on defended start object `number` at `now_ms`
+    /// every viewer got the changes so far
+    pub(super) fn settle(&mut self) {
+        for object in self.objects.values_mut() {
+            if object.settled.is_some() {
+                object.settled = Some(object.version);
+            }
+        }
+    }
+
+    /// the parts `states` of object `number` change, the later one of a part over the one before it
+    pub(super) fn change_states(&mut self, number: u64, states: Vec<BundleMember>) {
+        let Some(object) = self.objects.get_mut(&number) else {
+            return;
+        };
+        object.begin_change();
+        for state in states {
+            put_member(&mut object.members, state.clone());
+            put_member(&mut object.changed, state);
+        }
+        object.version += 1;
+    }
+
+    /// the slice asset of object `number`
+    pub(super) fn asset_of(&self, number: u64) -> Option<[u8; 16]> {
+        Some(self.kinds.get(self.slice_of(number)?)?.asset)
+    }
+
+    /// what the signals do in the slice of object `number`
+    pub(super) fn signals_of(&self, number: u64) -> Option<Arc<SliceSignals>> {
+        let slice = self.slice_of(number)?;
+        self.kinds.get(slice)?.signals.clone()
+    }
+
+    /// the slice of asset `asset`, when it is one of the objects
+    pub(super) fn slice_of_asset(&self, asset: &[u8; 16]) -> Option<&str> {
+        let mut kinds = self.kinds.iter();
+        let (slice, _) = kinds.find(|(_, kind)| kind.asset == *asset)?;
+        Some(slice)
+    }
+
+    /// what the signals do in the slice of asset `asset`: an object or a creature
+    pub(super) fn signals_of_asset(&self, asset: &[u8; 16]) -> Option<Arc<SliceSignals>> {
+        let mut kinds = self.kinds.values();
+        let kind = kinds.find(|kind| kind.asset == *asset && kind.signals.is_some());
+        kind.map_or_else(
+            || self.creatures.get(asset).cloned(),
+            |kind| kind.signals.clone(),
+        )
+    }
+
+    /// the states of object `number`
+    pub(super) fn members(&self, number: u64) -> Option<&[BundleMember]> {
+        let object = self.objects.get(&number)?;
+        Some(&object.members)
+    }
+
+    /// where object `number` stands, and its turn
+    pub(super) fn stance_of(&self, number: u64) -> Option<(Position, f32)> {
+        let object = self.objects.get(&number)?;
+        Some((object.position, object.yaw_rad))
+    }
+
+    /// A hit of `amount` on defended start object `number` at `now_ms`
     /// ([`StartObject::take_hit`]); whether it took the hit.
     pub(super) fn hurt(&mut self, number: u64, amount: u32, now_ms: u64) -> bool {
         self.objects
@@ -1536,7 +2652,7 @@ impl EncounterObjects {
     /// slots stopped 3 s later (209.623 s).
     pub(super) fn take_down(&mut self, number: u64, now_ms: u64) {
         match self.objects.get_mut(&number) {
-            Some(object) if object.defended.is_some() => object.break_down(now_ms),
+            Some(object) if object.breaks_in_time() => object.break_down(now_ms, false),
             Some(_) => {
                 self.objects.remove(&number);
             }
@@ -1549,8 +2665,62 @@ impl EncounterObjects {
     pub(super) fn defended_place(&self, number: u64) -> Option<Position> {
         self.objects
             .get(&number)
-            .filter(|object| object.defended.is_some_and(|run| !run.broken))
+            .filter(|object| object.takes_hits_of(ObjectFoe::Mobs))
             .map(|object| object.position)
+    }
+
+    /// The start objects that a player's hit lands on (the whole ones of [`ObjectFoe::Players`]),
+    /// with their bodies and where the foot of each is.
+    pub(super) fn player_targets(&self) -> impl Iterator<Item = (u64, Position, Capsule)> + '_ {
+        self.objects.iter().filter_map(|(number, object)| {
+            let (at, body) = object.target()?;
+            Some((*number, at, body))
+        })
+    }
+
+    /// The vitals ids of the start object slices that a player's hit lands on (the barrels'),
+    /// without a row that other things of the level have too (the cocoons').
+    pub(super) fn player_target_vitals(&self) -> Vec<u32> {
+        self.kinds
+            .values()
+            .filter_map(|kind| kind.defended)
+            .filter(|rules| rules.kind.foe == ObjectFoe::Players && !rules.kind.shares_row)
+            .filter_map(|rules| rules.vitals_id)
+            .collect()
+    }
+
+    /// Whether a player's hit lands on start object `number` ([`Self::player_targets`]).
+    pub(super) fn is_player_target(&self, number: u64) -> bool {
+        self.objects
+            .get(&number)
+            .is_some_and(|object| object.takes_hits_of(ObjectFoe::Players))
+    }
+
+    /// The start object a player's hit lands on whose facet entity is `facet` (what a client's
+    /// spread shot names), with its body and where its foot is.
+    pub(super) fn player_target_of(&self, facet: u64) -> Option<(u64, Position, Capsule)> {
+        self.player_targets()
+            .find(|(number, ..)| self.facet_of(*number) == Some(facet))
+    }
+
+    /// The `GdeRef` and facet entity of standing start object `number`: what a hit's 2071 names.
+    pub(super) fn card_id_of(&self, number: u64) -> Option<([u8; nw_messages::RAW_ID_LEN], u64)> {
+        let gde_ref = self.objects.get(&number)?.gde_ref;
+        Some((gde_ref, nw_messages::facet_of_raw_id(&gde_ref)))
+    }
+
+    /// Where defended start object `number` stands and when it broke, once it broke.
+    pub(super) fn broken_at(&self, number: u64) -> Option<(Position, u64)> {
+        let object = self.objects.get(&number)?;
+        Some((object.position, object.defended?.broken_at_ms?))
+    }
+
+    /// Where defended start object `number` stands, with the vitals id and level of its slice's
+    /// retail vitals: the source of a hit of its own (a barrel's explosion).
+    pub(super) fn defended_source(&self, number: u64) -> Option<(Position, u32, u32)> {
+        let object = self.objects.get(&number)?;
+        let rules = object.defended?.rules;
+        Some((object.position, rules.vitals_id?, rules.level))
     }
 
     /// The vitals level of defended start object `number`: its armor's level row.
@@ -1566,9 +2736,37 @@ impl EncounterObjects {
         self.objects.get(&number)?.defended.map(|run| run.health)
     }
 
+    /// Whether the table is built and holds a start object slice.
+    pub(super) fn has_kinds(&self) -> bool {
+        !self.kinds.is_empty()
+    }
+
     /// Whether `slice` is the slice of a start object of the table.
     pub(super) fn is_kind(&self, slice: &str) -> bool {
         self.kinds.contains_key(slice)
+    }
+
+    /// Whether slice `slice` is a start object that takes hits ([`DEFENDED_OBJECTS`]).
+    pub(super) fn is_defended(&self, slice: &str) -> bool {
+        self.kinds
+            .get(slice)
+            .is_some_and(|kind| kind.defended.is_some())
+    }
+
+    /// Whether slice `slice` stands as an object though its target names a mob: it takes hits, or a
+    /// signal makes it spawn or play. Observed (retail recordings 939 and 990, Commander Loth):
+    /// `ice_torso_boss_castspawner`, `ice_torso_boss_shatter_target` and `ice_torso_boss_bridge`
+    /// stand from the start of the fight and change with his signals alone; their targets name the
+    /// caster, the boulder and the bridge.
+    pub(super) fn stands_as_object(&self, slice: &str) -> bool {
+        let signals = self.kinds.get(slice).and_then(|kind| kind.signals.as_ref());
+        self.is_defended(slice) || signals.is_some_and(|signals| signals.makes_things())
+    }
+
+    /// Whether a target of slice `slice` spawns a start object: a mob's slice does so only when
+    /// it stands as one ([`Self::stands_as_object`]).
+    pub(super) fn spawns_object(&self, slice: &TargetSlice) -> bool {
+        self.stands_as_object(&slice.path) || (slice.mob.is_none() && self.is_kind(&slice.path))
     }
 
     /// Whether `entity` is a start object's number.
@@ -1635,6 +2833,37 @@ impl EncounterObjects {
             })
     }
 
+    /// The object whose lore note of title `title` stands within `reach_m` of `position`.
+    pub(super) fn lore_object(&self, title: &str, position: Position, reach_m: f32) -> Option<u64> {
+        let names = |held: &str| lore_title_key(held) == lore_title_key(title);
+        self.objects.iter().find_map(|(number, object)| {
+            let held = self
+                .kinds
+                .get(&object.slice)
+                .and_then(|kind| kind.lore_title.as_deref());
+            (object.position.horizontal_distance(position) <= reach_m && held.is_some_and(names))
+                .then_some(*number)
+        })
+    }
+
+    /// Player `player` reads the note of object `number` in its interaction `interaction`.
+    pub(super) fn read(&mut self, number: u64, player: u64, interaction: u64) {
+        self.reads.push((number, player, interaction));
+    }
+
+    /// The reads whose object went: (player number, interaction id) of each; they are kept no
+    /// more.
+    pub(super) fn reads_of_gone(&mut self) -> Vec<(u64, u64)> {
+        let objects = &self.objects;
+        let (gone, kept) = std::mem::take(&mut self.reads)
+            .into_iter()
+            .partition(|(number, _, _)| !objects.contains_key(number));
+        self.reads = kept;
+        gone.into_iter()
+            .map(|(_, player, interaction)| (player, interaction))
+            .collect()
+    }
+
     /// Whether start object `number` stands.
     pub(super) fn stands(&self, number: u64) -> bool {
         self.objects.contains_key(&number)
@@ -1660,6 +2889,21 @@ impl EncounterObjects {
                     && object.position.horizontal_distance(position) <= reach_m
             })
             .map(|(number, _)| *number)
+    }
+
+    /// whether an object of slice `slice` stands at `at`
+    pub(super) fn stands_at(&self, slice: &str, at: Position) -> bool {
+        self.objects.values().any(|object| {
+            let up_m = (object.position.z - at.z).abs();
+            object.slice == slice
+                && up_m <= SAME_PLACE_M
+                && object.position.horizontal_distance(at) <= SAME_PLACE_M
+        })
+    }
+
+    /// Where start object `number` stands.
+    pub(super) fn place_of(&self, number: u64) -> Option<Position> {
+        self.objects.get(&number).map(|object| object.position)
     }
 
     /// The numbers of the start objects within `radius_m` of `position`.
@@ -1705,6 +2949,8 @@ impl EncounterObjects {
 pub(in crate::world) mod tests {
     use nw_world::dungeon_scripts::Stage;
 
+    use nw_messages::encounter_state::STATUS_IN_PROGRESS;
+
     use super::*;
 
     const SLICE: &str =
@@ -1735,9 +2981,9 @@ pub(in crate::world) mod tests {
         "12af19010300010701000001070100000000",
     ];
     /// Its stages.
-    const STAGES: usize = 7;
+    pub(in crate::world) const STAGES: usize = 7;
 
-    fn table() -> TownProps {
+    pub(in crate::world) fn table() -> TownProps {
         let members: Vec<String> = MEMBERS.iter().map(|hex| format!("\"{hex}\"")).collect();
         TownProps::parse(&format!(
             r#"{{"props": [{{"asset": "6e56650a3eb85decb1f4f0f709a8fc24", "slice": "{SLICE}",
@@ -1747,7 +2993,21 @@ pub(in crate::world) mod tests {
         .expect("table")
     }
 
-    fn encounter(stages: usize) -> Encounter {
+    /// a table whose row has `fields` too
+    pub(in crate::world) fn table_with(fields: &[(&str, serde_json::Value)]) -> TownProps {
+        let mut row = serde_json::json!({
+            "asset": "6e".repeat(16),
+            "slice": SLICE,
+            "members": MEMBERS,
+        });
+        for (name, value) in fields {
+            row[*name] = value.clone();
+        }
+        let file = serde_json::json!({ "props": [row] });
+        TownProps::parse(&file.to_string()).expect("table")
+    }
+
+    pub(in crate::world) fn encounter(stages: usize) -> Encounter {
         Encounter {
             slice: SLICE.to_owned(),
             position: AT,
@@ -1756,7 +3016,7 @@ pub(in crate::world) mod tests {
         }
     }
 
-    fn slot(new: bool) -> Slot {
+    pub(in crate::world) fn slot(new: bool) -> Slot {
         Slot { interest: 5, new }
     }
 
@@ -1796,6 +3056,7 @@ pub(in crate::world) mod tests {
             0
         );
         roots.set(1, true, STATUS_NOT_STARTED, &[STATUS_NOT_STARTED; STAGES]);
+        roots.set_difficulty(1, 4);
         let near = Position {
             x: AT[0],
             y: AT[1],
@@ -1857,6 +3118,44 @@ pub(in crate::world) mod tests {
         );
     }
 
+    /// the gruntmaster looks for `CenterTarget` 10 m over the middle of his encounter; here it is off
+    /// to the side too, so the turn of the encounter counts
+    #[test]
+    fn the_tag_of_a_root_stands_where_its_slice_has_it_while_the_root_shows() {
+        const TAG: &str = "CenterTarget";
+        let table = table_with(&[
+            ("nw_tags", serde_json::json!([TAG])),
+            ("tag_off", serde_json::json!([0.0, 8.0, 10.0])),
+        ]);
+        let turned = Encounter {
+            yaw_deg: 90.0,
+            ..encounter(STAGES)
+        };
+        let mut roots = EncounterRoots::build(&table, &[turned]);
+        let (number, (at, _), tags) = roots.tree_look(0).expect("a root");
+        assert_eq!(tags, [TAG]);
+        let off = [at.x - AT[0], at.y - AT[1], at.z - AT[2]];
+        let wanted = [-8.0, 0.0, 10.0];
+        assert!(
+            off.iter()
+                .zip(wanted)
+                .all(|(own, wanted)| (own - wanted).abs() < 0.01),
+            "{off:?}"
+        );
+        assert!(!roots.is_tree_place(number), "not shown yet");
+        let stages = [STATUS_NOT_STARTED; STAGES];
+        let mut step = |shown, manager| {
+            let step = roots.set(0, shown, manager, &stages);
+            assert_eq!(roots.is_tree_place(number), shown);
+            step
+        };
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Came);
+        assert_eq!(step(true, STATUS_IN_PROGRESS), RootStep::Same);
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Anew);
+        assert_eq!(step(true, STATUS_NOT_STARTED), RootStep::Same);
+        assert_eq!(step(false, STATUS_NOT_STARTED), RootStep::Same, "it went");
+    }
+
     /// The minor grove's objectives component (the mined member's component number).
     const OBJECTIVES_COMPONENT: u64 = 4;
     /// The kills its one task needs.
@@ -1897,6 +3196,18 @@ pub(in crate::world) mod tests {
         }]))
     }
 
+    /// The facet entity of the card of `group`: the client's entity id of the root.
+    #[cfg(feature = "local-data")]
+    pub(in crate::world) fn card_facet_in(group: &BundleGroup) -> Option<u64> {
+        card_facet(&group.members)
+    }
+
+    /// The objectives state (3857) of `group` in its objectives component `component`.
+    pub(in crate::world) fn objective_in(group: &BundleGroup, component: u64) -> ObjectivesState {
+        let body = body_of(group, component);
+        ObjectivesState::read(&mut Reader::new(&body)).expect("objectives")
+    }
+
     /// The root's objective as a viewer that has the root gets it after a change.
     fn objective_of(
         roots: &EncounterRoots,
@@ -1904,8 +3215,7 @@ pub(in crate::world) mod tests {
         sent: &mut HashMap<u64, u32>,
     ) -> ObjectivesState {
         let group = roots.group(number, slot(false), sent).expect("change");
-        let body = body_of(&group, OBJECTIVES_COMPONENT);
-        ObjectivesState::read(&mut Reader::new(&body)).expect("objectives")
+        objective_in(&group, OBJECTIVES_COMPONENT)
     }
 
     fn entries(state: &ObjectivesState) -> Vec<(u8, u32, u32, TaskWireState)> {
@@ -2003,6 +3313,26 @@ pub(in crate::world) mod tests {
         let next = &again.active.as_ref().expect("active").elements[0];
         assert_ne!(next.instance, record.instance, "a new instance");
         assert_eq!(next.objective, record.objective);
+        let (_, facet) = roots.goal_ids().next().expect("the root's goal");
+        assert_eq!(
+            record.objective,
+            objective_id(facet),
+            "the card's facet names it"
+        );
+    }
+
+    /// The retail objective ids of three roots and the facet entities of their cards (see
+    /// [`objective_id`]).
+    #[test]
+    fn a_root_objective_id_is_the_client_s_of_its_card() {
+        const RETAIL: [(u64, u32); 3] = [
+            (16_827_792_533_653_510_248, 0x41cf_42c4),
+            (13_272_490_889_916_979_144, 0x5d5d_e770),
+            (8_276_886_751_297_730_654, 0xe990_3c40),
+        ];
+        for (facet, id) in RETAIL {
+            assert_eq!(objective_id(facet), id, "{facet}");
+        }
     }
 
     /// A timed task's start goes in the start times while it runs (retail holdout key 3 at
@@ -2082,6 +3412,9 @@ pub(in crate::world) mod tests {
         .expect("table")
     }
 
+    /// A kind's variation row is its slice's row in this build's table: the wolf lure's retail
+    /// card names 673 (`01 02 02a1`), a Marauders object in the 25810808 table, which holds the
+    /// lure at 675; a row below 256 takes one byte; a kind without a row keeps its own.
     #[test]
     fn a_start_object_spawns_at_its_place_shows_once_and_goes_when_removed() {
         let mut objects = EncounterObjects::build(&object_table());
@@ -2139,6 +3472,207 @@ pub(in crate::world) mod tests {
         assert!(!objects.stands(number));
         assert_eq!(objects.slice_of(number), None);
         assert_eq!(objects.numbers_near(near, 10.0).count(), 0);
+    }
+
+    #[test]
+    fn a_gathered_object_brings_its_page_until_it_grows_back() {
+        const SLICE: &str = "slices/pois/lore/lore_tales_of_elysian_wilds_01_01_alt.dynamicslice";
+        const TITLE: &str = "@ElysianWilds_Title_01_01";
+        /// the lock of `Mount-quest`: its entity id and its capital
+        const LOCK: [u8; nw_messages::RAW_ID_LEN] =
+            [211, 107, 5, 7, 145, 76, 123, 196, 0, 0, 0, 0, 0, 0, 0, 0];
+        const GROWS_BACK_MS: u64 = 360_000;
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(&LOCK));
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "d7839ad129215ac49df622d7e70a3d39", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{TITLE}"}}],
+            "gathered": [{{"capital": {capital}, "slice": "{SLICE}",
+            "at": [{}, {}, {}], "turn": [0.0, 0.0, 0.0, 1.0]}}]}}"#,
+            AT[0], AT[1], AT[2]
+        ))
+        .expect("table");
+        let at = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let mut objects = EncounterObjects::build(&table);
+        objects.bring_gathered(&LOCK, GROWS_BACK_MS);
+        objects.tick(GROWS_BACK_MS - 1, 0);
+        assert!(objects.lore_object(TITLE, at, 3.0).is_some());
+        objects.tick(GROWS_BACK_MS, 0);
+        assert!(
+            objects.lore_object(TITLE, at, 3.0).is_none(),
+            "the lock grew back"
+        );
+    }
+
+    /// The title of the Brimstone Sands glyph page of [`glyph_page_objects`].
+    pub(in crate::world) const GLYPH_PAGE_TITLE: &str = "@Tales_of_Brimstone_Sands_Title_13_19";
+    /// The glyph lock `c28bf2b0-cf9b-9168-ed8f-4a482005f421` as its gather request names it.
+    pub(in crate::world) const GLYPH_LOCK: [u8; nw_messages::RAW_ID_LEN] =
+        [75, 101, 158, 239, 248, 184, 4, 47, 0, 0, 0, 0, 0, 0, 0, 0];
+    /// The lock's respawn (`16BS_AncientGlyphLock`, `MinRespawnRate` and `MaxRespawnRate` 25 s).
+    pub(in crate::world) const GLYPH_GROWS_BACK_MS: u64 = 25_000;
+    /// The page's own life: the 10 s delayed event of its slice.
+    pub(in crate::world) const GLYPH_PAGE_GONE_MS: u64 = 10_000;
+
+    /// The table of the glyph lock of [`GLYPH_LOCK`], whose page stands at `at` once gathered.
+    pub(in crate::world) fn glyph_page_objects(at: [f32; 3]) -> EncounterObjects {
+        const SLICE: &str = "slices/pois/lore/lore_tales_of_brimstone_sands_13_19.dynamicslice";
+        const GONE_S: f32 = 10.0;
+        let capital = capital_of_facet(nw_messages::facet_of_raw_id(&GLYPH_LOCK));
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "aa7f22546b5959a6bb0665a71c3a42af", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{GLYPH_PAGE_TITLE}"}}],
+            "gathered": [{{"capital": {capital}, "slice": "{SLICE}",
+            "at": [{}, {}, {}], "turn": [0.0, 0.0, 0.0, 1.0], "gone_s": {GONE_S}}}]}}"#,
+            at[0], at[1], at[2]
+        ))
+        .expect("table");
+        EncounterObjects::build(&table)
+    }
+
+    /// Retail `unseal_ancient_glyph`: the page of the glyph lock `..._13_04` went 9.779 s after
+    /// its card (1781651955782 to 1781651965561 ms), at its slice's 10 s delayed event, long
+    /// before the lock's 25 s respawn.
+    #[test]
+    fn a_gathered_page_goes_when_its_own_slice_removes_it() {
+        let at = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let mut objects = glyph_page_objects(AT);
+        objects.bring_gathered(&GLYPH_LOCK, GLYPH_GROWS_BACK_MS);
+        objects.tick(GLYPH_PAGE_GONE_MS - 1, 0);
+        assert!(objects.lore_object(GLYPH_PAGE_TITLE, at, 3.0).is_some());
+        objects.tick(GLYPH_PAGE_GONE_MS, 0);
+        assert!(
+            objects.lore_object(GLYPH_PAGE_TITLE, at, 3.0).is_none(),
+            "its delayed event removed it"
+        );
+    }
+
+    /// Card 10 of the tarot pages lies on no level: an encounter leaves its note
+    /// (`slices/pois/lore/lore_topic_17_nighthaven_title_03_10`).
+    #[test]
+    fn the_lore_note_of_an_encounter_is_read_where_it_lies() {
+        const SLICE: &str = "slices/pois/lore/lore_topic_17_nighthaven_title_03_10.dynamicslice";
+        const TITLE: &str = "@Topic_17_Nighthaven_Title_03_10";
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "8302bb803fdd5449a856cf91018cc3f1", "slice": "{SLICE}",
+            "members": ["010d010300000000000000000c3107", "02b22d010200000000"],
+            "lore_title": "{TITLE}"}}]}}"#
+        ))
+        .expect("table");
+        let near = Position {
+            x: AT[0],
+            y: AT[1],
+            z: AT[2],
+        };
+        let far = Position {
+            x: AT[0] + 10.0,
+            ..near
+        };
+        let mut objects = EncounterObjects::build(&table);
+        assert!(
+            objects.lore_object(TITLE, near, 3.0).is_none(),
+            "it is not there yet"
+        );
+        objects.spawn(SLICE, AT, 0.0).expect("spawned");
+        assert!(
+            objects
+                .lore_object(TITLE.trim_start_matches('@'), near, 3.0)
+                .is_some()
+        );
+        assert!(objects.lore_object(TITLE, far, 3.0).is_none());
+        assert!(
+            objects
+                .lore_object("@Topic_17_Nighthaven_Title_03_11", near, 3.0)
+                .is_none()
+        );
+    }
+
+    /// The storm priest's swarmer portal (own capture of the Windsward Demon Storm quests,
+    /// 2026-11-30, its first card at 575.247 s): a spawn sends its retail card and members, the
+    /// object then sends its script's six changes ([`object_scripts`]) and goes in the tick
+    /// after the last (the capture's slot was free 14,267 ms after the card).
+    #[test]
+    fn the_chaplain_portal_shows_as_retail_plays_its_script_and_goes() {
+        use nw_content::layout::{ENCOUNTER_OBJECTS, repo_layout};
+        const PORTAL: &str = "slices/encounters/msq/damned_cultist_chaplain_portal.dynamicslice";
+        const PORTAL_ASSET: [u8; 16] = [
+            0x89, 0x59, 0x1a, 0x0b, 0x32, 0x74, 0x50, 0x91, 0xb7, 0x3a, 0xae, 0xc9, 0xbc, 0xd0,
+            0x6f, 0xa3,
+        ];
+        /// Its retail members after the card and the position, in component order.
+        const RETAIL_MEMBERS: [&str; 7] = [
+            "02af19010300010201000001020100000000",
+            "03af19010300010201000001020100000000",
+            "0483310103000000",
+            "0583310103000000",
+            "0683310103000000",
+            "0783310103460000",
+            "0883310103460000",
+        ];
+        /// The retail turn of the first portal.
+        const YAW_DEG: f32 = 124.67;
+        const SCRIPT_STEPS: usize = 6;
+        /// The members of its six changes: 1, 5, 1, 1, 1 and 2.
+        const SCRIPT_CHANGES: usize = 11;
+        const START_MS: u64 = 1_000_000;
+        const STEP_MS: u64 = 16;
+        /// Its last change, and the slot free in the capture.
+        const LAST_CHANGE_MS: u64 = 14_000;
+        const SLOT_FREE_MS: u64 = 14_267;
+        let table = TownProps::load(&repo_layout(), ENCOUNTER_OBJECTS).expect("objects file");
+        let mut objects = EncounterObjects::build(&table);
+        objects.tick(START_MS, 0);
+        let number = objects.spawn(PORTAL, AT, YAW_DEG).expect("a start object");
+        let mut sent = HashMap::new();
+        let first = objects
+            .group(number, slot(true), &mut sent)
+            .expect("its card");
+        let MemberState::GdeMetadata(card) = &first.members[0].state else {
+            panic!("card first");
+        };
+        assert_eq!(card.asset.map(|asset| asset.id), Some(PORTAL_ASSET));
+        let MemberState::Position(place) = &first.members[1].state else {
+            panic!("the place second");
+        };
+        assert!((place.position.expect("place").y - AT[1]).abs() < 0.01);
+        let members: Vec<String> = first.members[2..]
+            .iter()
+            .map(|member| {
+                let bytes = member.encode().expect("member bytes");
+                bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+            })
+            .collect();
+        assert_eq!(members, RETAIL_MEMBERS);
+
+        let mut changes = Vec::new();
+        let mut now = START_MS;
+        while objects.stands(number) {
+            now += STEP_MS;
+            objects.tick(now, 0);
+            if let Some(change) = objects.group(number, slot(false), &mut sent) {
+                changes.push((now - START_MS, change.members.len()));
+            }
+            assert!(now - START_MS <= SLOT_FREE_MS, "still there");
+        }
+        assert_eq!(changes.len(), SCRIPT_STEPS, "{changes:?}");
+        assert_eq!(
+            changes.iter().map(|(_, members)| members).sum::<usize>(),
+            SCRIPT_CHANGES
+        );
+        assert!(changes.last().is_some_and(|(ms, _)| *ms >= LAST_CHANGE_MS));
+        assert!(
+            now - START_MS > LAST_CHANGE_MS,
+            "it goes after its last change"
+        );
     }
 
     /// Retail `CATACOMBS5` 157.079 s: a gathered catacombs chest stays with its gatherable
@@ -2243,6 +3777,72 @@ pub(in crate::world) mod tests {
             .collect()
     }
 
+    /// Component indices and delays from InteractObject_CaveIn, build 25810808.
+    #[test]
+    fn the_cave_in_starts_its_fuse_only_when_gathered_and_sends_each_trigger() {
+        let slice = object_scripts::CAVE_IN;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "f0841213e53e50dcba5fb51e41e85cfb",
+            "slice": "{slice}", "members": ["010d010300000000000000000c3107", "020c010104",
+            "04b22d010200000000", "0583310103000000", "0683310103000000", "0783310103000000",
+            "0883310103000000", "0983310103000000", "0a83310103000000", "0d83310103000000",
+            "0e83310103000000"]}}]}}"#
+        ))
+        .expect("table");
+        let mut objects = EncounterObjects::build(&table);
+        let number = objects.spawn(slice, AT, 0.0).expect("wall");
+        let mut sent = HashMap::new();
+        objects.group(number, slot(true), &mut sent).expect("card");
+        objects.gather_started(number);
+        objects.gather_stopped(number);
+        let start = 30_000;
+        objects.tick(start, 0);
+        assert!(objects.stands(number));
+        objects.gathered(number, start);
+        let first = objects.group(number, slot(false), &mut sent).expect("fuse");
+        let encoded = encoded_members(&first);
+        assert_eq!(&encoded[..2], ["020c010108", "04b22d01030000000000"]);
+        assert_eq!(first.members.len(), 8);
+        assert!(first.members[2..].iter().all(|m| matches!(
+            m.state, MemberState::DelayedEvent(DelayedEventState { total_delay_s: Some(s), completed: None }) if s > 0.0
+        )));
+        for (time, done, starts) in [
+            (100, &[8, 10][..], Some((14, 20.0))),
+            (5_000, &[5, 9], Some((13, 0.2))),
+            (5_100, &[6, 7], None),
+            (5_200, &[13], None),
+            (20_100, &[14], None),
+        ] {
+            objects.tick(start + time - 1, 0);
+            assert!(objects.group(number, slot(false), &mut sent).is_none());
+            objects.tick(start + time, 0);
+            let changes = objects
+                .group(number, slot(false), &mut sent)
+                .expect("trigger");
+            assert_eq!(
+                changes.members.len(),
+                done.len() + usize::from(starts.is_some())
+            );
+            for &component in done {
+                assert!(changes.members.contains(&BundleMember {
+                    component,
+                    state: MemberState::DelayedEvent(DELAY_DONE)
+                }));
+            }
+            if let Some((component, delay)) = starts {
+                assert!(changes.members.contains(&BundleMember {
+                    component,
+                    state: MemberState::DelayedEvent(DelayedEventState {
+                        total_delay_s: Some(delay),
+                        completed: None,
+                    })
+                }));
+            }
+        }
+        objects.tick(start + object_scripts::CAVE_IN_GOES_MS + 1, 0);
+        assert!(!objects.stands(number));
+    }
+
     /// Retail `99a_msq_01b_learnsoulwardens`: the holdout glyph's interact state (c4, not in its
     /// spawn group) counts its gatherer at the gather's start (240.569 s, `010200000001`) and
     /// goes off at its end (242.570 s); a stop in between counts none.
@@ -2290,6 +3890,104 @@ pub(in crate::world) mod tests {
             objects.group(number, slot(false), &mut sent).is_none(),
             "gathered once"
         );
+    }
+
+    /// Our code since before the cave-in script (dev 5a8f6fc1), no retail capture: a second
+    /// gather end of an emptied holdout glyph ([`GATHER_VANISHES`], 3 s delay) takes it at
+    /// once, and a cave-in whose gather script runs stays for its script.
+    #[test]
+    fn an_emptied_object_gathered_again_goes_unless_its_gather_script_runs() {
+        let glyph = GATHER_VANISHES[0].slice;
+        let slice = object_scripts::CAVE_IN;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "7b34ec22115254cc843a326be210eac6",
+            "slice": "{glyph}", "members": ["020d0103460597454585b419228a032986", "030c010104"]}},
+            {{"asset": "f0841213e53e50dcba5fb51e41e85cfb", "slice": "{slice}",
+            "members": ["020c010104", "04b22d010200000000", "0583310103000000"]}}]}}"#
+        ))
+        .expect("table");
+        let mut objects = EncounterObjects::build(&table);
+        let first = objects.spawn(glyph, AT, 0.0).expect("glyph");
+        let wall = objects.spawn(slice, AT, 0.0).expect("wall");
+        for number in [first, wall] {
+            objects.gathered(number, 0);
+            assert!(objects.stands(number), "the first gather end empties it");
+            objects.gathered(number, 0);
+        }
+        assert!(
+            !objects.stands(first),
+            "the glyph goes at its second gather end"
+        );
+        assert!(objects.stands(wall), "the wall's gather script runs on");
+    }
+
+    /// The cursed doubloon chests' slices, assets and card members, and their retail changes
+    /// ([`GatherVanish`]): the gather's start on the interact state the table names, and at
+    /// the end `Depleted` and the delayed event of 1 s, no interact change.
+    const CURSED_CHESTS: [(usize, &str, &str, &str, &str, &str); 2] = [
+        (
+            1,
+            "ea4cab4b321e5561b102d355026e892e",
+            r#"["010e0101c8", "020d010145c26700442fb00011bb", "030c010104", "0583310103000000"]"#,
+            "04b22d010200000001",
+            "05833101013c00",
+            "the small chest (FFA_CursedStashAndEliteDoubloonCache)",
+        ),
+        (
+            2,
+            "0aa858ccff7a5bc0af9992a3f3c0c9f9",
+            r#"["010e0101ca", "020d010345bf761d440710b01566407fac7d50fdd2", "030c010104", "0483310103000000"]"#,
+            "05b22d010200000001",
+            "04833101013c00",
+            "the large chest (FFA_LootCursedHoardsAndGetGoldenCoconut)",
+        ),
+    ];
+
+    /// The small cursed doubloon chest's index in [`CURSED_CHESTS`].
+    pub(in crate::world) const SMALL_CURSED_CHEST: usize = 0;
+
+    /// The slice of cursed doubloon chest `chest` of [`CURSED_CHESTS`] and a start object table
+    /// of its retail row.
+    pub(in crate::world) fn cursed_chest_table(chest: usize) -> (&'static str, TownProps) {
+        let (vanish, asset, members, ..) = CURSED_CHESTS[chest];
+        let slice = GATHER_VANISHES[vanish].slice;
+        let table = TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{asset}", "slice": "{slice}", "members": {members}}}]}}"#
+        ))
+        .expect("table");
+        (slice, table)
+    }
+
+    /// A cursed doubloon chest counts its gatherer at the gather's start; its end sends
+    /// `Depleted` and its 1 s delayed event, and the chest goes in the next tick.
+    #[test]
+    fn a_cursed_chest_goes_in_the_tick_after_its_gather() {
+        const GATHER_END_MS: u64 = 108_871;
+        const NEXT_TICK_MS: u64 = GATHER_END_MS + 15;
+        for (index, (_, _, _, started_change, delayed_change, chest)) in
+            CURSED_CHESTS.into_iter().enumerate()
+        {
+            let (slice, table) = cursed_chest_table(index);
+            let mut objects = EncounterObjects::build(&table);
+            let number = objects.spawn(slice, AT, 0.0).expect("spawned");
+            let mut sent = HashMap::new();
+            objects.group(number, slot(true), &mut sent).expect("card");
+            objects.gather_started(number);
+            let started = objects
+                .group(number, slot(false), &mut sent)
+                .expect("start");
+            assert_eq!(encoded_members(&started), [started_change], "{chest}");
+            objects.gathered(number, GATHER_END_MS);
+            let ended = objects.group(number, slot(false), &mut sent).expect("end");
+            assert_eq!(
+                encoded_members(&ended),
+                ["030c010108", delayed_change],
+                "{chest}: no interact change"
+            );
+            assert!(objects.stands(number), "{chest}: sent before it goes");
+            objects.tick(NEXT_TICK_MS, 0);
+            assert!(!objects.stands(number), "{chest}: gone in the next tick");
+        }
     }
 
     /// Retail `CATACOMBS5`: the chest's interact state (c3) counts its gatherer from 156.081 s
@@ -2487,6 +4185,242 @@ pub(in crate::world) mod tests {
         assert!(!plain.stands(other));
     }
 
+    /// The slice and asset of the explosive barrel of the pirate shore camp of Monarch's Bluffs,
+    /// and its retail members (own retail capture of 2026-11-30, 3648112.299 s at 6852.78,
+    /// 2314.38): the same vitals on components 1, 8 and 9 (48 of 48, level 10), damage
+    /// receivers on 2 and 7, the position on 3 and delayed events (not started) on 4 and 6.
+    pub(in crate::world) const BARREL_SLICE: &str = DEFENDED_OBJECTS[1].slice;
+    pub(in crate::world) const BARREL_ASSET: &str = "0fe19e4f7a29578cb5b06015ceab6b53";
+    pub(in crate::world) const BARREL_MEMBERS: [&str; 8] = [
+        "010f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+        "02b81701030000000020",
+        "030d010345d626344510a620115d0084a27ab47fff",
+        "0483310103000000",
+        "0683310103000000",
+        "07b81701030000000020",
+        "080f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+        "090f01ff4240000000000000000bc99526ff8fd52b0000000000000000ff004240000000003f8000004f00005fdbccf35fdbccf30000000a0030",
+    ];
+    /// The barrel's whole health (Observed).
+    pub(in crate::world) const BARREL_HEALTH: u32 = 48;
+    /// The life block of the retail barrel's vitals: head, two times and tail.
+    const BARREL_RETAIL_LIFE: &str = "000bc99526ff8fd52b0000000000000000ff";
+
+    /// An objects table of the barrel's retail row. With `vitals`, its vitals name that vitals
+    /// id and level (the rows of a test world's mob) in place of retail's.
+    pub(in crate::world) fn barrel_table(vitals: Option<(u32, u32)>) -> TownProps {
+        defended_table((BARREL_SLICE, BARREL_ASSET), &BARREL_MEMBERS, vitals, "{}")
+    }
+
+    /// the slice and asset of an eye of the leviathan, and its retail members (404): the vitals of
+    /// its own row, 2,674 of 2,674 at level 48, before the arm raises them
+    pub(in crate::world) const EYE_SLICE: &str = LEVIATHAN_EYE;
+    const EYE_ASSET: &str = "b2946d20cd935b48923123997e14331f";
+    const EYE_MEMBERS: [&str; 5] = [
+        "010f01ff45272000000000000000000000000000000000000000000000ff004527200000003f8000004b00000e41598f000000300a72",
+        "02b81701030000000020",
+        "040d010300000000000000000c3107",
+        "0683310103000000",
+        "0883310103000000",
+    ];
+
+    /// the table of the eye with `signals`; `vitals` as in [`barrel_table`]
+    pub(in crate::world) fn eye_table(vitals: Option<(u32, u32)>, signals: &str) -> TownProps {
+        defended_table((EYE_SLICE, EYE_ASSET), &EYE_MEMBERS, vitals, signals)
+    }
+
+    /// supplies that go some time after they break
+    pub(in crate::world) const SUPPLIES_SLICE: &str = "slices/worldevents/monarchsbluffs/lakesidefarm/preddieufarms_destructiblesupplies_a.dynamicslice";
+    const SUPPLIES_ASSET: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+
+    /// the table of the supplies, with the event of their break and the vitals of the eye
+    pub(in crate::world) fn supplies_table() -> TownProps {
+        let members = [EYE_MEMBERS[0], "0583310103000000"];
+        defended_table((SUPPLIES_SLICE, SUPPLIES_ASSET), &members, None, "{}")
+    }
+
+    /// the asset of an active tissue of Fulgoris
+    pub(in crate::world) const TISSUE_ASSET: [u8; 16] = [
+        0x8b, 0x28, 0xd4, 0x32, 0xea, 0x1a, 0x51, 0xc7, 0x99, 0x85, 0xf3, 0x2b, 0x22, 0x3b, 0x4f,
+        0x8c,
+    ];
+
+    /// the table of the tissue with `signals`: the retail members of its break (1006, slot 35), and
+    /// the vitals of the eye
+    pub(in crate::world) fn tissue_table(signals: &str) -> TownProps {
+        let members = [EYE_MEMBERS[0], "0f83310103000000", "1083310103000000"];
+        let asset = hex::encode(TISSUE_ASSET);
+        defended_table((ACTIVE_TISSUE, &asset), &members, None, signals)
+    }
+
+    /// the table of one slice that takes hits, with its retail members
+    fn defended_table(
+        (slice, asset): (&str, &str),
+        members: &[&str],
+        vitals: Option<(u32, u32)>,
+        signals: &str,
+    ) -> TownProps {
+        let members: Vec<String> = members
+            .iter()
+            .map(|retail| {
+                let bytes = hex::decode(retail).expect("hex");
+                let (mut member, _) = BundleMember::read_from(&bytes).expect("member");
+                if let (
+                    Some((vitals_id, level)),
+                    MemberState::Vitals(VitalsState {
+                        slot_0: Some(first),
+                        ..
+                    }),
+                ) = (vitals, &mut member.state)
+                {
+                    first.vitals_id = Some(vitals_id);
+                    first.vitals_level = Some(level);
+                }
+                format!("\"{}\"", hex::encode(member.encode().expect("encodes")))
+            })
+            .collect();
+        TownProps::parse(&format!(
+            r#"{{"props": [{{"asset": "{asset}", "slice": "{slice}", "members": [{}], "signals": {signals}}}]}}"#,
+            members.join(",")
+        ))
+        .expect("table")
+    }
+
+    /// retail (404): the eye has the level and health of its arm's level, a player hits it where it
+    /// hangs, and the dead one stands until its arm goes
+    #[test]
+    fn an_eye_hangs_at_its_joint_and_stays_dead_until_it_is_taken() {
+        const LEVEL: u32 = 70;
+        const HEALTH: u32 = 6_136;
+        const ROW: u32 = 77;
+        const LATER_MS: u64 = 600_000;
+        const ARM: u64 = 5;
+        let mut objects = EncounterObjects::build(&eye_table(None, "{}"));
+        let number = objects.spawn(EYE_SLICE, AT, 0.0).expect("spawned");
+        objects.raise(number, (ROW, LEVEL), HEALTH);
+        let raised = objects.vitals_source(number);
+        assert_eq!(
+            raised.map(|(_, row, level)| (row, level)),
+            Some((ROW, LEVEL))
+        );
+        let [x, y, z] = AT;
+        let middle = |east_m: f32| Position {
+            x: x + east_m,
+            y,
+            z: z + 3.5,
+        };
+        let hang = Hang {
+            bringer: ARM,
+            off: [16.0, 0.0, 3.5],
+        };
+        objects.hang(number, hang, middle(16.0));
+        let target = |objects: &EncounterObjects| objects.player_targets().next();
+        let foot = |east_m| Position {
+            z: z + 2.5,
+            ..middle(east_m)
+        };
+        assert_eq!(target(&objects), Some((number, foot(16.0), EYE_BODY)));
+        objects.move_hung(|own| (*own == hang).then(|| middle(12.0)));
+        assert_eq!(target(&objects), Some((number, foot(12.0), EYE_BODY)));
+        assert!(objects.hurt(number, HEALTH - 1, 0));
+        assert_eq!(objects.broken_at(number), None);
+        assert!(objects.hurt(number, 1, 0));
+        assert!(objects.broken_at(number).is_some() && target(&objects).is_none());
+        assert!(objects.breaks_as_its_slice_says(number));
+        objects.tick(LATER_MS, LATER_MS);
+        assert!(objects.stands(number), "shut, on its arm");
+        objects.take_down(number, LATER_MS);
+        assert!(!objects.stands(number));
+    }
+
+    /// The hex of the life block `life`: head, two big-endian times and its tail.
+    fn life_hex(life: VitalsData) -> String {
+        format!(
+            "{:02x}{:016x}{:016x}{:02x}",
+            life.head, life.a, life.b, life.tail
+        )
+    }
+
+    /// An explosive barrel (Observed, own retail capture of 2026-11-30): it comes with retail's
+    /// members and no other, its life block from its spawn; the hit that breaks it sends the
+    /// vitals of components 1 and 8 with 0 health, the dead head and `healthChangeFlags` 3, and
+    /// starts event 6 with 3 s and event 4 with 3.5 s (3648140.120 s); event 6 completes 3 s
+    /// later (3648143.117 s), event 4 3.5 s later (3648211.866 s), and it goes in the next tick
+    /// (3648211.883 s). The players hit it; it is no objective of the mobs.
+    #[test]
+    fn a_barrel_comes_with_retail_s_members_breaks_on_a_hit_and_goes_after_its_events() {
+        const SERVER_MS: u64 = 834_931_103_792;
+        const FUSE_MS: u64 = 3_000;
+        const END_MS: u64 = 3_500;
+        const TICK_MS: u64 = 33;
+        const BROKE_MS: u64 = 1_000;
+        let mut objects = EncounterObjects::build(&barrel_table(None));
+        objects.tick(0, SERVER_MS);
+        let number = objects.spawn(BARREL_SLICE, AT, 0.0).expect("spawned");
+        let mut sent = HashMap::new();
+        let first = objects.group(number, slot(true), &mut sent).expect("card");
+        let components: Vec<u64> = first
+            .members
+            .iter()
+            .map(|member| member.component)
+            .collect();
+        assert_eq!(
+            components,
+            [0, 1, 2, 3, 4, 6, 7, 8, 9],
+            "retail's members and no other"
+        );
+        let life = VitalsData::alive_since(SERVER_MS);
+        let shown = encoded_members(&first);
+        for retail in BARREL_MEMBERS {
+            if !retail.starts_with("030d") {
+                let ours = retail.replace(BARREL_RETAIL_LIFE, &life_hex(life));
+                assert!(shown.contains(&ours), "{ours} in {shown:?}");
+            }
+        }
+        assert!(objects.is_player_target(number));
+        assert_eq!(objects.player_targets().count(), 1);
+        assert_eq!(
+            objects.defended_place(number),
+            None,
+            "no objective of the mobs"
+        );
+        assert_eq!(objects.defended_health(number), Some(BARREL_HEALTH));
+        assert_eq!(objects.broken_at(number), None);
+        assert!(objects.hurt(number, BARREL_HEALTH, BROKE_MS));
+        let broken = objects
+            .group(number, slot(false), &mut sent)
+            .expect("break");
+        let dead = life_hex(life.broken());
+        assert_eq!(
+            encoded_members(&broken),
+            [
+                format!("010f010d00000000{dead}03"),
+                format!("080f010d00000000{dead}03"),
+                "06833101014200".to_owned(),
+                "04833101014300".to_owned(),
+            ]
+        );
+        assert!(!objects.is_player_target(number), "a broken barrel");
+        assert!(!objects.hurt(number, BARREL_HEALTH, BROKE_MS));
+        assert_eq!(
+            objects.broken_at(number).map(|(_, broke_ms)| broke_ms),
+            Some(BROKE_MS)
+        );
+        objects.tick(BROKE_MS + FUSE_MS - 1, SERVER_MS);
+        assert!(objects.group(number, slot(false), &mut sent).is_none());
+        objects.tick(BROKE_MS + FUSE_MS, SERVER_MS);
+        let fuse = objects.group(number, slot(false), &mut sent).expect("fuse");
+        assert_eq!(encoded_members(&fuse), ["0683310103000001"]);
+        objects.tick(BROKE_MS + END_MS - 1, SERVER_MS);
+        assert!(objects.group(number, slot(false), &mut sent).is_none());
+        objects.tick(BROKE_MS + END_MS, SERVER_MS);
+        let end = objects.group(number, slot(false), &mut sent).expect("end");
+        assert_eq!(encoded_members(&end), ["0483310103000001"]);
+        assert!(objects.stands(number));
+        objects.tick(BROKE_MS + END_MS + TICK_MS, SERVER_MS);
+        assert!(!objects.stands(number), "gone a tick after its last event");
+    }
+
     #[test]
     fn stage_entity_events_go_out_on_the_root_at_the_target_s_component() {
         // The minor grove root: timelines 0x0a and 0x0b (version 7), placement obstruction 9.
@@ -2506,6 +4440,7 @@ pub(in crate::world) mod tests {
                 EntityComponent::Timeline {
                     component: TIMELINE,
                     length_s: 1.0,
+                    loops: false,
                 },
                 EntityComponent::DelayedEvent {
                     component: DELAYED,
@@ -2567,28 +4502,5 @@ pub(in crate::world) mod tests {
                 .all(|member| member.component != OBSTRUCTION),
             "a change goes to a viewer once"
         );
-    }
-
-    #[test]
-    fn a_history_keeps_its_newest_entries() {
-        // A repeated wave, as the breaches' sub-waves run: in progress and waiting by turns.
-        const TURNS: u32 = 5;
-        let mut history = History::default();
-        for _ in 0..TURNS {
-            assert!(history.set(STATUS_IN_PROGRESS));
-            assert!(history.set(STATUS_NOT_STARTED));
-        }
-        assert!(history.set(STATUS_SUCCEEDED));
-        assert!(
-            !history.set(STATUS_SUCCEEDED),
-            "the same status adds nothing"
-        );
-        assert_eq!(history.entries.len(), MAX_HISTORY);
-        assert_eq!(history.entries.first(), Some(&(3, STATUS_NOT_STARTED)));
-        assert_eq!(history.entries.last(), Some(&(12, STATUS_SUCCEEDED)));
-        // Retail breach body (2026-10-28 ledgers): its first and last bytes.
-        let body = history.body();
-        assert_eq!(&body[..3], &[1, 1, 10]);
-        assert_eq!(&body[body.len() - 8..], &[0, 0, 0, 12, 0, 0, 0, 3]);
     }
 }
