@@ -6,7 +6,7 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 
 ## Now
 
-- [ ] Open the GitHub PR `feat/cursed-mists-integration` → `main` and push the GitLab private mirror
+- [x] Open the GitHub PR `feat/cursed-mists-integration` → `main` and push the GitLab private mirror
 
 ## Next
 
@@ -23,6 +23,7 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 - [ ] Run `blighted-emu-headless` on a Linux/GPU host
 - [ ] Commissioned Cursed Mists artwork
 - [ ] Keep realm-data zip as fallback if a content-from-install table is still missing (`ai-data` needs `Server.pak`)
+- [ ] On upgraded PU LAN databases, read leftover `email_enc` / `totp_secret_enc` or move enrolled authenticators onto blighted `account_totp`
 
 ## Done
 
@@ -39,3 +40,4 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 - [x] Phase 8: Windows unpatch UI; signed `/launcher/client-patch` serial 1; layer chooser hidden unless a world advertises more than one layer; self-update stays off
 - [x] Phase 9: Dockerfiles, compose overlay, `.dockerignore`, `docs/docker.md`; `docker compose config` parsed; build/smoke waits for the HDD move
 - [x] Phase 10: `docs/headless-bot.md` and `config/headless.toml.example`; scenario files used as the Windows manual checklist
+- [x] Phase 11: GitHub PR to `main`, GitLab private mirror push, fallback tag kept; `feat/port-blighted-emu-2026-12` left in place until the PR merges
