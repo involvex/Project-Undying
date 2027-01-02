@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Pull-request and main checks that match `just check` without Steam data, local-data,
-# Docker infra tests, or a Linux Tauri build. The launcher is checked on Windows, where
-# it ships. Infra and sim-fast CI stay later work (ROADMAP.md).
+# or a Linux Tauri build. The launcher is checked on Windows, where it ships. The
+# infra job runs the nw-db, nw-login and nw-bus tests against service containers;
+# sim-fast CI without local-data stays later work (ROADMAP.md).
 name: ci
 
 on:
@@ -79,6 +80,61 @@ jobs:
       # compiles and lints sim with --all-targets.
       - name: cargo test (workspace without launcher or sim)
         run: cargo test --workspace --exclude launcher --exclude sim
+
+  # Infra tests of nw-db, nw-login and nw-bus against service containers. The images
+  # match deploy/docker-compose.yml. This is the `just test-infra` subset for these
+  # three crates only: no sim tests and no full `just check` in the cloud CI.
+  test-infra:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          # Synthetic CI-only credentials for the throwaway service container.
+          POSTGRES_USER: nw
+          POSTGRES_PASSWORD: ci-only-postgres-password
+          POSTGRES_DB: nw_global
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nw -d nw_global"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      valkey:
+        image: valkey/valkey:8.1-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      nats:
+        image: nats:2.11-alpine
+        args: --http_port 8222
+        ports:
+          - 4222:4222
+          - 8222:8222
+        options: >-
+          --health-cmd "wget -q --spider http://localhost:8222/healthz"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      NW_TEST_DATABASE_URL: postgres://nw:ci-only-postgres-password@127.0.0.1:5432/nw_global
+      NW_TEST_VALKEY_URL: redis://127.0.0.1:6379
+      NW_TEST_NATS_URL: nats://127.0.0.1:4222
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Linux build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config perl cmake clang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch lockfile deps
+        run: cargo fetch --locked
+      - name: cargo test (infra, nw-db, nw-login and nw-bus)
+        run: cargo test -p nw-db -p nw-login -p nw-bus --features nw-db/infra,nw-login/infra,nw-bus/infra
 
   launcher-windows:
     runs-on: windows-latest
