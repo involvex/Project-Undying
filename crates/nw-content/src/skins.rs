@@ -508,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_retail_gendered_skin_calls_name_collected_skins() {
         // Observed (`Hive_Transmog`): the skins of the 7 armor enables (5692) and the slot of
         // each (`m_DynastyWarriorHeavy_Head`, `m_FrontWasteDeluxe_chest`, `_head`, `_legs`,

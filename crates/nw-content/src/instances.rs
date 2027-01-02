@@ -1257,6 +1257,7 @@ mod tests {
     /// Build 25810808: 2 raids (`IsPUGRaidTrial`), 2 season trials (`IsSeasonTrial`) and 1
     /// elite trial among the group trials; a soul trial or an expedition is in no group.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_game_tables_put_each_group_trial_in_its_group() {
         const RAIDS: usize = 2;
         const SEASON_TRIALS: usize = 2;

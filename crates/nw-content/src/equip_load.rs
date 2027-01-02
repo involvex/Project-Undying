@@ -366,6 +366,7 @@ mod tests {
 
     /// The tables give each set 1 artifact's own perk (`Perk1`) its affix's `WeightMultiplier`.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_set_1_artifacts_weigh_by_their_perks_affixes() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let loads = EquipLoads::from_tables(&bundle.tables);

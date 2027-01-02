@@ -880,6 +880,7 @@ pub(crate) mod tests {
 
     /// The content bundle's `Territory_Standing` rows reach the rules.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_bundle_s_standing_ranks_offer_their_retail_rows() {
         const LAST_RANK: u16 = 300;
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");

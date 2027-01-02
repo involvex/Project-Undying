@@ -130,7 +130,7 @@ pub async fn world_map_points(
     Ok(layers)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "infra"))]
 mod tests {
     use super::*;
     use crate::migrate::WORLD_MIGRATOR;

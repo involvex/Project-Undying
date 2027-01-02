@@ -25,8 +25,10 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 - [ ] Keep realm-data zip as fallback if a content-from-install table is still missing (`ai-data` needs `Server.pak`)
 - [ ] On upgraded PU LAN databases, read leftover `email_enc` / `totp_secret_enc` or move enrolled authenticators onto blighted `account_totp`
 - [ ] Re-smoke one fresh cloud agent booted from the first Build that includes Docker + just (agent-triggered Builds currently fail `infra_transient` before writing logs; website/auto Build works)
-- [ ] Create root `AGENTS.md` (commands, layout, gotchas) for agent handoff
 - [ ] Dashboard: repoint environment/default repo from `Project-Undying` to `cursed-mists` if it still shows the old name
+- [ ] GitHub CI: run `just test-infra` against Postgres/Valkey/NATS service containers
+- [ ] GitHub CI: sim-fast tests without `local-data` (or with fixtures)
+- [ ] Optional GitLab CI on the private mirror (GitHub remains the PR check)
 
 ## Done
 
@@ -49,3 +51,5 @@ Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
 - [x] `scripts/infra.ps1` one-command Up/Down/Status/Restart with smart port reclaim
 - [x] Cloud `.cursor/environment.json` and `docs/cloud-dev.md`
 - [x] First Grok cloud Build from `.cursor/environment.json` succeeded (`bld-20270101-1ae38bc4-a4db-49e9-a7bd-b90680d722fc`); one cloud agent on `main` smoke-tested: `nw-login` offline 210 passed, `just docker-config` parses, `just infra-up` + infra smoke all PASS after installing Docker + `just` 1.60.0 in `baseInstall` (`start` execs `dockerd`; no init script). Agent-triggered rebuilds rejected `infra_transient` x3 before logs (incl. default-branch diagnostic), so fresh-boot re-smoke waits for the next website/auto Build
+- [x] Create root `AGENTS.md` (commands, layout, gotchas) for agent handoff
+- [x] Add GitHub CI workflows (fmt, game-data guard, clippy, tests, deny, script/web tests, docker-config; Windows launcher check)
