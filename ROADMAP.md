@@ -1,55 +1,135 @@
 # ROADMAP.md
 
-Cursed Mists: integrate blighted-emu `e4348dbd` by base-swap, keep PU LAN/launcher/auth work, rename the product (name only, no new domain), finish launcher patch/unpatch, unify the admin web app, and prepare Docker without moving off the native Windows LAN stack yet.
+Cursed Mists is a strictly private project: no public release, no public
+deployment, and no social-media announcements. Work runs in two lanes:
 
-Fallback: tag `pre-cursed-mists-main` at PU `main` `4aaafbac`.
+- **Cloud** — everything that needs no local game data: infra, protocol,
+  database and migrations, login and bus.
+- **Local** — everything that needs the own game installation on the Windows
+  PC: content and collision builds, the full sim tests, and real runs in the
+  Windows client.
 
-## Now
+Public deployment, a public domain, and social media are deliberately paused
+(see "Paused" below).
 
-- [x] Open the GitHub PR `feat/cursed-mists-integration` → `main` and push the GitLab private mirror
+Fallback: tag `pre-cursed-mists-main` on the frozen stand before the rename.
 
-## Next
+## Cloud
 
-- [ ] Play the Windows client through CursedMistsLauncher against `lan.projectundying.com:8443`
-- [ ] Copy retail capture ledgers into `local-data/captures` so `client-bot fleet` can run on this box
+Done:
 
-## Later
+- [x] GitHub CI workflows from PR #7: `cargo fmt`, game-data guard, `cargo
+  clippy`, workspace tests without launcher/sim, `cargo deny`, script and web
+  tests, Docker Compose parse, and the Windows launcher check
+- [x] Cursor Cloud Env from `.cursor/environment.json` and `docs/cloud-dev.md`
+  (Docker and pinned `just` in the base install, `dockerd` in the start
+  script); first cloud Build succeeded, `nw-login` offline smoke and
+  `just infra-up` green
+- [x] Infra CI job with PostgreSQL, Valkey and NATS service containers running
+  the `nw-db`, `nw-login` and `nw-bus` infra tests (no sim tests, no full
+  `just check`)
+- [x] Synthetic migration tests in `nw-db`: fresh-database run with idempotent
+  rerun, and upgrade from the older schema basis (global through `0014`,
+  world through `0055`) with synthetic rows; migration `0021` completes the
+  sealed-contacts steps of `0015`/`0016` outside the public schema
 
-- [ ] Public domain purchase (budget + AGS-risk review; no announcement in this roadmap)
+Open:
+
+- [ ] Sim `fast` tests in CI without `local-data` (fixtures); the full sim
+  tests stay local
+- [ ] Docker build and `test-infra` smoke of the Compose app services (after
+  the disk move); the native Windows LAN stack stays the daily driver until
+  then
+- [ ] Optional GitLab CI on the private mirror (GitHub remains the PR check)
 - [ ] Launcher self-update signing
 - [ ] Linux launcher prepare path
-- [ ] Multi-layer public deployment (`ping_listen` and gateway workers > 1 on Linux/Docker)
-- [ ] Docker cutover after HDD move + `docker build` + `test-infra` smoke
-- [ ] Run `blighted-emu-headless` on a Linux/GPU host
+- [ ] Re-smoke one fresh cloud agent from a Build that includes Docker and
+  `just` (agent-triggered rebuilds were rejected before writing logs;
+  website/auto Build works)
+- [ ] Dashboard: repoint environment and default repo to `cursed-mists` if
+  they still show the old name
+
+## Local
+
+- [ ] **Private client backup before 31.01.2027** (2027-01-31): secure the own
+  game installation and the launcher/patch stand before client or content
+  changes continue
+- [ ] Next local play milestone: **Login → Tutorial → start beach → save →
+  re-login** (Login → Tutorial → Startstrand → Speichern → erneutes
+  Anmelden), as a real Windows-client run against the local LAN stack
+- [ ] Play the Windows client through the launcher against the local LAN
+  stack
+- [ ] Copy retail capture ledgers into `local-data/captures` so
+  `client-bot fleet` can run on this PC
+- [ ] Build content and collision from the own installation (`just content`,
+  `just collision`) and check the tables
+- [ ] Run the full sim tests (`just test-sim-fast`, `just test-sim-slow`)
+  with local data
+- [ ] Keep the realm-data zip as fallback if a content-from-install table is
+  still missing (the AI data needs `Server.pak`)
+- [ ] On upgraded LAN databases, read leftover `email_enc` /
+  `totp_secret_enc` values or move enrolled authenticators onto the current
+  `account_totp` table
 - [ ] Commissioned Cursed Mists artwork
-- [ ] Keep realm-data zip as fallback if a content-from-install table is still missing (`ai-data` needs `Server.pak`)
-- [ ] On upgraded PU LAN databases, read leftover `email_enc` / `totp_secret_enc` or move enrolled authenticators onto blighted `account_totp`
-- [ ] Re-smoke one fresh cloud agent booted from the first Build that includes Docker + just (agent-triggered Builds currently fail `infra_transient` before writing logs; website/auto Build works)
-- [ ] Dashboard: repoint environment/default repo from `Project-Undying` to `cursed-mists` if it still shows the old name
-- [ ] GitHub CI: run `just test-infra` against Postgres/Valkey/NATS service containers
-- [ ] GitHub CI: sim-fast tests without `local-data` (or with fixtures)
-- [ ] Optional GitLab CI on the private mirror (GitHub remains the PR check)
+
+## Paused (deliberate)
+
+- [ ] Public deployment (multi-layer public deployment on Linux/Docker) —
+  paused; the project stays private
+- [ ] Public domain purchase — paused (no budget, no public release)
+- [ ] Social media and public announcements — paused
 
 ## Done
 
-- [x] Phase 0: freeze `pre-cursed-mists-main`, refresh `blighted-local` to `e4348dbd`, inventory, exe SHA match on `F:\SteamLibrary\...`, migration map, visibility audit, this file
-- [x] Phase 1: nextest / sim-tests / client-bot harness; keep `nw-testclient`; `!echo` and `!wear` present
-- [x] Phase 2: branch `feat/cursed-mists-integration` from blighted `e4348dbd`
-- [x] Phase 3a: PU global 0012–0014 and world 0055 kept; blighted globals 0015–0020 and world 0091–0095 applied
-- [x] Phase 3b: `scripts/lan-*.ps1` and `prepare.ps1` on 8443/8080, workers=1, `target-lan`; LAN login smoke 404 JSON
-- [x] Phase 3c: PU Tauri launcher, PS1 exe-patcher, `nw-client-patch`, `patch_check` pin/own-install
-- [x] Phase 4: single-layer default; map-cut 16 blocks; director `blocks assigned` layer=1; `sim-script-sweep` 5/5; movement replay 4/4; `nw-testclient` entered the world and `!echo` passed. `client-bot fleet` needs retail captures that are not on this PC
-- [x] Phase 5: `content-tool content build` + `check-tables` (113 tables, 0 errors) on Steam 25810808; realm-data scripts retired; `ai-data` skipped without `Server.pak`
-- [x] Phase 6: mists-admin live/staff/issues/settings/coverage; durable sessions; local LAN pages 200 after restart; Windows `restart = "command"` via `lan-restart-sims.ps1`
-- [x] Phase 7: Cursed Mists names on launcher, admin, LAN scripts, and player docs; `NW_*` and `X-Blighted-*` protocol headers unchanged
-- [x] Phase 8: Windows unpatch UI; signed `/launcher/client-patch` serial 1; layer chooser hidden unless a world advertises more than one layer; self-update stays off
-- [x] Phase 9: Dockerfiles, compose overlay, `.dockerignore`, `docs/docker.md`; `docker compose config` parsed; build/smoke waits for the HDD move
-- [x] Phase 10: `docs/headless-bot.md` and `config/headless.toml.example`; scenario files used as the Windows manual checklist
-- [x] Phase 11: GitHub PR to `main`, GitLab private mirror push, fallback tag kept; `feat/port-blighted-emu-2026-12` left in place until the PR merges
+- [x] Phase 0: freeze `pre-cursed-mists-main`, inventory of the integration
+  basis, client exe hash match on the local Steam library, migration map,
+  visibility audit, this file
+- [x] Phase 1: nextest / sim-tests / client-bot harness; keep `nw-testclient`;
+  `!echo` and `!wear` present
+- [x] Phase 2: integration branch on the checked base
+- [x] Phase 3a: older schema stand kept (global `0012`–`0014`, world `0055`);
+  later migrations applied on top (global `0015`–`0020`, world `0091`–`0095`)
+- [x] Phase 3b: `scripts/lan-*.ps1` and `prepare.ps1` on 8443/8080, workers=1,
+  `target-lan`; LAN login smoke 404 JSON
+- [x] Phase 3c: Tauri launcher of the LAN stack, PS1 exe-patcher,
+  `nw-client-patch`, `patch_check` pin/own-install
+- [x] Phase 4: single-layer default; map-cut 16 blocks; director
+  `blocks assigned` layer=1; `sim-script-sweep` 5/5; movement replay 4/4;
+  `nw-testclient` entered the world and `!echo` passed. `client-bot fleet`
+  needs retail captures that are not on this PC
+- [x] Phase 5: `content-tool content build` + `check-tables` (113 tables,
+  0 errors) on client build 25810808; realm-data scripts retired; `ai-data`
+  skipped without `Server.pak`
+- [x] Phase 6: mists-admin live/staff/issues/settings/coverage; durable
+  sessions; local LAN pages 200 after restart; Windows
+  `restart = "command"` via `lan-restart-sims.ps1`
+- [x] Phase 7: Cursed Mists names on launcher, admin, LAN scripts, and player
+  docs; `NW_*` and the existing protocol header names unchanged
+- [x] Phase 8: Windows unpatch UI; signed `/launcher/client-patch` serial 1;
+  layer chooser hidden unless a world advertises more than one layer;
+  self-update stays off
+- [x] Phase 9: Dockerfiles, compose overlay, `.dockerignore`, `docs/docker.md`;
+  `docker compose config` parsed; build/smoke waits for the HDD move
+- [x] Phase 10: `docs/headless-bot.md` and `config/headless.toml.example`;
+  scenario files used as the Windows manual checklist
+- [x] Phase 11: GitHub PR to `main`, GitLab private mirror push, fallback tag
+  kept; the old integration branch left in place until the PR merges
 - [x] Sync local `main` with merged PRs #2 and #4
-- [x] Rename GitHub and GitLab repos to `cursed-mists` (local folder stays `Project-Undying`; domain stays `projectundying.com`)
-- [x] `scripts/infra.ps1` one-command Up/Down/Status/Restart with smart port reclaim
+- [x] Rename GitHub and GitLab repos to `cursed-mists` (local folder name and
+  old domain unchanged; no new domain)
+- [x] `scripts/infra.ps1` one-command Up/Down/Status/Restart with smart port
+  reclaim
 - [x] Cloud `.cursor/environment.json` and `docs/cloud-dev.md`
-- [x] First Grok cloud Build from `.cursor/environment.json` succeeded (`bld-20270101-1ae38bc4-a4db-49e9-a7bd-b90680d722fc`); one cloud agent on `main` smoke-tested: `nw-login` offline 210 passed, `just docker-config` parses, `just infra-up` + infra smoke all PASS after installing Docker + `just` 1.60.0 in `baseInstall` (`start` execs `dockerd`; no init script). Agent-triggered rebuilds rejected `infra_transient` x3 before logs (incl. default-branch diagnostic), so fresh-boot re-smoke waits for the next website/auto Build
+- [x] First Grok cloud Build from `.cursor/environment.json` succeeded
+  (`bld-20270101-1ae38bc4-a4db-49e9-a7bd-b90680d722fc`); one cloud agent on
+  `main` smoke-tested: `nw-login` offline 210 passed, `just docker-config`
+  parses, `just infra-up` + infra smoke all PASS after installing Docker +
+  `just` 1.60.0 in `baseInstall` (`start` execs `dockerd`; no init script).
+  Agent-triggered rebuilds rejected `infra_transient` x3 before logs (incl.
+  default-branch diagnostic), so fresh-boot re-smoke waits for the next
+  website/auto Build
 - [x] Create root `AGENTS.md` (commands, layout, gotchas) for agent handoff
-- [x] Add GitHub CI workflows (fmt, game-data guard, clippy, tests, deny, script/web tests, docker-config; Windows launcher check)
+- [x] Add GitHub CI workflows (fmt, game-data guard, clippy, tests, deny,
+  script/web tests, docker-config; Windows launcher check)
+- [x] Headless bot is not run from this PC; it stays on its own Linux/GPU host
+  when one exists (`config/headless.toml.example`)
