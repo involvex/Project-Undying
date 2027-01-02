@@ -310,6 +310,7 @@ async fn play(args: RunArgs) -> Result<(), BotError> {
         password: args.password,
         character_name: args.character,
         creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+        allow_loopback_http: false,
     };
     let admission = walk(&http, &settings, |line| println!("{line}")).await?;
     let client =

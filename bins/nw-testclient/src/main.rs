@@ -802,6 +802,7 @@ fn walk_settings(
         password,
         character_name: character_name.to_owned(),
         creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+        allow_loopback_http: false,
     }
 }
 

@@ -5605,6 +5605,7 @@ mod tests {
                 password: String::new(),
                 character_name: String::new(),
                 creation_params: String::new(),
+                allow_loopback_http: false,
             },
             quests: quests.iter().map(|quest| (*quest).to_owned()).collect(),
             gm_start: Vec::new(),
