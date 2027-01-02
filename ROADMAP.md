@@ -61,10 +61,14 @@ Open:
   stack
 - [ ] Copy retail capture ledgers into `local-data/captures` so
   `client-bot fleet` can run on this PC
-- [ ] Build content and collision from the own installation (`just content`,
+- [x] Build content and collision from the own installation (`just content`,
   `just collision`) and check the tables
 - [ ] Run the full sim tests (`just test-sim-fast`, `just test-sim-slow`)
   with local data
+- [ ] Supply `Server.pak` so `content-tool ai-data` can build
+  `mobs/ai-data.bin`, then rerun the sim tests (2027-01-02: fast 3575 passed /
+  6 ai-data failures; slow 81 passed / 60 ai-data failures, 3 `player_drive`
+  aborted at the 14-minute global timeout, 20 not run)
 - [ ] Keep the realm-data zip as fallback if a content-from-install table is
   still missing (the AI data needs `Server.pak`)
 - [ ] On upgraded LAN databases, read leftover `email_enc` /
@@ -133,3 +137,11 @@ Open:
   script/web tests, docker-config; Windows launcher check)
 - [x] Headless bot is not run from this PC; it stays on its own Linux/GPU host
   when one exists (`config/headless.toml.example`)
+- [x] Local content + collision verified 2027-01-02: `content build` exit 0
+  (all steps kept; `ai-data` skipped without `Server.pak`), `check-tables`
+  113 tables / 173141 positions / 0 errors, `collision` rebuilt all default
+  levels (35 `collision.bin`, schema 9)
+- [x] Local sim tests run 2027-01-02 (not passed): fast 3575 passed, 6 failed
+  (all missing `ai-data.bin`), 197 skipped; slow 81 passed, 60 failed (all
+  missing `ai-data.bin`), 3 `player_drive` aborted at the global timeout, 20
+  not run. The sim Local bullet stays open until `Server.pak` is supplied
