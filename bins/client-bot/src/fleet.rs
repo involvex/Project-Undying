@@ -547,6 +547,7 @@ async fn connect_and_run<B: FleetBot>(
         password: fleet.password.clone(),
         character_name,
         creation_params: fleet.creation_params.clone(),
+        allow_loopback_http: false,
     };
     let admission = walk(http, &walk_settings, |_| {})
         .await

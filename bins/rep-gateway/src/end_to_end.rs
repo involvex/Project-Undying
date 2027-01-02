@@ -162,6 +162,10 @@ impl Edge {
     ) -> Self {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(EDGE_CONFIG);
         let mut config = load_edge_config(&path).expect("edge config");
+        // Loopback names (`login.localhost`, `game.localhost`, as in local development), so
+        // the client may use plain HTTP to the loopback listener with its loopback flag; the
+        // public names of `config/edge.toml` would rightly be refused over HTTP.
+        config.domain = "localhost".to_owned();
         config.worlds[0].id = world_id;
         config.worlds[0].rep_address = gateway.to_string();
         let config = Arc::new(config);
@@ -198,6 +202,7 @@ impl Edge {
             password: PASSWORD.to_owned(),
             character_name: character_name.to_owned(),
             creation_params: CHARACTER_CREATION_PARAMS.to_owned(),
+            allow_loopback_http: true,
         }
     }
 }
@@ -335,6 +340,7 @@ impl Servers {
             heartbeat_interval: HEARTBEAT,
             heartbeat_misses: HEARTBEAT_MISSES,
             instances: None,
+            tester_role_ids: Vec::new(),
         };
         tokio::spawn(serve_director(
             director,

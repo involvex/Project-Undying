@@ -43,6 +43,11 @@ pub struct WalkSettings {
     pub character_name: String,
     /// The creation settings of that character ([`CHARACTER_CREATION_PARAMS`]: none).
     pub creation_params: String,
+    /// Allow plain `http://` to a loopback host (`127.0.0.1`, `[::1]`, `localhost` or a name
+    /// under `localhost` such as `login.localhost`). For tests against a local server only:
+    /// without it every base URL must be `https://`, because the walk sends the password and
+    /// the game session key.
+    pub allow_loopback_http: bool,
 }
 
 /// The character named `name` in world `world`, whatever the case of its letters.
@@ -88,6 +93,10 @@ pub enum WalkError {
     /// The token's `RepAddress` is not `IP:port`.
     #[error("token RepAddress {0:?} is not IP:port")]
     BadRepAddress(String),
+    /// A base URL that would send a password or a session key without TLS: it is not
+    /// `https://` (and not allowed loopback `http://`).
+    #[error("{0}")]
+    InsecureUrl(String),
 }
 
 /// The admitted queue entry.
@@ -97,6 +106,50 @@ pub struct Admission {
     pub token: LoginQueueToken,
     /// Where the gateway listens.
     pub rep_address: SocketAddr,
+}
+
+/// Whether `url` names a loopback host: a loopback IP (`127.0.0.1`, `[::1]`), `localhost`, or
+/// a name under `localhost` (`login.localhost`), as local development uses.
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // An IPv6 host keeps its brackets in `host_str` (`[::1]`).
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let lowered = host.trim_end_matches('.').to_ascii_lowercase();
+    lowered == "localhost"
+        || lowered.ends_with(".localhost")
+        || lowered.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Checks a base URL of the walk before any password or session key is sent: only `https://`
+/// passes, plus `http://` to a loopback host when `allow_loopback_http` is set (tests).
+fn check_walk_url(url: &str, allow_loopback_http: bool) -> Result<(), WalkError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|source| WalkError::InsecureUrl(format!("{url}: not a valid URL: {source}")))?;
+    if parsed.host_str().is_none() {
+        return Err(WalkError::InsecureUrl(format!(
+            "{url}: the URL names no host"
+        )));
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_loopback_http && is_loopback_host(&parsed) => Ok(()),
+        "http" if allow_loopback_http => Err(WalkError::InsecureUrl(format!(
+            "{url}: http:// to a host that is not loopback would send credentials without \
+             TLS; use https://"
+        ))),
+        "http" => Err(WalkError::InsecureUrl(format!(
+            "{url}: http:// would send credentials without TLS; use https:// (plain http:// \
+             to a loopback host needs allow_loopback_http)"
+        ))),
+        scheme => Err(WalkError::InsecureUrl(format!(
+            "{url}: scheme {scheme} is not https://; use https://"
+        ))),
+    }
 }
 
 /// Logs in, makes a character when there is none, and waits in the login queue until the token
@@ -110,6 +163,8 @@ pub async fn walk(
     settings: &WalkSettings,
     mut report: impl FnMut(String),
 ) -> Result<Admission, WalkError> {
+    check_walk_url(&settings.login_url, settings.allow_loopback_http)?;
+    check_walk_url(&settings.game_url, settings.allow_loopback_http)?;
     let credentials = PasswordCredentials {
         username: settings.account.clone(),
         password: settings.password.clone(),
@@ -356,5 +411,48 @@ mod tests {
         assert_eq!(mapped.account_is_locked, Some(0));
         assert_eq!(mapped.account_age, 0);
         assert!(mapped.persona_id.is_empty());
+    }
+
+    #[test]
+    fn https_base_urls_pass_without_the_loopback_flag() {
+        assert!(check_walk_url("https://login.example.org", false).is_ok());
+        assert!(check_walk_url("https://127.0.0.1:8443", false).is_ok());
+    }
+
+    #[test]
+    fn http_base_urls_are_refused_without_the_loopback_flag() {
+        for url in [
+            "http://login.example.org",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            let refused = check_walk_url(url, false).expect_err("refused without the flag");
+            assert!(refused.to_string().contains("https://"), "{url}: {refused}");
+        }
+    }
+
+    #[test]
+    fn http_loopback_base_urls_pass_with_the_loopback_flag() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://login.localhost:8080",
+        ] {
+            assert!(check_walk_url(url, true).is_ok(), "{url} with the flag");
+        }
+    }
+
+    #[test]
+    fn http_non_loopback_base_urls_are_refused_with_the_loopback_flag() {
+        for url in [
+            "http://login.example.org",
+            "http://192.168.0.10:8080",
+            "ftp://127.0.0.1:8080",
+            "not-a-url",
+        ] {
+            assert!(check_walk_url(url, true).is_err(), "{url} with the flag");
+        }
     }
 }
