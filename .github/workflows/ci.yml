@@ -74,8 +74,11 @@ jobs:
         run: cargo fetch --locked
       - name: cargo clippy (workspace without launcher)
         run: cargo clippy --workspace --exclude launcher --all-targets -- -D warnings
-      - name: cargo test (workspace without launcher)
-        run: cargo test --workspace --exclude launcher
+      # sim tests read local-data/content (combat::test_support); CI has no Steam build.
+      # Proper sim CI without local-data is later work (ROADMAP.md). Clippy above still
+      # compiles and lints sim with --all-targets.
+      - name: cargo test (workspace without launcher or sim)
+        run: cargo test --workspace --exclude launcher --exclude sim
 
   launcher-windows:
     runs-on: windows-latest
