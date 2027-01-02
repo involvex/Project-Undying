@@ -74,6 +74,13 @@ Open:
 - [ ] On upgraded LAN databases, read leftover `email_enc` /
   `totp_secret_enc` values or move enrolled authenticators onto the current
   `account_totp` table
+- [ ] Decide on the 1 legacy `email_enc` value on this LAN DB (checked
+  2027-01-02, see Done): it is XChaCha20-Poly1305 (migration 0013) and the
+  current AES-256-GCM sealed-contact code cannot open it; add an old-format
+  reader or accept the loss (password login unaffected)
+- [ ] Investigate why the LAN `sim` died on 2027-01-02 (log ends 12:34Z with
+  tick-late / slow-COMMIT warnings, no panic; port 9102 closed while the rest
+  of the stack stayed up)
 - [ ] Commissioned Cursed Mists artwork
 
 ## Paused (deliberate)
@@ -145,3 +152,7 @@ Open:
   (all missing `ai-data.bin`), 197 skipped; slow 81 passed, 60 failed (all
   missing `ai-data.bin`), 3 `player_drive` aborted at the global timeout, 20
   not run. The sim Local bullet stays open until `Server.pak` is supplied
+- [x] Checked leftover enc values on the upgraded LAN DB 2027-01-02 (counts
+  only): 3 accounts, `email_enc`=1, `totp_secret_enc`=0, `second_factor` all
+  'none', `account_totp`=0 rows, `discord_login`=0 rows — no authenticator
+  migration needed; the 1 legacy email stays superseded (Local follow-up)
