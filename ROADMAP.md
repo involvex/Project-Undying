@@ -43,7 +43,7 @@ Open:
 - [ ] Optional GitLab CI on the private mirror (GitHub remains the PR check)
 - [ ] Launcher self-update signing
 - [ ] Linux launcher prepare path
-- [ ] Re-smoke one fresh cloud agent from a Build that includes Docker and
+- [x] Re-smoke one fresh cloud agent from a Build that includes Docker and
   `just` (agent-triggered rebuilds were rejected before writing logs;
   website/auto Build works)
 - [ ] Dashboard: repoint environment and default repo to `cursed-mists` if
@@ -156,3 +156,9 @@ Open:
   only): 3 accounts, `email_enc`=1, `totp_secret_enc`=0, `second_factor` all
   'none', `account_totp`=0 rows, `discord_login`=0 rows — no authenticator
   migration needed; the 1 legacy email stays superseded (Local follow-up)
+- [x] Fresh cloud agent re-smoke 2027-01-02 on Build
+  `bld-20270102-df14637e-5fbe-4320-9e97-63d961c30855` (repo-file environment,
+  Docker + `just` 1.60.0, `dockerd` start): `just docker-config` parses (with
+  a placeholder `NW_GAME_DIR` for the app overlay), `cargo test -p nw-login
+  --offline --lib` 210 passed / 0 failed, `just infra-up` all services healthy
+  and `deploy/smoke-test.sh` all checks PASS; stack taken down afterwards
