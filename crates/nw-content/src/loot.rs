@@ -1875,6 +1875,7 @@ mod tests {
     /// both hold. His own loot tags hold the first only; the territory of Monarch's Bluffs gives
     /// the second.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn valoth_drops_the_tempest_priest_s_boots_with_his_territory_s_tag() {
         const VALOTH: &str = "Damned_Cultist_Named_03";
         const BOOTS: &str = "CRX_MB_Boots_TempestPriest";
@@ -1919,6 +1920,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_content_level_variants_drop_their_base_loot() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let loot = MobLoot::from_tables(&bundle.tables);
@@ -1936,6 +1938,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn every_gatherable_finds_its_loot_table_in_any_case() {
         // Observed (retail datasheets, build 25810808): the cattails name `CatTailSmall`,
         // `CatTailMedium` and `CatTailLarge`; their loot tables are `CattailSmall`,
@@ -1971,6 +1974,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn every_content_loot_table_keeps_its_first_item_and_flint_drops_it() {
         const FIRST_COLUMN: u32 = 1;
         // Observed (retail `javelindata_loottables.datasheet`, build 25810808): these rows have

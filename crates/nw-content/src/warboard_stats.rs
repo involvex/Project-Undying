@@ -331,6 +331,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_arena_board_shows_the_retail_slots_during_a_match() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let board = BoardStats::from_tables(&bundle.tables, ARENA_TABLE);

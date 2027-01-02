@@ -926,6 +926,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_swap_index_gives_every_real_item_the_perks_of_a_full_walk() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let source = PerkSource::from_tables(&bundle.tables);

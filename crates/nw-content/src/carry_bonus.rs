@@ -149,6 +149,7 @@ mod tests {
     const LUCK: &str = "PerkID_Common_Luck";
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_retail_bags_and_their_weight_perks_give_the_retail_bonus() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let carry = CarryBonuses::from_tables(&bundle.tables);
@@ -177,6 +178,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn an_item_without_carry_weight_adds_none_and_a_low_gear_score_adds_only_the_base() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let carry = CarryBonuses::from_tables(&bundle.tables);

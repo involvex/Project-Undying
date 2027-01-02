@@ -394,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_content_level_variants_are_kill_types() {
         let bundle = crate::ContentBundle::load(&crate::layout::repo_layout()).expect("bundle");
         let types = KillTypes::from_tables(&bundle.tables);

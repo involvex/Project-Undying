@@ -375,6 +375,7 @@ mod tests {
     /// asset `9622b823...`, Brute `e85dc728...`); the table of 2026-11-05 had neither, so the sim
     /// sent them as cards without vitals (no health, no invulnerability).
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_content_table_gives_the_ennead_goliaths_their_retail_prefabs() {
         let table = MobPrefabs::load(&crate::layout::repo_layout()).expect("table");
         for (vitals, asset) in [
@@ -451,6 +452,7 @@ mod tests {
     /// In the content table the Ennead obelisk and the totem of malevolent offerings stand and
     /// take hits, as on retail; the siren's tornado is an object.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_content_table_tells_standing_mobs_from_objects() {
         let table = MobPrefabs::load(&crate::layout::repo_layout()).expect("table");
         for vitals in ["Torso_Boss_Arcane_Conduit", "Lost_Totem_60"] {
@@ -472,6 +474,7 @@ mod tests {
     /// The bosses whose objects stand more often than they show keep their moving look in the
     /// content table.
     #[test]
+    #[ignore = "needs local-data/content"]
     fn the_content_table_gives_bosses_with_standing_objects_their_moving_look() {
         let table = MobPrefabs::load(&crate::layout::repo_layout()).expect("table");
         for vitals in [
